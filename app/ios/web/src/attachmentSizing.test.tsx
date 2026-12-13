@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render } from "@testing-library/react";
+import { act, fireEvent, render } from "@testing-library/react";
 import { I18nextProvider } from "react-i18next";
 
 import i18n from "./i18n";
@@ -23,10 +23,11 @@ import type { PersistedState, Row, WireAttachment } from "./types";
 /// exactly the wiring under test — which images get measured before they paint,
 /// and what the bubble reserves as a result.
 
-const { fetchBlob } = vi.hoisted(() => ({ fetchBlob: vi.fn() }));
+const { fetchBlob, viewImage } = vi.hoisted(() => ({ fetchBlob: vi.fn(), viewImage: vi.fn() }));
 
 vi.mock("./bridge", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./bridge")>()),
+  viewImage,
   blobObjectUrl: (blobId: string, mimeType: string) => fetchBlob(blobId, mimeType) as unknown,
 }));
 
@@ -127,6 +128,21 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it("opens the tapped occurrence in message order across rows, skipping files", async () => {
+  const first = attachment();
+  const second = attachment({ blob_id: "sha256:second.tok", mime_type: "image/png" });
+  const state = mirror([first, attachment({ kind: "file", blob_id: "file" })]);
+  state.messages.push({
+    id: "m2", role: "user", content: "again", ordinal: 2, attachments: [second, first],
+  });
+  state.lastOrdinal = 2;
+  await open(state);
+  const cards = document.querySelectorAll(".attachment-open");
+  expect(cards).toHaveLength(3);
+  fireEvent.click(cards[2]!);
+  expect(viewImage).toHaveBeenCalledWith([first, second, first], 2);
 });
 
 describe("a vector attachment's box", () => {

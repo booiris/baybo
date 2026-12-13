@@ -681,6 +681,7 @@ extension TranscriptBridge: WKScriptMessageHandler {
     }
 
     private func handle(type: String, body: [String: Any]) {
+        if let store, WebMediaDispatch.handle(type: type, body: body, target: store) { return }
         switch type {
         case "ready":
             NSLog("baybo: transcript bridge ready (session=%@)", store?.sessionId ?? "?")
@@ -754,82 +755,6 @@ extension TranscriptBridge: WKScriptMessageHandler {
             let before = (body["beforeOrdinal"] as? NSNumber)?.int64Value
             let limit = (body["limit"] as? NSNumber)?.uint32Value ?? 50
             store?.fetchHistory(beforeOrdinal: before, limit: limit)
-        case "requestBlob":
-            if let id = (body["id"] as? NSNumber)?.intValue,
-                let blobId = body["blobId"] as? String
-            {
-                store?.requestBlob(id: id, blobId: blobId)
-            }
-        case "queryFileState":
-            if let blobId = body["blobId"] as? String {
-                store?.queryFileState(blobId: blobId)
-            }
-        case "downloadFile":
-            if let blobId = body["blobId"] as? String {
-                store?.downloadFile(blobId: blobId)
-            }
-        case "previewFile":
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.previewFile(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "shareFile":
-            // A long-press on a downloaded file / audio / video card — raise
-            // the system share sheet on the materialised file.
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.shareFile(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "viewImage":
-            // A tap on an image bubble — decode the cached blob and present the
-            // full-screen zoomable viewer (images only; files use previewFile).
-            // Name + mime ride along so the viewer's share sheet can hand over the
-            // file under its real name.
-            if let blobId = body["blobId"] as? String {
-                store?.viewImage(
-                    blobId: blobId,
-                    filename: body["filename"] as? String ?? "",
-                    mimeType: body["mimeType"] as? String ?? "")
-            }
-        case "audioToggle":
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.audioToggle(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "audioSeek":
-            if let blobId = body["blobId"] as? String,
-                let position = (body["position"] as? NSNumber)?.doubleValue
-            {
-                store?.audioSeek(blobId: blobId, position: position)
-            }
-        case "queryAudioState":
-            if let blobId = body["blobId"] as? String {
-                store?.queryAudioState(blobId: blobId)
-            }
-        case "playVideo":
-            // A tap on a downloaded video tile — materialise and present the
-            // native full-screen player.
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.playVideo(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "requestVideoPoster":
-            if let id = (body["id"] as? NSNumber)?.intValue,
-                let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.requestVideoPoster(
-                    id: id, blobId: blobId, filename: filename, mimeType: mimeType)
-            }
         case "retry":
             // The failed-bubble dot was tapped. The webview carries the payload
             // (so retry survives an eviction/relaunch that rebuilt the bubble);

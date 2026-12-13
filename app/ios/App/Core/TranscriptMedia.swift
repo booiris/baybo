@@ -29,7 +29,7 @@ final class TranscriptMedia {
 
     var onPreview: ((FilePreview) -> Void)?
     var onShare: ((FilePreview) -> Void)?
-    var onViewImage: ((ViewedImage) -> Void)?
+    var onViewImage: ((ImageGallery) -> Void)?
     var onPlayVideo: ((VideoPlayback) -> Void)?
 
     init(client: any BayboClientProtocol) {
@@ -232,28 +232,21 @@ final class TranscriptMedia {
         }
     }
 
-    /// Open a tapped image full-screen. The blob is device-cached (the thumbnail
-    /// fetch wrote it), so this decodes near-instantly; a blob that is neither a
-    /// decodable raster nor a vector simply doesn't present. Its own viewer
-    /// rather than QuickLook so pinch-zoom, double-tap-to-restore, and the black
-    /// chat-image field are guaranteed.
-    ///
-    /// The mime is what elects the medium, and it has to: iOS decodes no SVG at
-    /// all, so `UIImage(data:)` alone made every tap on an agent's diagram a
-    /// no-op (see `ViewedImage.Content`).
-    func viewImage(blobId: String, filename: String, mimeType: String) {
+    func viewImage(_ images: [ImageReference], selected: Int) {
+        guard images.indices.contains(selected) else { return }
         Task {
-            guard let bytes = await imageBytes(blobId: blobId),
-                let content = ViewedImage.Content(bytes: bytes, mimeType: mimeType)
-            else { return }
-            // The share sheet hands over the FILE, not the decoded image, so the
-            // encoding it was uploaded in and its name reach Photos / Files /
-            // AirDrop. A write failure only costs the share button, never the
-            // viewer.
-            let url = try? Self.writePreviewFile(
-                bytes: bytes, blobId: blobId, filename: filename, mimeType: mimeType)
-            onViewImage?(ViewedImage(id: blobId, content: content, url: url))
+            guard let initial = await loadImage(images[selected]) else { return }
+            onViewImage?(ImageGallery(initial: initial, selected: selected, images: images, load: loadImage))
         }
+    }
+
+    private func loadImage(_ image: ImageReference) async -> ViewedImage? {
+        guard let bytes = await imageBytes(blobId: image.blobId), !Task.isCancelled,
+            let content = ViewedImage.Content(bytes: bytes, mimeType: image.mimeType)
+        else { return nil }
+        let url = try? Self.writePreviewFile(
+            bytes: bytes, blobId: image.blobId, filename: image.filename, mimeType: image.mimeType)
+        return ViewedImage(id: image.blobId, content: content, url: url)
     }
 
     /// The bytes behind a tapped image. A demo run has no leg to download over,
