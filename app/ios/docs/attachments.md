@@ -187,7 +187,7 @@ The composer's `+` opens `AttachMenuPanel` (hand-rolled, overlaid on the dock wi
 
 ### Paste is a third source, and it has no picker
 
-The Paste row is the one row with nothing out of process behind it, and that changes two things. (It is also not the only way in — see § Long-press → Paste below — but it is the one that works for every clipboard shape.)
+The Paste row is the one row with nothing out of process behind it, and that changes two things. (It is also not the only way in — see § Keyboard suggestions and the system Paste command below — but it is the one that works for every clipboard shape.)
 
 **Nothing dismisses it, so `pickerBinding` cannot serve it.** That binding retires `AttachMenu.pick` on a *picker's dismissal* (`guard !presented`); a row that leaves `pick` set works exactly ONCE, because the second tap re-assigns the same value and `@Published` publishes no change. `ComposerView` clears `attach.pick` itself, in the same turn it calls `ComposerStaging.stagePasteboard()`. `ComposerAttachUITests.testPasteRowStagesAnImageEveryTime` pastes twice for exactly this reason — it is the only end-to-end staging witness the UI tier has, since both pickers are unreachable from XCUITest.
 
@@ -197,15 +197,13 @@ The Paste row is the one row with nothing out of process behind it, and that cha
 
 The security-scope bracket below is a **Files-only** concern: a pasted image has no URL to scope.
 
-### Long-press → Paste catches the image-only case, and only that
+### Keyboard suggestions and the system Paste command
 
-There are TWO ways in, and the second one is deliberately partial.
+When the chat field gains focus, `ComposerView` configures its UIKit text input to accept strings, URLs and images. The iOS 27 keyboard can show the suggestion even for a plain text view, but tapping it only reached the paste delegate once the view enabled `allowsEditingTextAttributes`. The draft still stores plain text. iOS controls when a suggestion appears. Focus alone never reads the clipboard payload.
 
-Long-pressing the field offers Paste whatever the clipboard holds — iOS puts that item there, and it is there even for an **empty** board — but a SwiftUI `TextField` only inserts text, so on an image it did nothing at all. That is not a missing menu item; it is a missing handler, and it cannot be diagnosed by looking at the menu.
+`ComposerImagePaste` handles the item providers UIKit delivers. An item offering both an image and a URL becomes one attachment. Separate text items keep UIKit's normal insertion and selection handling. Each image reserves a slot immediately and loads in sequence with the same encoding preference as the + menu. Using the delivered provider keeps the paste tied to what the user tapped even if the clipboard changes.
 
-The handler lives on the **responder chain**. UIKit asks the first responder for `canPerformAction(paste:)` and, only when it says no, walks up looking for someone who can. `AppDelegate` is the chain's terminus — which is why it is a `UIResponder` and not an `NSObject`; as an `NSObject` it is not in the chain at all, and SwiftUI owns every view between the field and the window, so there is no other ancestor to hang this on. It has no idea which conversation is on screen, so `ChatScreen` registers the open strip with `ComposerPasteTarget` on appear and takes it back on disappear (only the registrant may clear the slot: SwiftUI does not promise the leaving screen's `onDisappear` runs before the arriving screen's `onAppear`).
-
-**It catches image-ONLY clipboards, by construction and not by choice.** When the board also carries text — or a URL, which a rich-text range with an inline image typically adds — the field answers YES, *it* becomes the target, it inserts the text, and nothing above it is ever consulted. **An ancestor can never outrank the first responder.** Handling that case means owning the first responder, i.e. replacing the field with a `UITextView` subclass that decides for itself (image → stage, text → `super`, both → both). That is the only mechanism that also gets ⌘V, and it is a deliberate non-goal here: it would have to re-implement the 1…6-line autosizing whose height the dock reports to the web as the transcript's bottom obstruction, the 17pt + 13pt = 48pt row math (UITextView's default `textContainerInset` and `lineFragmentPadding` break both), the placeholder, the `@FocusState` two-way bridge that drives the pill's padding animation and `-baybo-demo-keyboard`, and the CJK marked-text ordering in `clearField`. The `+` panel's Paste row is the affordance that works for every clipboard shape; this one is the gesture people reach for first.
+If the field declines a Paste command, UIKit can still walk the responder chain to `AppDelegate`. `ChatScreen` registers its strip with `ComposerPasteTarget` on appear and unregisters on disappear. Only the registrant may clear the slot because an arriving screen can appear before the previous one disappears.
 
 **Never forward `paste:` to `super`.** `UIResponder`'s default answers YES for any action the class merely *implements*, so an `AppDelegate` that overrides `paste(_:)` and delegates the question upward claims every paste in the app — including the plain text ones the field handles perfectly, which then vanish into an attachment strip instead of the draft. `ComposerPasteTargetTests` pins that, along with the two other answers that keep this narrow: no composer registered → no, and no image on the board → no.
 
