@@ -140,12 +140,24 @@ final class ComposerAttachUITests: BayboUITestCase {
         attachScreenshot(app, name: "composer-plus-panel-jump")
     }
 
-    /// The one entry point staging is reachable through in-process, which makes
-    /// it the only end-to-end witness this suite has: the pickers both run out
-    /// of process, so every other case here stops at the panel or starts from a
-    /// seeded strip.
-    ///
-    /// Two claims, and the second is the one the design most likely gets wrong.
+    /// Calling paste(itemProviders:) directly bypasses the keyboard's eligibility check.
+    func testKeyboardSuggestion() throws {
+        guard #available(iOS 27, *) else { throw XCTSkip("Requires keyboard paste suggestions") }
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 60, height: 60)).pngData { ctx in
+            UIColor.red.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 60, height: 60))
+        }
+        UIPasteboard.general.setItems([["public.png": png]], options: [.localOnly: true])
+        let app = launch(["-baybo-open-chat"])
+        let field = app.descendants(matching: .any)["composer.field"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        field.tap()
+        let paste = app.buttons["RecentPaste"].firstMatch
+        try XCTSkipUnless(paste.waitForExistence(timeout: 5), "Keyboard offered no paste suggestion")
+        paste.tap()
+        XCTAssertTrue(tile(app, Self.stagedImage).waitForExistence(timeout: 5))
+    }
+
     /// The Paste row is offered only when the clipboard holds an image, so it is
     /// the one row with no picker behind it — and `pickerBinding` retires
     /// `AttachMenu.pick` on a picker's DISMISSAL. A row that leaves `pick` set

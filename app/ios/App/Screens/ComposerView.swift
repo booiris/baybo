@@ -42,6 +42,7 @@ struct ComposerView: View {
     private let availableHeight: CGFloat
     private let aboveKeyboard: Bool
     @State private var photoPicks: [PhotosPickerItem] = []
+    @State private var imagePaste = ComposerImagePaste()
     @FocusState private var focused: Bool
 
     init(store: ChatStore, attach: AttachMenu, availableHeight: CGFloat, aboveKeyboard: Bool) {
@@ -192,6 +193,12 @@ struct ComposerView: View {
                 Text(verbatim: Lang.shared.t(showsStop ? "chat.stop" : "chat.send")))
             .padding(.trailing, 6)
             .padding(.bottom, 6)
+        }
+        .onChange(of: focused) { _, active in
+            guard active, let input = FocusedTextInput.current as? UITextPasteConfigurationSupporting
+            else { return }
+            imagePaste.staging = staging
+            imagePaste.configure(input)
         }
     }
 

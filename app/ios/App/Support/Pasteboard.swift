@@ -37,24 +37,34 @@ protocol PasteboardReading: Sendable {
     func image(at index: Int) -> PastedImage?
 }
 
-/// The composer the SYSTEM's own Paste command routes an image to.
-///
-/// Long-pressing the composer field offers Paste whatever the clipboard holds —
-/// iOS puts that item there, and it is there even for an empty board — but
-/// SwiftUI's `TextField` only ever inserts text, so on an image it does nothing.
-/// The only place to catch that is the responder chain: UIKit asks the first
-/// responder for `canPerformAction(paste:)` and, when it says NO, keeps walking
-/// up. `AppDelegate` is the chain's terminus, and it has no idea which
-/// conversation is on screen — so the open chat registers its strip here.
-///
-/// **This catches image-ONLY clipboards, by construction and not by choice.**
-/// When the board also carries text (or a URL — a rich-text range with an inline
-/// image is the usual shape), the field answers YES, *it* becomes the target,
-/// it inserts the text, and nothing above it is ever asked. An ancestor can
-/// never outrank the first responder. Handling that case means owning the first
-/// responder, i.e. replacing the field with a `UITextView` subclass — a
-/// deliberate non-goal here; the `+` panel's Paste row is the affordance that
-/// works for every clipboard shape.
+@MainActor
+final class ComposerImagePaste: NSObject, UITextPasteDelegate {
+    weak var staging: ComposerStaging?
+
+    func configure(_ input: UITextPasteConfigurationSupporting) {
+        // iOS 27 checks rich content support before sending a keyboard image
+        // suggestion to the paste delegate, even with an explicit image type.
+        (input as? UITextView)?.allowsEditingTextAttributes = true
+        let config = UIPasteConfiguration(forAccepting: NSString.self)
+        config.addAcceptableTypeIdentifiers([UTType.url.identifier, UTType.image.identifier])
+        input.pasteDelegate = self
+        input.pasteConfiguration = config
+    }
+
+    func textPasteConfigurationSupporting(
+        _ supporting: UITextPasteConfigurationSupporting, transform item: UITextPasteItem
+    ) {
+        let provider = item.itemProvider
+        guard let staging, provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) else {
+            item.setDefaultResult()
+            return
+        }
+        staging.stageImage(provider)
+        item.setNoResult()
+    }
+}
+
+/// Fallback for Paste commands that the focused field declines.
 @MainActor
 final class ComposerPasteTarget {
     static let shared = ComposerPasteTarget()
@@ -158,29 +168,39 @@ struct SystemPasteboard: PasteboardReading {
         // a pasteboard ACCESS, so probing types blindly is extra work on the
         // path that can be sitting behind a modal alert.
         guard let declared = board.types(forItemSet: items)?.first else { return nil }
-        for entry in Self.encoded where declared.contains(entry.type.identifier) {
-            guard
-                let data = board.data(forPasteboardType: entry.type.identifier, inItemSet: items)?
-                    .first
-            else { continue }
-            return PastedImage(data: data, mime: entry.mime)
-        }
-        // Nothing the sniff can name. `public.tiff` is the flavour that really
-        // turns up — a copy originating on macOS carries it, and paste is the
-        // only path that can hand this app one. TIFF is in neither the blob
-        // store's FROZEN extension table nor the provider's image whitelist, so
-        // uploading those bytes as they are would store a plain file card and
-        // reach the model as a placeholder. Decoding and re-encoding to PNG is
-        // what keeps a pasted screenshot an image end to end — and it is
-        // deliberately the fallback, because teaching the storage table about
-        // `image/tiff` is a silent data migration rather than a fix.
-        for type in declared where Self.isImage(type) {
-            guard let data = board.data(forPasteboardType: type, inItemSet: items)?.first,
-                let png = UIImage(data: data)?.pngData()
-            else { continue }
-            return PastedImage(data: png, mime: "image/png")
+        for type in Self.imageTypes(declared) {
+            guard let data = board.data(forPasteboardType: type, inItemSet: items)?.first else {
+                continue
+            }
+            if let image = Self.image(data, type: type) { return image }
         }
         return nil
+    }
+
+    static func image(from provider: NSItemProvider) async -> PastedImage? {
+        for type in imageTypes(provider.registeredTypeIdentifiers) {
+            let data: Data? = await withCheckedContinuation { continuation in
+                provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                    continuation.resume(returning: data)
+                }
+            }
+            if let data, let image = image(data, type: type) { return image }
+        }
+        return nil
+    }
+
+    private static func imageTypes(_ declared: [String]) -> [String] {
+        let preferred = encoded.map { $0.type.identifier }.filter(declared.contains)
+        return preferred + declared.filter { isImage($0) && !preferred.contains($0) }
+    }
+
+    private static func image(_ data: Data, type: String) -> PastedImage? {
+        if let entry = encoded.first(where: { $0.type.identifier == type }) {
+            return PastedImage(data: data, mime: entry.mime)
+        }
+        // TIFF from macOS needs a portable encoding for the gateway.
+        guard let png = UIImage(data: data)?.pngData() else { return nil }
+        return PastedImage(data: png, mime: "image/png")
     }
 
     private static func isImage(_ identifier: String) -> Bool {

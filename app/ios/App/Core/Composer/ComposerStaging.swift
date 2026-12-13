@@ -193,9 +193,11 @@ final class ComposerStaging: ObservableObject {
         admitThenLoad(picks) { id, pick in await self.loadPhoto(id: id, pick: pick) }
     }
 
+    @discardableResult
     private func admitThenLoad<Pick>(
-        _ picks: [Pick], load: @escaping @MainActor (UUID, Pick) async -> Void
-    ) {
+        _ picks: [Pick], after previous: Task<Void, Never>? = nil,
+        load: @escaping @MainActor (UUID, Pick) async -> Void
+    ) -> Task<Void, Never>? {
         // Reserve every visible slot before loading so send sees pending picks;
         // load serially to avoid retaining several full-size Data values.
         var admitted: [(id: UUID, pick: Pick)] = []
@@ -203,10 +205,14 @@ final class ComposerStaging: ObservableObject {
             guard let id = admitPhoto() else { break }
             admitted.append((id, pick))
         }
-        guard !admitted.isEmpty else { return }
-        Task {
+        guard !admitted.isEmpty else { return previous }
+        return Task {
+            await previous?.value
             for entry in admitted {
-                let work = Task { await load(entry.id, entry.pick) }
+                let work = Task {
+                    guard holds(entry.id) else { return }
+                    await load(entry.id, entry.pick)
+                }
                 self.update(entry.id) { $0.work = work }
                 await work.value
             }
@@ -236,8 +242,18 @@ final class ComposerStaging: ObservableObject {
         }
     }
 
+    // UIKit delivers a multi-image paste one provider at a time. Serialize those
+    // loads without delaying other clipboard reads past the user's interaction.
+    private var providerLoad: Task<Void, Never>?
+
+    func stageImage(_ provider: NSItemProvider) {
+        providerLoad = admitThenLoad([provider], after: providerLoad) { id, provider in
+            let image = await SystemPasteboard.image(from: provider)
+            await self.acceptPasted(id: id, image)
+        }
+    }
+
     private func loadPasted(id: UUID, index: Int, authorized: Bool) async {
-        guard holds(id) else { return }
         let reader = pasteboard
         // The permission prompt may block; keep an unauthorised read off the main actor.
         let pasted =
@@ -246,6 +262,10 @@ final class ComposerStaging: ObservableObject {
             : await Task.detached(priority: .userInitiated) {
                 reader.image(at: index)
             }.value
+        await acceptPasted(id: id, pasted)
+    }
+
+    private func acceptPasted(id: UUID, _ pasted: PastedImage?) async {
         guard let pasted else {
             drop(id, notice: Lang.shared.t("attach.attachFailed"))
             return
@@ -300,7 +320,6 @@ final class ComposerStaging: ObservableObject {
     // MARK: - A photo's bytes
 
     private func loadPhoto(id: UUID, pick: PhotosPickerItem) async {
-        guard holds(id) else { return }
         let data: Data
         do {
             guard let loaded = try await pick.loadTransferable(type: Data.self) else {
