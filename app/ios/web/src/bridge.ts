@@ -433,8 +433,16 @@ export function copyText(text: string): void {
 /// — images take this path; non-image files take `previewFile` (QuickLook). Name
 /// + mime ride along so the viewer's share sheet can hand over the file under its
 /// real name (an agent image usually carries no name; the mime derives one).
-export function viewImage(blobId: string, filename: string, mimeType: string): void {
-  postSafe({ type: "viewImage", blobId, filename, mimeType });
+export function viewImage(images: WireAttachment[], selected: number): void {
+  postSafe({
+    type: "viewImage",
+    selected,
+    images: images.map(({ blob_id, filename, mime_type }) => ({
+      blobId: blob_id,
+      filename: filename ?? "",
+      mimeType: mime_type,
+    })),
+  });
 }
 
 // History fetches are fire-and-forget from Web's perspective: native calls the

@@ -26,7 +26,7 @@ final class ProjectRunReadStore: ObservableObject, TranscriptTarget {
 
     @Published var filePreview: FilePreview?
     @Published var fileShare: FilePreview?
-    @Published var viewedImage: ViewedImage?
+    @Published var viewedImage: ImageGallery?
     @Published var videoPlayback: VideoPlayback?
 
     private let client: any BayboClientProtocol
@@ -181,8 +181,8 @@ final class ProjectRunReadStore: ObservableObject, TranscriptTarget {
     func shareFile(blobId: String, filename: String, mimeType: String) {
         media.shareFile(blobId: blobId, filename: filename, mimeType: mimeType)
     }
-    func viewImage(blobId: String, filename: String, mimeType: String) {
-        media.viewImage(blobId: blobId, filename: filename, mimeType: mimeType)
+    func viewImage(_ images: [ImageReference], selected: Int) {
+        media.viewImage(images, selected: selected)
     }
     func playVideo(blobId: String, filename: String, mimeType: String) {
         media.playVideo(blobId: blobId, filename: filename, mimeType: mimeType)

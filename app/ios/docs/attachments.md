@@ -55,7 +55,9 @@ A flushed poster reply whose session switched away settles nothing web-side (`in
 
 ## Images and the image viewer
 
-An inline `image` attachment does NOT use the file-card path above — a decoded `AttachmentImage` is a button whose tap posts `viewImage` (blob id only), and `ChatStore.viewImage` turns the device-cached blob into a `ViewedImage.Content` and presents `ImageViewer` (`app/ios/App/Screens/ImageViewer.swift`) via `.fullScreenCover`.
+Tapping an inline image posts `viewImage` with the image references in transcript order and the selected occurrence index. The snapshot includes offscreen placeholders in loaded messages. Repeated blobs keep their own positions. Older history joins the list once loaded and the viewer is reopened.
+
+`TranscriptMedia` decodes the tapped image before presenting `ImageViewer` via `.fullScreenCover`. A horizontal swipe moves one page, stopping at either end. The viewer keeps the opening image and a window of the current page and its two neighbors. Each page uses its own original file for sharing. A failed neighboring image offers retry and can be swiped past.
 
 That is a dedicated `UIScrollView`-backed zoomable viewer (pinch, double-tap-to-fit/restore, single-tap or ✕ to close, image fades onto a black field) rather than QuickLook: QuickLook embedded in a SwiftUI `.sheet` gave no reliable double-tap-to-restore (the sheet's gestures fight it), and the black edge-to-edge field matches chat images where the document previewer's white chrome does not. The blob is already on disk from the thumbnail fetch (`requestBlob` → `blob_download_bytes` writes the cache), so it opens instantly. (Files still use `previewFile` → QuickLook, above.)
 
