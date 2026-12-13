@@ -17,7 +17,10 @@ use baybo_store::project::{
     IssueUpdate, ProjectRow, ProjectUpdate, RunStatus, RunTrigger,
 };
 
-use super::chat::{ChatSessionDetail, GetSessionQuery, session_detail};
+use super::chat::{
+    ChatSessionDetail, ChatToolCall, GetSessionQuery, ToolCallQuery, session_detail,
+    tool_call_detail,
+};
 use crate::api::dto::{ErrorBody, ListResponse};
 use crate::server::AdminState;
 use crate::{GatewayError, Result};
@@ -32,6 +35,7 @@ pub fn routes() -> OpenApiRouter<AdminState> {
         .routes(routes!(move_issue))
         .routes(routes!(list_issue_runs))
         .routes(routes!(issue_run_transcript))
+        .routes(routes!(issue_run_tool_call))
         .routes(routes!(list_issue_events))
         .routes(routes!(project_feed))
         .routes(routes!(projects_attention))
@@ -1672,23 +1676,7 @@ async fn issue_run_transcript(
     Path((project_id, number, attempt)): Path<(String, i64, i64)>,
     Query(query): Query<GetSessionQuery>,
 ) -> Result<Json<ChatSessionDetail>> {
-    let id = parse_project_id(&project_id)?;
-    let runs = state
-        .project_manager
-        .list_runs(&id, number)
-        .await
-        .map_err(project_err)?;
-    let run = runs
-        .iter()
-        .find(|run| run.attempt == attempt)
-        .ok_or_else(|| GatewayError::NotFound(format!("issue #{number} run #{attempt}")))?;
-    // A run the executor never claimed has a ledger row and no session: the
-    // card can say it is queued while there is still nothing to read.
-    let sid = run.session_id.clone().ok_or_else(|| {
-        GatewayError::NotFound(format!(
-            "issue #{number} run #{attempt} has not started working"
-        ))
-    })?;
+    let sid = run_session_id(&state, &project_id, number, attempt).await?;
     let session = state
         .session_manager
         .get(&sid)
@@ -1704,6 +1692,48 @@ async fn issue_run_transcript(
         query.limit,
     )
     .await
+}
+
+async fn run_session_id(
+    state: &AdminState,
+    project_id: &str,
+    number: i64,
+    attempt: i64,
+) -> Result<baybo_model::SessionId> {
+    let id = parse_project_id(project_id)?;
+    let run = state
+        .project_manager
+        .run_by_attempt(&id, number, attempt)
+        .await
+        .map_err(project_err)?
+        .ok_or_else(|| GatewayError::NotFound(format!("issue #{number} run #{attempt}")))?;
+    // A run the executor never claimed has a ledger row and no session: the
+    // card can say it is queued while there is still nothing to read.
+    run.session_id.clone().ok_or_else(|| {
+        GatewayError::NotFound(format!(
+            "issue #{number} run #{attempt} has not started working"
+        ))
+    })
+}
+
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/issues/{number}/runs/{attempt}/tool-calls/{call_id}",
+    tag = "projects",
+    params(("project_id" = String, Path), ("number" = i64, Path), ("attempt" = i64, Path), ("call_id" = String, Path), ToolCallQuery),
+    responses(
+        (status = 200, description = "Sanitized tool input from the run conversation", body = ChatToolCall),
+        (status = 401, description = "Unauthorized", body = ErrorBody),
+        (status = 404, description = "Run or call not found", body = ErrorBody),
+    )
+)]
+async fn issue_run_tool_call(
+    State(state): State<AdminState>,
+    Path((project_id, number, attempt, call_id)): Path<(String, i64, i64, String)>,
+    Query(query): Query<ToolCallQuery>,
+) -> Result<Json<ChatToolCall>> {
+    let sid = run_session_id(&state, &project_id, number, attempt).await?;
+    tool_call_detail(&state, &sid, query.message_ordinal, &call_id).await
 }
 
 /// Query for `GET /projects/{project_id}/feed`.

@@ -940,7 +940,7 @@ async fn tool_call_emits_started_and_completed_progress() {
     assert!(
         outs.iter().any(|o| matches!(
             &o.event,
-            AgentEvent::ToolStarted { call_id, tool, .. }
+            AgentEvent::ToolStarted { call_id, tool, message_ordinal: Some(_), .. }
                 if call_id == "call-1" && tool == "echo_tool"
         )),
         "expected a ToolStarted for the echo_tool call, got {outs:?}"

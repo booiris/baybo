@@ -585,3 +585,10 @@ describe('openLiveTail', () => {
     expect(openLiveTail(rows, 0)).toBe(rows);
   });
 });
+
+it('retains the declaring message ordinal on a live tool start', () => {
+  const tab = makeTab();
+  tab.feed(turnStart);
+  tab.feed({ kind: 'tool_started', session_id: SID, call_id: 'c1', tool: 'Bash', message_ordinal: 23 });
+  expect(tab.views()[SID].transcript[0].steps?.[0]).toMatchObject({ toolCallId: 'c1', messageOrdinal: 23 });
+});

@@ -57,10 +57,11 @@ impl AgentLoop {
         session: &mut Session,
         turn: BatchTurn<'_>,
         step: &StepHandle,
-        llm_span: Option<SpanId>,
+        origin: Option<(SpanId, i64)>,
         mut calls: Vec<BatchCall>,
         turn_attachments: &mut Vec<ContentBlock>,
     ) -> anyhow::Result<usize> {
+        let (llm_span, message_ordinal) = origin.unzip();
         for call in &calls {
             if llm_span.is_some() || matches!(call.work, CallWork::Run(_)) {
                 let label = self
@@ -72,6 +73,7 @@ impl AgentLoop {
                     call.id.clone(),
                     call.dispatch.name.clone(),
                     label,
+                    message_ordinal,
                 )
                 .await;
             }

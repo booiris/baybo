@@ -1442,6 +1442,20 @@ impl ProjectStore for SqliteProjectStore {
         Ok(changed > 0)
     }
 
+    async fn run_by_attempt(&self, issue: &IssueId, attempt: i64) -> Result<Option<IssueRunRow>> {
+        let issue = issue.as_str().to_owned();
+        self.pool
+            .interact("issue_runs.by_attempt", move |conn| {
+                RUN.optional(
+                    conn.prepare(&format!(
+                        "SELECT {RUN_COLUMNS} FROM issue_runs WHERE issue_id = ?1 AND attempt = ?2"
+                    ))?
+                    .query(rusqlite::params![issue, attempt])?,
+                )
+            })
+            .await
+    }
+
     async fn list_runs(&self, issue: &IssueId) -> Result<Vec<IssueRunRow>> {
         let issue = issue.as_str().to_string();
         self.pool

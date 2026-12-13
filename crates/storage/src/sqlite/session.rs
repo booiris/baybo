@@ -1260,6 +1260,21 @@ impl SessionStore for SqliteSessionStore {
         Ok(count as usize)
     }
 
+    async fn display_message_at(
+        &self,
+        session_id: &SessionId,
+        ordinal: i64,
+    ) -> Result<Option<ChatMessage>> {
+        let sid = session_id.as_str().to_owned();
+        self.pool.interact("sessions.display_message_at", move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT session_id, role, content, source, platform_msg_id FROM session_messages_read
+                 WHERE session_id = ?1 AND ordinal = ?2 AND compaction_inserted = 0",
+            )?;
+            message_rows(decode_message_row).optional(stmt.query(rusqlite::params![sid, ordinal])?)
+        }).await
+    }
+
     async fn load_active_session_messages_tail(
         &self,
         session_id: &SessionId,
@@ -2211,6 +2226,14 @@ mod tests {
             .load_active_session_messages_since(&session.id, -1, 5)
             .await
             .unwrap_err();
+        assert!(
+            store
+                .display_message_at(&session.id, 0)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.display_message_at(&session.id, 1).await.is_err());
         for err in [history, page] {
             assert!(
                 matches!(err, StorageError::Corrupt { table: "session_messages", key, .. } if key == "history")
@@ -3158,6 +3181,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(head, 3);
+
+        assert!(
+            store
+                .display_message_at(&session.id, 1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .display_message_at(&session.id, 5)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // One genuine post-compaction user turn (ordinal 7).
         store

@@ -851,6 +851,64 @@ async fn chat_sync_redelivers_control_events_anchored_at_cursor() {
 }
 
 #[tokio::test]
+async fn chat_tool_call_detail_is_scoped_and_available_before_completion() {
+    let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
+    boot::install_channels(
+        &tg.deps.channel_registry,
+        &ChannelsConfig::default(),
+        &tg.deps.ask_channels,
+    )
+    .unwrap();
+    let router = build_router(build_admin_state(&tg));
+    let session = seed_tool_turn_session(&tg, &router).await;
+    let other = post(&router, "/v1/chat/sessions", Body::empty(), StatusCode::OK).await;
+    let input =
+        json!({"command": format!("echo '{}'\n  echo done\n", "x".repeat(120)), "timeout": 12});
+    let ordinal = tg
+        .deps
+        .session_manager
+        .append_session_message(
+            &SessionId::from(session.as_str()),
+            &ChatMessage::assistant(vec![ContentBlock::ToolUse {
+                id: "running".into(),
+                name: "Bash".into(),
+                input: input.clone(),
+                signature: Some("private".into()),
+            }]),
+        )
+        .await
+        .unwrap();
+    let path = |sid: &str, id: &str, ordinal: i64| {
+        format!("/v1/chat/sessions/{sid}/tool-calls/{id}?message_ordinal={ordinal}")
+    };
+    let detail = get(&router, &path(&session, "running", ordinal), StatusCode::OK).await;
+    assert_eq!(
+        detail,
+        json!({"call_id":"running","tool":"Bash","input":input})
+    );
+    get(
+        &router,
+        &path(&session, "running", 1),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    get(
+        &router,
+        &path(&session, "running", i64::MAX),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let old = get(&router, &path(&session, "c1", 1), StatusCode::OK).await;
+    assert_eq!(old["input"]["command"], "echo hi");
+    get(
+        &router,
+        &path(other["session_id"].as_str().unwrap(), "running", ordinal),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn chat_message_point_lookup_probes_durability() {
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let http_config = ChannelsConfig::default();

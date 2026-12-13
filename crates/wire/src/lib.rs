@@ -397,6 +397,10 @@ pub struct WireWorkStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub call_id: Option<String>,
+    /// Persisted assistant message containing this tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub message_ordinal: Option<i64>,
     /// Tool name, set when `kind == Tool`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
@@ -440,6 +444,7 @@ impl WireWorkStep {
     /// A reasoning ("thinking") step.
     pub fn reasoning(text: String) -> Self {
         Self {
+            message_ordinal: None,
             kind: WireWorkStepKind::Reasoning,
             text,
             call_id: None,
@@ -456,6 +461,7 @@ impl WireWorkStep {
     /// A superseded mid-turn answer-prose step.
     pub fn prose(text: String) -> Self {
         Self {
+            message_ordinal: None,
             kind: WireWorkStepKind::Prose,
             text,
             call_id: None,
@@ -472,6 +478,7 @@ impl WireWorkStep {
     /// A transient progress-narration step (the progress observer's line).
     pub fn status(text: String) -> Self {
         Self {
+            message_ordinal: None,
             kind: WireWorkStepKind::Status,
             text,
             call_id: None,
@@ -500,6 +507,7 @@ impl WireWorkStep {
     /// (nothing live to pair with).
     pub fn tool(call_id: Option<String>, tool: Option<String>, label: Option<String>) -> Self {
         Self {
+            message_ordinal: None,
             kind: WireWorkStepKind::Tool,
             text: String::new(),
             call_id,
@@ -740,6 +748,9 @@ pub enum Frame {
     /// `tool` when absent) and `call_id` pairs it with the later
     /// `ToolCompleted`. Channels without a progress surface drop it.
     ToolStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-export", ts(optional))]
+        message_ordinal: Option<i64>,
         #[cfg_attr(feature = "ts-export", ts(type = "string"))]
         session_id: SessionId,
         #[serde(default, skip_serializing_if = "String::is_empty")]

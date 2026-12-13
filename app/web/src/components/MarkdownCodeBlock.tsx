@@ -126,8 +126,12 @@ export async function copyText(text: string): Promise<boolean> {
 }
 
 export function MarkdownCodeBlock({ code, language }: { code: string; language?: string | null }) {
-  const streamingText = useContext(MarkdownStreamingContext);
   const shown = code.endsWith('\n') ? code.slice(0, -1) : code;
+  return <CodeBlock code={shown} language={language} />;
+}
+
+export function CodeBlock({ code: shown, language }: { code: string; language?: string | null }) {
+  const streamingText = useContext(MarkdownStreamingContext);
   const highlighted = useMemo(
     () => (streamingText ? null : highlightCode(shown, language)),
     [shown, language, streamingText],

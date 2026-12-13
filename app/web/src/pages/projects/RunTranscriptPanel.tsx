@@ -536,6 +536,7 @@ export function RunTranscriptPanel({
                   <RunHeader run={slice.run} now={now} />
                 ) : null}
                 <ThreadView
+                  toolSource={{ client, sessionId, run: { project_id: projectId, number, attempt } }}
                   rows={slice.rows}
                   // Deliberately none — see `RunOutcome`. The ledger says how
                   // this run ended; the chat's guess would say "Cancelled".

@@ -55,12 +55,15 @@ pub(crate) fn in_flight_wire_steps(events: Vec<StampedEvent>) -> Vec<WireWorkSte
                 steps.push(WireWorkStep::status(text).stamped(at));
             }
             AgentEvent::ToolStarted {
+                message_ordinal,
                 call_id,
                 tool,
                 label,
             } => {
                 pending_tools.insert(call_id.clone(), steps.len());
-                steps.push(WireWorkStep::tool(Some(call_id), Some(tool), label).stamped(at));
+                let mut step = WireWorkStep::tool(Some(call_id), Some(tool), label).stamped(at);
+                step.message_ordinal = message_ordinal;
+                steps.push(step);
             }
             AgentEvent::ToolCompleted {
                 call_id,
@@ -108,6 +111,7 @@ mod tests {
         let steps = in_flight_wire_steps(vec![
             ev(AgentEvent::Reasoning("weighing it".into())),
             ev(AgentEvent::ToolStarted {
+                message_ordinal: Some(7),
                 call_id: "c1".into(),
                 tool: "Bash".into(),
                 label: Some("ls".into()),
@@ -126,6 +130,7 @@ mod tests {
         assert_eq!(steps[0].kind, WireWorkStepKind::Reasoning);
         assert_eq!(steps[0].text, "weighing it");
         assert_eq!(steps[1].kind, WireWorkStepKind::Tool);
+        assert_eq!(steps[1].message_ordinal, Some(7));
         assert_eq!(
             steps[1].call_id.as_deref(),
             Some("c1"),
@@ -163,6 +168,7 @@ mod tests {
     fn running_tool_has_no_status_and_orphan_completion_is_dropped() {
         let steps = in_flight_wire_steps(vec![
             ev(AgentEvent::ToolStarted {
+                message_ordinal: Some(7),
                 call_id: "c1".into(),
                 tool: "Bash".into(),
                 label: None,

@@ -459,10 +459,12 @@ async fn agent_output_to_frame(
             text,
         },
         AgentEvent::ToolStarted {
+            message_ordinal,
             call_id,
             tool,
             label,
         } => Frame::ToolStarted {
+            message_ordinal,
             session_id,
             user_id,
             call_id,

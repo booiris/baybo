@@ -117,6 +117,7 @@ pub enum AgentEvent {
     /// (`Tool::progress_label`), falling back to the tool name client-side;
     /// `call_id` pairs this with the matching [`AgentEvent::ToolCompleted`].
     ToolStarted {
+        message_ordinal: Option<i64>,
         call_id: String,
         tool: String,
         label: Option<String>,

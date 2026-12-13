@@ -2236,6 +2236,74 @@
         }
       }
     },
+    "/v1/chat/sessions/{session_id}/tool-calls/{call_id}": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "operationId": "get_tool_call",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "call_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "message_ordinal",
+            "in": "query",
+            "description": "Ordinal of the assistant row that declared this call.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sanitized tool input from the active transcript",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatToolCall"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session or call not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/chat/sessions/{session_id}/unhide": {
       "post": {
         "tags": [
@@ -6308,6 +6376,92 @@
         }
       }
     },
+    "/v1/projects/{project_id}/issues/{number}/runs/{attempt}/tool-calls/{call_id}": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "operationId": "issue_run_tool_call",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "attempt",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "call_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "message_ordinal",
+            "in": "query",
+            "description": "Ordinal of the assistant row that declared this call.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sanitized tool input from the run conversation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatToolCall"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run or call not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{project_id}/issues/{number}/runs/{attempt}/transcript": {
       "get": {
         "tags": [
@@ -8683,6 +8837,23 @@
           }
         }
       },
+      "ChatToolCall": {
+        "type": "object",
+        "required": [
+          "call_id",
+          "tool",
+          "input"
+        ],
+        "properties": {
+          "call_id": {
+            "type": "string"
+          },
+          "input": {},
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
       "ChatTranscriptItem": {
         "type": "object",
         "description": "One transcript row, flattened from `ChatMessage` into a shape the\nweb client can render without re-implementing the content-block\nmatcher. Two shapes ride this struct, discriminated by [`Self::kind`]:\na `Message` (user / final-assistant bubble) or a `Work` (reconstructed\ncollapsed work block for a tool-using turn — see\n`reconstruct_transcript_with_attachments`).",
@@ -8823,6 +8994,13 @@
           },
           "kind": {
             "$ref": "#/components/schemas/WorkStepKind"
+          },
+          "message_ordinal": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           },
           "text": {
             "type": "string",

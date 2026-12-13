@@ -1479,7 +1479,7 @@ impl AgentLoop {
             });
         }
         let assistant_msg = ChatMessage::assistant(assistant_blocks);
-        self.context_manager.append(&assistant_msg).await?;
+        let message_ordinal = self.context_manager.append(&assistant_msg).await?;
 
         // Promote the previous response's staged reads before this batch runs,
         // so a `Read` and an `Edit`/`Write` of the same file in THIS response
@@ -1536,7 +1536,7 @@ impl AgentLoop {
             session,
             turn,
             &step,
-            Some(llm_span_id),
+            Some((llm_span_id, message_ordinal)),
             calls,
             turn_attachments,
         )
@@ -2589,6 +2589,7 @@ impl AgentLoop {
         call_id: String,
         tool: String,
         raw_label: Option<String>,
+        message_ordinal: Option<i64>,
     ) {
         let Some(tx) = delta_tx else { return };
         let label = match raw_label {
@@ -2605,6 +2606,7 @@ impl AgentLoop {
                 user_id: session.user.id.clone(),
                 channel: session.channel.clone(),
                 event: AgentEvent::ToolStarted {
+                    message_ordinal,
                     call_id,
                     tool,
                     label,
