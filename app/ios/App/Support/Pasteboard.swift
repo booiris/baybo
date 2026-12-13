@@ -99,10 +99,7 @@ final class ComposerPasteTarget {
     }
 }
 
-/// Which clipboard the app runs against. `SystemPasteboard` everywhere but a
-/// headless UI run: the real board cannot be seeded from a UI test, and the
-/// Paste row does not even appear unless one holds an image, so the whole
-/// affordance would be undrivable without the swap.
+/// The demo board keeps the custom Paste row independent of cross-app paste permission.
 enum Pasteboards {
     static func launch() -> any PasteboardReading {
         #if DEBUG

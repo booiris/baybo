@@ -42,21 +42,28 @@ final class CopyPillUITests: BayboUITestCase {
             bubble.waitForExistence(timeout: Self.webviewTimeout),
             "the demo thread's last user send never rendered")
 
-        // Read the frame ONCE. Mounting the pill re-renders the row, and the
-        // webview's accessibility tree is rebuilt under it — a re-query after
-        // the press can miss the element outright.
-        let frame = bubble.frame
-        let band = CGRect(
-            x: frame.midX - Self.bandWidth / 2,
-            y: frame.minY + Self.bandTopOffset,
-            width: Self.bandWidth,
-            height: Self.bandBottomOffset - Self.bandTopOffset)
-
-        let before = try XCTUnwrap(screenPixels(), "no screenshot").inkCoverage(in: band)
-        XCTAssertLessThan(
-            before, Self.emptyMaxInk,
-            "the gap above the bubble is not empty paper — the sample band is aimed wrong, so "
-                + "a reading after the press would prove nothing (ink: \(before))")
+        // WebKit can publish the bubble's frame before the initial scroll settles.
+        // Capture the band only once the screenshot and accessibility tree agree.
+        let deadline = Date().addingTimeInterval(Self.webviewTimeout)
+        var band: CGRect
+        var before: CGFloat
+        repeat {
+            let frame = bubble.frame
+            band = CGRect(
+                x: frame.midX - Self.bandWidth / 2,
+                y: frame.minY + Self.bandTopOffset,
+                width: Self.bandWidth,
+                height: Self.bandBottomOffset - Self.bandTopOffset)
+            let pixels = try XCTUnwrap(screenPixels(), "no screenshot")
+            before = pixels.inkCoverage(in: band)
+            if app.frame.contains(band), before < Self.emptyMaxInk, bubble.frame == frame { break }
+            if Date() >= deadline {
+                attachScreenshot(app, name: "copy-pill-baseline")
+                XCTFail("No stable blank band above the bubble (ink: \(before), band: \(band))")
+                return
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while true
 
         // Past `LONG_PRESS_MS` (450) in gestures.ts, and short enough that the
         // 1300ms pill is still up when the screenshot is taken.

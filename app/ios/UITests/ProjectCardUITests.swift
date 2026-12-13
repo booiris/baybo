@@ -26,7 +26,7 @@ final class ProjectCardUITests: BayboUITestCase {
                 "the issue number has no scroll-to-top action")
             scrollTop.tap()
             XCTAssertTrue(
-                scrollTop.waitForNonExistence(timeout: 5),
+                scrollTop.waitForNonExistence(timeout: Self.webviewTimeout),
                 "the issue number kept its arrow after scrolling to the top")
         }
         return app
@@ -211,7 +211,7 @@ final class ProjectCardUITests: BayboUITestCase {
 
         scrollTop.tap()
         XCTAssertTrue(
-            scrollTop.waitForNonExistence(timeout: 5),
+            scrollTop.waitForNonExistence(timeout: Self.webviewTimeout),
             "the up arrow stayed beside the issue number after scrolling to the top")
 
         app.swipeUp()

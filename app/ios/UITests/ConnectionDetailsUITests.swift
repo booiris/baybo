@@ -4,6 +4,7 @@ final class ConnectionDetailsUITests: BayboUITestCase {
     func testDetailsOwnProbeAndScopedLiveConsole() {
         let app = launch([
             "-baybo-open-home", "-baybo-home-tab", "settings", "-baybo-demo-connection",
+            "-baybo-demo-log-history",
         ])
         let connection = app.buttons["settings.connection"]
         XCTAssertTrue(connection.waitForExistence(timeout: 5))
@@ -27,10 +28,6 @@ final class ConnectionDetailsUITests: BayboUITestCase {
         toggle.tap()
         toggle.tap()
         XCTAssertTrue(foreground.exists)
-        for _ in 0..<12 {
-            toggle.tap()
-            toggle.tap()
-        }
         let console = app.scrollViews["connection.logConsole"]
         let initialFrame = console.frame
         console.swipeDown()

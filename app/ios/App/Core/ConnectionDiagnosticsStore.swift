@@ -23,6 +23,15 @@ final class ConnectionDiagnosticsStore: ObservableObject {
         guard self.enabled != enabled else { return }
         if !enabled { poll() }
         self.enabled = enabled
+        #if DEBUG
+        if enabled, entries.isEmpty, ProcessInfo.processInfo.arguments.contains("-baybo-demo-log-history") {
+            // Reserve high IDs for the fixture so live events keep their own sequence.
+            entries = (0..<24).map { index in
+                ConnectionLogEntry(sequence: UInt64.max - UInt64(index), timestampMs: 0,
+                                   stage: .probe, message: "Demo probe \(index + 1)")
+            }
+        }
+        #endif
         client.setConnectionDiagnostics(enabled: enabled)
         if enabled { poll() }
     }
