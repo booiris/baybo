@@ -110,6 +110,27 @@ final class AttachmentImageUITests: BayboUITestCase {
         card.tap()
     }
 
+    func testSwipeBetweenRasterAndVectorImages() {
+        let app = launch(Self.demoArguments)
+        tap(waitForCards(app)[Self.declaredVectorIndex], in: app)
+        let position = app.staticTexts["viewer.position"]
+        func check(_ page: Int) {
+            XCTAssertTrue(position.wait(for: \.label, toEqual: "\(page) / 6", timeout: 5))
+        }
+
+        check(5)
+        app.swipeRight()
+        check(4)
+        app.swipeLeft()
+        check(5)
+        app.swipeLeft()
+        check(6)
+        app.swipeLeft()
+        check(6)
+        app.buttons["viewer.xmark"].tap()
+        XCTAssertTrue(position.waitForNonExistence(timeout: 5))
+    }
+
     /// Tapping an SVG has to open the viewer. It opened nothing: `viewImage`
     /// decoded with `UIImage(data:)`, which is nil for an SVG on every iOS
     /// there is, and the tap died in the guard with no viewer and no error.
@@ -148,7 +169,15 @@ final class AttachmentImageUITests: BayboUITestCase {
             app.buttons["viewer.xmark"].waitForExistence(timeout: 10), "the viewer never opened")
 
         let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        let fitted = try artHeight("at fit")
+        // The page counter paints before WebKit's 3:1 diagram. Wait for the
+        // diagram itself before taking the baseline for both zoom assertions.
+        let deadline = Date().addingTimeInterval(10)
+        let minimumHeight = app.frame.width / 4
+        var fitted = try artHeight("at fit")
+        while fitted < minimumHeight && Date() < deadline {
+            fitted = try artHeight("at fit")
+        }
+        XCTAssertGreaterThanOrEqual(fitted, minimumHeight)
         middle.doubleTap()
         let zoomed = try artHeight("after a double tap", settle: 1.2)
         attachScreenshot(app, name: "vector-viewer-zoomed")

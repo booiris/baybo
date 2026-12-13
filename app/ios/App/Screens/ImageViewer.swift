@@ -2,13 +2,22 @@ import SwiftUI
 import UIKit
 import WebKit
 
-/// A chat image the user tapped, ready for the full-screen viewer. Carries the
-/// decoded content so the viewer needs no second fetch, plus the same bytes
-/// materialised on disk under their real name — the share sheet hands over the
-/// FILE, so Save-to-Photos / Files / AirDrop get the encoding it was uploaded
-/// in and its name, rather than a re-encoded bitmap. Identified by blob id so
-/// `.fullScreenCover(item:)` re-presents when a different image is tapped.
-struct ViewedImage: Identifiable {
+struct ImageReference {
+    let blobId: String
+    let filename: String
+    let mimeType: String
+}
+
+struct ImageGallery: Identifiable {
+    let initial: ViewedImage
+    let selected: Int
+    let images: [ImageReference]
+    let load: @MainActor (ImageReference) async -> ViewedImage?
+
+    var id: String { initial.id }
+}
+
+struct ViewedImage {
     /// What the viewer has to show — the two are not the same medium.
     ///
     /// A raster blob decodes to a `UIImage` and zooms as pixels. A vector never
@@ -50,34 +59,72 @@ extension ViewedImage.Content {
     }
 }
 
-/// Full-screen viewer for a chat image: pinch to zoom, double-tap to toggle zoom
-/// and restore to fit, single-tap or the ✕ to close, on a black field the image
-/// fades onto. A dedicated viewer rather than QuickLook — QuickLook embedded in a
-/// SwiftUI sheet gave no reliable double-tap-to-restore (the sheet's own gestures
-/// fight it), and this matches the edge-to-edge chat-image feel the document
-/// previewer's white chrome does not.
+private final class ImageZoom {
+    weak var scroll: UIScrollView?
+
+    var atFit: Bool {
+        guard let scroll else { return true }
+        return !scroll.isZooming && scroll.zoomScale <= scroll.minimumZoomScale + 0.0001
+    }
+}
+
 struct ImageViewer: View {
-    let content: ViewedImage.Content
-    /// The image on disk under its real name — the share sheet's item. Absent
-    /// only if writing it failed, in which case the share button is hidden rather
-    /// than offering a dead action.
-    let url: URL?
+    let gallery: ImageGallery
     let onClose: () -> Void
+    @State private var selected: Int
+    @State private var pages: [Int: ViewedImage]
+    @State private var failed = Set<Int>()
     @State private var shown = false
     @State private var sharing = false
+    @State private var retry = 0
+    @State private var zooms: [Int: ImageZoom] = [:]
+    @GestureState(resetTransaction: Transaction(animation: .snappy)) private var drag: CGFloat = 0
+
+    init(gallery: ImageGallery, onClose: @escaping () -> Void) {
+        self.gallery = gallery
+        self.onClose = onClose
+        _selected = State(initialValue: gallery.selected)
+        _pages = State(initialValue: [gallery.selected: gallery.initial])
+    }
+
+    private var url: URL? { pages[selected]?.url }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            zoomable
-                .ignoresSafeArea()
-                .opacity(shown ? 1 : 0)
+            GeometryReader { geometry in
+                let width = geometry.size.width
+                ZStack {
+                    ForEach(window(around: selected), id: \.self) { index in
+                        page(index)
+                            .frame(width: width, height: geometry.size.height)
+                            .offset(x: CGFloat(index - selected) * width + drag)
+                            .accessibilityHidden(index != selected)
+                    }
+                }
+                .contentShape(Rectangle())
+                .simultaneousGesture(pagingGesture(width: width))
+            }
+            .ignoresSafeArea()
+            .opacity(shown ? 1 : 0)
+            .task(id: [selected, retry]) { await loadPages(around: selected) }
             VStack {
                 HStack {
                     ViewerChromeButton(symbol: "xmark", action: onClose)
                     Spacer()
                     if url != nil {
                         ViewerChromeButton(symbol: "square.and.arrow.up") { sharing = true }
+                    }
+                }
+                .overlay {
+                    if gallery.images.count > 1 {
+                        Text("\(selected + 1) / \(gallery.images.count)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.5), in: Capsule())
+                            .accessibilityIdentifier("viewer.position")
                     }
                 }
                 .padding(.horizontal, 16)
@@ -96,14 +143,66 @@ struct ImageViewer: View {
         }
     }
 
-    /// Both media zoom, centre and close on a single tap; only the engine
-    /// underneath differs.
-    @ViewBuilder private var zoomable: some View {
+    private func window(around index: Int) -> [Int] {
+        [index, index + 1, index - 1].filter(gallery.images.indices.contains)
+    }
+
+    private func pagingGesture(width: CGFloat) -> some Gesture {
+        DragGesture()
+            .updating($drag) { value, offset, _ in
+                guard zooms[selected]?.atFit != false,
+                    abs(value.translation.width) > abs(value.translation.height)
+                else { return }
+                let delta = value.translation.width
+                let target = selected + (delta < 0 ? 1 : -1)
+                offset = gallery.images.indices.contains(target) ? delta : delta / 4
+            }
+            .onEnded { value in
+                let delta = value.predictedEndTranslation.width
+                let target = selected + (delta < 0 ? 1 : -1)
+                guard zooms[selected]?.atFit != false, gallery.images.indices.contains(target),
+                    abs(delta) > width / 3, abs(delta) > abs(value.predictedEndTranslation.height)
+                else { return }
+                withAnimation(.snappy) { selected = target }
+            }
+    }
+
+    private func loadPages(around index: Int) async {
+        let window = window(around: index)
+        zooms = zooms.filter { window.contains($0.key) }
+        for i in window where zooms[i] == nil { zooms[i] = ImageZoom() }
+        pages = pages.filter { window.contains($0.key) }
+        failed.formIntersection(window)
+        for i in window where pages[i] == nil && !failed.contains(i) {
+            let image = i == gallery.selected ? gallery.initial : await gallery.load(gallery.images[i])
+            guard !Task.isCancelled else { return }
+            if let image {
+                pages[i] = image
+            } else {
+                failed.insert(i)
+            }
+        }
+    }
+
+    @ViewBuilder private func page(_ index: Int) -> some View {
+        if let image = pages[index], let zoom = zooms[index] {
+            zoomable(image.content, zoom: zoom)
+        } else if failed.contains(index) {
+            ViewerChromeButton(symbol: "arrow.clockwise") {
+                failed.remove(index)
+                retry += 1
+            }
+        } else {
+            ProgressView().tint(.white)
+        }
+    }
+
+    @ViewBuilder private func zoomable(_ content: ViewedImage.Content, zoom: ImageZoom) -> some View {
         switch content {
         case .raster(let image):
-            ZoomableImageView(image: image, onSingleTap: onClose)
+            ZoomableImageView(image: image, zoom: zoom, onSingleTap: onClose)
         case .vector(let data):
-            ZoomableVectorView(data: data, onSingleTap: onClose)
+            ZoomableVectorView(data: data, zoom: zoom, onSingleTap: onClose)
         }
     }
 }
@@ -134,10 +233,12 @@ struct ViewerChromeButton: View {
 /// can't center or reset the zoom cleanly.
 private struct ZoomableImageView: UIViewRepresentable {
     let image: UIImage
+    let zoom: ImageZoom
     let onSingleTap: () -> Void
 
     func makeUIView(context: Context) -> LayoutReportingScrollView {
         let scroll = LayoutReportingScrollView()
+        zoom.scroll = scroll
         scroll.delegate = context.coordinator
         scroll.bouncesZoom = true
         scroll.showsVerticalScrollIndicator = false
@@ -277,6 +378,7 @@ private struct ZoomableImageView: UIViewRepresentable {
 /// nothing with the transcript's bridge.
 private struct ZoomableVectorView: UIViewRepresentable {
     let data: Data
+    let zoom: ImageZoom
     let onSingleTap: () -> Void
 
     /// `initial-scale=1` with the image fitted to the viewport IS the fit state,
@@ -314,6 +416,7 @@ private struct ZoomableVectorView: UIViewRepresentable {
         web.scrollView.contentInsetAdjustmentBehavior = .never
         web.allowsLinkPreview = false
 
+        zoom.scroll = web.scrollView
         context.coordinator.webView = web
 
         // The same two taps the raster viewer binds: double to zoom toward the

@@ -202,7 +202,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// A long-pressed attachment awaiting the system share sheet.
     @Published var fileShare: FilePreview?
     /// A tapped image attachment, decoded and awaiting the full-screen viewer.
-    @Published var viewedImage: ViewedImage?
+    @Published var viewedImage: ImageGallery?
     /// A tapped (downloaded) video attachment, awaiting the full-screen player.
     @Published var videoPlayback: VideoPlayback?
     /// Whether a turn is in flight for this session — mirrored from the transcript
@@ -1883,8 +1883,8 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         media.shareFile(blobId: blobId, filename: filename, mimeType: mimeType)
     }
 
-    func viewImage(blobId: String, filename: String, mimeType: String) {
-        media.viewImage(blobId: blobId, filename: filename, mimeType: mimeType)
+    func viewImage(_ images: [ImageReference], selected: Int) {
+        media.viewImage(images, selected: selected)
     }
 
     func audioToggle(blobId: String, filename: String, mimeType: String) {

@@ -13,7 +13,7 @@ import Foundation
 /// sync with an EMPTY page that REPLACEs the thread, so the transcript renders
 /// blank while looking perfectly healthy).
 @MainActor
-protocol TranscriptTarget: AnyObject {
+protocol TranscriptTarget: WebMediaTarget {
     var sessionId: String { get }
     /// Bumped on every fresh subscription; the web side re-runs its sync loop
     /// when it changes. A target that never dials leaves it at zero.
@@ -30,18 +30,6 @@ protocol TranscriptTarget: AnyObject {
 
     func requestSync(sinceOrdinal: Int64?, limit: UInt32)
     func fetchHistory(beforeOrdinal: Int64?, limit: UInt32)
-
-    func requestBlob(id: Int, blobId: String)
-    func queryFileState(blobId: String)
-    func downloadFile(blobId: String)
-    func previewFile(blobId: String, filename: String, mimeType: String)
-    func shareFile(blobId: String, filename: String, mimeType: String)
-    func viewImage(blobId: String, filename: String, mimeType: String)
-    func playVideo(blobId: String, filename: String, mimeType: String)
-    func requestVideoPoster(id: Int, blobId: String, filename: String, mimeType: String)
-    func audioToggle(blobId: String, filename: String, mimeType: String)
-    func audioSeek(blobId: String, position: Double)
-    func queryAudioState(blobId: String)
 
     // MARK: - The send half
 
