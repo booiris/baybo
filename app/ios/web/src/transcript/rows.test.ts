@@ -76,8 +76,35 @@ describe("sanitizeRestoredRows — the four restore heals", () => {
   });
 
   it("keeps a block that was live at persist LIVE, and STRIPS its anchor (the 'Worked 7h' case)", () => {
-    const rows: Row[] = [work({ id: "w1", steps: [tool()], active: true, startedAt: 1 })];
-    expect(sanitizeRestoredRows(rows)[0]).toMatchObject({ active: true, startedAt: undefined });
+    const rows: Row[] = [work({ id: "w1", steps: [tool()], active: true, startedAt: 1, elapsedMs: 12_000 })];
+    expect(sanitizeRestoredRows(rows)[0]).toMatchObject({
+      active: true,
+      startedAt: undefined,
+      elapsedMs: undefined,
+    });
+  });
+
+  it("re-anchors a closed multi-run ladder whose mid-turn restore stripped startedAt", () => {
+    const t0 = Date.parse("2026-12-15T00:00:00.000Z");
+    const t1 = Date.parse("2026-12-15T00:00:12.000Z");
+    const t2 = Date.parse("2026-12-15T00:20:40.000Z");
+    const rows: Row[] = [
+      { id: "pm-1", role: "user", content: "check logs", createdAt: new Date(t0).toISOString() },
+      work({
+        id: "w101",
+        active: false,
+        startedAt: undefined,
+        elapsedMs: 12_000,
+        steps: [
+          { kind: "reasoning", text: "thinking", at: t1 },
+          { kind: "prose", text: "我会先保护旧日志", at: t1 },
+          tool({ callId: "c1", at: t1 }),
+        ],
+      }),
+      { id: "m105", role: "assistant", ordinal: 105, content: "done", createdAt: new Date(t2).toISOString() },
+    ];
+    const out = sanitizeRestoredRows(rows);
+    expect(out[1]).toMatchObject({ startedAt: t0, elapsedMs: t2 - t0 });
   });
 
   it("CLEARS awaitingApproval — nothing can ever clear a badge whose prompt died with the app", () => {
@@ -583,6 +610,57 @@ describe("hasUntimedWork — the mirror we broke, and can only rebuild from the 
     for (let i = 0; i < 40; i++) rows.push({ id: `m${100 + i}`, role: "assistant", content: "x" });
     expect(hasUntimedWork(rows)).toBe(true);
   });
+
+  it("flags a closed multi-run ladder whose startedAt was stripped even when elapsedMs survived", () => {
+    const rows: Row[] = [
+      work({
+        id: "w101",
+        active: false,
+        startedAt: undefined,
+        elapsedMs: 12_000,
+        steps: [
+          { kind: "reasoning", text: "thinking", at: 12_000 },
+          { kind: "prose", text: "我会先保护旧日志", at: 12_000 },
+          tool({ callId: "c1", at: 12_000 }),
+        ],
+      }),
+    ];
+    expect(hasUntimedWork(rows)).toBe(true);
+  });
+
+  it("flags a closed multi-run ladder with an unstamped prose boundary", () => {
+    const rows: Row[] = [
+      work({
+        id: "w101",
+        active: false,
+        startedAt: 1_000,
+        elapsedMs: 60_000,
+        steps: [
+          { kind: "reasoning", text: "thinking", at: 2_000 },
+          { kind: "prose", text: "我会先保护旧日志" },
+          tool({ callId: "c1", at: 20_000 }),
+        ],
+      }),
+    ];
+    expect(hasUntimedWork(rows)).toBe(true);
+  });
+
+  it("ignores a multi-run ladder whose bounds and remark stamps are intact", () => {
+    const rows: Row[] = [
+      work({
+        id: "w101",
+        active: false,
+        startedAt: 1_000,
+        elapsedMs: 60_000,
+        steps: [
+          { kind: "reasoning", text: "thinking", at: 2_000 },
+          { kind: "prose", text: "我会先保护旧日志", at: 12_000 },
+          tool({ callId: "c1", at: 20_000 }),
+        ],
+      }),
+    ];
+    expect(hasUntimedWork(rows)).toBe(false);
+  });
 });
 
 describe("openWorkIn / foldMidTurnNoticeIn — one turn, one card", () => {
@@ -709,7 +787,24 @@ describe("foldAdjacentWork — a turn cut by a page boundary is still one turn",
   it("stays live when the newer half is still running, anchored at the turn's start", () => {
     const live = { ...second(), active: true, elapsedMs: undefined };
     const [row] = foldAdjacentWork([first(), live]) as [WorkRow];
-    expect(row).toMatchObject({ active: true, startedAt: TURN_START });
+    expect(row).toMatchObject({ active: true, startedAt: TURN_START, elapsedMs: undefined });
+  });
+
+  it("recovers startedAt from the first half's step stamps when its anchor was stripped", () => {
+    const strippedHead = work({
+      id: "w3",
+      steps: [
+        { kind: "reasoning", text: "r", at: TURN_START + 2_000 },
+        { kind: "prose", text: "我会先保护旧日志", at: TURN_START + 12_000 },
+        tool({ callId: "c1", label: "Fetch(a)", at: TURN_START + 12_000 }),
+      ],
+      startedAt: undefined,
+      elapsedMs: undefined,
+      turnComplete: false,
+    });
+    const [row] = foldAdjacentWork([strippedHead, second()]) as [WorkRow];
+    expect(row.startedAt).toBe(TURN_START + 2_000);
+    expect(row.elapsedMs).toBe(TURN_END - (TURN_START + 2_000));
   });
 
   it("leaves a healthy thread alone — a turn's block is separated by its answer", () => {
@@ -825,6 +920,61 @@ describe("reconcileWork", () => {
   it("never un-cancels a card the base already carried", () => {
     const base = work({ id: "live", steps: [], cancelled: true });
     expect(reconcileWork(base, work({ id: "w7", cancelled: false }))).toMatchObject({ cancelled: true });
+  });
+
+  it("does not freeze an active block to a cut-off mid-turn reconstruction's partial elapsedMs", () => {
+    const base = work({
+      id: "live",
+      active: true,
+      startedAt: 1_000,
+      steps: [
+        { kind: "reasoning", text: "thinking", at: 2_000 },
+        { kind: "prose", text: "我会先保护旧日志", at: 12_000 },
+        tool({ callId: "c1", at: 13_000 }),
+      ],
+    });
+    const midTurnRecon = work({
+      id: "w101",
+      turnComplete: false,
+      startedAt: 1_000,
+      elapsedMs: 12_000,
+      steps: [
+        { kind: "reasoning", text: "thinking", at: 13_000 },
+        { kind: "prose", text: "我会先保护旧日志", at: 13_000 },
+        tool({ callId: "c1", at: 13_000 }),
+      ],
+    });
+    expect(reconcileWork(base, midTurnRecon)).toMatchObject({
+      active: true,
+      startedAt: 1_000,
+      elapsedMs: undefined,
+      turnComplete: false,
+    });
+  });
+
+  it("backfills missing step timestamps and replaces skewed client-clock stamps from server recon", () => {
+    const base = work({
+      id: "live",
+      active: false,
+      steps: [
+        { kind: "reasoning", text: "thinking" },
+        { kind: "prose", text: "我会先保护旧日志", at: 500 },
+        tool({ callId: "c1" }),
+      ],
+    });
+    const recon = work({
+      id: "w101",
+      turnComplete: true,
+      startedAt: 10_000,
+      elapsedMs: 50_000,
+      steps: [
+        { kind: "reasoning", text: "thinking", at: 12_000 },
+        { kind: "prose", text: "我会先保护旧日志", at: 22_000 },
+        tool({ callId: "c1", at: 25_000 }),
+      ],
+    });
+    const merged = reconcileWork(base, recon);
+    expect(merged.steps.map((s) => s.at)).toEqual([12_000, 22_000, 25_000]);
   });
 });
 
@@ -1587,10 +1737,12 @@ describe("applySyncReplace — the overlay keeps what the page cannot carry", ()
 
   it("fuses the page's cut-off trailing block with the live one — one turn, one card", () => {
     const prev: Row[] = [work({ id: "u-live", steps: [tool({ callId: "c2" })], active: true })];
-    const page: Row[] = [work({ id: "w20", steps: [tool({ callId: "c1" })], turnComplete: false, startedAt: 20_000 })];
+    const page: Row[] = [
+      work({ id: "w20", steps: [tool({ callId: "c1" })], turnComplete: false, startedAt: 20_000, elapsedMs: 5_000 }),
+    ];
     const out = applySyncReplace(prev, page, owed());
     expect(out).toHaveLength(1);
-    expect(out[0]).toMatchObject({ id: "w20", active: true, startedAt: 20_000 });
+    expect(out[0]).toMatchObject({ id: "w20", active: true, startedAt: 20_000, elapsedMs: undefined });
     expect((out[0] as WorkRow).steps.map((s) => (s.kind === "tool" ? s.callId : s.kind))).toEqual(["c1", "c2"]);
   });
 
