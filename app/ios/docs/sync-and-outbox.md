@@ -83,10 +83,13 @@ test counts *emitted* rows against `limit`, but the server scans past the
 invisible ones only to `SYNC_SCAN_BOUND_MULTIPLIER × limit`, and one agentic turn
 persists hundreds of invisible tool rows — a handful of turns since the cursor is
 enough. `restoredUntimedWork` fires whenever the mirror holds a closed work block
-with no duration, which backing out of a chat mid-turn mints on its own
+with no duration — or a multi-run ladder missing its per-run bounds (`startedAt`
+or a remark's `at`) — which backing out of a chat mid-turn mints on its own
 (`keepAnchor` strips the anchor on restore, then `closeWork` has nothing to
-compute from). Before this rule, either one landed as: open a long chat, scroll
-up, watch the pages you just fetched vanish and the thread slam to the bottom.
+compute from; if an active restored block closes untimed during that visit's
+difference sync, one post-close baseline pull re-times it immediately). Before
+this rule, either one landed as: open a long chat, scroll up, watch the pages
+you just fetched vanish and the thread slam to the bottom.
 
 The scroll half is the same rule stated once more. A reader **at** the newest
 edge is snapped back to it — that is where they were. A reader parked in history

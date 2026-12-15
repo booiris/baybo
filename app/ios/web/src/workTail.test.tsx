@@ -236,3 +236,149 @@ describe("a read-only transcript's unanswered tail", () => {
     expect(document.body.textContent).toContain("done");
   });
 });
+
+describe("a mid-turn mirror re-opened after the turn finished past the cursor's ToolUse rows", () => {
+  it("pulls one baseline to re-time the closed ladder when the difference carried no work row", async () => {
+    const syncCalls: Array<{ sinceOrdinal: number | null; limit: number }> = [];
+    vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      if (args[0] === "[baybo bridge]" && typeof args[1] === "object" && args[1] !== null) {
+        const payload = args[1] as { type?: string; sinceOrdinal?: number | null; limit?: number };
+        if (payload.type === "sync") {
+          syncCalls.push({
+            sinceOrdinal: payload.sinceOrdinal ?? null,
+            limit: payload.limit ?? 0,
+          });
+        }
+      }
+    });
+
+    const t0 = Date.parse("2026-12-15T00:00:00.000Z");
+    const t1 = Date.parse("2026-12-15T00:00:12.000Z");
+    const tEnd = Date.parse("2026-12-15T00:20:40.000Z");
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <Transcript
+          restored={{
+            lastOrdinal: 103,
+            oldestOrdinal: 100,
+            hasMoreOlder: false,
+            messages: [
+              {
+                id: "pm-1",
+                role: "user",
+                ordinal: 100,
+                content: "rotate logs",
+                createdAt: new Date(t0).toISOString(),
+              },
+              {
+                id: "w101",
+                role: "work",
+                active: true,
+                startedAt: t0,
+                elapsedMs: 12_000,
+                turnComplete: false,
+                steps: [
+                  { kind: "reasoning", text: "thinking", at: t1 },
+                  { kind: "prose", text: "我会先保护旧日志", at: t1 },
+                  { kind: "tool", callId: "c1", label: "Bash", status: "running", at: t1 },
+                ],
+              },
+            ],
+          }}
+          initialConnEpoch={1}
+        />
+      </I18nextProvider>,
+    );
+    await settle();
+
+    expect(syncCalls).toEqual([{ sinceOrdinal: 103, limit: 200 }]);
+
+    await pushFrame({
+      kind: "subscribe_state",
+      turn: { active: false },
+      work_steps: [],
+      pending_approvals: [],
+    });
+
+    // Difference after ordinal 103 carries only the final reply (ordinal 104
+    // was Role::Tool, which emits no work row without its preceding ToolUse).
+    await pushFrame({
+      kind: "sync_page",
+      since_ordinal: 103,
+      next_cursor: 105,
+      rebased: false,
+      oldest_ordinal: null,
+      has_more_older: false,
+      rows: [
+        {
+          id: "m105",
+          ordinal: 105,
+          kind: "message",
+          role: "assistant",
+          text: "comparison complete",
+          created_at: new Date(tEnd).toISOString(),
+        },
+      ],
+    });
+
+    // The closed ladder lacks its anchor, so it asks for ONE baseline rebuild.
+    expect(syncCalls).toEqual([
+      { sinceOrdinal: 103, limit: 200 },
+      { sinceOrdinal: null, limit: 50 },
+    ]);
+
+    await pushFrame({
+      kind: "sync_page",
+      since_ordinal: null,
+      next_cursor: 105,
+      rebased: false,
+      oldest_ordinal: 100,
+      has_more_older: false,
+      rows: [
+        {
+          id: "m100",
+          ordinal: 100,
+          kind: "message",
+          role: "user",
+          platform_msg_id: "pm-1",
+          text: "rotate logs",
+          created_at: new Date(t0).toISOString(),
+        },
+        {
+          id: "w101",
+          ordinal: 101,
+          kind: "work",
+          turn_complete: true,
+          work_started_at: new Date(t0).toISOString(),
+          work_ended_at: new Date(tEnd).toISOString(),
+          steps: [
+            { kind: "reasoning", text: "thinking", at: new Date(t1).toISOString() },
+            { kind: "prose", text: "我会先保护旧日志", at: new Date(t1).toISOString() },
+            {
+              kind: "tool",
+              call_id: "c1",
+              tool: "Bash",
+              tool_label: "Bash",
+              tool_status: "ok",
+              at: new Date(t1).toISOString(),
+            },
+          ],
+        },
+        {
+          id: "m105",
+          ordinal: 105,
+          kind: "message",
+          role: "assistant",
+          text: "comparison complete",
+          created_at: new Date(tEnd).toISOString(),
+        },
+      ],
+    });
+
+    const summaries = [...document.querySelectorAll(".work-summary")].map((e) => e.textContent);
+    expect(summaries).toEqual(["Worked 12s›", "Worked 20m 28s›"]);
+    // Self-limiting: no third sync fires once healed.
+    expect(syncCalls).toHaveLength(2);
+  });
+});

@@ -48,7 +48,7 @@ import {
   type ScrollAnchor,
 } from "./resizeAnchor";
 import { advanceFromLive, advanceFromSync, type CursorState } from "./transcript/cursor";
-import { compactionStatusText, WorkBlockView } from "./WorkBlock";
+import { compactionStatusText, segmentWorkSteps, WorkBlockView } from "./WorkBlock";
 import {
   uid,
   type ChatMsg,
@@ -689,8 +689,10 @@ export function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
   const kb = workStepKeys(b);
   const aLastTool = lastToolIndex(a);
   const bLastTool = lastToolIndex(b);
-  // Non-prose identity is a plain set, exactly as before.
-  const seenOther = new Set(ka.filter((_, i) => a[i].kind !== "prose"));
+  const otherIndex = new Map<string, number>();
+  ka.forEach((key, i) => {
+    if (a[i].kind !== "prose" && !otherIndex.has(key)) otherIndex.set(key, i);
+  });
   // Prose matches by CONSUMING one of a's copies, so one paragraph can never
   // satisfy two of b's steps — a set would let a's single copy swallow both the
   // anchored and the unanchored occurrence and silently delete a paragraph.
@@ -698,24 +700,37 @@ export function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
   a.forEach((s, i) => {
     if (s.kind === "prose") freeProse.push(i);
   });
-  const takeProse = (pred: (i: number) => boolean): boolean => {
+  const takeProse = (pred: (i: number) => boolean): number => {
     const at = freeProse.findIndex(pred);
-    if (at === -1) return false;
-    freeProse.splice(at, 1);
-    return true;
+    if (at === -1) return -1;
+    const [matched] = freeProse.splice(at, 1);
+    return matched;
   };
 
   const out = [...a];
+  const backfillStamp = (idx: number, step: WorkStep) => {
+    if (out[idx].at === undefined && step.at !== undefined) {
+      out[idx] = { ...out[idx], at: step.at };
+    }
+  };
   b.forEach((s, i) => {
     if (s.kind !== "prose") {
-      if (seenOther.has(kb[i])) return;
-      seenOther.add(kb[i]);
+      const existing = otherIndex.get(kb[i]);
+      if (existing !== undefined) {
+        backfillStamp(existing, s);
+        return;
+      }
+      otherIndex.set(kb[i], out.length);
       out.push(s);
       return;
     }
     const same = (j: number) => (a[j] as { text?: string }).text === s.text;
     // Same paragraph, same anchor: the ordinary case.
-    if (takeProse((j) => same(j) && ka[j] === kb[i])) return;
+    const exact = takeProse((j) => same(j) && ka[j] === kb[i]);
+    if (exact !== -1) {
+      backfillStamp(exact, s);
+      return;
+    }
     // One side may hold a paragraph UNANCHORED — folded before its tool call
     // landed — while the other already anchored it. Same paragraph, two keys.
     if (i > bLastTool) {
@@ -723,9 +738,19 @@ export function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
       // nothing new yet, i.e. b is still a prefix of a's timeline; once b has
       // moved past a, a repeat of the same text is a LATER paragraph and
       // matching it would delete one.
-      if (out.length === a.length && takeProse(same)) return;
-    } else if (takeProse((j) => same(j) && j > aLastTool)) {
-      return;
+      if (out.length === a.length) {
+        const matched = takeProse(same);
+        if (matched !== -1) {
+          backfillStamp(matched, s);
+          return;
+        }
+      }
+    } else {
+      const matched = takeProse((j) => same(j) && j > aLastTool);
+      if (matched !== -1) {
+        backfillStamp(matched, s);
+        return;
+      }
     }
     out.push(s);
   });
@@ -885,16 +910,49 @@ export function severTerminalNoticeIn(rows: Row[], text: string, durableId: stri
 /// block isn't remounted mid-stream. Cancellation is a property of the whole
 /// turn, so either side carrying it cancels the card — that is how a `/stop`ped
 /// live block gets its label: only the reconstruction knows.
+function firstStampedStepAt(steps: WorkStep[]): number | undefined {
+  for (const s of steps) {
+    if (s.at !== undefined) return s.at;
+  }
+  return undefined;
+}
+
+function stripOutOfBoundsStamps(
+  steps: WorkStep[],
+  floor: number | undefined,
+  ceiling: number | undefined,
+): WorkStep[] {
+  if (floor === undefined && ceiling === undefined) return steps;
+  const next = steps.map((s) =>
+    s.at !== undefined &&
+    ((floor !== undefined && s.at < floor) || (ceiling !== undefined && s.at > ceiling))
+      ? { ...s, at: undefined }
+      : s,
+  );
+  return next.every((s, idx) => s === steps[idx]) ? steps : next;
+}
+
 export function reconcileWork(base: WorkRow, recon: WorkRow): WorkRow {
+  // An active turn's cut-off reconstruction (`turnComplete === false`) only
+  // spans up to the latest persisted tool row (`self.last − started`). Stamping
+  // that partial number onto a live block freezes `closeWork` at the first tool
+  // call's timestamp instead of turn end, and survives `keepAnchor` to disguise
+  // an anchor-less restored ladder as already timed.
+  const partialWhileActive = base.active && recon.turnComplete === false;
+  const reconStamped = recon.steps.some((s) => s.at !== undefined);
+  const reconCeiling =
+    recon.turnComplete !== false && recon.startedAt !== undefined && recon.elapsedMs !== undefined
+      ? recon.startedAt + recon.elapsedMs
+      : undefined;
+  const baseSteps = reconStamped
+    ? stripOutOfBoundsStamps(base.steps, recon.startedAt, reconCeiling)
+    : base.steps;
   return {
     ...base,
-    steps: mergeWorkSteps(base.steps, recon.steps),
+    steps: mergeWorkSteps(baseSteps, recon.steps),
     cancelled: (base.cancelled ?? false) || (recon.cancelled ?? false),
     startedAt: recon.startedAt ?? base.startedAt,
-    // Carry the server's authoritative duration even while active (the live
-    // ticker ignores it until the block closes) so the frozen "Worked Xs" is the
-    // server's number regardless of who closes the block first.
-    elapsedMs: recon.elapsedMs ?? base.elapsedMs,
+    elapsedMs: partialWhileActive ? undefined : (recon.elapsedMs ?? base.elapsedMs),
     turnComplete: recon.turnComplete ?? base.turnComplete,
   };
 }
@@ -908,10 +966,9 @@ export function reconcileWork(base: WorkRow, recon: WorkRow): WorkRow {
 /// row and is closed by the answer. Neither half's duration is the turn's.
 ///
 /// Span the pair: start at the FIRST half's start (the true turn start), end at
-/// the SECOND half's end (`startedAt + elapsedMs`). A restored half has no
-/// `startedAt` (stripped), so fall back to a half's own duration — an
-/// undercount, but the mirror only holds a split written before this joined at
-/// the seam.
+/// the SECOND half's end (`startedAt + elapsedMs`). A restored half whose
+/// `startedAt` was stripped falls back to its earliest stamped step before the
+/// newer half's start, so `segmentWorkSteps` keeps both bounds.
 ///
 /// Completeness follows the NEWER half: the pair is whole once the half
 /// carrying the turn's end is in, and stays cut off — joinable again — until
@@ -923,19 +980,22 @@ export function joinWorkHalves(first: WorkRow, second: WorkRow): WorkRow {
     second.startedAt !== undefined && second.elapsedMs !== undefined
       ? second.startedAt + second.elapsedMs
       : undefined;
+  const active = first.active || second.active;
+  const startedAt = first.startedAt ?? firstStampedStepAt(first.steps) ?? second.startedAt;
   const spanned =
-    first.startedAt !== undefined && secondEnd !== undefined
-      ? Math.max(0, secondEnd - first.startedAt)
+    startedAt !== undefined && secondEnd !== undefined
+      ? Math.max(0, secondEnd - startedAt)
       : undefined;
+  const partialWhileActive = active && (secondEnd === undefined || second.turnComplete === false);
   return {
     ...first,
     steps: mergeWorkSteps(first.steps, second.steps),
     // A half still live keeps the card live; anchored to the turn's true start,
     // so the ticker reads the whole turn rather than restarting at the seam.
-    active: first.active || second.active,
+    active,
     cancelled: (first.cancelled ?? false) || (second.cancelled ?? false),
-    startedAt: first.startedAt,
-    elapsedMs: spanned ?? first.elapsedMs ?? second.elapsedMs,
+    startedAt,
+    elapsedMs: partialWhileActive ? undefined : (spanned ?? first.elapsedMs ?? second.elapsedMs),
     turnComplete: second.turnComplete ?? first.turnComplete,
   };
 }
@@ -1400,6 +1460,7 @@ export function applySyncReplace(
           steps: mergeWorkSteps(tail.steps, live.steps),
           active: true,
           startedAt: tail.startedAt ?? live.startedAt,
+          elapsedMs: undefined,
         },
       ];
       carried = [];
@@ -1507,14 +1568,25 @@ export function clearAwaitingApproval(step: WorkStep): WorkStep {
 /// whose newest page holds a turn the gateway cannot time either (a cancelled or
 /// crashed turn has no `work_ended_at`), which costs a round trip and, since the
 /// rows are no longer in doubt, nothing on screen.
+function isClosedWorkUntimed(r: WorkRow): boolean {
+  if (r.active || !Array.isArray(r.steps) || r.steps.length === 0) return false;
+  if (r.elapsedMs === undefined) return true;
+  const workEndedAt = r.startedAt !== undefined ? r.startedAt + r.elapsedMs : undefined;
+  const segments = segmentWorkSteps(r.steps, r.startedAt, workEndedAt);
+  // A single-segment block falls back to `wholeBlockMs = r.elapsedMs` in
+  // `WorkBlockView`; a multi-segment ladder withholds `wholeBlockMs` and needs
+  // valid bounds on every machinery run.
+  if (segments.length <= 1) return false;
+  return segments.some(
+    (seg) =>
+      seg.kind === "machinery" &&
+      (seg.startedAt === undefined || seg.endedAt === undefined || seg.endedAt < seg.startedAt),
+  );
+}
+
 export function hasUntimedWork(rows: Row[] | undefined): boolean {
   return (rows ?? []).slice(-SYNC_BASELINE_LIMIT).some(
-    (r) =>
-      r.role === "work" &&
-      !r.active &&
-      r.elapsedMs === undefined &&
-      Array.isArray(r.steps) &&
-      r.steps.length > 0,
+    (r) => r.role === "work" && isClosedWorkUntimed(r),
   );
 }
 
@@ -1595,7 +1667,11 @@ export function sanitizeRestoredRows(rows: Row[] | undefined): Row[] {
         if (target && target.role === "work") {
           out[at] = { ...target, steps: mergeWorkSteps(target.steps, r.steps), active: target.active || r.active };
         } else {
-          out.push({ ...r, startedAt: keepAnchor(r.startedAt, r.active) });
+          out.push({
+            ...r,
+            startedAt: keepAnchor(r.startedAt, r.active),
+            elapsedMs: keepAnchor(r.elapsedMs, r.active),
+          });
         }
       }
     } else if (r.role === "user" || r.role === "assistant" || r.role === "notice") {
@@ -1605,7 +1681,49 @@ export function sanitizeRestoredRows(rows: Row[] | undefined): Row[] {
       out.push(r.role === "user" && r.sendState === "sending" ? { ...r, sendState: undefined } : r);
     }
   }
-  return out;
+  return healAnchorlessClosedWork(out);
+}
+
+function parseIsoMs(iso: string | undefined): number | undefined {
+  if (iso === undefined || iso === "") return undefined;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? undefined : ms;
+}
+
+/// Re-anchor a closed multi-run work block whose `startedAt` was stripped by a
+/// mid-turn restore and never re-delivered by a difference sync (or sits above
+/// `SYNC_BASELINE_LIMIT`, out of reach of a baseline rebuild). Only fires when
+/// both the turn's opening `user` row and closing `assistant` row flank it with
+/// timestamps enclosing its steps — the exact `[work_started_at, work_ended_at]`
+/// pair `reconstruct_transcript` uses on the gateway.
+function healAnchorlessClosedWork(rows: Row[]): Row[] {
+  const healed = rows.map((r, i) => {
+    if (r.role !== "work" || r.active || r.startedAt !== undefined || !isClosedWorkUntimed(r)) {
+      return r;
+    }
+    const prev = i > 0 ? rows[i - 1] : undefined;
+    const next = i + 1 < rows.length ? rows[i + 1] : undefined;
+    const turnStart = prev?.role === "user" ? parseIsoMs(prev.createdAt) : undefined;
+    const turnEnd = next?.role === "assistant" ? parseIsoMs(next.createdAt) : undefined;
+    if (turnStart === undefined || turnEnd === undefined || turnEnd < turnStart) return r;
+    const firstStep = firstStampedStepAt(r.steps);
+    let lastStep: number | undefined;
+    for (const s of r.steps) {
+      if (s.at !== undefined) lastStep = lastStep === undefined ? s.at : Math.max(lastStep, s.at);
+    }
+    if (
+      (firstStep !== undefined && turnStart > firstStep) ||
+      (lastStep !== undefined && turnEnd < lastStep)
+    ) {
+      return r;
+    }
+    return {
+      ...r,
+      startedAt: turnStart,
+      elapsedMs: turnEnd - turnStart,
+    };
+  });
+  return healed.every((r, idx) => r === rows[idx]) ? rows : healed;
 }
 
 /// How many of a restored mirror's rows the FIRST commit paints. Everything
@@ -2004,6 +2122,15 @@ export function Transcript({
   // reusing every row's DOM (a block keeps its `w<ordinal>` key across the
   // REPLACE, so it re-times in place rather than remounting).
   const [restoredUntimedWork] = useState(() => hasUntimedWork(restored?.messages));
+  // Armed only when this mount restored an ACTIVE work block (whose `startedAt`
+  // `keepAnchor` just stripped). If that turn finished while we were away and a
+  // prior mid-turn sync had already pushed `lastOrdinal` past its `ToolUse`
+  // rows, the mount's difference sync carries only `ToolResult` / the final
+  // reply — no `work` item — leaving the closed block untimed. One baseline pull
+  // after that difference settles re-delivers the server's `w<ordinal>` timing.
+  const retimeClosedRestorePending = useRef(
+    !restoredUntimedWork && (restored?.messages ?? []).some((r) => r.role === "work" && r.active),
+  );
   // The sync cursor + its rebase-dirty flag (see transcript/cursor.ts, which
   // owns the advance rule). `cursor: null` = no baseline yet — the next sync
   // omits `since_ordinal` and REPLACEs on the newest page.
@@ -3072,6 +3199,7 @@ export function Transcript({
       flushRowOps();
       setSyncInFlight(false);
       const replace = frame.rebased || frame.since_ordinal === null;
+      if (replace) retimeClosedRestorePending.current = false;
       const pageRows = frame.rows
         .map(transcriptItemToRow)
         .filter((r): r is Row => r !== null);
@@ -3239,6 +3367,14 @@ export function Transcript({
     },
     [advanceCursorFromSync, captureRowAnchor, clearStreaming, markReadIfAdvanced, setSyncInFlight, runSync, flushRowOps],
   );
+
+  useEffect(() => {
+    if (syncing || !retimeClosedRestorePending.current) return;
+    if (!hasUntimedWork(messages)) return;
+    retimeClosedRestorePending.current = false;
+    cursorRef.current = { cursor: null, rebaseDirty: false };
+    runSync();
+  }, [messages, syncing, runSync]);
 
   const handleFrame = (frameJson: string) => {
     let frame: WireFrame;

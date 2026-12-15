@@ -156,4 +156,24 @@ describe("the anchor a restored block may NOT keep", () => {
     ]);
     expect((rows[0] as WorkRow).startedAt).toBe(at(0));
   });
+
+  it("heals an already-scarred multi-run ladder whose mid-turn restore stripped startedAt", () => {
+    const scarred: Row[] = [
+      { id: "pm-1", role: "user", content: "check disk writes", createdAt: new Date(at(0)).toISOString() },
+      work({
+        id: "w101",
+        active: false,
+        startedAt: undefined,
+        elapsedMs: 12_000,
+        steps: [
+          { kind: "reasoning", text: "thinking", at: at(2) },
+          { kind: "prose", text: "我会先保护旧日志，再轮转系统和 Netdata 日志。", at: at(12) },
+          tool({ callId: "c1", label: "Bash", at: at(13) }),
+        ],
+      }),
+      { id: "m105", role: "assistant", ordinal: 105, content: "done", createdAt: new Date(at(1240)).toISOString() },
+    ];
+    const restored = throughMirror(scarred);
+    expect(headers([restored[1]])).toEqual(["Worked 12s›", "Worked 20m 28s›"]);
+  });
 });
