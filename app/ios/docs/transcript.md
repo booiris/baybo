@@ -929,7 +929,9 @@ flipped below, and the jump ring's `inset: -4px` paper channel lost its top and
 right edges on a user row and the entire ring on an assistant one. Any future
 mark that hangs outside its row needs the same treatment, and only a PIXEL
 assertion can catch its absence — `CopyPillUITests` reads ink out of the band
-above the bubble for precisely that reason.
+above the bubble for precisely that reason. The pill unmounts on its own
+`animationend` event, restoring row containment. A second long press mounts a
+fresh animation. The pixel test pauses the animation with a DEBUG launch flag.
 
 Two ways out, both the same morph home:
 

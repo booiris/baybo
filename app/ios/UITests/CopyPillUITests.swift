@@ -13,7 +13,7 @@ import XCTest
 /// and after the press — the "before" reading is what stops a neighbour's ink
 /// from passing the test on the pill's behalf.
 final class CopyPillUITests: BayboUITestCase {
-    private static let chatArguments = ["-baybo-open-chat", "-baybo-demo-index"]
+    private static let chatArguments = ["-baybo-open-chat", "-baybo-demo-index", "-baybo-hold-copy-pill"]
     /// The fixture's LAST user send (`DemoFrames.demoIndexTurns`). The thread
     /// opens pinned to its newest edge, so this bubble sits far from the header
     /// — where the pill takes its DEFAULT placement, above the bubble.
@@ -65,15 +65,21 @@ final class CopyPillUITests: BayboUITestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         } while true
 
-        // Past `LONG_PRESS_MS` (450) in gestures.ts, and short enough that the
-        // 1300ms pill is still up when the screenshot is taken.
         bubble.press(forDuration: 0.7)
 
-        let after = try XCTUnwrap(screenPixels(), "no screenshot").inkCoverage(in: band)
-        attachScreenshot(app, name: "copy-pill")
-        XCTAssertGreaterThan(
-            after, Self.pillMinInk,
-            "the copied pill painted nothing above the bubble — its row is clipping the mark "
-                + "the pill deliberately hangs outside it (ink: \(after))")
+        let paintDeadline = Date().addingTimeInterval(10)
+        var shot: XCUIScreenshot
+        var after: CGFloat
+        repeat {
+            shot = XCUIScreen.main.screenshot()
+            after = try XCTUnwrap(ScreenshotPixels(shot.image)).inkCoverage(in: band)
+            if after > Self.pillMinInk { break }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while Date() < paintDeadline
+        let attachment = XCTAttachment(screenshot: shot)
+        attachment.name = "copy-pill"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTAssertGreaterThan(after, Self.pillMinInk, "No copy confirmation painted above the bubble")
     }
 }

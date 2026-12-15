@@ -498,8 +498,12 @@ without touching `app/ios` at all.
   card when this flag runs beside `-baybo-demo-attachments`.
 
 - **`-baybo-demo-log-history`** (DEBUG) seeds a scrollable history on enabling
-  an empty connection console. The diagnostics switch, foreground event and
-  live capture still use the real client.
+  an empty connection console for the follow-latest test. The lifecycle test
+  starts with an empty console and checks both background and foreground logs.
+
+- **`-baybo-hold-copy-pill`** (DEBUG) pauses the copy confirmation halfway
+  through its animation so a slow screenshot can measure the painted pixels.
+  The test still triggers the confirmation with a real long press.
 
 - **`-baybo-demo-paste`** (DEBUG, with `-baybo-open-chat`) supplies a repeatable
   image for the attachment panel's Paste row, avoiding the cross-app permission
