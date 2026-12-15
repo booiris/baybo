@@ -1695,7 +1695,6 @@ export function formatTimestampShort(iso: string): string {
 
 
 
-const COPY_TOAST_MS = 1300;
 /// How long the landing ring stays mounted. Matches the `jump-ring` keyframes in
 /// styles.css (820ms, `forwards`) plus a little slack, and it exists so the ring
 /// UNMOUNTS: its row is exempted from `content-visibility` while the ring is in
@@ -1751,8 +1750,6 @@ const MessageRow = memo(function MessageRow({
   const [copyId, setCopyId] = useState(0);
   const [toastBelow, setToastBelow] = useState(false);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
-  const copyTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => clearTimeout(copyTimer.current), []);
   const copy = useCallback(() => {
     if (m.role !== "user" || !m.content) return;
     copyText(m.content);
@@ -1763,8 +1760,6 @@ const MessageRow = memo(function MessageRow({
     const inset = log ? parseFloat(getComputedStyle(log).paddingTop) || 0 : 0;
     setToastBelow(el !== null && el.getBoundingClientRect().top - inset < TOAST_HEADER_CLEARANCE_PX);
     setCopyId((n) => n + 1);
-    clearTimeout(copyTimer.current);
-    copyTimer.current = window.setTimeout(() => setCopyId(0), COPY_TOAST_MS);
   }, [m.role, m.content]);
   const longPress = useLongPress(copy);
 
@@ -1875,6 +1870,9 @@ const MessageRow = memo(function MessageRow({
           {copyId !== 0 && (
             <span
               key={copyId}
+              onAnimationEnd={(event) => {
+                if (event.target === event.currentTarget) setCopyId(0);
+              }}
               className={`copy-toast${toastBelow ? " copy-toast-below" : ""}`}
               aria-hidden="true"
             >

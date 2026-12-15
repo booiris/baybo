@@ -686,6 +686,18 @@ extension TranscriptBridge: WKScriptMessageHandler {
         case "ready":
             NSLog("baybo: transcript bridge ready (session=%@)", store?.sessionId ?? "?")
             WebLifecycleLog.note(.transcript, "ready")
+            #if DEBUG
+                // Freeze the actual animation halfway through for the pixel assertion.
+                if ProcessInfo.processInfo.arguments.contains("-baybo-hold-copy-pill") {
+                    evaluate("""
+                        (() => {
+                            const style = document.createElement("style");
+                            style.textContent = ".copy-toast { animation-duration: 2s; animation-delay: -1s; animation-play-state: paused; }";
+                            document.head.appendChild(style);
+                        })();
+                        """)
+                }
+            #endif
             ready = true
             deliverInit()
             flushPending()
