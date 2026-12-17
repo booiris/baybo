@@ -180,8 +180,7 @@ the word. The rules that keep it from becoming decoration:
   not a state to point at. The wash and the tinted border are keyed to the same six
   values, not to the attribute's presence, so a neutral chip is neutral all the way down.
 
-Nothing else in the app takes a hue. A second surface wanting one is a conversation, not a
-precedent.
+Other native color exceptions are listed under [Recorded deviations](#recorded-deviations).
 
 **Syntax highlighting is the second recorded exception** (2026-08-29), confined to fenced
 code under `.md-code-block`. Its Panda Syntax Light token colours encode grammar rather than
@@ -364,7 +363,11 @@ monochrome system (glass is neither flat nor strictly ink-on-paper). They are do
 only, borderless composer pill, bare glass on the discs) and the `glassSurface` shim every
 custom glass surface must go through.
 
-The system above still governs everything else.
+With pending interjections the chat composer expands into one borderless white
+surface with a soft shadow. The numbered rows and the field share this surface.
+The paper plane uses system blue for immediate delivery. Inline removal
+confirmation uses the destructive red and preserves the action area's width
+so the message keeps its line breaks. The empty queue restores the regular glass pill.
 
 The connection diagnostic console uses indigo, blue, purple and teal stage
 labels to distinguish lifecycle, network checks, relay negotiation and direct

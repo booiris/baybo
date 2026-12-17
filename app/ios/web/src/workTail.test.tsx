@@ -12,8 +12,7 @@ import type { PersistedState, Row } from "./types";
 ///
 /// A live frame asks "what is the last row that isn't a trailing notice", and
 /// must STOP at an answer: past it lies a settled turn's card, and a bundle that
-/// reaches it rewrites persisted steps, relights a finished card, and strands the
-/// composer on a stop button nothing can clear (`closeWork` only ever freezes the
+/// reaches it can relight a finished card (`closeWork` only ever freezes the
 /// literal tail). A durable PLACEMENT asks the wider question — where the
 /// trailing answer/notice run begins — because a re-delivered block has to be
 /// weighed against its own turn's answer.
@@ -70,6 +69,151 @@ const pendingBox = (): HTMLElement | null => document.querySelector(".work-pendi
 
 beforeEach(() => {
   vi.spyOn(console, "log").mockImplementation(() => {});
+});
+
+function trackSyncs() {
+  const syncCalls: Array<{ sinceOrdinal: number | null; limit: number }> = [];
+  vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+    if (args[0] === "[baybo bridge]" && typeof args[1] === "object" && args[1] !== null) {
+      const payload = args[1] as { type?: string; sinceOrdinal?: number | null; limit?: number };
+      if (payload.type === "sync") {
+        syncCalls.push({
+          sinceOrdinal: payload.sinceOrdinal ?? null,
+          limit: payload.limit ?? 0,
+        });
+      }
+    }
+  });
+  return syncCalls;
+}
+
+describe("a send racing the last tool boundary", () => {
+  const order = () => Array.from(document.querySelectorAll(".msg-group[data-row-id]"), (node) => node.getAttribute("data-row-id"));
+  const initial = { id: "m11", ordinal: 11, kind: "message", role: "user", text: "start" };
+  const answer = { id: "m17", ordinal: 17, kind: "message", role: "assistant", text: "done" };
+  const page = (rows: (typeof initial)[]) => ({
+    kind: "sync_page", since_ordinal: null, rebased: false, next_cursor: rows[rows.length - 1].ordinal,
+    oldest_ordinal: 11, has_more_older: false, rows,
+  });
+
+  async function send(msgId: string) {
+    await act(async () => {
+      window.baybo.userSent({ msgId, text: "same text", attachments: [] });
+      window.baybo.pushFrame(JSON.stringify({ kind: "message", role: "user", content: "same text", platform_msg_id: msgId }));
+    });
+  }
+
+  it("keeps five late sends together below the reply through streaming, completion and resync", async () => {
+    const calls = trackSyncs();
+    mount(null);
+    await pushFrame(page([initial]));
+    await pushFrame({ kind: "turn_state", active: true, started_at: TURN_START });
+    await pushFrame({ kind: "reasoning", text: "begin" });
+    const ids = ["q1", "q2", "q3", "q4", "q5"];
+    for (const id of ids) {
+      await send(id);
+      await pushFrame({ kind: "reasoning", text: "still working" });
+    }
+    await pushFrame({ kind: "answer_delta", text: "done" });
+    expect(cards()).toHaveLength(1);
+    expect(document.querySelector(".streaming + .msg-group")?.getAttribute("data-row-id")).toBe("q1");
+    await pushFrame({ kind: "turn_state", active: false });
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 17, content: "done" });
+    const expected = ["m11", "m17", ...ids];
+    expect(order()).toEqual(expected);
+    expect(calls.map((c) => c.sinceOrdinal)).toEqual([null, null]);
+    await pushFrame(page([initial, answer]));
+    expect(order()).toEqual(expected);
+    const batch = ids.map((id, i) => ({ ...initial, id: `m${18 + i}`, platform_msg_id: id, ordinal: 18 + i }));
+    await pushFrame(page([initial, answer, ...batch]));
+    expect(order()).toEqual(expected);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("does not move a follow-up reply above its five sends when the previous page lands late", async () => {
+    mount(null);
+    await pushFrame(page([initial]));
+    await pushFrame({ kind: "turn_state", active: true });
+    const ids = ["a", "b", "c", "d", "e"];
+    for (const id of ids) await send(id);
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 17, content: "done" });
+    await pushFrame({ kind: "turn_state", active: true });
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 23, content: "next" });
+    await pushFrame(page([initial, answer]));
+    expect(order()).toEqual(["m11", "m17", ...ids, "m23"]);
+  });
+
+  it("retries an interrupted placement pull on reconnect and keeps the new stream live", async () => {
+    const calls = trackSyncs();
+    mount(null);
+    await pushFrame(page([initial]));
+    await pushFrame({ kind: "turn_state", active: true });
+    await send("late");
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 17, content: "done" });
+    await pushFrame({ kind: "sync_failed", error: "disconnected" });
+    await act(async () => { window.baybo.setConnEpoch(2); });
+    expect(calls.map((c) => c.sinceOrdinal)).toEqual([null, null, null]);
+    await pushFrame({ kind: "turn_state", active: true });
+    await pushFrame({ kind: "answer_delta", text: "next" });
+    await pushFrame(page([initial, answer]));
+    expect(document.querySelector(".streaming")?.textContent).toBe("next");
+    expect(order()).toEqual(["m11", "m17", "late"]);
+  });
+
+  it("ends provisional placement after a cancelled turn without an answer", async () => {
+    mount(null);
+    await pushFrame(page([initial]));
+    await pushFrame({ kind: "turn_state", active: true });
+    await send("late");
+    await pushFrame({ kind: "turn_state", active: false });
+    await pushFrame({ kind: "turn_state", active: true });
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 17, content: "next" });
+    expect(order()).toEqual(["m11", "late", "m17"]);
+  });
+
+  it("uses durable IDs to separate a real interjection from a later send, even with a pull in flight", async () => {
+    const calls = trackSyncs();
+    mount(null);
+    await settle();
+    await pushFrame({ kind: "turn_state", active: true, started_at: TURN_START });
+    await pushFrame({ kind: "tool_started", call_id: "a", tool: "Read" });
+    await send("accepted");
+    await pushFrame({ kind: "tool_completed", call_id: "a", status: "ok" });
+    await send("late");
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 17, content: "done" });
+    expect(calls).toHaveLength(1);
+    await pushFrame(page([initial]));
+    expect(calls).toHaveLength(2);
+    const accepted = { ...initial, id: "m16", ordinal: 16, platform_msg_id: "accepted" };
+    await pushFrame(page([initial, accepted, answer]));
+    expect(order()).toEqual(["m11", "accepted", "m17", "late"]);
+    await pushFrame({ kind: "turn_state", active: true });
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 19, content: "next" });
+    expect(order()).toEqual(["m11", "accepted", "m17", "late", "m19"]);
+    expect(calls).toHaveLength(2);
+  });
+});
+
+it("times each burst of reasoning separated by rapid sends, even in the same millisecond", async () => {
+  mount(null);
+  await settle();
+  let now = Date.parse(TURN_START);
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    await pushFrame({ kind: "turn_state", active: true, started_at: TURN_START });
+    for (const [index, ms] of [2_000, 0, 350, 999, 4_000].entries()) {
+      await act(async () => {
+        window.baybo.userSent({ msgId: `pm-${index}`, text: "more", attachments: [], automatic: true });
+      });
+      await pushFrame({ kind: "reasoning", text: "considering" });
+      now += ms;
+    }
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 12, content: "done" });
+    const summaries = [...document.querySelectorAll(".work-summary")].map((e) => e.textContent);
+    expect(summaries).toEqual(["Worked 2s›", "Worked <1s›", "Worked <1s›", "Worked <1s›", "Worked 4s›"]);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 describe("a subscribe_state bundle and the settled turn above it", () => {
@@ -239,18 +383,7 @@ describe("a read-only transcript's unanswered tail", () => {
 
 describe("a mid-turn mirror re-opened after the turn finished past the cursor's ToolUse rows", () => {
   it("pulls one baseline to re-time the closed ladder when the difference carried no work row", async () => {
-    const syncCalls: Array<{ sinceOrdinal: number | null; limit: number }> = [];
-    vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
-      if (args[0] === "[baybo bridge]" && typeof args[1] === "object" && args[1] !== null) {
-        const payload = args[1] as { type?: string; sinceOrdinal?: number | null; limit?: number };
-        if (payload.type === "sync") {
-          syncCalls.push({
-            sinceOrdinal: payload.sinceOrdinal ?? null,
-            limit: payload.limit ?? 0,
-          });
-        }
-      }
-    });
+    const syncCalls = trackSyncs();
 
     const t0 = Date.parse("2026-12-15T00:00:00.000Z");
     const t1 = Date.parse("2026-12-15T00:00:12.000Z");

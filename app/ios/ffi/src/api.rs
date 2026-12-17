@@ -569,6 +569,14 @@ pub struct MessageLookup {
     pub ordinal: Option<i64>,
 }
 
+/// A single independently acknowledged row in a group sent after a reply.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ChatSendItem {
+    pub text: String,
+    pub msg_id: String,
+    pub attachments: Vec<AttachmentRef>,
+}
+
 /// A content-addressed attachment reference on an outbound message (already
 /// uploaded via `blob_upload_bytes`).
 #[derive(Debug, Clone, uniffi::Record)]

@@ -80,6 +80,13 @@ final class TranscriptKeyboardMotion: NSObject {
         let windowLayer = window.layer.presentation() ?? window.layer
         let visibleTop = layer.convert(layer.bounds.origin, to: windowLayer).y
         let bottom = max(0, scroll.contentSize.height - scroll.bounds.height)
+        // A new bubble or a collapsing work block can change the scroll range
+        // independently of the keyboard. Never mirror that change onto the layer.
+        let travel = abs(startTop - targetTop)
+        let initialBottom = startBottom ?? 0
+        guard abs(bottom - initialBottom) <= travel + 1,
+              abs(scroll.contentOffset.y - (readingOffset ?? initialBottom)) <= travel + 1
+        else { reset(); return }
         let restingOffset = startBottom.map { $0 + startTop - targetTop } ?? bottom
         if dockAnimationKeys.isEmpty, readingOffset == nil, startBottom != nil, restingOffset > 0,
            abs(anchor.convert(anchor.bounds.origin, to: window).y - targetTop) < 1 {
@@ -92,7 +99,9 @@ final class TranscriptKeyboardMotion: NSObject {
             abs(scroll.contentOffset.y - bottom) < 1 {
             reset()
         } else {
-            translate(scroll.contentOffset.y - (dockAnimationKeys.isEmpty ? visibleOffset : restingOffset))
+            let shift = scroll.contentOffset.y - (dockAnimationKeys.isEmpty ? visibleOffset : restingOffset)
+            guard abs(shift) <= travel + 1 else { reset(); return }
+            translate(shift)
         }
     }
 
@@ -119,7 +128,8 @@ final class TranscriptKeyboardMotion: NSObject {
         }
         // SwiftUI can commit nested layers separately. Wait until the
         // animations account for the whole remaining displacement.
-        guard abs(travel) + 1 >= abs(remaining), travel * remaining >= 0 else { return }
+        guard abs(travel) + 1 >= abs(remaining), travel * remaining >= 0,
+              abs(travel) <= abs(startTop - targetTop) + 1 else { return }
         for (index, mirror) in mirrors.enumerated() {
             let key = "baybo.composerPosition.\(index)"
             destination.add(mirror, forKey: key)

@@ -22,6 +22,8 @@ import {
   mergeWorkSteps,
   oldestRowOrdinal,
   openWorkIn,
+  completeToolIn,
+  rewriteToolStepIn,
   outlineEntries,
   reconcileWork,
   restStepToWork,
@@ -46,6 +48,34 @@ function work(over: Partial<WorkRow> & Pick<WorkRow, "id">): WorkRow {
 function tool(over: Partial<Extract<WorkStep, { kind: "tool" }>> = {}): WorkStep {
   return { kind: "tool", callId: "c1", label: "Bash", status: "running", ...over };
 }
+
+describe("tool events across interjections", () => {
+  const reply = { kind: "tool_completed", call_id: "c1", status: "ok", summary: "done" } as const;
+  const interrupted = (): Row[] => [
+    ...freezeActiveWork([work({ id: "before", active: true, steps: [tool({ awaitingApproval: "ask" })] })]),
+    { role: "user", id: "interjection", content: "also this" },
+    work({ id: "after", active: true, steps: [tool({ callId: "other" })] }),
+  ];
+  it("resolves the old approval and tool without reopening it or losing the label", () => {
+    const start = interrupted();
+    const answered = rewriteToolStepIn(start, (s) =>
+      s.awaitingApproval === "ask" ? { ...s, awaitingApproval: undefined, approval: "approve" } : s,
+    );
+    expect(answered[0]).toMatchObject({ steps: [{ awaitingApproval: undefined, approval: "approve" }] });
+    const rows = completeToolIn(completeToolIn(answered, reply), reply);
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toMatchObject({
+      active: false, steps: [{ label: "Bash", status: "ok", approval: "approve", summary: "done" }],
+    });
+    expect(rows[2]).toBe(start[2]);
+    expect(start[0]).toMatchObject({ steps: [{ status: "running", awaitingApproval: "ask" }] });
+  });
+  it("only opens a new block when no matching start exists", () => {
+    const rows = interrupted().slice(0, 2);
+    expect(completeToolIn(rows, reply)).toHaveLength(2);
+    expect(completeToolIn(rows, { ...reply, call_id: "unknown" })).toHaveLength(3);
+  });
+});
 
 afterEach(() => {
   vi.useRealTimers();
@@ -282,6 +312,21 @@ describe("transcriptItemToRow — three wire shapes, one Row", () => {
   it("marks a /stop'd turn's block cancelled so its card says so instead of reading as a normal turn", () => {
     const item: TranscriptRowItem = { id: "w9", ordinal: 9, kind: "work", steps: [{ kind: "prose", text: "x" }], cancelled: true };
     expect(transcriptItemToRow(item)).toMatchObject({ cancelled: true });
+  });
+
+  it.each([
+    ["2026-07-12T10:00:00.250Z", 0],
+    ["2026-07-12T10:00:00.650Z", 400],
+    ["2026-07-12T10:00:00.100Z", undefined],
+    ["invalid", undefined],
+  ])("preserves short work spans only with a valid end (%s)", (end, elapsedMs) => {
+    const row = transcriptItemToRow({
+      id: "w8",
+      kind: "work",
+      work_started_at: "2026-07-12T10:00:00.250Z",
+      work_ended_at: end,
+    });
+    expect(row).toMatchObject({ elapsedMs });
   });
 
   it("leaves an unfinished work row untimed rather than inventing a duration", () => {
@@ -1004,7 +1049,7 @@ describe("a cancelled turn's card says so", () => {
   });
 
   it("leaves an ordinary completed turn's label alone", () => {
-    expect(workedLabel(t, 400, false)).toBe("chat.worked");
+    expect(workedLabel(t, 400, false)).toContain("chat.workedFor");
     expect(workedLabel(t, 7_000)).toContain("chat.workedFor");
   });
 });

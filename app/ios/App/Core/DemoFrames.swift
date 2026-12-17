@@ -15,6 +15,8 @@
         private static let demoImagesArg = "-baybo-demo-images"
         private static let demoIndexArg = "-baybo-demo-index"
         static let demoApprovalArg = "-baybo-demo-approval"
+        private static let demoQueueArg = "-baybo-demo-queue"
+        private static let demoQueueConfirmArg = "-baybo-demo-queue-confirm"
         private static let demoQuestionArg = "-baybo-demo-question"
         static let demoSwitchArg = "-baybo-demo-switch"
         static let demoHtmlArg = "-baybo-demo-html"
@@ -23,7 +25,7 @@
         /// by no gateway — into a session that is only ever a local draft.
         private static let cannedTurnArgs = [
             demoFramesArg, demoAttachmentsArg, demoImagesArg, demoIndexArg, demoApprovalArg,
-            demoSwitchArg, demoHtmlArg, demoQuestionArg,
+            demoSwitchArg, demoHtmlArg, demoQuestionArg, demoQueueArg,
         ]
 
         /// True while such a fixture is driving. `ChatStore.requestSync` reads it:
@@ -697,6 +699,32 @@
                     "platform_msg_id": "demo-a-1", "ordinal": 1,
                 ])
                 pushDemo(["kind": "turn_state", "active": false])
+            }
+        }
+
+        func startDemoQueueIfRequested() {
+            guard ProcessInfo.processInfo.arguments.contains(Self.demoQueueArg) else { return }
+            #if targetEnvironment(simulator)
+            defer {
+                if ProcessInfo.processInfo.arguments.contains(Self.demoQueueConfirmArg) {
+                    interjections.pendingRemoval = interjections.items.first?.id
+                }
+            }
+            #endif
+            let zh = Lang.shared.code == "zh"
+            pushDemoUserSent(msgId: "demo-queue-user", text: zh ? "帮我规划周末去京都的行程" : "Plan a weekend trip to Kyoto")
+            pushDemo(["kind": "turn_state", "active": true])
+            pushDemo(["kind": "reasoning", "text": zh ? "正在核对景点间的交通时间。" : "Checking travel times between the sights."])
+            guard interjections.count == 0 else { return }
+            if let message = ProcessInfo.processInfo.environment["BAYBO_DEMO_QUEUE_SINGLE"] {
+                interjections.append(text: message, attachments: [])
+                return
+            }
+            let messages = zh
+                ? ["周六上午想去岚山", "沿途找一家能喝抹茶的店，最好靠近车站", "避开人多的时段", "晚餐想吃寿喜烧", String(repeating: "长消息测试。", count: 180)]
+                : ["Visit Arashiyama", "Include a tea shop", "Avoid the busiest hours", "Sukiyaki for dinner", String(repeating: "Long message ", count: 80)]
+            for text in messages {
+                interjections.append(text: text, attachments: [])
             }
         }
 

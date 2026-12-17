@@ -33,6 +33,7 @@ export const zh: typeof en = {
       copyCode: "复制代码",
       copied: "已复制",
       stopped: "已停止",
+      deferred: "本轮回复结束后发送",
       working: "处理中",
       // NOT "处理了片刻": this is the label whenever the duration is UNKNOWN
       // (a mirror-restored turn with remarks in it, a gateway that sent no step
@@ -48,6 +49,7 @@ export const zh: typeof en = {
       workedFor: "处理了 {{dur}}",
       cancelled: "已取消",
       cancelledFor: "已取消 · 处理了 {{dur}}",
+      durUnderSecond: "不到 1 秒",
       durS: "{{s}} 秒",
       durM: "{{m}} 分钟",
       durMS: "{{m}} 分 {{s}} 秒",

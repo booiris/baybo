@@ -40,6 +40,7 @@ export type UserSentPayload = {
   msgId: string;
   text: string;
   attachments: WireAttachment[];
+  automatic?: boolean;
 };
 
 type BlobResultPayload = {
@@ -394,15 +395,6 @@ export function postSubagents(present: boolean): void {
   if (present === subagentsLastPosted) return;
   subagentsLastPosted = present;
   postSafe({ type: "subagents", present });
-}
-
-/// The composer's send button is native and flips to a stop affordance while a
-/// turn is in flight. The webview is the single source of truth for turn state
-/// (SubscribeState reconstruction, the finalization-race handling), so it mirrors
-/// the run state over; a `/stop` tap comes back as an ordinary chat send native
-/// side. Fire-and-forget; native dedups.
-export function postRunState(running: boolean): void {
-  postSafe({ type: "runState", running });
 }
 
 /// An iframe expanded over the transcript needs native chrome out of its way.

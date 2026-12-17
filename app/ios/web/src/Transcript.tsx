@@ -20,7 +20,6 @@ import {
   postMarkRead,
   postOutline,
   postOutlineHere,
-  postRunState,
   postSubagents,
   postSyncRequest,
   resendOutline,
@@ -68,10 +67,10 @@ import {
 // WorkStep. A `tool` step keeps its `call_id` so a later live `ToolCompleted`
 // still pairs by id; `status` defaults to "running" until the call finished
 // within the buffered turn.
-/// The server's RFC3339 step stamp as epoch ms. `undefined` for a gateway that
+/// The server's RFC3339 timestamp as epoch ms. `undefined` for a gateway that
 /// predates `at`, and for anything unparseable — a NaN here would poison every
 /// duration derived from it.
-function parseStepAt(at: string | null | undefined): number | undefined {
+function parseIsoMs(at: string | null | undefined): number | undefined {
   if (at === null || at === undefined || at === "") return undefined;
   const ms = Date.parse(at);
   return Number.isNaN(ms) ? undefined : ms;
@@ -88,10 +87,10 @@ export function wireStepToWork(s: WireWorkStepFrame): WorkStep {
       summary: s.summary || undefined,
       approval: s.approval || undefined,
       ask: s.ask,
-      at: parseStepAt(s.at),
+      at: parseIsoMs(s.at),
     };
   }
-  return { kind: s.kind, text: s.text ?? "", at: parseStepAt(s.at) };
+  return { kind: s.kind, text: s.text ?? "", at: parseIsoMs(s.at) };
 }
 
 /// Map a REST `ChatWorkStep` (the `work` transcript row's step — snake_case
@@ -112,10 +111,10 @@ export function restStepToWork(s: NonNullable<TranscriptRowItem["steps"]>[number
       summary: s.tool_summary || undefined,
       approval: s.approval || undefined,
       ask: s.ask,
-      at: parseStepAt(s.at),
+      at: parseIsoMs(s.at),
     };
   }
-  return { kind: s.kind, text: s.text ?? "", at: parseStepAt(s.at) };
+  return { kind: s.kind, text: s.text ?? "", at: parseIsoMs(s.at) };
 }
 
 /// Translate one full-fidelity transcript row (`ChatTranscriptItem`, carried
@@ -131,6 +130,8 @@ const MAX_IMAGE_DIMS = 512;
 export function transcriptItemToRow(item: TranscriptRowItem): Row | null {
   if (item.kind === "work") {
     const steps = (item.steps ?? []).map(restStepToWork);
+    const startedAt = parseIsoMs(item.work_started_at);
+    const endedAt = parseIsoMs(item.work_ended_at);
     return {
       id: item.id,
       role: "work",
@@ -141,11 +142,10 @@ export function transcriptItemToRow(item: TranscriptRowItem): Row | null {
       // Server-anchored turn start — so a reopened/reconciled block's live ticker
       // is `now − true start`, not `now − localOpen` (the latter inflates across
       // app-close / re-entry into an absurd "Worked 7h").
-      startedAt: item.work_started_at ? Date.parse(item.work_started_at) : undefined,
-      elapsedMs:
-        item.work_started_at && item.work_ended_at
-          ? Math.max(0, Date.parse(item.work_ended_at) - Date.parse(item.work_started_at))
-          : undefined,
+      startedAt,
+      elapsedMs: startedAt !== undefined && endedAt !== undefined && endedAt >= startedAt
+        ? endedAt - startedAt
+        : undefined,
     };
   }
   if (item.kind === "notice") {
@@ -211,16 +211,7 @@ const SAFETY_TICK_MS = 180_000;
 /// lands.
 const SYNC_RETRY_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000];
 
-/// Hard ceiling on the optimistic post-send run-state window (`awaitingReply`).
-/// A real turn clears it far sooner — via its first output or its terminal frame
-/// — so this only fires when BOTH were missed (a disconnect that hid the turn's
-/// output and its close), un-sticking the composer's stop button.
-///
-/// It is NOT above every pre-first-token latency: a compaction blocks the turn
-/// on a full-transcript summarizer call that routinely outlasts this. What keeps
-/// the window alive there is the `status` frame — it opens the work block, and
-/// `running` reads `workLive` too. Raising the number instead would just make a
-/// genuinely lost turn hold the composer hostage for twice as long.
+/// Release the reserved row if both the turn's output and close were missed.
 const AWAITING_MAX_MS = 30_000;
 
 /// Floor of the scroll-up paging band (px from the top). The band is really one
@@ -821,6 +812,42 @@ export function freezeActiveWork(rows: Row[]): Row[] {
   );
 }
 
+// A message sent while the agent is busy may miss its last tool boundary.
+// Keep those bubbles visible below the ongoing reply without cutting its work.
+function pendingStart(rows: Row[]): number {
+  let i = rows.length;
+  while (i > 0) {
+    const row = rows[i - 1];
+    if (row.role !== "user" || row.pendingPlacement !== true) break;
+    i--;
+  }
+  return i;
+}
+
+function updateBeforePending(rows: Row[], update: (current: Row[]) => Row[]): Row[] {
+  const at = pendingStart(rows);
+  if (at === rows.length) return update(rows);
+  return [...update(rows.slice(0, at)), ...rows.slice(at)];
+}
+
+function settlePending(rows: Row[], reply?: ChatMsg): Row[] {
+  const at = pendingStart(rows);
+  if (at === rows.length) return reply ? [...rows, reply] : rows;
+  const next = rows.slice(0, at);
+  const later: ChatMsg[] = [];
+  for (const row of rows.slice(at)) {
+    if (row.role !== "user") continue;
+    const settled = { ...row, pendingPlacement: undefined };
+    if (reply?.ordinal !== undefined && row.ordinal !== undefined && row.ordinal < reply.ordinal) {
+      next.push(settled);
+    } else {
+      later.push(settled);
+    }
+  }
+  if (reply) next.push(reply);
+  return [...next, ...later];
+}
+
 /// Apply `mutate` to the tail work block, opening one if the turn doesn't have
 /// an open block yet (the web chat's ensureWork). The pure core of
 /// `withOpenWork`.
@@ -859,6 +886,60 @@ export function openWorkIn(rows: Row[], mutate: (row: WorkRow) => WorkRow): Row[
   // can't linger as a second live "Working" card beside this one.
   const fresh: WorkRow = { id: uid(), role: "work", steps: [], active: true, startedAt: Date.now() };
   return [...freezeActiveWork(rows), mutate(fresh)];
+}
+
+// An interjection can separate a tool's start and its completion by several rows.
+export function rewriteToolStepIn(
+  rows: Row[],
+  mutate: (step: Extract<WorkStep, { kind: "tool" }>) => WorkStep,
+): Row[] {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.role !== "work") continue;
+    for (let j = row.steps.length - 1; j >= 0; j--) {
+      const step = row.steps[j];
+      if (step.kind !== "tool") continue;
+      const updated = mutate(step);
+      if (updated === step) continue;
+      const next = rows.slice();
+      const steps = row.steps.slice();
+      steps[j] = updated;
+      next[i] = { ...row, steps };
+      return next;
+    }
+  }
+  return rows;
+}
+
+export function completeToolIn(rows: Row[], frame: Extract<WireFrame, { kind: "tool_completed" }>): Row[] {
+  const updated = rewriteToolStepIn(rows, (step) =>
+    step.callId === frame.call_id
+      ? {
+          ...step,
+          status: frame.status,
+          summary: frame.summary || undefined,
+          awaitingApproval: undefined,
+          approval: frame.approval ?? step.approval,
+          ask: frame.ask ?? step.ask,
+        }
+      : step,
+  );
+  if (updated !== rows) return updated;
+  // The start may have preceded the subscription.
+  return openWorkIn(rows, (work) => ({
+    ...work,
+    steps: [
+      ...work.steps,
+      {
+        kind: "tool",
+        callId: frame.call_id,
+        label: frame.summary || frame.call_id,
+        status: frame.status,
+        approval: frame.approval || undefined,
+        ask: frame.ask,
+      },
+    ],
+  }));
 }
 
 /// A tool-authored mid-turn aside (the wire's `mid_turn` flag — the SERVER
@@ -1124,9 +1205,16 @@ function blocksAboveTheirAnswer(pageRows: Row[]): Set<string> {
 /// weighed against the answer of the turn it belongs to. Only ordinal-carrying
 /// evidence may cross an answer this way.
 function lastBeforeNotices(rows: Row[]): number {
-  let j = rows.length - 1;
+  let j = pendingStart(rows) - 1;
   while (j >= 0 && rows[j].role === "notice") j--;
   return j;
+}
+
+function hasLiveWork(rows: Row[]): boolean {
+  const at = lastBeforeNotices(rows);
+  if (at < 0) return false;
+  const row = rows[at];
+  return row.role === "work" && row.active;
 }
 
 /// Index of the last row that is neither an answer nor a notice — i.e. the row
@@ -1431,22 +1519,14 @@ export function applySyncReplace(
   // `rowsAboveFloor`'s rule at the other edge: a REPLACE is authoritative
   // between the page's oldest and newest ordinals, and silent outside them.
   const ceiling = page.reduce((hi, r) => Math.max(hi, rowCoverageOrdinal(r) ?? hi), -Infinity);
-  const keptLive = prev.filter((r) => {
+  // Keep arrival order across both predicates. A stale page can predate
+  // an entire subsequent turn, including its still-unstamped user messages.
+  const kept = prev.filter((r) => {
+    if (pageIds.has(r.id)) return false;
+    if (r.role === "user" && unconfirmedSends.has(r.id)) return true;
     const ordinal = rowCoverageOrdinal(r);
-    return ordinal !== null && ordinal > ceiling && !pageIds.has(r.id);
+    return ordinal !== null && ordinal > ceiling;
   });
-  const keptLiveIds = new Set(keptLive.map((r) => r.id));
-  // A row can hold BOTH a membership and a stamped above-ceiling ordinal only
-  // through a call-site ordering slip (the confirm handler retires before it
-  // stamps) — but keeping the two sets exclusive HERE makes a slip render as
-  // one bubble instead of two with duplicate keys.
-  const keptSends = prev.filter(
-    (r) =>
-      r.role === "user" &&
-      unconfirmedSends.has(r.id) &&
-      !pageIds.has(r.id) &&
-      !keptLiveIds.has(r.id),
-  );
   let rows = page;
   let carried: Row[] = openWork;
   const live = openWork[0];
@@ -1465,8 +1545,7 @@ export function applySyncReplace(
       ];
       carried = [];
     } else if (
-      keptLive.length === 0 &&
-      keptSends.length === 0 &&
+      kept.length === 0 &&
       rows.slice(tailRunStart(rows) + 1).some((r) => r.role === "assistant")
     ) {
       // The page ends on an ANSWER, not on this turn's open half: as far as the
@@ -1482,8 +1561,8 @@ export function applySyncReplace(
       // so it cannot spin "Working" forever behind a settled reply.
       //
       // Only when nothing on screen outranks the page: a row the page predates
-      // (`keptLive` / `keptSends` — an owed send is how a LATER turn announces
-      // itself) proves the block belongs to that later turn, and it keeps its
+      // (an owed send is how a later turn announces itself) proves the
+      // block belongs to that later turn, and it keeps its
       // own live card at the tail.
       //
       // And only against POSITIVE evidence of the same turn — adjacency is not
@@ -1517,7 +1596,7 @@ export function applySyncReplace(
       }
     }
   }
-  return [...rows, ...keptLive, ...keptSends, ...carried];
+  return [...rows, ...updateBeforePending(kept, (current) => [...current, ...carried])];
 }
 
 /// Restored rows re-enter with live-turn state INTACT: a work block that was
@@ -1682,12 +1761,6 @@ export function sanitizeRestoredRows(rows: Row[] | undefined): Row[] {
     }
   }
   return healAnchorlessClosedWork(out);
-}
-
-function parseIsoMs(iso: string | undefined): number | undefined {
-  if (iso === undefined || iso === "") return undefined;
-  const ms = Date.parse(iso);
-  return Number.isNaN(ms) ? undefined : ms;
 }
 
 /// Re-anchor a closed multi-run work block whose `startedAt` was stripped by a
@@ -2057,22 +2130,21 @@ export function Transcript({
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+  const [deferred, setDeferred] = useState<{ id: string; text: string }[]>([]);
   const [questions, setQuestions] = useState<QuestionPresentation | null>(null);
   const [streaming, setStreaming] = useState("");
-  const [turnActive, setTurnActive] = useState(false);
+  const [turnActive, setTurnActiveState] = useState(false);
   // Latest turn-active value readable synchronously from the sync-apply
   // callbacks (a rebase/baseline REPLACE must not wipe a live streaming reply).
   const turnActiveRef = useRef(false);
-  useEffect(() => {
-    turnActiveRef.current = turnActive;
-  }, [turnActive]);
-  // Optimistic "a send is in flight, awaiting the turn to start" — mirrors the
-  // web chat's `awaitingReply`. It bridges the gap between a user send and the
-  // server's first `turn_state{active}` so the composer's stop button appears
-  // the instant the user sends, and — until interjection ships — typing can't
-  // flip it back to a send button mid-turn. Cleared the moment the server speaks
-  // about the turn (turn_state / subscribe_state / an assistant reply / a
-  // terminal notice) or the send fails, so it can never strand the stop button.
+  const setTurnActive = useCallback((active: boolean) => {
+    turnActiveRef.current = active;
+    setTurnActiveState(active);
+  }, []);
+  const [restoredPending] = useState(() => restored?.messages.some((r) => r.role === "user" && r.pendingPlacement === true) ?? false);
+  const hasInterjections = useRef(restoredPending);
+  const placementSync = useRef<"idle" | "due" | "fetching">("idle");
+  // Reserve space for the turn indicator before the first output arrives.
   const [awaitingReply, setAwaitingReply] = useState(false);
   // The full streamed answer so far. State updates are coalesced through one
   // rAF per frame burst — every push crosses the bridge as its own JS task, so
@@ -2623,7 +2695,7 @@ export function Transcript({
     const ops = rowOps.current;
     if (ops.length === 0) return;
     rowOps.current = [];
-    setMessages((rows) => ops.reduce((acc, op) => op(acc), rows));
+    setMessages((rows) => updateBeforePending(rows, (current) => ops.reduce((acc, op) => op(acc), current)));
   }, []);
   const enqueueRowOp = useCallback(
     (op: (rows: Row[]) => Row[]) => {
@@ -2722,8 +2794,6 @@ export function Transcript({
   // (red retry dot) state. Guarded on "sending" so a late failure can't stomp a
   // bubble the echo already delivered.
   const markFailed = useCallback((msgId: string) => {
-    // The send never reached the gateway, so no turn will start — leave the
-    // optimistic awaiting window so the stop button doesn't strand.
     setAwaitingReply(false);
     setMessages((rows) =>
       rows.map((r) =>
@@ -2798,19 +2868,9 @@ export function Transcript({
     [withOpenWork],
   );
 
-  // Rewrite the tail work block's tool steps IN PLACE. Unlike `withOpenWork`
-  // this never OPENS a block: an approval frame is not a work frame, and
-  // `ask_resolved` is broadcast connection-wide (it carries no session), so
-  // a session with no block open would otherwise sprout an empty "Working" card
-  // every time some other conversation answered a prompt.
   const rewriteToolSteps = useCallback(
-    (mutate: (step: WorkStep) => WorkStep) => {
-      enqueueRowOp((rows) => {
-        const last = rows[rows.length - 1];
-        if (!last || last.role !== "work") return rows;
-        const steps = last.steps.map((s) => (s.kind === "tool" ? mutate(s) : s));
-        return [...rows.slice(0, -1), { ...last, steps }];
-      });
+    (mutate: Parameters<typeof rewriteToolStepIn>[1]) => {
+      enqueueRowOp((rows) => rewriteToolStepIn(rows, mutate));
     },
     [enqueueRowOp],
   );
@@ -2822,7 +2882,7 @@ export function Transcript({
   const markStepAwaitingApproval = useCallback(
     (toolCallId: string, promptId: string) => {
       rewriteToolSteps((s) =>
-        s.kind === "tool" && s.callId === toolCallId ? { ...s, awaitingApproval: promptId } : s,
+        s.callId === toolCallId ? { ...s, awaitingApproval: promptId } : s,
       );
     },
     [rewriteToolSteps],
@@ -2836,7 +2896,7 @@ export function Transcript({
   const resolveStepApproval = useCallback(
     (promptId: string, decision: string | undefined) => {
       rewriteToolSteps((s) =>
-        s.kind === "tool" && s.awaitingApproval === promptId
+        s.awaitingApproval === promptId
           ? { ...s, awaitingApproval: undefined, approval: decision ?? s.approval }
           : s,
       );
@@ -2939,7 +2999,7 @@ export function Transcript({
       // stale, and clearing there deletes a paragraph mid-read.
       if (answer.kind === "recovered") setStreamingText(answer.text);
       else if (answer.kind === "superseded") setStreamingText("");
-      setMessages((rows) => {
+      setMessages((prev) => updateBeforePending(prev, (rows) => {
         // The tail is read PAST any trailing notice run, exactly as `openWorkIn`
         // reads it: a terminal notice keeps its own row, and asking `rows[len-1]`
         // instead would see the notice, miss both the block to rebuild and the
@@ -2978,9 +3038,9 @@ export function Transcript({
         return openBlock
           ? [...freezeActiveWork(rows.slice(0, at)), rebuilt, ...rows.slice(at + 1)]
           : [...freezeActiveWork(rows), rebuilt];
-      });
+      }));
     },
-    [closeWork, setStreamingText, flushRowOps],
+    [closeWork, setStreamingText, flushRowOps, setTurnActive],
   );
 
   // Fire a backward-history (scroll-up) request through native. The API result
@@ -3124,7 +3184,11 @@ export function Transcript({
   const runSync = useCallback(() => {
     if (syncInFlight.current) return;
     const cursor = cursorRef.current.cursor;
-    const since = syncSince(cursor, messagesRef.current);
+    // A final reply advances the cursor past interjections the turn consumed.
+    // Only a fresh newest page can place those sends relative to that reply.
+    const placement = placementSync.current !== "idle" || hasInterjections.current;
+    if (placement) placementSync.current = "fetching";
+    const since = placement ? null : syncSince(cursor, messagesRef.current);
     // WHY this baseline is going out, which the reply cannot tell us — the frame
     // carries only `since_ordinal: null`, and the two reasons want opposite
     // things from the rebuild. `syncSince` refusing a NON-null cursor means a
@@ -3134,8 +3198,8 @@ export function Transcript({
     // `restoredUntimedWork` demotion — says nothing against the rows on screen;
     // we just have no watermark, or want one block re-timed. Read once per pull:
     // `syncInFlight` keeps one request outstanding at a time.
-    baselineIsRepair.current = since === null && cursor !== null;
-    const limit = since === null ? SYNC_BASELINE_LIMIT : SYNC_MERGE_LIMIT;
+    baselineIsRepair.current = !placement && since === null && cursor !== null;
+    const limit = since === null && !placement ? SYNC_BASELINE_LIMIT : SYNC_MERGE_LIMIT;
     setSyncInFlight(true);
     try {
       postSyncRequest(since, limit);
@@ -3374,6 +3438,17 @@ export function Transcript({
     runSync();
   }, [messages, syncing, runSync]);
 
+  const finishInterjections = (hasReply: boolean) => {
+    if (!hasInterjections.current) return;
+    hasInterjections.current = false;
+    if (!hasReply) {
+      flushRowOps();
+      setMessages((rows) => settlePending(rows));
+    }
+    placementSync.current = "due";
+    runSync();
+  };
+
   const handleFrame = (frameJson: string) => {
     let frame: WireFrame;
     try {
@@ -3448,6 +3523,7 @@ export function Transcript({
           setTurnActive(false);
           recordEndedTurn(activeTurnStart.current);
           activeTurnStart.current = null;
+          finishInterjections(true);
           if (cursorRef.current.rebaseDirty) runSync();
         }
         if (ordinal !== null) renderedOrdinals.current.add(ordinal);
@@ -3455,20 +3531,16 @@ export function Transcript({
         // the settled row appends BELOW the finished block, in one commit with
         // the cleared streaming reply.
         flushRowOps();
-        setMessages((m) => [
-          ...m,
-          {
-            id: frame.platform_msg_id || (ordinal !== null ? `m${ordinal}` : uid()),
-            role,
-            ordinal: ordinal ?? undefined,
-            content: frame.content,
-            attachments: frame.attachments,
-            // The wire `Message` frame carries no time field, so arrival is the
-            // best clock we have; a later reconstruction overwrites it with the
-            // server's `created_at`.
-            createdAt: new Date().toISOString(),
-          },
-        ]);
+        const message: ChatMsg = {
+          id: frame.platform_msg_id || (ordinal !== null ? `m${ordinal}` : uid()),
+          role,
+          ordinal: ordinal ?? undefined,
+          content: frame.content,
+          attachments: frame.attachments,
+          createdAt: new Date().toISOString(),
+        };
+        if (role === "assistant") setMessages((rows) => settlePending(rows, message));
+        else appendUser(message);
         break;
       }
       case "answer_delta":
@@ -3502,36 +3574,10 @@ export function Transcript({
         break;
       case "tool_completed":
         foldStreamingIntoProse();
-        withOpenWork((w) => {
-          const steps = [...w.steps];
-          for (let i = steps.length - 1; i >= 0; i -= 1) {
-            const s = steps[i];
-            if (s.kind === "tool" && s.callId === frame.call_id && s.status === "running") {
-              steps[i] = {
-                ...s,
-                status: frame.status,
-                summary: frame.summary || undefined,
-                // The call is done, so nothing is waiting on the user any more —
-                // a backstop for an `ask_resolved` this page missed.
-                awaitingApproval: undefined,
-                approval: frame.approval || s.approval,
-                ask: frame.ask ?? s.ask,
-              };
-              return { ...w, steps };
-            }
-          }
-          // No matching start (e.g. it opened before this page loaded) —
-          // record the completion on its own.
-          steps.push({
-            kind: "tool",
-            callId: frame.call_id,
-            label: frame.summary || frame.call_id,
-            status: frame.status,
-            approval: frame.approval || undefined,
-            ask: frame.ask,
-          });
-          return { ...w, steps };
-        });
+        enqueueRowOp((rows) => completeToolIn(rows, frame));
+        break;
+      case "chat_deferred":
+        if (frame.session_id === sessionId) setDeferred(frame.rows);
         break;
       case "chat_questions":
         if (frame.session_id === sessionId) setQuestions(frame);
@@ -3549,13 +3595,13 @@ export function Transcript({
         resolveStepApproval(frame.ask_id, frame.decision);
         break;
       case "turn_state":
+        // An inactive edge can precede its reply. Only a new turn proves
+        // that a reply-less predecessor can no longer take these messages.
+        if (frame.active && !turnActiveRef.current) finishInterjections(false);
         setTurnActive(frame.active);
         if (frame.active) {
           activeTurnStart.current = frame.started_at ? Date.parse(frame.started_at) : null;
         } else {
-          // Turn ended — end the optimistic run-state window (its work block /
-          // streaming, if any, close alongside). Kept on the ACTIVE branch so a
-          // slow first token doesn't briefly drop the stop button.
           setAwaitingReply(false);
           closeWork();
           recordEndedTurn(activeTurnStart.current);
@@ -3574,15 +3620,10 @@ export function Transcript({
         if (frame.turn.active && frame.turn.started_at) {
           activeTurnStart.current = Date.parse(frame.turn.started_at);
         }
-        // Do NOT clear the optimistic window here: a `subscribe_state` arrives on
-        // every (re)connect, and the send-then-connect path (a first message on a
-        // fresh session) delivers `turn.active:false` in the gap AFTER our send
-        // but BEFORE the turn starts — clearing here would drop the stop button
-        // back to send until the first output (the "stop appears late" bug). A
-        // real turn is reflected by applySubscribeState rebuilding the work block
-        // / streaming reply; a genuinely idle window self-expires (see the
-        // `awaitingReply` timeout) and is cleared by the turn's terminal frame.
+        // An idle snapshot can race a fresh send before its first turn starts.
+        // Keep the space reserved until output, a terminal frame or timeout.
         applySubscribeState(frame.turn, frame.work_steps ?? [], frame.pending_approvals ?? []);
+        if (!frame.turn.active) finishInterjections(false);
         break;
       case "gap":
         // Server-declared loss on this connection — run the one forward-recovery
@@ -3591,12 +3632,7 @@ export function Transcript({
         runSync();
         break;
       case "status":
-        // A compaction blocks the turn on a full-transcript summarizer call, so
-        // without a line here the thread just sits silent for however long that
-        // takes. Folding it into the work block (rather than minting a row) also
-        // keeps `workLive` true across the pause, which is what stops the
-        // `awaitingReply` backstop from flipping the composer back to send
-        // mid-turn.
+        // Compaction can outlast the optimistic window. Show its progress in the work block.
         foldStreamingIntoProse();
         pushWorkStep({ kind: "status", text: compactionStatusText(t, frame.phase) });
         if (frame.phase === "compacted") {
@@ -3619,6 +3655,7 @@ export function Transcript({
           // block, and pull the durable indicator in via one sync.
           setAwaitingReply(false);
           enqueueRowOp((rows) => freezeActiveWork(rows));
+          finishInterjections(false);
           runSync();
         } else if (frame.mid_turn ?? true) {
           // A tool-authored aside — the server's fold-eligibility declaration.
@@ -3626,20 +3663,20 @@ export function Transcript({
           // means an older gateway that predates it (the new gateway always
           // serializes `mid_turn`): fall back to this legacy fold-if-active
           // heuristic rather than severing, which would freeze the live block
-          // on every tool aside and drop the stop affordance mid-turn.
+          // on every tool aside.
           setAwaitingReply(false);
           foldMidTurnNotice(frame.level, frame.text);
         } else {
-          // A terminal notice (a turn failure, a server rejection) means no
-          // reply is coming — end the optimistic window so the stop button
-          // can't strand, freeze the block, and keep the notice a visible row.
           setAwaitingReply(false);
           severTerminalNotice(frame.text, frame.durable_id ?? null);
+          finishInterjections(false);
         }
         break;
       case "sync_page":
         clearSyncRetry();
+        if (placementSync.current === "fetching" && frame.since_ordinal === null) placementSync.current = "idle";
         applySyncPage(frame);
+        if (placementSync.current === "due") runSync();
         break;
       case "sync_failed":
         // The native chatFetchSync API call failed — unwind the in-flight
@@ -3648,10 +3685,9 @@ export function Transcript({
         log("warn", `sync fetch failed: ${frame.error}`);
         // A thread with rows keeps showing them and waits for the next edge;
         // an empty one has nothing on screen, so say so and keep retrying.
-        if (messagesRef.current.length === 0) {
-          setSyncFailed(true);
-          scheduleSyncRetry();
-        }
+        const empty = messagesRef.current.length === 0;
+        if (empty) setSyncFailed(true);
+        if (empty || placementSync.current !== "idle") scheduleSyncRetry();
         break;
       case "history_page": {
         // Backward paging (scroll-up) only — the reset-rebuild REPLACE is gone
@@ -3686,12 +3722,24 @@ export function Transcript({
     }
   };
 
+  const appendUser = (message: ChatMsg, automatic = false) => {
+    const working = turnActiveRef.current || hasLiveWork(messagesRef.current);
+    const pending = !automatic && working && message.ordinal === undefined;
+    if (pending) hasInterjections.current = true;
+    setMessages((rows) => {
+      if (holdsUserSend(rows, message.id)) return rows;
+      return pending
+        ? [...rows, { ...message, pendingPlacement: true }]
+        : [...freezeActiveWork(settlePending(rows)), message];
+    });
+  };
+
   // Native sent a user message: append the optimistic bubble, seed echo-dedup,
-  // snap follow to the newest edge (an own send always returns there).
+  // return to the newest edge only on an explicit send.
   //
   // Also the outbox's re-seed path, which runs on every mount edge — so a
   // bubble this thread already holds returns before ANY of that. Not just the
-  // append: `awaitingReply` below would raise the composer's stop button on a
+  // append: `awaitingReply` below would reserve space for a reply on a
   // send that failed days ago and is merely awaiting its red dot. A live send
   // mints a fresh uuid and can never take this exit.
   //
@@ -3712,27 +3760,22 @@ export function Transcript({
     // below it — applied after, `openWorkIn` would see the bubble as the tail
     // and mint a second block.
     flushRowOps();
+    // Replace the placeholder in the same commit as its bubble. Clearing a long
+    // deferred batch up front can collapse the whole scroll range between sends.
+    setDeferred((rows) => rows.length > 0 ? rows.filter((row) => row.id !== payload.msgId) : rows);
     unconfirmedSends.current.add(payload.msgId);
     if (holdsUserSend(messagesRef.current, payload.msgId)) return;
     sentIds.current.add(payload.msgId);
-    followRef.current = true;
-    // Optimistically enter the "awaiting reply" window so the composer's stop
-    // button appears immediately, before the first `turn_state` lands.
+    if (payload.automatic !== true) followRef.current = true;
     setAwaitingReply(true);
-    setMessages((rows) => {
-      if (holdsUserSend(rows, payload.msgId)) return rows;
-      return [
-        ...rows,
-        {
-          id: payload.msgId,
-          role: "user",
-          content: payload.text,
-          attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
-          sendState: "sending",
-          createdAt: new Date().toISOString(),
-        },
-      ];
-    });
+    appendUser({
+      id: payload.msgId,
+      role: "user",
+      content: payload.text,
+      attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
+      sendState: "sending",
+      createdAt: new Date().toISOString(),
+    }, payload.automatic);
   };
 
   const handleBottomInset = () => {
@@ -4209,45 +4252,14 @@ export function Transcript({
   // While the turn's work block is live it already signals activity; the bare
   // "Working" pending line only covers the gap before the first frame lands.
   // Read past a trailing notice run, as every other live-frame tail reader does:
-  // a terminal notice landing beside a live block would otherwise read as "no
-  // block live" and paint the pending box a second time below it. NOT past an
-  // answer — `closeWork` freezes `rows[len-1]`, so a block this called live
-  // across its own bubble would be one nothing can ever close, and `running`
-  // would strand the composer on the stop button for the rest of the session.
-  const lastRow = messages[lastBeforeNotices(messages)];
-  const workLive = lastRow !== undefined && lastRow.role === "work" && lastRow.active;
+  // an answer between the tail and a work block always ends that block.
+  const workLive = hasLiveWork(messages);
 
-  // Mirror the turn's run state to native so the composer's send button flips to
-  // a stop affordance while a turn runs. Derived from SELF-CORRECTING signals
-  // only — an active work block, a streaming reply, or the optimistic post-send
-  // window — deliberately NOT the raw `turnActive` latch. That latch strands true
-  // when its closing `turn_state{active:false}` is lost (an offscreen buffer
-  // overflow drops it, and a `sync_page` carries no turn state to re-derive it),
-  // which would freeze the composer on the stop button and block every send.
-  // On mount this posts `false`, resetting a native store that carried a stale
-  // run state across a session switch; the flushed/live frames re-raise it.
-  const running = awaitingReply || workLive || streaming.length > 0;
-  useEffect(() => {
-    postRunState(running);
-  }, [running]);
-
-  // Hand the optimistic post-send window off to the real run signals the instant
-  // the turn produces output (a work block or a streamed reply). Doing it here —
-  // NOT in `applySyncPage` — is deliberate: a session-open / reconnect sync is
-  // async, so its `sync_page` often lands just AFTER a send and would clear the
-  // just-set window mid-flight, dropping the stop button back to send until the
-  // first output (the "stop appears late" bug). `workLive`/`streaming` are also
-  // what a buffer-overflow recovery sync clears, so once output has started the
-  // window is no longer load-bearing and dropping it here can't strand it.
+  // A sync page can race a new send. Wait for actual output to take over the slot.
   useEffect(() => {
     if (workLive || streaming.length > 0) setAwaitingReply(false);
   }, [workLive, streaming]);
 
-  // Race-free backstop: the optimistic window self-expires so a missed turn-end
-  // (a disconnect that hid both the send's output and the turn's close) can't
-  // strand the stop button. Deliberately not tied to any sync/subscribe frame —
-  // those race a fresh send — and long enough that a live turn always clears it
-  // first via output or its terminal frame.
   useEffect(() => {
     if (!awaitingReply) return;
     const id = window.setTimeout(() => setAwaitingReply(false), AWAITING_MAX_MS);
@@ -4268,6 +4280,7 @@ export function Transcript({
       }),
     [messages],
   );
+  const pendingAt = pendingStart(renderRows);
   const defaultExpandedWorkIds = useMemo(
     () => (expandUnansweredTail ? unansweredTailWorkIds(renderRows) : undefined),
     [expandUnansweredTail, renderRows],
@@ -4327,12 +4340,19 @@ export function Transcript({
             )}
           </div>
         )}
-        {historyRows}
+        {pendingAt === historyRows.length ? historyRows : historyRows.slice(0, pendingAt)}
         {streaming && (
           <div className="msg assistant streaming">
             <StreamingMarkdownBody text={streaming} />
           </div>
         )}
+        {pendingAt < historyRows.length && historyRows.slice(pendingAt)}
+        {deferred.map((row) => (
+          <div className="msg-group user" key={row.id}>
+            <div className="bubble user deferred">{row.text}</div>
+            <span className="msg-time">{t("chat.deferred")}</span>
+          </div>
+        ))}
         {questions?.prompt && (
           <InlineQuestion key={questions.prompt.ask_id} prompt={questions.prompt} sessionId={questions.session_id} />
         )}
@@ -4342,9 +4362,7 @@ export function Transcript({
           // a 43px row into the log a beat AFTER the bubble had settled, and the
           // follow pin teleported the thread up for it: a second, unprompted
           // lurch. `awaitingReply` is set in the same batch as the optimistic
-          // bubble, so the box rides the send's own motion instead. Its lifetime
-          // is the stop button's — a send that fails, or never starts a turn,
-          // retires both.
+          // bubble, so the box rides the send's own motion instead.
           <div className={`work-pending${turnActive ? "" : " reserved"}`}>
             <span className="work-spin">✻</span>
             {t("chat.working")}

@@ -134,10 +134,14 @@ struct ChatScreen: View {
             ComposerView(store: store, attach: attach, availableHeight: available.size.height,
                          aboveKeyboard: isAboveKeyboard(available))
                 .background(TranscriptComposerAnchor(bridge: bridge, store: store))
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.frame(in: .global).minY
-                } action: { minY in
-                    bridge.setComposerTop(minY, for: store)
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { previous, current in
+                    // A queue row can disappear as the transcript grows. Only a moving
+                    // bottom edge needs the keyboard's native scroll compensation.
+                    bridge.setComposerTop(
+                        current.minY, for: store,
+                        tracksKeyboard: abs(previous.maxY - current.maxY) > 0.5)
                 }
                 .jumpToLatestDisc(
                     visible: bridge.jumpVisible,
@@ -273,6 +277,7 @@ struct ChatScreen: View {
                 store.startDemoFramesIfRequested()
                 store.startDemoAttachmentsIfRequested()
                 store.startDemoImagesIfRequested()
+                store.startDemoQueueIfRequested()
                 store.startDemoQuestionIfRequested()
                 store.startDemoApprovalIfRequested()
                 store.startDemoHtmlIfRequested()

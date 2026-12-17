@@ -14,10 +14,8 @@ use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
-use crate::core::{Frame, MobileError, decode, encode, register_device_frame, user_message_frame};
-use crate::transport::{
-    Connection, FrameCodec, LegDialer, LegSocket, SessionLeg, TransportError, UserFrameFn,
-};
+use crate::core::{Frame, MobileError, decode, encode, register_device_frame};
+use crate::transport::{Connection, FrameCodec, LegDialer, LegSocket, SessionLeg, TransportError};
 
 /// The direct frame codec: raw MessagePack, one frame per WS message — no Noise,
 /// no reassembly.
@@ -68,14 +66,11 @@ impl LegDialer for DirectDialer {
             // direct transport. Web and mobile share the one `owner` channel;
             // which of them is talking is an auth concern, not a channel one.
             let device_id = http.device_id().to_owned();
-            let user_frame: UserFrameFn = Box::new(move |session_id, text, msg_id, attachments| {
-                user_message_frame(session_id, &device_id, text, msg_id, attachments)
-            });
 
             Ok(Connection {
                 socket,
                 codec,
-                user_frame,
+                device_id,
             })
         })
     }
