@@ -31,7 +31,6 @@ struct InterjectionPanel: View {
     private var reorderInPanel: Binding<OutboxEntry?> {
         Binding(get: { showAll ? nil : reorder }, set: { reorder = $0 })
     }
-    private static let handleWidth: CGFloat = 36
     private static let rowGutter: CGFloat = 6
     private var previewLimit: Int { compact ? 1 : 3 }
     private var title: String {
@@ -48,7 +47,7 @@ struct InterjectionPanel: View {
                 } label: {
                     HStack(spacing: 0) {
                         Image(systemName: queue.paused ? "pause.circle" : "square.stack")
-                            .frame(width: Self.handleWidth)
+                            .frame(width: QueueRow.handleWidth)
                         Text(verbatim: title).lineLimit(1).minimumScaleFactor(0.75)
                         Image(systemName: collapsed ? "chevron.up" : "chevron.down")
                             .font(.system(size: 10, weight: .semibold))
@@ -272,12 +271,34 @@ struct InterjectionPanel: View {
     }
 
     private func row(_ item: OutboxEntry, index: Int, full: Bool) -> some View {
+        QueueRow(store: store, queue: queue, item: item, index: index, full: full,
+                 edit: { beginEdit(item) }, reorder: {
+                     dismissRemoval()
+                     reorder = item
+                 }, dismissRemoval: dismissRemoval)
+    }
+
+    private func dismissRemoval() {
+        if queue.pendingRemoval != nil { queue.pendingRemoval = nil }
+    }
+}
+
+private struct QueueRow: View {
+    static let handleWidth: CGFloat = 36
+    @ObservedObject var store: ChatStore
+    @ObservedObject var queue: InterjectionQueue
+    @ObservedObject private var lang = Lang.shared
+    let item: OutboxEntry
+    let index: Int
+    let full: Bool
+    let edit: () -> Void
+    let reorder: () -> Void
+    let dismissRemoval: () -> Void
+
+    var body: some View {
         HStack(spacing: 0) {
             if queue.items.count > 1 {
-                Button {
-                    dismissRemoval()
-                    reorder = item
-                } label: {
+                Button(action: reorder) {
                     Text(verbatim: String(index + 1))
                         .font(.system(size: 14, weight: .medium).monospacedDigit())
                         .lineLimit(1)
@@ -292,7 +313,7 @@ struct InterjectionPanel: View {
             } else {
                 Color.clear.frame(width: Self.handleWidth, height: 1).accessibilityHidden(true)
             }
-            Button { beginEdit(item) } label: {
+            Button(action: edit) {
                 VStack(alignment: .leading, spacing: 3) {
                     if !item.text.isEmpty {
                         Text(verbatim: item.text)
@@ -310,7 +331,7 @@ struct InterjectionPanel: View {
                 .multilineTextAlignment(.leading)
                 .contentShape(Rectangle())
             }
-            rowActions(item)
+            rowActions
         }
         .buttonStyle(.plain)
         .swipeActions(allowsFullSwipe: false) {
@@ -323,11 +344,11 @@ struct InterjectionPanel: View {
         }
     }
 
-    private func dismissRemoval() {
-        if queue.pendingRemoval != nil { queue.pendingRemoval = nil }
+    private func identifier(_ key: String) -> String {
+        full ? "list.\(key)" : key
     }
 
-    private func rowActions(_ item: OutboxEntry) -> some View {
+    private var rowActions: some View {
         let confirming = queue.pendingRemoval == item.id
         let compactActions = store.hasPendingQuestion
         return HStack(spacing: 0) {
@@ -352,10 +373,10 @@ struct InterjectionPanel: View {
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel(lang.t("queue.confirmRemoval"))
-                .accessibilityIdentifier("queue.confirmRemoval")
+                .accessibilityIdentifier(identifier("queue.confirmRemoval"))
                 action("arrow.uturn.backward", "queue.keep", perform: dismissRemoval)
             } else {
-                action("pencil", "queue.edit") { beginEdit(item) }
+                action("pencil", "queue.edit", perform: edit)
                 action("xmark", "queue.cancel") { queue.pendingRemoval = item.id }
                 if !compactActions {
                     action("paperplane", store.agentRunning ? "queue.interject" : "chat.send", color: .blue) {
@@ -380,7 +401,7 @@ struct InterjectionPanel: View {
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(lang.t(key))
-        .accessibilityIdentifier(key)
+        .accessibilityIdentifier(identifier(key))
     }
 }
 

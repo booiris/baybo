@@ -81,16 +81,22 @@ final class InterjectionUITests: BayboUITestCase {
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["queue.sort"].exists)
-        app.buttons.matching(identifier: "queue.cancel").firstMatch.tap()
-        XCTAssertTrue(confirm.waitForExistence(timeout: 3))
-        app.buttons["queue.keep"].tap()
-        XCTAssertTrue(confirm.waitForNonExistence(timeout: 3))
+        let listCancel = app.buttons.matching(identifier: "list.queue.cancel").firstMatch
+        XCTAssertTrue(listCancel.waitForExistence(timeout: 5))
+        let rowY = listCancel.frame.midY
+        listCancel.tap()
+        let listConfirm = app.buttons["list.queue.confirmRemoval"]
+        XCTAssertTrue(listConfirm.waitForExistence(timeout: 5))
+        XCTAssertEqual(listConfirm.frame.midY, rowY, accuracy: 2)
+        app.buttons["list.queue.keep"].tap()
+        XCTAssertTrue(listConfirm.waitForNonExistence(timeout: 5))
         search.tap()
         search.typeText("Long")
         let long = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Long message'")).firstMatch
         XCTAssertTrue(long.waitForExistence(timeout: 5))
         long.tap()
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
-        XCTAssertGreaterThan((field.value as? String)?.count ?? 0, 900)
+        let longEditor = app.textViews["queue.editor"]
+        XCTAssertTrue(longEditor.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan((longEditor.value as? String)?.count ?? 0, 900)
     }
 }
