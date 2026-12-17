@@ -20,10 +20,10 @@ use super::carrier::{self, Trigger};
 use super::dial::dial_content_join;
 use super::leg_pool::BindingKey;
 use super::pairing::{PairedRecord, load_paired_record};
-use crate::core::{ContentHandshake, ContentSession, Frame, user_message_frame};
+use crate::core::{ContentHandshake, ContentSession, Frame};
 use crate::transport::{
     Connection, FrameCodec, LegDialer, LegSocket, RotationGate, SessionLeg, SessionRegistry,
-    TransportError, UserFrameFn,
+    TransportError,
 };
 
 /// The relay leg's state: the shared session registry. The durable pairing
@@ -127,13 +127,10 @@ fn connection(established: Established, record: &PairedRecord) -> Connection {
     });
     // Relay user messages carry the device id + `channel_type=owner`.
     let device_id = record.device_id.clone();
-    let user_frame: UserFrameFn = Box::new(move |session_id, text, msg_id, attachments| {
-        user_message_frame(session_id, &device_id, text, msg_id, attachments)
-    });
     Connection {
         socket: established.socket,
         codec,
-        user_frame,
+        device_id,
     }
 }
 

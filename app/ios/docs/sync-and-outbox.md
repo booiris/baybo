@@ -8,6 +8,59 @@ Native mints the msgId, seeds the webview's optimistic bubble + echo-dedup FIRST
 enrols the persisted outbox entry, then enqueues on the leg (see "Send outbox"
 below).
 
+## Interjection queue
+
+Each ChatStore owns one InterjectionQueue. With a turn in flight, a question
+open, or any messages already waiting, composer submissions park in the
+session's outbox. This preserves order when a session reopens with a queue.
+Parked rows retain their attachment references and message IDs. They use the
+previous question queue's on-disk state name, `waitingForAnswer`. Older rows
+without a position load in creation order. They never enter the retry timer,
+point lookups or optimistic transcript replay until released.
+
+The dock previews three messages (one in limited space) above the field in
+a shared white composer. Tap a row or pencil to edit its text independently
+of the composer draft. The cross and swipe action replace that row's controls
+with an inline removal confirmation and a back arrow to keep it. Confirmation
+is bound to one message ID and never persisted. The message stays queued until
+confirmed, even when the row above it sends. Drag a preview row vertically to reorder
+the visible messages, or tap its number to choose any position. The preview
+commits on release only if the same messages are still visible in the same
+order. A single message keeps the same text inset without a number.
+The full list supports native drag reordering without a separate mode. Searching
+text or attachment names keeps the original numbers and disables dragging.
+The numbers still open the position picker while filtered.
+
+A normal assistant reply releases one head. The paper plane bypasses the order
+and feeds the current turn during tool work. During answer streaming it moves
+the selected row below the answer instead. At completion those deferred rows
+take precedence and travel together as `Frame::Messages`, with individual keys
+for retry and reconciliation. A single row, slash commands and groups over the
+wire limits use ordinary sends. An idle snapshot alone never sends anything.
+An interrupted stream restores deferred rows at the front. Stop and terminal
+errors pause automatic sending. If the head is being edited or awaiting removal
+confirmation when a reply finishes, the queue also pauses. The play button
+resumes it once the decision is made. Removing the last row clears the pause.
+While paused, a paper-plane request during streaming still sends after the
+answer. Other messages keep their positions.
+
+A live inactive frame may arrive before the final message. The store stops
+showing the turn as running and waits up to 30 seconds for that message.
+If it never arrives, the queue returns to manual control. A Gap triggers
+a fresh subscription for authoritative turn state. An idle snapshot restores
+deferred rows and exposes Play, even in the collapsed panel. History replay
+cannot advance the queue.
+
+Typing `/stop` preserves staged attachments. The queue pauses immediately
+on a connected stop request. The turn stays stoppable until the gateway
+reports completion, so a failed request can be retried. The editor rejects
+stop commands and the outbox never retries them.
+
+Batch retries use the original creation order and share the serial send path.
+An earlier pending lookup holds later retries. Hiding a conversation pauses
+its queue and suspends startup recovery of outstanding sends. Parked rows
+stay on disk and do not create resident stores at startup.
+
 ## Transcript sync (sync-protocol v2)
 
 > **Read `docs/sync-protocol.md` BEFORE touching sync or lifecycle.** This
@@ -511,7 +564,7 @@ rebuilds usually has no page yet.)
 Running it always is safe because the re-seed is **idempotent, and the WEBVIEW is
 what makes it so**. A user row is keyed by its `platform_msg_id`, so
 `handleUserSent` asks `holdsUserSend` and returns before appending — before
-`awaitingReply` too, which would otherwise raise the composer's stop button on a
+`awaitingReply` too, which would otherwise reserve space for a reply to a
 send that failed days ago. A live send mints a fresh uuid and can never take that
 exit. Native cannot make the call itself: it does not know whether the tree it is
 seeding came up from a mirror that already carries the bubbles.

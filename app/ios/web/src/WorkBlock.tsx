@@ -40,9 +40,12 @@ function LiveElapsed({ startedAt }: { startedAt?: number }) {
 }
 
 export function workedLabel(t: TFunction, elapsedMs?: number, cancelled = false): string {
-  const dur = elapsedMs !== undefined && elapsedMs >= 1000 ? formatDuration(t, elapsedMs) : null;
-  if (cancelled) return dur === null ? t("chat.cancelled") : t("chat.cancelledFor", { dur });
-  return dur === null ? t("chat.worked") : t("chat.workedFor", { dur });
+  if (elapsedMs === undefined || !Number.isFinite(elapsedMs) || elapsedMs < 0) {
+    return cancelled ? t("chat.cancelled") : t("chat.worked");
+  }
+  if (cancelled && elapsedMs < 1000) return t("chat.cancelled");
+  const dur = elapsedMs < 1000 ? t("chat.durUnderSecond") : formatDuration(t, elapsedMs);
+  return cancelled ? t("chat.cancelledFor", { dur }) : t("chat.workedFor", { dur });
 }
 
 /// The step's approval label: "waiting for approval" while the gate holds the
@@ -384,8 +387,7 @@ export const WorkBlockView = memo(function WorkBlockView({
             // A lone machinery run spans the whole turn, so the block's own
             // duration is exactly its span — the only number that survives the
             // mirror dropping `startedAt`. With a remark in the turn the runs
-            // are shorter than the block and there is nothing honest to fall
-            // back to, so those keep the step count.
+            // are shorter than the block and need their own bounds.
             wholeBlockMs={runs.length === 1 ? row.elapsedMs : undefined}
             defaultExpanded={defaultExpanded}
             onToggle={onToggle}

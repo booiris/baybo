@@ -1928,10 +1928,16 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "自己填写" } }
       }
     },
-    "chat.questionPlaceholder": {
+    "queue.stopCommand": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Message, send later…" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "发消息，稍后送达" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Use the stop button instead of queuing /stop." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "停止指令不能排队，请使用输入框的停止按钮。" } }
+      }
+    },
+    "queue.editPaused": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reply finished. Tap play after editing to resume the queue." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "回复已结束，队列已暂停。修改后点播放按钮继续发送。" } }
       }
     },
     "chat.questionFailed": {
@@ -1940,10 +1946,106 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "回答发送失败：%@" } }
       }
     },
-    "chat.queuedQuestionMessages": {
+    "queue.waiting": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Queued messages: %d" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "待发送 %d 条" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Queued · %d" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "待发送 · %d" } }
+      }
+    },
+    "queue.paused": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Paused · %d" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已暂停 · %d" } }
+      }
+    },
+    "queue.all": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "View all" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "查看全部" } }
+      }
+    },
+    "queue.resume": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Resume sending" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "继续发送" } }
+      }
+    },
+    "queue.cancel": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Cancel send" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "取消发送" } }
+      }
+    },
+    "queue.confirmRemoval": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Remove" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "确认移除" } }
+      }
+    },
+    "queue.keep": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Keep message" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "保留消息" } }
+      }
+    },
+    "queue.close": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Close" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "关闭" } }
+      }
+    },
+    "queue.edit": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Edit message" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "修改消息" } }
+      }
+    },
+    "queue.save": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Save" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "保存" } }
+      }
+    },
+    "queue.search": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Search queue" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "搜索待发送消息" } }
+      }
+    },
+    "queue.reorder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reorder messages" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "调整发送顺序" } }
+      }
+    },
+    "queue.first": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Move to first" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "移到最前" } }
+      }
+    },
+    "queue.last": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Move to last" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "移到最后" } }
+      }
+    },
+    "queue.interject": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Interject" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "插话" } }
+      }
+    },
+    "queue.enqueue": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Queue message" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "加入队列" } }
+      }
+    },
+    "queue.placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Add to queue…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "补充消息…" } }
       }
     },
     "chat.previewAttachment": {

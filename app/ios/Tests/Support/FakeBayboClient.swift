@@ -330,6 +330,13 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
         if stall > 0 { try? await Task.sleep(for: .milliseconds(stall)) }
     }
 
+    private var batches: [[ChatSendItem]] = []
+    var sentBatches: [[ChatSendItem]] { lock.withLock { batches } }
+
+    func chatSendBatch(sessionId: String, messages: [ChatSendItem]) async throws {
+        lock.withLock { batches.append(messages) }
+    }
+
     func chatSend(
         sessionId: String, text: String, msgId: String, attachments: [AttachmentRef]
     ) async throws {

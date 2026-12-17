@@ -113,7 +113,7 @@ async fn run_pump(
     let Connection {
         socket,
         mut codec,
-        user_frame,
+        device_id,
     } = conn;
     let (mut writer, mut reader) = socket.split();
 
@@ -188,9 +188,16 @@ async fn run_pump(
                             format!("subscribe session={session_id}"),
                         )
                     }
-                    Some(OutboundCmd::Send { session_id, text, msg_id, attachments }) => {
-                        let frame = user_frame(&session_id, &text, &msg_id, attachments);
-                        (frame, format!("send session={session_id} msg_id={msg_id}"))
+                    Some(OutboundCmd::Send { session_id, messages }) => {
+                        let mut messages: Vec<_> = messages.into_iter().map(|m|
+                            crate::core::user_message(&session_id, &device_id, &m.text, &m.msg_id, m.attachments)
+                        ).collect();
+                        let frame = if messages.len() == 1 {
+                            Frame::Message(messages.swap_remove(0))
+                        } else {
+                            Frame::Messages { messages }
+                        };
+                        (frame, format!("send session={session_id}"))
                     }
                     Some(OutboundCmd::ReplyToAsk { ask_id, answer }) => {
                         (

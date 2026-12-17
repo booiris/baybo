@@ -46,7 +46,6 @@ protocol TranscriptTarget: WebMediaTarget {
     func flushPendingSendConfirms(to transcript: any TranscriptSurface)
     func retrySend(msgId: String, text: String, attachments: [AttachmentRef])
     func markRead(ordinal: Int64)
-    func setAgentRunning(_ running: Bool)
 }
 
 /// A read-only target implements none of the send half, and a no-op is the
@@ -62,5 +61,4 @@ extension TranscriptTarget {
     func flushPendingSendConfirms(to transcript: any TranscriptSurface) {}
     func retrySend(msgId: String, text: String, attachments: [AttachmentRef]) {}
     func markRead(ordinal: Int64) {}
-    func setAgentRunning(_ running: Bool) {}
 }

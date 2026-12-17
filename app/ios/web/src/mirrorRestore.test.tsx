@@ -89,6 +89,11 @@ describe("a turn's duration across the mirror", () => {
     expect(headers(rows)).toEqual(["Worked 2m 47s›"]);
   });
 
+  it("retains a subsecond duration even when only the elapsed time survived", () => {
+    const rows = throughMirror([work({ id: "w1", elapsedMs: 0, steps: [tool()] })]);
+    expect(headers(rows)).toEqual(["Worked <1s›"]);
+  });
+
   // Per-run timing rides on the STEPS' own `at`, which the mirror never
   // stripped — so a stamped ladder keeps every rung's real duration.
   it("a stamped ladder keeps each run's own duration", () => {

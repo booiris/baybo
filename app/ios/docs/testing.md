@@ -516,6 +516,18 @@ without touching `app/ios` at all.
   keyboard only appears with Simulator.app running and hardware keyboard
   disconnected.
 
+- **`-baybo-demo-queue`** (DEBUG, with `-baybo-open-chat`) opens an active
+  conversation with five parked messages, including a long one.
+  Set `BAYBO_DEMO_QUEUE_SINGLE` to preview a single custom message.
+  Add `-baybo-demo-queue-confirm` on the simulator to preview the first
+  message's inline removal confirmation.
+  `InterjectionUITests` drags a preview row, moves it back via the position
+  picker, edits, keeps and confirms removal, searches the list, and checks
+  that removing the last item preserves the focused draft. The demo
+  has no gateway, so the paper plane is disabled. `InterjectionQueueTests`
+  covers both final-frame orders, duplicate replies, manual sends during a
+  pause, failed stop requests, hidden sessions and Gap recovery with a fake
+  client. `ChatStoreOutboxSweepTests` checks retry order for a 12-message batch.
 - **`-baybo-demo-question`** (DEBUG, with `-baybo-open-chat`) opens a sample
   question in the chat transcript. Set `BAYBO_DEMO_QUESTIONS` to the JSON
   questions array to test another prompt. `QuestionTextUITests` uses this to

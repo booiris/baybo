@@ -33,6 +33,7 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     /// WKWebView — which is the only way to observe a push that has no other
     /// effect on the Swift side.
     private(set) var pending: [String] = []
+    private var turnScript: String?
     /// Which conversation the mounted page is rendering. Held here rather than
     /// read off `store` because `store` is weak: the LRU can evict and
     /// deallocate a session's store while its transcript is still the page in
@@ -310,6 +311,17 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
         call("pushFrame", jsonLiteral(frameJson))
     }
 
+    // One WebKit task lets React retire the streamed answer and append the
+    // next user bubbles before the browser measures or paints an intermediate tail.
+    func pushReply(_ frameJson: String, advancingQueue advance: () -> Void) {
+        turnScript = ""
+        pushFrame(frameJson)
+        advance()
+        let script = turnScript
+        turnScript = nil
+        if let script, !script.isEmpty { deliver(script) }
+    }
+
     func setConnEpoch(_ epoch: Int) {
         call("setConnEpoch", String(epoch))
     }
@@ -322,7 +334,14 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     }
 
     func userSent(msgId: String, text: String, attachments: [AttachmentRef]) {
+        userSent(msgId: msgId, text: text, attachments: attachments, automatic: false)
+    }
+
+    func userSent(msgId: String, text: String, attachments: [AttachmentRef], automatic: Bool) {
+        // The previous document's bottom is no longer a keyboard animation target.
+        keyboardMotion?.reset()
         let payload: [String: Any] = [
+            "automatic": automatic,
             "msgId": msgId,
             "text": text,
             "attachments": attachments.map { ref in
@@ -413,12 +432,13 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     /// per keyboard/composer settle, at the animation START (SwiftUI geometry
     /// jumps to the target). The page commits its spacer height and the native
     /// scroll layer presents the keyboard motion.
-    func setComposerTop(_ minYInWindow: CGFloat, for target: any TranscriptTarget) {
+    func setComposerTop(_ minYInWindow: CGFloat, for target: any TranscriptTarget, tracksKeyboard: Bool = true) {
         // SwiftUI also measures the dock before its screen enters the window.
         // Only two positions of the same mounted dock describe real motion.
+        if target === store && !tracksKeyboard { keyboardMotion?.reset() }
         if target === store, let anchor = composerAnchors.object(forKey: target),
            let window = webView?.window, anchor.window === window, !anchor.bounds.isEmpty {
-            if positionedComposerAnchor === anchor, contentVisible,
+            if tracksKeyboard, positionedComposerAnchor === anchor, contentVisible,
                let old = composerTops[ObjectIdentifier(target)] {
                 keyboardMotion?.move(from: old, to: minYInWindow, with: anchor)
             }
@@ -601,6 +621,14 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     private func call(_ method: String, _ argumentLiteral: String) {
         guard !crashBudget.parked else { return }
         let js = "window.baybo && window.baybo.\(method)(\(argumentLiteral));"
+        if turnScript != nil {
+            turnScript?.append(js)
+        } else {
+            deliver(js)
+        }
+    }
+
+    private func deliver(_ js: String) {
         guard ready, webView != nil else {
             pending.append(js)
             return
@@ -702,6 +730,7 @@ extension TranscriptBridge: WKScriptMessageHandler {
             deliverInit()
             flushPending()
             (store as? ChatStore)?.publishQuestionPresentation()
+            (store as? ChatStore)?.publishDeferred()
             // Fresh pages reset CSS vars, so replay inset past the dedup.
             lastBottomInset = Int.min
             pushBottomInset()
@@ -808,10 +837,6 @@ extension TranscriptBridge: WKScriptMessageHandler {
             if (body["present"] as? Bool) ?? false {
                 subagentsPresent = true
             }
-        case "runState":
-            // The transcript's turn is/ isn't in flight — drives the composer's
-            // send↔stop button on the store this webview currently targets.
-            store?.setAgentRunning((body["running"] as? Bool) ?? false)
         case "htmlPreviewMaximized":
             htmlPreviewMaximized = (body["maximized"] as? Bool) ?? false
         case "openUrl":

@@ -198,6 +198,7 @@ button {
   white-space: pre-wrap;
   word-break: break-word;
 }
+.bubble.user.deferred { opacity: .55; }
 .bubble.user {
   position: relative;
   align-self: flex-end;
