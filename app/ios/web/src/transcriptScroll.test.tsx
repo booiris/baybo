@@ -614,7 +614,7 @@ describe("a REPLACE under a reader parked in history", () => {
     compaction_points: [],
   });
 
-  // A cursor-less baseline is a fresh install, or the `restoredUntimedWork`
+  // A cursor-less baseline is a fresh install, or the `refreshRestoredWork`
   // demotion asking the gateway to re-time ONE block. It says nothing against
   // the rows on screen — which is why it must not throw them away. Before this
   // rule it did, once per open, for as long as the mirror held an untimed block.

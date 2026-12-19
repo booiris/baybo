@@ -715,6 +715,34 @@ in, so either side carrying it cancels the card. A reloaded notice keeps its
 step with no `tool_status` stays NEUTRAL — the old "ok" default painted every
 result-less call green.
 
+### Tool inputs and results
+
+Tap a tool step to inspect its input. A small sanitized `tool_input` comes
+with live starts, reconnect snapshots and REST history and works offline.
+Show output fetches the result after `result_ordinal` arrives. If the input
+is absent, opening the step fetches both the input and any available result.
+The mounted step keeps the response across collapse. A remounted step checks
+the native disk cache before contacting the gateway. The loading indicator
+appears after 150 ms so a quick disk read stays quiet. Only the inline input
+and lookup fields go into the mirror. AskUser keeps its question renderer.
+
+`ToolCallLookup` saves each valid response on demand in the gateway's
+`tool-details/` directory under Application Support, excluded from backups.
+Each filename hashes the chat or run identity, session, call ID, declaring
+message ordinal and optional result ordinal. An input fetched while a tool
+is running cannot mask the finished result. There is no per-entry or total
+size limit and no expiry. A damaged file falls back to the gateway. An
+unbound client skips disk caching, and a failed write still returns the
+response to the page.
+
+`TranscriptHost` registers the WebKit reply handler `toolCallDetail` for chat
+and project run readers. Only the transcript's main frame can use it.
+The native target supplies the chat session or the project, issue and attempt.
+The page supplies the call ID and the declaring step's `message_ordinal`,
+which can differ from the work row's ordinal. The bridge checks the session
+before dispatch and the target again before replying. A subagent has no
+lineage-scoped detail route and can display inline input only.
+
 ### Scroll-up paging and row containment
 
 Every `.msg-group` / `.work-ladder` is `content-visibility: auto` so offscreen

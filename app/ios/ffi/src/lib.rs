@@ -44,7 +44,7 @@ pub use api::{
     PairAbortListener, PairChallenge, PairTarget, PairedSummary, ProbeReport, ProjectActivity,
     ProjectAttention, ProjectInfo, ProjectSettings, ProjectSink, PushToken, RunStatus, RunTrigger,
     SessionListSink, SessionModelPin, StringPatch, SubIssueProgress, SubagentCursor,
-    TeamMemberInfo, TierOutcome, TierReport,
+    TeamMemberInfo, TierOutcome, TierReport, ToolCallSource,
 };
 use binding::{ActiveLeg, active_leg};
 use gateway_client::ActiveGatewayClient;
@@ -816,6 +816,21 @@ impl BayboClient {
         runtime::run(async move {
             let client = self.gateway_client()?;
             gateway_api::retry_run(&client, project_id, number).await
+        })
+        .await
+    }
+
+    pub async fn tool_call_detail(
+        self: Arc<Self>,
+        source: ToolCallSource,
+        call_id: String,
+        message_ordinal: i64,
+        result_ordinal: Option<i64>,
+    ) -> Result<String, BayboError> {
+        runtime::run(async move {
+            let client = self.gateway_client()?;
+            gateway_api::fetch_tool_call(&client, source, &call_id, message_ordinal, result_ordinal)
+                .await
         })
         .await
     }

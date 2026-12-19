@@ -14,6 +14,7 @@ import Foundation
 /// blank while looking perfectly healthy).
 @MainActor
 protocol TranscriptTarget: WebMediaTarget {
+    var toolCallLookup: ToolCallLookup? { get }
     var sessionId: String { get }
     /// Bumped on every fresh subscription; the web side re-runs its sync loop
     /// when it changes. A target that never dials leaves it at zero.

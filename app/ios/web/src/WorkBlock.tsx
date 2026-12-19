@@ -4,6 +4,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { MarkdownBody, StreamingMarkdownBody } from "./Markdown";
 import type { WorkRow, WorkStep } from "./types";
+import { ToolCall } from "./ToolCall";
 
 /// Humanized duration: seconds under a minute, "Xm Ys" under an hour,
 /// "Xh Ym" beyond (seconds dropped at hour scale).
@@ -127,7 +128,7 @@ function ReasoningStepView({ text, live = false }: { text: string; live?: boolea
 /// One MACHINERY step — the reasoning / tool / status / notice traffic the
 /// "Worked Xs" summary folds away. `prose` never reaches here: `segmentWorkSteps`
 /// routes the model's own words to their own run, outside the collapse.
-function WorkStepView({ step, live = false }: { step: WorkStep; live?: boolean }) {
+function WorkStepView({ step, live = false, onToggle }: { step: WorkStep; live?: boolean; onToggle?: (open: boolean) => void }) {
   const { t } = useTranslation();
   switch (step.kind) {
     case "reasoning":
@@ -154,17 +155,16 @@ function WorkStepView({ step, live = false }: { step: WorkStep; live?: boolean }
       const running = step.status === "running" && !awaiting;
       const approval = approvalLabel(t, step);
       return (
-        <div
+        <ToolCall step={step} onToggle={onToggle}
           className={`step tool${failed ? " failed" : ""}${running ? " running" : ""}${awaiting ? " awaiting" : ""}`}
         >
-          {/* U+25CF, not U+23FA — the latter takes iOS's blue emoji presentation. */}
-          <span className="step-glyph">●</span>
           <span className="step-text">
+            {step.tool !== undefined && step.tool !== step.label && <strong>{step.tool} </strong>}
             {step.label}
-            {Boolean(step.summary) ? ` — ${step.summary}` : ""}
-            {approval !== null ? <span className="step-approval">{approval}</span> : null}
+            {Boolean(step.summary) && step.input === undefined && step.messageOrdinal === undefined ? ` — ${step.summary}` : ""}
           </span>
-        </div>
+          {approval !== null ? <span className="step-approval">{approval}</span> : null}
+        </ToolCall>
       );
     }
   }
@@ -306,7 +306,7 @@ function WorkRunView({
         {seg.steps.length > 0 && (
           <div className="work-steps">
             {seg.steps.map((s, j) => (
-              <WorkStepView key={j} step={s} live />
+              <WorkStepView key={j} step={s} live onToggle={onToggle} />
             ))}
           </div>
         )}
@@ -330,7 +330,7 @@ function WorkRunView({
       {expanded && (
         <div className="work-steps">
           {seg.steps.map((s, j) => (
-            <WorkStepView key={j} step={s} />
+            <WorkStepView key={j} step={s} onToggle={onToggle} />
           ))}
         </div>
       )}

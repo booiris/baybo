@@ -14,6 +14,7 @@ import WebKit
 @MainActor
 final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomInsetSink {
     static let messageHandlerName = "baybo"
+    static let toolHandlerName = "toolCallDetail"
 
     private weak var store: (any TranscriptTarget)?			
     weak var webView: WKWebView? {
@@ -686,6 +687,37 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
 extension TranscriptBridge: TranscriptSurface {}
 
 // MARK: - Web → native
+
+extension TranscriptBridge: WKScriptMessageHandlerWithReply {
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping @MainActor (Any?, String?) -> Void
+    ) {
+        let unavailable = "Tool details unavailable"
+        guard message.frameInfo.isMainFrame, message.name == Self.toolHandlerName,
+            let body = message.body as? [String: Any]
+        else {
+            replyHandler(nil, unavailable)
+            return
+        }
+        Task {
+            let json = await toolCallDetail(body)
+            replyHandler(json, json == nil ? unavailable : nil)
+        }
+    }
+
+    func toolCallDetail(_ body: [String: Any]) async -> String? {
+        guard let sessionId = body["sessionId"] as? String,
+            let store, store.sessionId == sessionId, let lookup = store.toolCallLookup,
+            let callId = body["callId"] as? String,
+            let ordinal = body["messageOrdinal"] as? Int64
+        else { return nil }
+        let json = try? await lookup.fetch(
+            callId: callId, messageOrdinal: ordinal, resultOrdinal: body["resultOrdinal"] as? Int64)
+        return self.store === store ? json : nil
+    }
+}
 
 extension TranscriptBridge: WKScriptMessageHandler {
     nonisolated func userContentController(

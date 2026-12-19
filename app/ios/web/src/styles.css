@@ -1173,6 +1173,78 @@ html.html-preview-maximized body {
 .step.reasoning .md :is(h1, h2, h3, h4, h5, h6) { margin: 0.5rem 0 0.2rem; }
 .step.tool { color: var(--color-ink); }
 .step.tool.failed { color: var(--color-err); }
+.tool-call > button, .tool-detail > button {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  font-family: inherit;
+}
+.tool-call > button { min-height: 2rem; align-items: center; }
+.tool-call .step-text { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tool-call .step-glyph { font-size: 1rem; }
+.tool-call button:active { opacity: 0.65; }
+.tool-detail {
+  margin: 0.25rem 0 0.6rem 0.35rem;
+  padding-left: 0.8rem;
+  border-left: 1px solid var(--color-line);
+  color: var(--color-ink-soft);
+  font-size: 0.75rem;
+}
+.tool-detail > button, .tool-detail summary {
+  min-height: 2.25rem;
+  line-height: 2.25rem;
+  color: inherit;
+  font-size: inherit;
+}
+.tool-detail .work-chevron { margin-right: 0.45rem; }
+.tool-detail .md-code-block {
+  --code-max-width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  margin: 0.25rem 0;
+}
+.tool-detail .md-code-language {
+  position: static;
+  font-size: 0.72rem;
+  line-height: 1.1rem;
+  letter-spacing: normal;
+  text-transform: none;
+}
+.tool-detail .md-code-block:not([data-language="bash"]) .md-code-copy {
+  position: relative;
+  inset: auto;
+  border: 0;
+  background: none;
+  color: var(--color-ink-soft);
+}
+.tool-detail pre {
+  grid-column: 1 / -1;
+  max-height: 40vh;
+  overflow: auto;
+}
+.tool-detail pre code {
+  padding: 0.6rem 0.7rem;
+  font-size: 0.75rem;
+  line-height: 1.1rem;
+}
+.tool-detail [data-language="bash"] {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 0.4rem;
+  min-height: 2.75rem;
+  padding: 0 2.75rem 0 0.7rem;
+  background: var(--syntax-background);
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+}
+.tool-detail [data-language="bash"] .md-code-language { padding-top: 0.75rem; }
+.tool-detail [data-language="bash"] pre { grid-column: auto; border: 0; border-radius: 0; }
+.tool-detail [data-language="bash"] pre code { padding: 0.75rem 0; }
+.tool-detail .failed { color: var(--color-err); }
+.tool-metrics { display: flex; gap: 1rem; padding-block: 0.3rem; }
 .work.active .step.tool.running .step-glyph { animation: glyph-pulse 1s ease-in-out infinite; }
 @keyframes glyph-pulse { 50% { opacity: 0.25; } }
 /* A call blocked on the user: the glyph BREATHES (slower, shallower than the

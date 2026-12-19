@@ -1586,6 +1586,12 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         }
     }
 
+    var toolCallLookup: ToolCallLookup? {
+        ToolCallLookup(
+            client: client, source: .chat(sessionId: sessionId),
+            sessionId: sessionId, supportDirectory: supportDirectory)
+    }
+
     func fetchHistory(beforeOrdinal: Int64?, limit: UInt32) {
         Task {
             do {

@@ -101,8 +101,13 @@ one of them actually puts the rendered rows in doubt.
   (`docs/sync-protocol.md` "Gap > limit → rebase"). It does **not** mean ordinals
   were rewritten.
 - **Cursor-less baseline** — a fresh install (no older rows to keep anyway), or
-  the deliberate `restoredUntimedWork` demotion, which asks the gateway to
-  re-time ONE block and says nothing about the rest.
+  `refreshRestoredWork` asking the gateway to refresh timing or tool metadata.
+
+When the newest window of an older mirror has a closed tool step with a
+call ID but no input or declaring ordinal, the first open asks for a baseline.
+The mirror records `toolDetailsChecked` once a replacement arrives, so older
+gateways that omit these fields do not trigger a baseline on every open.
+Earlier cached pages keep their original steps until fetched again.
 
 For the last two, `rowsAboveFloor(prev, page.oldest_ordinal, …)` keeps the rows
 above the page's floor, along with `oldestOrdinal`/`hasMoreOlder`/the withheld
@@ -135,7 +140,7 @@ Both non-repair cases are reached by ordinary use, not by pathology. The rebase
 test counts *emitted* rows against `limit`, but the server scans past the
 invisible ones only to `SYNC_SCAN_BOUND_MULTIPLIER × limit`, and one agentic turn
 persists hundreds of invisible tool rows — a handful of turns since the cursor is
-enough. `restoredUntimedWork` fires whenever the mirror holds a closed work block
+enough. `refreshRestoredWork` fires whenever the mirror holds a closed work block
 with no duration — or a multi-run ladder missing its per-run bounds (`startedAt`
 or a remark's `at`) — which backing out of a chat mid-turn mints on its own
 (`keepAnchor` strips the anchor on restore, then `closeWork` has nothing to

@@ -91,7 +91,9 @@ target UUID so work from an old card cannot land on the new occupant of a slot.
 Run transcripts are not mirrored. `ProjectRunReadStore` fetches the newest page
 as a sync baseline, then uses backward history pages for scrolling. While a run
 is live it refreshes on project invalidations and falls back to polling when
-frames are unavailable.
+frames are unavailable. Opening a run still requires its baseline from the
+gateway. Previously opened [tool details](transcript.md#tool-inputs-and-results)
+can be read from disk for that same run and session.
 
 ## Invalidations
 

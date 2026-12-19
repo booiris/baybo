@@ -76,11 +76,16 @@ function parseIsoMs(at: string | null | undefined): number | undefined {
   return Number.isNaN(ms) ? undefined : ms;
 }
 
+function toolFields(s: Pick<WireWorkStepFrame, "message_ordinal" | "tool_input" | "result_ordinal">) {
+  return { messageOrdinal: s.message_ordinal, input: s.tool_input, resultOrdinal: s.result_ordinal };
+}
+
 export function wireStepToWork(s: WireWorkStepFrame): WorkStep {
   if (s.kind === "tool") {
     return {
       kind: "tool",
       callId: s.call_id ?? "",
+      ...toolFields(s),
       tool: s.tool,
       label: s.label || s.tool || "",
       status: s.status ?? "running",
@@ -105,6 +110,7 @@ export function restStepToWork(s: NonNullable<TranscriptRowItem["steps"]>[number
       // "" only for a row the gateway persisted before it sent `call_id`;
       // `workStepKey` falls back to content-keying for those.
       callId: s.call_id ?? "",
+      ...toolFields(s),
       tool: s.tool,
       label: s.tool_label || s.tool || "",
       status: s.tool_status ?? "",
@@ -709,6 +715,16 @@ export function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
       const existing = otherIndex.get(kb[i]);
       if (existing !== undefined) {
         backfillStamp(existing, s);
+        const current = out[existing];
+        if (current.kind === "tool" && s.kind === "tool" && s.callId) {
+          out[existing] = {
+            ...current,
+            tool: current.tool ?? s.tool,
+            messageOrdinal: current.messageOrdinal ?? s.messageOrdinal,
+            resultOrdinal: current.resultOrdinal ?? s.resultOrdinal,
+            input: current.input === undefined ? s.input : current.input,
+          };
+        }
         return;
       }
       otherIndex.set(kb[i], out.length);
@@ -917,6 +933,7 @@ export function completeToolIn(rows: Row[], frame: Extract<WireFrame, { kind: "t
       ? {
           ...step,
           status: frame.status,
+          resultOrdinal: frame.result_ordinal ?? step.resultOrdinal,
           summary: frame.summary || undefined,
           awaitingApproval: undefined,
           approval: frame.approval ?? step.approval,
@@ -934,6 +951,7 @@ export function completeToolIn(rows: Row[], frame: Extract<WireFrame, { kind: "t
         kind: "tool",
         callId: frame.call_id,
         label: frame.summary || frame.call_id,
+        resultOrdinal: frame.result_ordinal,
         status: frame.status,
         approval: frame.approval || undefined,
         ask: frame.ask,
@@ -2191,7 +2209,17 @@ export function Transcript({
   // on the first commit as always; the rebuilt page swaps in when it lands,
   // reusing every row's DOM (a block keeps its `w<ordinal>` key across the
   // REPLACE, so it re-times in place rather than remounting).
-  const [restoredUntimedWork] = useState(() => hasUntimedWork(restored?.messages));
+  // A difference never redelivers the call addresses missing from pre-detail
+  // mirrors. Try the newest page once, even if the gateway itself is older.
+  const toolDetailsChecked = useRef(restored?.toolDetailsChecked ?? false);
+  const [refreshRestoredWork] = useState(() =>
+    hasUntimedWork(restored?.messages) ||
+    (restored?.toolDetailsChecked !== true && (restored?.messages ?? []).slice(-SYNC_BASELINE_LIMIT).some(
+      (r) => r.role === "work" && !r.active && Array.isArray(r.steps) && r.steps.some(
+        (s) => s.kind === "tool" && Boolean(s.callId) && s.messageOrdinal === undefined && s.input === undefined,
+      ),
+    )),
+  );
   // Armed only when this mount restored an ACTIVE work block (whose `startedAt`
   // `keepAnchor` just stripped). If that turn finished while we were away and a
   // prior mid-turn sync had already pushed `lastOrdinal` past its `ToolUse`
@@ -2199,13 +2227,13 @@ export function Transcript({
   // reply — no `work` item — leaving the closed block untimed. One baseline pull
   // after that difference settles re-delivers the server's `w<ordinal>` timing.
   const retimeClosedRestorePending = useRef(
-    !restoredUntimedWork && (restored?.messages ?? []).some((r) => r.role === "work" && r.active),
+    !refreshRestoredWork && (restored?.messages ?? []).some((r) => r.role === "work" && r.active),
   );
   // The sync cursor + its rebase-dirty flag (see transcript/cursor.ts, which
   // owns the advance rule). `cursor: null` = no baseline yet — the next sync
   // omits `since_ordinal` and REPLACEs on the newest page.
   const cursorRef = useRef<CursorState>({
-    cursor: restoredUntimedWork ? null : (restored?.lastOrdinal ?? null),
+    cursor: refreshRestoredWork ? null : (restored?.lastOrdinal ?? null),
     rebaseDirty: false,
   });
   // Started-at epoch-ms of turns this client has already seen END — the
@@ -2432,6 +2460,7 @@ export function Transcript({
       persistState({
         messages: withheld.length > 0 ? [...withheld, ...messages] : messages,
         lastOrdinal: cursorRef.current.cursor,
+        toolDetailsChecked: toolDetailsChecked.current,
         oldestOrdinal:
           withheld.length > 0 ? (restored?.oldestOrdinal ?? null) : oldestOrdinal.current,
         hasMoreOlder: withheld.length > 0 ? (restored?.hasMoreOlder ?? false) : hasMoreOlder,
@@ -3195,7 +3224,7 @@ export function Transcript({
     // rendered row outran it: the thread may be out of ORDER (the scramble this
     // gate was written against), so the repair has to drop all of it. A cursor
     // that is simply `null` — a fresh install, or the deliberate
-    // `restoredUntimedWork` demotion — says nothing against the rows on screen;
+    // `refreshRestoredWork` demotion — says nothing against the rows on screen;
     // we just have no watermark, or want one block re-timed. Read once per pull:
     // `syncInFlight` keeps one request outstanding at a time.
     baselineIsRepair.current = !placement && since === null && cursor !== null;
@@ -3337,6 +3366,7 @@ export function Transcript({
         }
       }
       if (replace) {
+        toolDetailsChecked.current = true;
         // A page can hold BOTH halves of a turn it is wide enough to span, or
         // one half beside a turn it cut — fold before anything else reads them,
         // but never across this frame's compaction boundaries.
@@ -3353,8 +3383,7 @@ export function Transcript({
         //   ordinals were rewritten (docs/sync-protocol.md "Gap > limit →
         //   rebase");
         // - a cursor-less BASELINE is a fresh install (no older rows to keep) or
-        //   the deliberate `restoredUntimedWork` demotion, which asks the gateway
-        //   to re-time ONE block and says nothing about the rest.
+        //   the deliberate `refreshRestoredWork` demotion for timing or tool metadata.
         //
         // Dropping them there is what makes a REPLACE cost a reader the history
         // they scrolled up for plus the round trips that fetched it.
@@ -3567,6 +3596,7 @@ export function Transcript({
         pushWorkStep({
           kind: "tool",
           callId: frame.call_id,
+          ...toolFields(frame),
           tool: frame.tool,
           label: frame.label || frame.tool,
           status: "running",

@@ -104,6 +104,8 @@ final class SubagentReadStore: ObservableObject, TranscriptTarget {
         }
     }
 
+    let toolCallLookup: ToolCallLookup? = nil
+
     func fetchHistory(beforeOrdinal: Int64?, limit: UInt32) {
         Task {
             do {

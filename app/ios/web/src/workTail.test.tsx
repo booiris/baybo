@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { I18nextProvider } from "react-i18next";
 
 import i18n from "./i18n";
@@ -86,6 +86,28 @@ function trackSyncs() {
   });
   return syncCalls;
 }
+
+describe("tool call details", () => {
+  it("can expand an input received live before the tool completes", async () => {
+    mount(null);
+    await pushFrame({ kind: "turn_state", active: true, started_at: TURN_START });
+    await pushFrame({ kind: "tool_started", call_id: "c", tool: "Bash", message_ordinal: 11, tool_input: { command: "pwd" } });
+    fireEvent.click(screen.getByRole("button", { name: "Bash" }));
+    await pushFrame({ kind: "tool_completed", call_id: "c", result_ordinal: 12, status: "ok" });
+    expect(document.querySelector("code")).toHaveTextContent("pwd");
+  });
+
+  it.each([false, true])("checks legacy mirrors once (already checked %s)", async (checked) => {
+    const calls = trackSyncs();
+    const state = mirror([{
+      id: "w3", role: "work", active: false, elapsedMs: 1000,
+      steps: [{ kind: "tool", status: "ok", label: "Read", callId: "c" }],
+    }]);
+    mount({ ...state, lastOrdinal: 4, toolDetailsChecked: checked });
+    await settle();
+    expect(calls.map((call) => call.sinceOrdinal)).toEqual([checked ? 4 : null]);
+  });
+});
 
 describe("a send racing the last tool boundary", () => {
   const order = () => Array.from(document.querySelectorAll(".msg-group[data-row-id]"), (node) => node.getAttribute("data-row-id"));

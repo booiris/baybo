@@ -1,8 +1,7 @@
 import Foundation
 
 @MainActor
-/// Read-only transcript target: it has no dial, outbox, draft, or disk mirror,
-/// so stale run output cannot outlive a corrected server response.
+/// Run rows come from the server. Only individually requested tool details persist.
 final class ProjectRunReadStore: ObservableObject, TranscriptTarget {
     let projectId: String
     let number: Int64
@@ -19,6 +18,7 @@ final class ProjectRunReadStore: ObservableObject, TranscriptTarget {
     let listed = false
     let expandsUnansweredTail = true
     let mirrored = false
+    let toolCallLookup: ToolCallLookup?
 
     /// Whether the run can still gain rows. Drives the poll's stop condition
     /// and the header's word.
@@ -47,7 +47,8 @@ final class ProjectRunReadStore: ObservableObject, TranscriptTarget {
 
     init(
         projectId: String, number: Int64, attempt: Int64, sessionId: String,
-        status: RunStatus, client: any BayboClientProtocol = Baybo.client
+        status: RunStatus, client: any BayboClientProtocol = Baybo.client,
+        supportDirectory: URL = SessionIndex.supportDirectory()
     ) {
         self.projectId = projectId
         self.number = number
@@ -55,6 +56,9 @@ final class ProjectRunReadStore: ObservableObject, TranscriptTarget {
         self.sessionId = sessionId
         self.status = status
         self.client = client
+        toolCallLookup = ToolCallLookup(
+            client: client, source: .projectRun(projectId: projectId, number: number, attempt: attempt),
+            sessionId: sessionId, supportDirectory: supportDirectory)
     }
 
     func attachBridge(_ bridge: TranscriptBridge) {

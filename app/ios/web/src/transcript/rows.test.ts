@@ -424,6 +424,18 @@ describe("isStopCommand / isStopAckNotice", () => {
 });
 
 describe("mergeWorkSteps", () => {
+  it("fills in tool addresses from snapshots, history and late completion without losing inline input", () => {
+    const wire = wireStepToWork({ kind: "tool", call_id: "c1", tool: "Bash", message_ordinal: 0, tool_input: null });
+    const rest = restStepToWork({ kind: "tool", call_id: "c1", tool: "Bash", message_ordinal: 0, result_ordinal: 5 });
+    const expected = { messageOrdinal: 0, resultOrdinal: 5, input: null };
+    expect(mergeWorkSteps([wire], [rest])).toMatchObject([expected]);
+    expect(mergeWorkSteps([rest], [wire])).toMatchObject([expected]);
+    const rows = completeToolIn([work({ id: "w1", steps: [wire] })], {
+      kind: "tool_completed", call_id: "c1", status: "ok", summary: "", result_ordinal: 5,
+    });
+    expect(rows[0]).toMatchObject({ steps: [expected] });
+  });
+
   it("collapses two representations of one turn instead of doubling every step", () => {
     const live: WorkStep[] = [{ kind: "reasoning", text: "a" }, tool({ callId: "c1", status: "running" })];
     const recon: WorkStep[] = [{ kind: "reasoning", text: "a" }, tool({ callId: "c1", status: "ok" })];
