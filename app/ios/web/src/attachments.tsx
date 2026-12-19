@@ -92,6 +92,22 @@ function useNearViewport(ref: RefObject<Element | null>): boolean {
   return near;
 }
 
+// Offscreen placeholders count too. DOM order distinguishes repeated uploads
+// and stays correct when older messages are prepended.
+const imageCards = new WeakMap<Element, WireAttachment>();
+
+function openImage(button: HTMLElement) {
+  const images: WireAttachment[] = [];
+  let selected = -1;
+  for (const card of button.ownerDocument.querySelectorAll(".attachment-bubble")) {
+    const attachment = imageCards.get(card);
+    if (!attachment) continue;
+    if (card.contains(button)) selected = images.length;
+    images.push(attachment);
+  }
+  if (selected >= 0) viewImage(images, selected);
+}
+
 function AttachmentImage({
   attachment,
   connEpoch,
@@ -193,9 +209,7 @@ function AttachmentImage({
         <button
           type="button"
           className="attachment-open"
-          onClick={() =>
-            viewImage(attachment.blob_id, attachment.filename ?? "", attachment.mime_type)
-          }
+          onClick={(event) => openImage(event.currentTarget)}
           aria-label={t("chat.viewImage")}
         >
           <img
@@ -259,7 +273,15 @@ export function AttachmentBubble({
     ? ({ "--img-w": String(sized[0]), "--img-h": String(sized[1]) } as CSSProperties)
     : undefined;
   return (
-    <div className={classes} style={box}>
+    <div
+      className={classes}
+      style={box}
+      ref={isImage ? (card) => {
+        if (!card) return;
+        imageCards.set(card, attachment);
+        return () => { imageCards.delete(card); };
+      } : undefined}
+    >
       {isImage ? (
         <AttachmentImage
           attachment={attachment}

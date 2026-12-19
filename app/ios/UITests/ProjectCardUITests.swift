@@ -26,7 +26,7 @@ final class ProjectCardUITests: BayboUITestCase {
                 "the issue number has no scroll-to-top action")
             scrollTop.tap()
             XCTAssertTrue(
-                scrollTop.waitForNonExistence(timeout: 5),
+                scrollTop.waitForNonExistence(timeout: Self.webviewTimeout),
                 "the issue number kept its arrow after scrolling to the top")
         }
         return app
@@ -211,7 +211,7 @@ final class ProjectCardUITests: BayboUITestCase {
 
         scrollTop.tap()
         XCTAssertTrue(
-            scrollTop.waitForNonExistence(timeout: 5),
+            scrollTop.waitForNonExistence(timeout: Self.webviewTimeout),
             "the up arrow stayed beside the issue number after scrolling to the top")
 
         app.swipeUp()
@@ -311,11 +311,14 @@ final class ProjectCardUITests: BayboUITestCase {
         XCTAssertTrue(jump.waitForNonExistence(timeout: 5), "the page did not reach its bottom")
 
         let gap = field.frame.minY - last.frame.maxY
-        attachScreenshot(app, name: "card-focused-jump-bottom")
+        let maximumGap: CGFloat = 140
         XCTAssertGreaterThanOrEqual(gap, 0, "the dock still covers the final post")
         XCTAssertLessThan(
-            gap, 140,
+            gap, maximumGap,
             "the keyboard was counted twice, leaving a \(gap)-point blank tail")
+        if !(0..<maximumGap).contains(gap) {
+            attachScreenshot(app, name: "card-focused-jump-bottom")
+        }
     }
 
     func testTheCardsWordsCanBeCopied() {
@@ -328,11 +331,11 @@ final class ProjectCardUITests: BayboUITestCase {
         // Held well past the moment WebKit starts selecting, the way a person
         // holds until the word lights up. WebKit first tries a drag lift and
         // makes its content view first responder, so the select-word gesture
-        // only begins 0.9-1.0s into the press on CI; a 1.0s press lifted before
+        // can start late on CI. Even a 2s press sometimes lifted before
         // the select-word reply landed, which highlights the word but raises no
         // edit menu. Don't re-press on failure: a second long press over an
         // existing selection behaves differently and would mask an inert page.
-        body.press(forDuration: 2.0)
+        body.press(forDuration: 4.0)
 
         XCTAssertTrue(
             app.menuItems["Copy"].waitForExistence(timeout: 8)

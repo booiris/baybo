@@ -83,17 +83,17 @@ export function AgentProfile({
   }, [confirmRemove, onClose]);
 
   return (
-    <aside className="w-[320px] border-l-2 border-black bg-canvas flex flex-col min-h-0">
-      <header className="flex items-center gap-2 px-3 py-2 border-b-2 border-black shrink-0">
+    <aside className="w-[320px] border-l border-line bg-canvas flex flex-col min-h-0">
+      <header className="flex items-center gap-2 px-3 py-2 border-b border-line shrink-0">
         <span
           aria-hidden
-          className={`w-2.5 h-2.5 rounded-full border border-black shrink-0 ${
+          className={`w-2.5 h-2.5 rounded-full border border-line shrink-0 ${
             working ? 'bg-ok motion-safe:animate-pulse' : 'bg-ink-soft/40'
           }`}
         />
-        <h2 className="font-mono text-[0.72rem] font-bold">@{agent.handle}</h2>
+        <h2 className="text-xs font-medium">@{agent.handle}</h2>
         {agent.lead ? (
-          <span className="rounded border-2 border-black bg-brand px-1.5 font-mono text-[0.52rem] font-bold uppercase tracking-wider text-ink">
+          <span className="rounded border border-line bg-brand px-1.5 text-[11px] font-medium text-ink">
             lead
           </span>
         ) : null}
@@ -109,17 +109,17 @@ export function AgentProfile({
 
       <div className="flex-1 overflow-y-auto overscroll-none p-3 flex flex-col gap-3">
         <div>
-          <p className="font-sans text-[0.9rem] font-bold">{agent.name}</p>
-          <p className="mt-1 font-sans text-[0.78rem] leading-snug break-words">
+          <p className="font-sans text-sm font-medium">{agent.name}</p>
+          <p className="mt-1 font-sans text-[13px] leading-snug break-words">
             {agent.description}
           </p>
         </div>
 
         {/* What it is doing right now, in words. The header dot alone said
             "green" without saying on what. */}
-        <p className="flex items-baseline gap-1.5 font-mono text-[0.66rem]">
+        <p className="flex items-baseline gap-1.5 text-xs">
           <span
-            className={`w-2 h-2 rounded-full border border-black shrink-0 self-center ${
+            className={`w-2 h-2 rounded-full border border-line shrink-0 self-center ${
               live !== null
                 ? 'bg-ok motion-safe:animate-pulse'
                 : queued > 0
@@ -132,7 +132,7 @@ export function AgentProfile({
               working on{' '}
               <Link
                 to={issuePath(projectId, live.number)}
-                className="font-bold underline"
+                className="font-medium underline"
               >
                 #{live.number}
               </Link>{' '}
@@ -147,7 +147,7 @@ export function AgentProfile({
           )}
         </p>
 
-        <dl className="font-mono text-[0.62rem] text-ink-soft flex flex-col gap-1">
+        <dl className="text-[11px] text-ink-soft flex flex-col gap-1">
           <div className="flex gap-2">
             <dt className="shrink-0">Runs on</dt>
             <dd className="text-ink">{agent.framework} (fixed at hire)</dd>
@@ -168,7 +168,7 @@ export function AgentProfile({
         </dl>
 
         <section>
-          <h3 className="font-mono text-[0.6rem] font-bold uppercase tracking-wider text-ink-soft">
+          <h3 className="text-[11px] font-medium text-ink-soft">
             Setup
           </h3>
           <div className="mt-1 flex flex-col gap-1.5">
@@ -176,11 +176,11 @@ export function AgentProfile({
               value={pin}
               pool={pool}
               disabled={readOnly || pinning}
-              fieldLabelClass="font-mono text-[0.58rem] text-ink-soft"
+              fieldLabelClass="text-[11px] text-ink-soft"
               pickerProps={{
                 className: 'w-full',
                 triggerClassName:
-                  'w-full justify-between text-left border-2 border-black rounded-md bg-surface px-1.5 py-0.5 font-mono text-[0.66rem]',
+                  'w-full justify-between text-left border border-line rounded-md bg-surface px-1.5 py-0.5 text-xs',
                 panelClassName: 'left-0',
               }}
               onChange={(next) => {
@@ -194,39 +194,39 @@ export function AgentProfile({
             />
           </div>
           {pinError == null ? null : (
-            <p className="mt-1 font-mono text-[0.58rem] text-err break-words">{pinError}</p>
+            <p className="mt-1 text-[11px] text-err break-words">{pinError}</p>
           )}
-          <p className="mt-1.5 font-mono text-[0.58rem] text-ink-soft">
+          <p className="mt-1.5 text-[11px] text-ink-soft">
             Persona{' '}
             <a className="underline" href={`#/agents?agent=${encodeURIComponent(agent.id)}`}>
               SOUL.md · IDENTITY.md
             </a>
           </p>
-          <p className="mt-0.5 font-mono text-[0.58rem] text-ink-soft">
+          <p className="mt-0.5 text-[11px] text-ink-soft">
             Skills — the shared set, in v1
           </p>
         </section>
 
         <section>
-          <h3 className="font-mono text-[0.6rem] font-bold uppercase tracking-wider text-ink-soft">
+          <h3 className="text-[11px] font-medium text-ink-soft">
             On its plate
             <span className="ml-2 tabular-nums normal-case tracking-normal">
               {assigned.length}
             </span>
           </h3>
           {assigned.length === 0 ? (
-            <p className="mt-1 font-mono text-[0.66rem] text-ink-soft">Nothing assigned.</p>
+            <p className="mt-1 text-xs text-ink-soft">Nothing assigned.</p>
           ) : (
             <ul className="mt-1 flex flex-col gap-1">
               {assigned.map((issue) => (
                 <li key={issue.number}>
                   <Link
                     to={issuePath(projectId, issue.number)}
-                    className="flex items-baseline gap-1.5 border-2 border-black/15 hover:border-black rounded-md px-2 py-1 bg-surface font-mono text-[0.68rem]"
+                    className="flex items-baseline gap-1.5 border border-line hover:border-accent/50 rounded-md px-2 py-1 bg-surface text-xs"
                   >
-                    <span className="font-bold">#{issue.number}</span>
+                    <span className="font-medium">#{issue.number}</span>
                     <span className="min-w-0 flex-1 truncate">{issue.title}</span>
-                    <span className="shrink-0 text-[0.56rem] text-ink-soft uppercase">
+                    <span className="shrink-0 text-[11px] text-ink-soft">
                       {COLUMN_LABEL[issue.status]}
                     </span>
                   </Link>
@@ -240,8 +240,8 @@ export function AgentProfile({
           // A tombstone, not a delete: the row stays so every timeline entry
           // that names this agent still resolves, and the handle is reserved
           // for good. None of that is undoable, so it is asked for twice.
-          <div className="border-2 border-err rounded-md bg-err/10 p-2">
-            <p className="font-mono text-[0.62rem] text-err leading-snug">
+          <div className="border border-err rounded-md bg-err/10 p-2">
+            <p className="text-[11px] text-err leading-snug">
               Remove @{agent.handle} from this board? Its past work keeps its name, the handle
               stays reserved, and there is no undo.
             </p>
@@ -252,7 +252,7 @@ export function AgentProfile({
                   setConfirmRemove(false);
                   onRemove(agent);
                 }}
-                className="border-2 border-err bg-err text-white rounded-md px-2 py-0.5 font-mono text-[0.66rem] font-bold"
+                className="border border-err bg-err text-white rounded-md px-2 py-0.5 text-xs font-medium"
               >
                 Remove
               </button>
@@ -261,7 +261,7 @@ export function AgentProfile({
                 onClick={() => {
                   setConfirmRemove(false);
                 }}
-                className="border-2 border-black bg-surface rounded-md px-2 py-0.5 font-mono text-[0.66rem]"
+                className="border border-line bg-surface rounded-md px-2 py-0.5 text-xs"
               >
                 Keep
               </button>
@@ -273,13 +273,13 @@ export function AgentProfile({
             onClick={() => {
               setConfirmRemove(true);
             }}
-            className="self-start border-2 border-err text-err rounded-md px-2 py-0.5 font-mono text-[0.66rem] bg-surface"
+            className="self-start border border-err text-err rounded-md px-2 py-0.5 text-xs bg-surface"
           >
             Remove from project
           </button>
         )}
         {agent.lead ? (
-          <p className="font-mono text-[0.6rem] text-ink-soft leading-snug">
+          <p className="text-[11px] text-ink-soft leading-snug">
             The lead coordinates this board and cannot be removed from it.
           </p>
         ) : null}

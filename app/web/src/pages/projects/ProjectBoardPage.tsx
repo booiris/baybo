@@ -24,10 +24,10 @@ import {
   RiArchiveLine,
   RiCheckDoubleLine,
   RiFullscreenLine,
-  RiLoader4Line,
   RiSettings3Line,
 } from 'react-icons/ri';
 
+import { ProjectLoadState } from './ProjectLoadState';
 import { useAdminClient, useAuth } from '../../api/auth';
 import { IconButton } from '../../components/IconButton';
 import {
@@ -119,6 +119,10 @@ import { useBoardActivity } from './useBoardActivity';
 export function ProjectBoardPage() {
   const { pid } = useParams<{ pid: string }>();
   const projectId = pid ?? '';
+  return <ProjectBoard key={projectId} projectId={projectId} />;
+}
+
+function ProjectBoard({ projectId }: { projectId: string }) {
   const client = useAdminClient();
   const { logout } = useAuth();
   const navigate = useNavigate();
@@ -439,19 +443,14 @@ export function ProjectBoardPage() {
     setProfileOf(agentId);
   }, []);
 
-  const archived = useMemo(() => project?.archived_at_ms != null, [project]);
-
-  if (loading && project === null) {
-    return (
-      <div className="flex flex-1 items-center justify-center">
-        <RiLoader4Line className="text-3xl text-ink-soft animate-spin" />
-      </div>
-    );
+  if (project === null) {
+    return <ProjectLoadState title="Couldn't load this board" error={loading ? null : error} onRetry={refetch} />;
   }
+  const archived = project.archived_at_ms != null;
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      <header className="h-12 shrink-0 px-4 border-b-2 border-black flex items-center gap-3 bg-canvas">
+      <header className="min-h-14 shrink-0 px-4 py-2 border-b border-line flex items-center flex-wrap gap-2 bg-surface">
         <ProjectSwitcher
           current={project}
           projects={projects}
@@ -461,7 +460,7 @@ export function ProjectBoardPage() {
           }}
         />
         {archived ? (
-          <span className="inline-flex items-center gap-1 border-2 border-warn bg-warn/10 text-warn rounded-md px-2 py-0.5 font-mono text-[0.62rem] font-bold uppercase tracking-wider">
+          <span className="inline-flex items-center gap-1 border border-warn bg-warn/10 text-warn rounded-md px-2 py-0.5 text-[11px] font-medium">
             <RiArchiveLine /> Archived — read only
           </span>
         ) : null}
@@ -490,16 +489,14 @@ export function ProjectBoardPage() {
           }}
         />
         <div className="ml-auto flex items-center gap-2">
-          {project === null ? null : (
-            <OverCeilingChip
-              project={project}
-              activity={activity}
-              held={heldCount}
-              onOpenSettings={() => {
-                setShowSettings(true);
-              }}
-            />
-          )}
+          <OverCeilingChip
+            project={project}
+            activity={activity}
+            held={heldCount}
+            onOpenSettings={() => {
+              setShowSettings(true);
+            }}
+          />
           <button
             type="button"
             disabled={unread === 0}
@@ -523,7 +520,7 @@ export function ProjectBoardPage() {
               // A number the press can empty, so it is allowed to be a
               // number: the rail's own count became a dot precisely because
               // clicking it could not.
-              <span className="rounded-full bg-ink text-brand px-1.5 tabular-nums">{unread}</span>
+              <span className="rounded-full bg-accent text-white px-1.5 tabular-nums">{unread}</span>
             ) : null}
           </button>
           <BoardFilterMenu
@@ -562,7 +559,7 @@ export function ProjectBoardPage() {
       </header>
 
       {error != null ? (
-        <div className="m-4 bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
+        <div className="m-4 bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
           {error}
         </div>
       ) : null}
@@ -683,7 +680,7 @@ export function ProjectBoardPage() {
           : null}
       </div>
 
-      {showSettings && project !== null ? (
+      {showSettings ? (
         <ProjectSettings
           project={project}
           onClose={() => {
@@ -783,16 +780,16 @@ function BoardColumn({
     // it first — landed on a pixel with no answer.
     <section
       ref={setNodeRef}
-      className={`flex-1 min-w-[210px] flex flex-col border-2 rounded-md bg-canvas max-h-full ${
-        targeted ? 'border-brand-hover shadow-brutal-sm' : 'border-black'
+      className={`flex-1 min-w-[210px] flex flex-col border rounded-2xl bg-canvas max-h-full ${
+        targeted ? 'border-accent/50' : 'border-transparent'
       }`}
     >
-      <header className="flex items-center gap-2 px-2.5 py-2 border-b-2 border-black shrink-0">
-        <h2 className="font-mono text-[0.68rem] font-bold uppercase tracking-wider">
+      <header className="flex items-center gap-1.5 px-2.5 py-2 shrink-0">
+        <h2 className="text-sm font-medium">
           {COLUMN_LABEL[status]}
         </h2>
         <span
-          className="rounded-full bg-ink text-brand font-mono text-[0.58rem] px-2 leading-[1.15rem] tabular-nums"
+          className="rounded-full bg-hover text-ink-soft text-xs px-1.5 leading-[1.15rem] tabular-nums"
           title={
             liveCount(issues) === total
               ? `${total} live`
@@ -804,14 +801,14 @@ function BoardColumn({
         {/* Not disabled with the board: maximizing is reading, and an
             archived board is exactly the one being read rather than worked. */}
         <IconButton
-          className="ml-auto !w-6 !h-6 bg-surface"
+          className="ml-auto !w-6 !h-6"
           title={`Open ${COLUMN_LABEL[status]} as a full page`}
           onClick={onExpand}
         >
           <RiFullscreenLine />
         </IconButton>
         <IconButton
-          className="!w-6 !h-6 bg-surface"
+          className="!w-6 !h-6"
           title={`New issue in ${COLUMN_LABEL[status]}`}
           onClick={onCreate}
           disabled={disabled}
@@ -840,7 +837,7 @@ function BoardColumn({
           ))}
         </SortableContext>
         {issues.length === 0 ? (
-          <p className="m-auto text-center font-mono text-[0.62rem] text-ink-soft leading-snug">
+          <p className="m-auto text-center text-[11px] text-ink-soft leading-snug">
             {total === 0 ? (
               <>
                 No issues
@@ -948,15 +945,15 @@ function IssueCard({
   const runner = run !== null && run.agent_id !== issue.assignee ? run.agent_id : null;
   return (
     <article
-      className={`group bg-surface border-2 border-black rounded-md shadow-brutal-xs px-2.5 py-2 flex flex-col gap-1.5 cursor-pointer ${
-        overlay ? 'rotate-2 shadow-brutal w-full h-full' : ''
+      className={`group bg-surface border rounded-xl px-3 py-2.5 flex flex-col gap-2 cursor-pointer ${
+        overlay ? 'border-accent/40 shadow-panel w-full h-full' : 'border-line shadow-card hover:border-accent/40 transition-colors'
       } ${cancelled ? 'opacity-55' : ''}`}
     >
-      <div className="flex items-center gap-1.5 font-mono text-[0.6rem] text-ink-soft">
+      <div className="flex items-center gap-1.5 text-[11px] text-ink-soft">
         {priority !== null ? (
-          <span className={`${priority.tone} font-bold`}>{priority.glyph}</span>
+          <span title={`${issue.priority} priority`} className={`${priority.tone} font-medium`}>{priority.glyph}</span>
         ) : null}
-        <span className="font-bold">#{issue.number}</span>
+        <span className="font-medium">#{issue.number}</span>
         {issue.opened_by_agent ? <AgentFiledMark /> : null}
         {/* In front of the time, at the row's other end: the head of the meta
             row is where the card is identified — its mark and its number —
@@ -983,7 +980,8 @@ function IssueCard({
         {issue.unread > 0 ? <UnreadPill unread={issue.unread} /> : null}
       </div>
       <p
-        className={`font-mono text-[0.76rem] font-bold leading-snug line-clamp-2 ${
+        title={issue.title}
+        className={`text-sm font-medium leading-snug wrap-anywhere line-clamp-2 ${
           cancelled ? 'line-through' : ''
         }`}
       >

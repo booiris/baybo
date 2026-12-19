@@ -36,17 +36,25 @@ enum ServerCache {
     static func blobDirectory(in supportDirectory: URL) -> String? {
         let directory = supportDirectory.appendingPathComponent("blobs", isDirectory: true)
         do {
-            try FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: true)
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            var mutable = directory
-            try mutable.setResourceValues(values)
+            try prepareCacheDirectory(directory)
             return directory.path
         } catch {
             NSLog("baybo: blob cache dir unavailable (%@); falling back to tmp", "\(error)")
             return nil
         }
+    }
+
+    static func toolDetailDirectory(in supportDirectory: URL) -> URL? {
+        guard supportDirectory.lastPathComponent != unboundDirectoryName else { return nil }
+        return supportDirectory.appendingPathComponent("tool-details", isDirectory: true)
+    }
+
+    static func prepareCacheDirectory(_ directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var mutable = directory
+        try mutable.setResourceValues(values)
     }
 
     private static func validComponent(_ value: String) -> String? {

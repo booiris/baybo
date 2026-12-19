@@ -15,7 +15,7 @@ pub use api_tunnel::{
 };
 pub use content::{
     ContentHandshake, ContentSession, register_device_frame, resolve_approval_frame,
-    subscribe_frame, user_message_frame,
+    subscribe_frame, user_message,
 };
 pub use error::MobileError;
 pub use pairing::{PairChallenge, PairedSummary, PairingClient, PairingRequest};

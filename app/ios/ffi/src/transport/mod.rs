@@ -177,20 +177,14 @@ pub(crate) trait FrameCodec: Send {
     fn decode_inbound(&mut self, bytes: &[u8]) -> Result<Vec<Frame>, TransportError>;
 }
 
-/// Builds a leg's outbound user-message `Frame` (binds the target session id +
-/// the leg's identity; both relay and direct use the device channel.
-/// Owned + `Send` so the pump task holds it without borrowing the transport
-/// across the spawn. Args are `(session_id, text, msg_id, attachments)`.
-pub(crate) type UserFrameFn = Box<dyn Fn(&str, &str, &str, Vec<WireAttachment>) -> Frame + Send>;
-
 /// A live, handshaken leg ready to pump: the socket (a WebSocket, or a direct
 /// carrier's stream), its frame codec, and the
-/// outbound frame builder. The initial and later `Subscribe` frames are ordinary
+/// device identity. The initial and later `Subscribe` frames are ordinary
 /// outbound commands so one socket can carry many sessions.
 pub(crate) struct Connection {
     pub socket: LegSocket,
     pub codec: Box<dyn FrameCodec>,
-    pub user_frame: UserFrameFn,
+    pub device_id: String,
 }
 
 /// Seam 2: a chat leg's dialer. `establish` is the only divergent step (dial +
@@ -424,11 +418,25 @@ impl SessionRegistry {
         msg_id: String,
         attachments: Vec<WireAttachment>,
     ) -> Result<(), TransportError> {
+        self.send_messages(
+            session_id,
+            vec![OutboundMessage {
+                text,
+                msg_id,
+                attachments,
+            }],
+        )
+        .await
+    }
+
+    async fn send_messages(
+        &self,
+        session_id: String,
+        messages: Vec<OutboundMessage>,
+    ) -> Result<(), TransportError> {
         self.request(|reply| Msg::Send {
             session_id,
-            text,
-            msg_id,
-            attachments,
+            messages,
             reply,
         })
         .await
@@ -492,6 +500,7 @@ impl SessionRegistry {
 /// The user message payload `connect_and_send` enqueues right after the
 /// `Subscribe` — grouped so the connect+send signatures stay under the arg
 /// limit and the trio can't drift apart.
+#[derive(Clone)]
 pub(crate) struct OutboundMessage {
     pub text: String,
     pub msg_id: String,
@@ -543,7 +552,35 @@ pub(crate) async fn send<L: SessionLeg>(
         .map_err(|e| e.to_string())
 }
 
-/// Subscribe `session_id` if needed and queue the user message behind that
+pub(crate) async fn send_batch<L: SessionLeg>(
+    leg: &L,
+    session_id: String,
+    messages: Vec<OutboundMessage>,
+) -> Result<(), String> {
+    let batchable = messages.len() <= wire::MAX_MESSAGE_BATCH_MESSAGES
+        && messages
+            .iter()
+            .all(|m| !m.text.trim_start().starts_with('/'))
+        && messages.iter().map(|m| m.text.len()).sum::<usize>()
+            <= wire::MAX_MESSAGE_BATCH_TEXT_BYTES
+        && messages.iter().map(|m| m.attachments.len()).sum::<usize>()
+            <= wire::MAX_MESSAGE_BATCH_ATTACHMENTS;
+    if !batchable {
+        for m in messages {
+            send(leg, session_id.clone(), m.text, m.msg_id, m.attachments).await?;
+        }
+        return Ok(());
+    }
+    if messages.is_empty() {
+        return Ok(());
+    }
+    leg.registry()
+        .send_messages(session_id, messages)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Subscribe the session if needed and queue the user message behind that
 /// subscription on the same live pump.
 pub(crate) async fn connect_and_send<L: SessionLeg>(
     leg: &L,

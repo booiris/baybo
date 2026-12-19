@@ -52,8 +52,8 @@ pub use llm_pin::LlmPin;
 pub use message::{
     BlobRef, ChatMessage, ContentBlock, MediaBlock, MediaKind, MessageMetadata, MessageSource,
     Role, SHA256_PREFIX, TOOL_DENIED_INFIX, TOOL_DENIED_PREFIX, TOOL_OUTPUT_CLOSE_PREFIX,
-    TOOL_OUTPUT_OPEN_PREFIX, TOOL_RESULT_ERROR_PREFIX, ThinkingContent, ToolResultMeta,
-    blob_content_digest, prose_with_media,
+    TOOL_OUTPUT_OPEN_PREFIX, TOOL_RESULT_ERROR_PREFIX, ThinkingContent, ToolInput, ToolOutputSpill,
+    ToolResultMeta, blob_content_digest, inline_tool_input, prose_with_media,
 };
 pub use model_tier::ModelTier;
 pub use money::{MicroUsd, usd_decimal_option};

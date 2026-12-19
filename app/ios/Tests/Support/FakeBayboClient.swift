@@ -330,6 +330,13 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
         if stall > 0 { try? await Task.sleep(for: .milliseconds(stall)) }
     }
 
+    private var batches: [[ChatSendItem]] = []
+    var sentBatches: [[ChatSendItem]] { lock.withLock { batches } }
+
+    func chatSendBatch(sessionId: String, messages: [ChatSendItem]) async throws {
+        lock.withLock { batches.append(messages) }
+    }
+
     func chatSend(
         sessionId: String, text: String, msgId: String, attachments: [AttachmentRef]
     ) async throws {
@@ -753,6 +760,16 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
     var stubRunHistoryJson: String?
     var runHistoryAsks: [Int64?] = []
     var runBaselineAsks = 0
+    var stubToolCallJson: String?
+    var toolCallRequests: [(ToolCallSource, String, Int64, Int64?)] = []
+    func toolCallDetail(
+        source: ToolCallSource, callId: String, messageOrdinal: Int64, resultOrdinal: Int64?
+    ) async throws -> String {
+        toolCallRequests.append((source, callId, messageOrdinal, resultOrdinal))
+        try refuseIfOffline()
+        guard let stubToolCallJson else { throw Self.unsupported }
+        return stubToolCallJson
+    }
     func projectRunTranscript(
         projectId: String, number: Int64, attempt: Int64, beforeOrdinal: Int64?, limit: UInt32?
     ) async throws -> String {

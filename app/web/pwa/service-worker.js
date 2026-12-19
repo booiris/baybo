@@ -22,17 +22,12 @@ const PRECACHE_URLS = '__PRECACHE__';
 /** Rotates with the bundle, so activating a new worker drops the old one whole
  *  — precached shell and runtime-filled assets together, never half of each. */
 const APP_CACHE = `baybo-app-${BUILD_ID}`;
-/** Deliberately NOT build-scoped: the webfonts are the same bytes across
- *  deploys and re-downloading ~300 KB on every gateway upgrade is waste. */
-const FONT_CACHE = 'baybo-fonts-v1';
 const CACHE_PREFIX = 'baybo-';
 
 /** The precached document every navigation falls back to. `/` and every SPA
  *  deep link resolve to these bytes, so the fallback is keyed on the file, not
  *  on the request URL. */
 const APP_SHELL = '/index.html';
-
-const FONT_ORIGINS = ['https://fonts.googleapis.com', 'https://fonts.gstatic.com'];
 
 /** Live gateway surfaces. Never cached, never fallen back to — a cached
  *  `/v1/*` answer would be a stale (and bearer-scoped) lie. */
@@ -63,10 +58,7 @@ self.addEventListener('activate', (event) => {
       const names = await caches.keys();
       await Promise.all(
         names
-          .filter(
-            (name) =>
-              name.startsWith(CACHE_PREFIX) && name !== APP_CACHE && name !== FONT_CACHE,
-          )
+          .filter((name) => name.startsWith(CACHE_PREFIX) && name !== APP_CACHE)
           .map((name) => caches.delete(name)),
       );
       await self.clients.claim();
@@ -93,11 +85,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (FONT_ORIGINS.includes(url.origin)) {
-    event.respondWith(cacheFirst(request, FONT_CACHE));
-    return;
-  }
-  // Any other third party (none today) stays entirely ours-to-not-touch.
   if (url.origin !== self.location.origin) return;
   if (LIVE_PATH.test(url.pathname)) return;
 
@@ -105,7 +92,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(shellNetworkFirst(request));
     return;
   }
-  event.respondWith(cacheFirst(request, APP_CACHE));
+  event.respondWith(cacheFirst(request));
 });
 
 /**
@@ -139,8 +126,8 @@ async function shellNetworkFirst(request) {
  * so a hit can never be stale; anything else (icons, the manifest) rotates with
  * `APP_CACHE` on the next activation.
  */
-async function cacheFirst(request, cacheName) {
-  const cache = await caches.open(cacheName);
+async function cacheFirst(request) {
+  const cache = await caches.open(APP_CACHE);
   const cached = await cache.match(request);
   if (cached) return cached;
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useId, useState } from 'react';
 import {
   RiCpuLine,
   RiRefreshLine,
@@ -14,13 +14,15 @@ import {
   RiEyeLine,
   RiEyeOffLine,
 } from 'react-icons/ri';
+import { ModalDialog } from '../components/ModalDialog';
+import { AdminLoadError } from '../components/AdminLoadError';
 import { Button } from '../components/Button';
 import { SelectBox } from '../components/SelectBox';
 import { useAdminClient, useAuth } from '../api/auth';
+import { networkMessage, queryResult, responseErrorMessage, useAdminQuery } from '../api/useAdminQuery';
 import type { components } from '../api/schema';
 
 type LlmModelEntry = components['schemas']['LlmModelEntry'];
-type LlmModelsResponse = components['schemas']['LlmModelsResponse'];
 type LlmModelTestResult = components['schemas']['LlmModelTestResult'];
 type UpdateLlmModelRequest = components['schemas']['UpdateLlmModelRequest'];
 type LlmPricingOverrideDto = components['schemas']['LlmPricingOverrideDto'];
@@ -48,86 +50,57 @@ function parseUsdInput(raw: string): PricingParse {
   return { kind: 'value', micros: Math.round(parsed * 1_000_000) };
 }
 
+function failedTest(error: string): LlmModelTestResult {
+  return { ok: false, error, provider: '', model: '' };
+}
+
 export function LlmPage() {
   const client = useAdminClient();
   const { logout } = useAuth();
 
-  const [data, setData] = useState<LlmModelsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
-
+  const load = useCallback(async (signal: AbortSignal) => (
+    queryResult(await client.GET('/v1/llm/models', { signal }))
+  ), [client]);
+  const { data, loading, error: loadError, refresh } = useAdminQuery(load);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [editing, setEditing] = useState<LlmModelEntry | null>(null);
   const [testing, setTesting] = useState<Record<string, boolean>>({});
   const [testResults, setTestResults] = useState<Record<string, LlmModelTestResult>>({});
 
-  // -------- fetch ---------
-  useEffect(() => {
-    let canceled = false;
-    async function load() {
-      setLoading(true);
-      setError(null);
-      try {
-        const modelsRes = await client.GET('/v1/llm/models');
-        if (canceled) return;
-        if (modelsRes.response.status === 401) {
-          logout();
-          return;
-        }
-        if (modelsRes.error || !modelsRes.response.ok) {
-          setError(modelsRes.error?.error || `HTTP Error ${modelsRes.response.status}`);
-          return;
-        }
-        setData(modelsRes.data ?? null);
-      } catch (e) {
-        if (canceled) return;
-        setError(e instanceof Error ? `Network error: ${e.message}` : 'Network error contacting gateway');
-      } finally {
-        if (!canceled) setLoading(false);
-      }
-    }
-    void load();
-    return () => { canceled = true; };
-  }, [client, logout, refreshKey]);
+  const reload = useCallback(() => {
+    setActionError(null);
+    refresh();
+  }, [refresh]);
 
-  // -------- actions ---------
   const handleSetDefault = useCallback(
     async (name: string) => {
-      const { response, error: apiError } = await client.PUT('/v1/llm/default', {
-        body: { name },
-      });
-      if (response.status === 401) { logout(); return; }
-      if (apiError || !response.ok) {
-        setError(apiError?.error || `HTTP Error ${response.status}`);
-        return;
+      try {
+        const { response, error } = await client.PUT('/v1/llm/default', { body: { name } });
+        if (response.status === 401) { logout(); return; }
+        if (error || !response.ok) {
+          setActionError(responseErrorMessage(error, response.status));
+          return;
+        }
+        reload();
+      } catch (e) {
+        setActionError(networkMessage(e));
       }
-      setRefreshKey((k) => k + 1);
     },
-    [client, logout],
+    [client, logout, reload],
   );
 
   const handleTest = useCallback(
     async (name: string) => {
       setTesting((m) => ({ ...m, [name]: true }));
       try {
-        const { response, data: result, error: apiError } = await client.POST(
-          '/v1/llm/models/{name}/test',
-          { params: { path: { name } } },
-        );
-        if (response.status === 401) { logout(); return; }
-        if (apiError || !response.ok) {
-          setTestResults((m) => ({
-            ...m,
-            [name]: {
-              ok: false,
-              error: apiError?.error || `HTTP Error ${response.status}`,
-              provider: '',
-              model: '',
-            },
-          }));
-          return;
-        }
-        if (result) setTestResults((m) => ({ ...m, [name]: result }));
+        const result = queryResult(await client.POST('/v1/llm/models/{name}/test', {
+          params: { path: { name } },
+        }));
+        if (result.kind === 'unauthorized') { logout(); return; }
+        const test = result.kind === 'ok' ? result.data : failedTest(result.message);
+        setTestResults(m => ({ ...m, [name]: test }));
+      } catch (e) {
+        setTestResults(m => ({ ...m, [name]: failedTest(networkMessage(e)) }));
       } finally {
         setTesting((m) => ({ ...m, [name]: false }));
       }
@@ -143,13 +116,13 @@ export function LlmPage() {
       });
       if (response.status === 401) { logout(); return 'session expired'; }
       if (apiError || !response.ok) {
-        return apiError?.error || `HTTP Error ${response.status}`;
+        return responseErrorMessage(apiError, response.status);
       }
       setEditing(null);
-      setRefreshKey((k) => k + 1);
+      reload();
       return null;
     },
-    [client, logout],
+    [client, logout, reload],
   );
 
   // -------- render ---------
@@ -157,44 +130,46 @@ export function LlmPage() {
     return (
       <div className="p-8 flex flex-col items-center justify-center h-full">
         <RiLoader4Line className="animate-spin text-4xl text-ink-soft mb-3" />
-        <p className="text-ink-soft font-bold uppercase tracking-wider">Loading LLMs…</p>
+        <p className="text-ink-soft font-medium">Loading LLMs…</p>
       </div>
     );
   }
 
   return (
     <div className="p-5 h-full flex flex-col overflow-y-auto bg-canvas">
-      <div className="mb-6 flex justify-between items-start gap-3 flex-wrap">
+      <div className="admin-header">
         <div>
-          <h2 className="text-[1.7rem] font-bold uppercase -tracking-[0.05em] mb-1">LLM</h2>
+          <h2>LLM</h2>
           {data && (
-            <p className="text-ink-soft font-mono text-[0.85rem]">
-              Default: <span className="font-bold text-ink">{data.default_name}</span>
+            <p className="text-ink-soft text-[13px]">
+              Default: <span className="font-medium text-ink">{data.default_name}</span>
               {' · '}
               {data.items.length} configured
             </p>
           )}
         </div>
         <Button
-          onClick={() => setRefreshKey((k) => k + 1)}
+          onClick={reload}
           disabled={loading}
-          className="!py-2 !px-4 !text-[0.9rem] h-10 w-[120px] justify-center gap-1.5"
+          className="h-9"
         >
           <RiRefreshLine className="text-lg shrink-0" /> Refresh
         </Button>
       </div>
 
-      {error && (
-        <div className="mb-6 bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
-          {error}
+      {actionError !== null && (
+        <div role="alert" className="mb-6 bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
+          {actionError}
         </div>
       )}
 
-      {!data || data.items.length === 0 ? (
+      {loadError !== null ? (
+        <AdminLoadError title="Couldn't load models" message={loadError} onRetry={reload} />
+      ) : !data || data.items.length === 0 ? (
         <div className="p-8 flex flex-col items-center justify-center h-full">
           <RiCpuLine className="text-6xl text-ink-soft mb-4" />
-          <p className="text-ink-soft font-bold uppercase">No LLM entries configured</p>
-          <p className="text-ink-soft text-[0.85rem] mt-2">
+          <p className="text-ink-soft font-medium">No LLM entries configured</p>
+          <p className="text-ink-soft text-[13px] mt-2">
             Add an entry to <code>baybo.json</code> or run <code>baybo llm add</code>.
           </p>
         </div>
@@ -243,27 +218,27 @@ function LlmCard({
   onEdit: () => void;
 }) {
   return (
-    <div className="bg-white border-[3px] border-black rounded-md shadow-brutal p-5">
+    <div className="bg-surface border border-line rounded-2xl p-5">
       <div className="flex items-start justify-between gap-4 mb-4 flex-wrap">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-3 mb-1 flex-wrap">
-            <h3 className="font-bold text-[1.15rem] tracking-tight break-all">{entry.name}</h3>
+            <h3 className="font-medium text-[1.15rem] tracking-tight break-all">{entry.name}</h3>
             {entry.is_default ? (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[0.7rem] font-bold uppercase border-2 border-black bg-brand text-ink">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium border border-line bg-brand text-ink">
                 <RiStarFill /> Default
               </span>
             ) : (
               <button
                 type="button"
                 onClick={onSetDefault}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[0.7rem] font-bold uppercase border-2 border-black bg-white text-ink hover:bg-gray-50 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium border border-line bg-surface text-ink hover:bg-hover cursor-pointer"
               >
                 <RiStarLine /> Make Default
               </button>
             )}
           </div>
-          <div className="font-mono text-[0.85rem] text-ink-soft break-all">
-            <span className="font-bold text-ink">{entry.provider}</span>
+          <div className="text-[13px] text-ink-soft break-all">
+            <span className="font-medium text-ink">{entry.provider}</span>
             {' · '}
             {entry.model}
           </div>
@@ -272,7 +247,7 @@ function LlmCard({
           <Button
             onClick={onTest}
             disabled={testing}
-            className="!py-1.5 !px-3 !text-[0.85rem] h-9 gap-1.5"
+            className="!py-1.5 !px-3 !text-[13px] h-9 gap-1.5"
           >
             {testing ? (
               <RiLoader4Line className="animate-spin text-base shrink-0" />
@@ -283,7 +258,7 @@ function LlmCard({
           </Button>
           <Button
             onClick={onEdit}
-            className="!py-1.5 !px-3 !text-[0.85rem] h-9 gap-1.5"
+            className="!py-1.5 !px-3 !text-[13px] h-9 gap-1.5"
           >
             <RiEdit2Line className="text-base shrink-0" /> Edit
           </Button>
@@ -292,10 +267,10 @@ function LlmCard({
 
       {testResult && (
         <div
-          className={`mb-4 border-[2px] rounded-md px-3 py-2 font-mono text-[0.85rem] ${
+          className={`mb-4 border rounded-xl px-3 py-2 text-[13px] ${
             testResult.ok
-              ? 'border-ok text-ok bg-ok/5'
-              : 'border-err text-err bg-err/5'
+              ? 'border-ok/20 text-ok bg-ok/5'
+              : 'border-err/20 text-err bg-err/5'
           }`}
         >
           {testResult.ok ? (
@@ -328,26 +303,26 @@ function LlmCard({
           <span className="inline-flex items-center gap-1.5">
             <RiKey2Line className={entry.api_key_configured ? 'text-ok' : 'text-err'} />
             {entry.api_key_configured ? 'configured' : 'missing'}
-            {entry.api_key_env && (
-              <span className="text-ink-soft text-[0.75rem]">(env: {entry.api_key_env})</span>
+            {entry.api_key_env != null && entry.api_key_env !== '' && (
+              <span className="text-ink-soft text-xs">(env: {entry.api_key_env})</span>
             )}
           </span>
         </Field>
-        {entry.reasoning_effort && (
+        {entry.reasoning_effort != null && entry.reasoning_effort !== '' && (
           <Field label="Reasoning effort">{entry.reasoning_effort}</Field>
         )}
         <Field label="Pricing /1M tokens" override={entry.pricing_override != null}>
           <div className="flex flex-col gap-0.5">
             <span className="inline-flex items-center gap-1.5">
               <RiMoneyDollarCircleLine className="text-ink-soft shrink-0" />
-              <span className="text-ink-soft text-[0.75rem]">in</span>
+              <span className="text-ink-soft text-xs">in</span>
               {formatPricePerMillion(entry.effective_pricing.input_per_1m_tokens)}
-              <span className="text-ink-soft text-[0.75rem]">· out</span>
+              <span className="text-ink-soft text-xs">· out</span>
               {formatPricePerMillion(entry.effective_pricing.output_per_1m_tokens)}
             </span>
             {(entry.effective_pricing.cached_input_per_1m_tokens != null ||
               entry.effective_pricing.cache_write_per_1m_tokens != null) && (
-              <span className="inline-flex items-center gap-1.5 pl-[1.4rem] text-[0.8rem] text-ink-soft">
+              <span className="inline-flex items-center gap-1.5 pl-[1.4rem] text-[13px] text-ink-soft">
                 <span>cache</span>
                 <span>
                   read{' '}
@@ -382,18 +357,18 @@ function Field({
 }) {
   return (
     <div>
-      <div className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-[0.7rem] text-ink-soft mb-1">
+      <div className="flex items-center gap-1.5 font-medium text-xs text-ink-soft mb-1">
         {label}
-        {override && (
+        {override === true && (
           <span
             title="Operator override active"
-            className="px-1 py-px rounded border border-black text-[0.55rem] bg-yellow-50"
+            className="px-1 py-px rounded border border-line text-[11px] bg-warn/10"
           >
             OVR
           </span>
         )}
       </div>
-      <div className="font-mono text-[0.9rem] break-all">{children}</div>
+      <div className="text-sm break-all">{children}</div>
     </div>
   );
 }
@@ -461,6 +436,7 @@ function EditLlmModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setSubmitting(true);
     setError(null);
 
@@ -521,7 +497,7 @@ function EditLlmModal({
     ];
     const parsed = pricingFields.map(([label, raw]) => [label, parseUsdInput(raw)] as const);
     const invalidLabels = parsed.filter(([, p]) => p.kind === 'invalid').map(([l]) => l);
-    if (invalidLabels.length) {
+    if (invalidLabels.length > 0) {
       setError(
         `Invalid pricing (must be a non-negative number, or blank to clear): ${invalidLabels.join(', ')}`,
       );
@@ -553,36 +529,32 @@ function EditLlmModal({
       body.pricing = next;
     }
 
-    const err = await onSave(body);
-    setSubmitting(false);
-    if (err) setError(err);
+    try {
+      setError(await onSave(body));
+    } catch (e) {
+      setError(networkMessage(e));
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-6"
-      role="dialog"
-      aria-modal="true"
-      onClick={onClose}
-    >
-      <form
-        className="max-w-2xl w-full bg-white border-[3px] border-black rounded-md shadow-brutal overflow-hidden max-h-full flex flex-col"
-        onClick={(e) => e.stopPropagation()}
-        onSubmit={handleSubmit}
-      >
-        <header className="shrink-0 flex items-center justify-between gap-6 px-6 py-4 border-b-2 border-black">
-          <h3 className="font-bold uppercase tracking-wider min-w-0 break-all">Edit LLM · {entry.name}</h3>
+    <ModalDialog label={`Edit LLM · ${entry.name}`} busy={submitting} onDismiss={onClose}>
+      <form className="flex min-h-0 flex-col" onSubmit={handleSubmit}>
+        <header className="shrink-0 flex items-center justify-between gap-6 px-6 py-4 border-b border-line">
+          <h3 className="font-medium min-w-0 break-all">Edit LLM · {entry.name}</h3>
           <button
             type="button"
             onClick={onClose}
-            className="shrink-0 text-[0.85rem] font-bold uppercase tracking-wider text-ink-soft hover:text-ink cursor-pointer"
+            disabled={submitting}
+            className="shrink-0 text-[13px] font-medium text-ink-soft hover:text-ink cursor-pointer"
           >
             Close
           </button>
         </header>
 
-        <div className="px-6 py-4 space-y-5 overflow-y-auto min-h-0">
-          <p className="text-[0.85rem] text-ink-soft bg-yellow-50 border-2 border-black px-3 py-2 rounded">
+        <fieldset disabled={submitting} className="min-w-0 px-6 py-4 space-y-5 overflow-y-auto min-h-0">
+          <p className="text-[13px] text-ink-soft bg-warn/10 border border-warn/20 px-3 py-2 rounded">
             Edits persist to <code>baybo.json</code> immediately. Most fields take effect only after a
             gateway restart — the active runtime keeps its current configuration until then.
           </p>
@@ -614,46 +586,49 @@ function EditLlmModal({
 
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="block text-[0.7rem] font-bold uppercase text-ink-soft">
+              <label htmlFor="llm-api-key" className="block text-xs font-medium text-ink-soft">
                 API key (vault) — leave blank to keep
               </label>
               <button
                 type="button"
                 onClick={() => setShowKey((s) => !s)}
-                className="text-[0.75rem] text-ink-soft hover:text-ink cursor-pointer inline-flex items-center gap-1"
+                className="text-xs text-ink-soft hover:text-ink cursor-pointer inline-flex items-center gap-1"
               >
                 {showKey ? <><RiEyeOffLine /> hide</> : <><RiEyeLine /> show</>}
               </button>
             </div>
             <input
+              id="llm-api-key"
               type={showKey ? 'text' : 'password'}
               autoComplete="off"
               value={form.apiKey}
               onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
               placeholder="sk-…"
-              className="w-full border-2 border-black rounded-md px-3 py-2 font-mono text-[0.9rem] focus:outline-none focus:shadow-brutal-xs"
+              className="admin-field"
             />
           </div>
 
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label className="block text-[0.7rem] font-bold uppercase text-ink-soft mb-1">
+              <label htmlFor="llm-context" className="block text-xs font-medium text-ink-soft mb-1">
                 Context window override
               </label>
               <input
+                id="llm-context"
                 type="number"
                 min={1}
                 placeholder="(use factory default)"
                 value={form.contextWindow}
                 onChange={(e) => setForm({ ...form, contextWindow: e.target.value })}
-                className="w-full border-2 border-black rounded-md px-3 py-2 font-mono text-[0.9rem] focus:outline-none"
+                className="admin-field"
               />
             </div>
             <div>
-              <label className="block text-[0.7rem] font-bold uppercase text-ink-soft mb-1">
+              <label htmlFor="llm-vision" className="block text-xs font-medium text-ink-soft mb-1">
                 Supports vision
               </label>
               <SelectBox
+                id="llm-vision"
                 value={form.supportsVision}
                 onChange={(e) =>
                   setForm({ ...form, supportsVision: e.target.value as 'default' | 'true' | 'false' })
@@ -668,10 +643,10 @@ function EditLlmModal({
           </div>
 
           <div>
-            <div className="font-bold uppercase tracking-wider text-[0.75rem] mb-2 flex items-center gap-2">
+            <div className="font-medium text-xs mb-2 flex items-center gap-2">
               <RiMoneyDollarCircleLine /> Pricing override (USD per 1M tokens)
             </div>
-            <p className="text-[0.75rem] text-ink-soft mb-2">
+            <p className="text-xs text-ink-soft mb-2">
               Leave a field blank to keep the factory / OpenRouter default. Clearing every field
               removes the override entirely.
             </p>
@@ -705,10 +680,11 @@ function EditLlmModal({
 
           {entry.available_efforts.length > 0 && (
             <div>
-              <label className="block text-[0.7rem] font-bold uppercase text-ink-soft mb-1">
+              <label htmlFor="llm-effort" className="block text-xs font-medium text-ink-soft mb-1">
                 Thinking effort
               </label>
               <SelectBox
+                id="llm-effort"
                 value={form.reasoningEffort}
                 onChange={(e) => setForm({ ...form, reasoningEffort: e.target.value })}
                 className="w-full h-10 px-3"
@@ -731,20 +707,18 @@ function EditLlmModal({
               </SelectBox>
             </div>
           )}
-
-          {error && (
-            <div className="bg-white border-2 border-err text-err rounded-md px-3 py-2 font-mono text-[0.85rem] break-words">
-              {error}
-            </div>
-          )}
-        </div>
-
-        <footer className="shrink-0 flex justify-end gap-2 px-6 py-3 border-t-2 border-black bg-canvas">
+        </fieldset>
+        {error !== null && (
+          <div role="alert" className="mx-6 my-2 max-h-24 overflow-y-auto bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
+            {error}
+          </div>
+        )}
+        <footer className="shrink-0 flex justify-end gap-2 px-6 py-3 border-t border-line bg-canvas">
           <Button
             type="button"
             onClick={onClose}
             disabled={submitting}
-            className="!py-1.5 !px-3 !text-[0.85rem] h-9"
+            className="!py-1.5 !px-3 !text-[13px] h-9"
           >
             Cancel
           </Button>
@@ -752,14 +726,14 @@ function EditLlmModal({
             type="submit"
             variant="primary"
             disabled={submitting}
-            className="!py-1.5 !px-3 !text-[0.85rem] h-9 gap-1.5"
+            className="!py-1.5 !px-3 !text-[13px] h-9 gap-1.5"
           >
             {submitting && <RiLoader4Line className="animate-spin text-base shrink-0" />}
             Save changes
           </Button>
         </footer>
       </form>
-    </div>
+    </ModalDialog>
   );
 }
 
@@ -774,15 +748,17 @@ function LabeledInput({
   onChange: (v: string) => void;
   placeholder?: string;
 }) {
+  const id = useId();
   return (
     <div>
-      <label className="block text-[0.7rem] font-bold uppercase text-ink-soft mb-1">{label}</label>
+      <label htmlFor={id} className="block text-xs font-medium text-ink-soft mb-1">{label}</label>
       <input
+        id={id}
         type="text"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
-        className="w-full border-2 border-black rounded-md px-3 py-2 font-mono text-[0.9rem] focus:outline-none"
+        className="admin-field"
       />
     </div>
   );

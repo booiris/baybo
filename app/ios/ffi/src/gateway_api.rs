@@ -11,7 +11,7 @@ use crate::api::{
     DeckLayoutEntryInput, DeckSnapshotInfo, DeckView, HiredBy, IssueAttachmentInfo,
     IssueAttachmentInput, IssueInfo, IssuePriority, IssueRunInfo, IssueStatus, LlmModelCatalog,
     LlmModelInfo, ProjectActivity, ProjectAttention, ProjectInfo, RunStatus, RunTrigger,
-    SessionModelPin, SubIssueProgress, SubagentCursor, TeamMemberInfo,
+    SessionModelPin, SubIssueProgress, SubagentCursor, TeamMemberInfo, ToolCallSource,
 };
 
 const PATH_CHAT_SESSIONS: &str = "/v1/chat/sessions";
@@ -2033,6 +2033,37 @@ pub(crate) async fn retry_run<C: GatewayJsonClient + Sync>(
     Ok(wire.into())
 }
 
+pub(crate) async fn fetch_tool_call<C: GatewayJsonClient + Sync>(
+    client: &C,
+    source: ToolCallSource,
+    call_id: &str,
+    message_ordinal: i64,
+    result_ordinal: Option<i64>,
+) -> Result<String, String> {
+    let base = match source {
+        ToolCallSource::Chat { session_id } => {
+            validate_path_segment(&session_id, "session_id")?;
+            format!("{PATH_CHAT_SESSIONS}/{}", percent_encode(&session_id))
+        }
+        ToolCallSource::ProjectRun {
+            project_id,
+            number,
+            attempt,
+        } => run_path(&project_id, number, attempt)?,
+    };
+    if matches!(call_id, "" | "." | "..") {
+        return Err("invalid call_id".into());
+    }
+    let mut path = format!("{base}/tool-calls/{}", percent_encode(call_id));
+    let mut first = true;
+    append_query(&mut path, &mut first, "message_ordinal", message_ordinal);
+    if let Some(result) = result_ordinal {
+        append_query(&mut path, &mut first, "result_ordinal", result);
+    }
+    let detail: serde_json::Value = client.get_json(&path).await?;
+    serde_json::to_string(&detail).map_err(|e| format!("encode tool call: {e}"))
+}
+
 pub(crate) async fn fetch_run_transcript_page<C: GatewayJsonClient + Sync>(
     client: &C,
     project: String,
@@ -2078,9 +2109,13 @@ pub(crate) async fn fetch_run_transcript_baseline<C: GatewayJsonClient + Sync>(
 
 fn run_transcript_path(project: &str, number: i64, attempt: i64) -> Result<String, String> {
     Ok(format!(
-        "{}/runs/{attempt}/transcript",
-        issue_path(project, number)?
+        "{}/transcript",
+        run_path(project, number, attempt)?
     ))
+}
+
+fn run_path(project: &str, number: i64, attempt: i64) -> Result<String, String> {
+    Ok(format!("{}/runs/{attempt}", issue_path(project, number)?))
 }
 
 pub(crate) async fn fetch_issue_events<C: GatewayJsonClient + Sync>(
@@ -2345,7 +2380,7 @@ pub(crate) async fn download_blob_bytes<C: GatewayBlobClient + Sync>(
 }
 
 fn validate_path_segment(value: &str, name: &str) -> Result<(), String> {
-    if value.is_empty() || value.bytes().any(|b| matches!(b, b'/' | b'?' | b'#')) {
+    if matches!(value, "" | "." | "..") || value.bytes().any(|b| matches!(b, b'/' | b'?' | b'#')) {
         return Err(format!("invalid {name}"));
     }
     Ok(())
@@ -3993,6 +4028,45 @@ mod tests {
         let call = client.only_call();
         assert_eq!(call.path, "/v1/projects/p1/issues/12/approvals/call-7");
         assert_eq!(call.body, r#"{"decision":"deny"}"#);
+    }
+
+    #[tokio::test]
+    async fn tool_call_input_uses_the_declaring_row_and_an_opaque_call_id() {
+        let client =
+            RecordingClient::new(r#"{"call_id":"a/b?c","tool":"Read","input":{"path":"x"}}"#);
+        let source = ToolCallSource::Chat {
+            session_id: "s 1".into(),
+        };
+        let json = fetch_tool_call(&client, source, "a/b?c", 0, None)
+            .await
+            .expect("input");
+        assert_eq!(
+            client.only_call().path,
+            "/v1/chat/sessions/s%201/tool-calls/a%2Fb%3Fc?message_ordinal=0"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["input"]["path"],
+            "x"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_call_output_is_scoped_to_the_run_attempt() {
+        let client = RecordingClient::new(
+            r#"{"call_id":"a","tool":"Read","input":{},"result":{"output":"ok"}}"#,
+        );
+        let source = ToolCallSource::ProjectRun {
+            project_id: "p1".into(),
+            number: 12,
+            attempt: 3,
+        };
+        fetch_tool_call(&client, source, "a", 7, Some(9))
+            .await
+            .expect("output");
+        assert_eq!(
+            client.only_call().path,
+            "/v1/projects/p1/issues/12/runs/3/tool-calls/a?message_ordinal=7&result_ordinal=9"
+        );
     }
 
     #[tokio::test]

@@ -66,8 +66,8 @@ function RunHeader({ run, now }: { run: IssueRun; now: number }) {
   const duration = runDuration(run, now);
   const cost = run.cost_micros != null && run.cost_micros > 0 ? formatUsd(run.cost_micros) : null;
   return (
-    <div className="mb-2 flex items-center gap-2 border-b border-black/15 pb-1 font-mono text-[0.62rem]">
-      <span className="shrink-0 font-bold">#{run.attempt}</span>
+    <div className="mb-2 flex items-center gap-2 border-b border-line pb-1 text-[11px]">
+      <span className="shrink-0 font-medium">#{run.attempt}</span>
       <span className="min-w-0 flex-1 truncate text-ink-soft">
         {RUN_TRIGGER_LABEL[run.trigger]}
         {run.error != null && run.error.length > 0 ? (
@@ -104,7 +104,7 @@ function RunOutcome({ run }: { run: IssueRun }) {
         ? (['text-warn', `Run #${String(run.attempt)} was cancelled before it replied`] as const)
         : (['text-ink-soft', `Run #${String(run.attempt)} ended without a reply`] as const);
   return (
-    <p role="status" className={`mt-1 font-mono text-[0.6rem] leading-snug ${tone}`}>
+    <p role="status" className={`mt-1 text-[11px] leading-snug ${tone}`}>
       {text}
     </p>
   );
@@ -448,29 +448,29 @@ export function RunTranscriptPanel({
       ref={panel}
       tabIndex={-1}
       aria-label={`Run #${String(attempt)} conversation`}
-      className="flex w-[min(760px,calc(100vw-26rem))] min-h-0 flex-col border-l-2 border-black bg-surface outline-none"
+      className="flex w-[min(760px,calc(100vw-26rem))] min-h-0 flex-col border-l border-line bg-surface outline-none"
     >
-      <header className="flex shrink-0 items-center gap-2 border-b-2 border-black bg-canvas px-3 py-2">
+      <header className="flex shrink-0 items-center gap-2 border-b border-line bg-canvas px-3 py-2">
         {clicked !== null ? (
           <Avatar handle={handle} src={portrait(clicked.agent_id)} size="sm" />
         ) : null}
-        <h2 className="font-mono text-[0.68rem] font-bold uppercase tracking-wider">
+        <h2 className="text-xs font-medium">
           Run #{attempt}
         </h2>
         {clicked !== null ? (
-          <span className={`${RUN_CHIP} font-mono text-[0.6rem] ${RUN_TONE[clicked.status]}`}>
+          <span className={`${RUN_CHIP} text-[11px] ${RUN_TONE[clicked.status]}`}>
             {clicked.status}
           </span>
         ) : null}
         {elapsed != null ? (
-          <span className="font-mono text-[0.6rem] tabular-nums text-ink-soft">{elapsed}</span>
+          <span className="text-[11px] tabular-nums text-ink-soft">{elapsed}</span>
         ) : null}
         {/* The old destination, kept as a destination rather than dropped: the
             spans, per-call tokens and context window are only there. */}
         <Link
           to={`/traces/${encodeURIComponent(sessionId)}`}
           title="Open the full trace — steps, spans, tokens"
-          className="ml-auto flex items-center gap-1 font-mono text-[0.6rem] text-ink-soft hover:text-ink"
+          className="ml-auto flex items-center gap-1 text-[11px] text-ink-soft hover:text-ink"
         >
           <RiGitMergeLine aria-hidden /> full trace
         </Link>
@@ -490,13 +490,13 @@ export function RunTranscriptPanel({
         className="relative min-h-0 flex-1 overflow-y-auto overscroll-none px-6 py-4"
       >
         {error !== null ? (
-          <div className="rounded-md border-2 border-err bg-err/10 px-3 py-2 font-mono text-[0.66rem] text-err">
+          <div className="rounded-md border border-err bg-err/10 px-3 py-2 text-xs text-err">
             {error}
           </div>
         ) : loading ? (
           <TranscriptSkeleton />
         ) : shown.length === 0 ? (
-          <p className="font-mono text-[0.66rem] text-ink-soft leading-snug">
+          <p className="text-xs text-ink-soft leading-snug">
             This run has not said anything yet.
           </p>
         ) : (
@@ -508,13 +508,13 @@ export function RunTranscriptPanel({
             {olderLoading ? (
               <div
                 role="status"
-                className="flex items-center justify-center gap-1.5 py-1 font-mono text-[0.6rem] uppercase tracking-wider text-ink-soft"
+                className="flex items-center justify-center gap-1.5 py-1 text-[11px] text-ink-soft"
               >
                 <RiLoader4Line className="animate-spin" aria-hidden />
                 Earlier
               </div>
             ) : olderError !== null ? (
-              <span className="text-center font-mono text-[0.58rem] text-err">{olderError}</span>
+              <span className="text-center text-[11px] text-err">{olderError}</span>
             ) : null}
             {slices.map((slice, index) => (
               <div
@@ -536,6 +536,7 @@ export function RunTranscriptPanel({
                   <RunHeader run={slice.run} now={now} />
                 ) : null}
                 <ThreadView
+                  toolSource={{ client, sessionId, run: { project_id: projectId, number, attempt } }}
                   rows={slice.rows}
                   // Deliberately none — see `RunOutcome`. The ledger says how
                   // this run ended; the chat's guess would say "Cancelled".
@@ -554,7 +555,7 @@ export function RunTranscriptPanel({
               </div>
             ))}
             {tailError !== null ? (
-              <p className="text-center font-mono text-[0.58rem] text-err">{tailError}</p>
+              <p className="text-center text-[11px] text-err">{tailError}</p>
             ) : null}
           </div>
         )}

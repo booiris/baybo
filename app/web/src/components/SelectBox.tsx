@@ -10,7 +10,7 @@ const CARET_SVG =
 export function SelectBox({ className = '', children, ...rest }: SelectBoxProps) {
   return (
     <select
-      className={`inline-flex items-center px-4 pr-10 border-[3px] border-black rounded-md bg-white font-bold text-[0.95rem] cursor-pointer outline-none appearance-none transition-all leading-none ${className}`}
+      className={`inline-flex items-center px-3 pr-9 border border-line rounded-xl bg-surface text-sm cursor-pointer appearance-none transition-colors hover:bg-canvas ${className}`}
       style={{
         backgroundImage: CARET_SVG,
         backgroundRepeat: 'no-repeat',

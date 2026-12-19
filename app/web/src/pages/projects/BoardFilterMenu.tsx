@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { RiCloseLine, RiEqualizerLine, RiSearchLine } from 'react-icons/ri';
 
+import { SelectBox } from '../../components/SelectBox';
 import { useDismiss } from '../../components/useDismiss';
 import {
   assignableAgents,
@@ -45,8 +46,8 @@ function SearchField({ value, onChange }: { value: string; onChange: (text: stri
   };
 
   return (
-    <label className="flex items-center gap-1.5 border-2 border-black rounded-md bg-canvas px-2 py-1">
-      <RiSearchLine aria-hidden className="text-ink-soft text-xs shrink-0" />
+    <label className="flex items-center gap-2 rounded-xl bg-canvas px-3 h-9 focus-within:ring-2 focus-within:ring-accent/20">
+      <RiSearchLine aria-hidden className="text-ink-soft text-base shrink-0" />
       <input
         // The panel opens ready to type: search is the one control here that
         // is reached for mid-thought rather than set and left.
@@ -68,7 +69,7 @@ function SearchField({ value, onChange }: { value: string; onChange: (text: stri
         onChange={(event) => {
           publish(event.target.value);
         }}
-        className="w-full min-w-0 bg-transparent font-mono text-[0.68rem] outline-none"
+        className="w-full min-w-0 bg-transparent text-[13px] outline-none"
       />
     </label>
   );
@@ -96,7 +97,7 @@ function parseAssignee(value: string): AssigneeFilter {
 /// The four controls are ~580px laid out in a line, which is why they had a
 /// strip of their own — and that strip cost every board 30px of column height
 /// to show four controls that are set once and then looked past. Collapsed,
-/// the state cannot hide: the trigger goes gold and carries the number of
+/// the state cannot hide: the trigger uses the brand fill and carries the number of
 /// narrowings, so a board that is holding cards back always says so from the
 /// header.
 export function BoardFilterMenu({
@@ -123,7 +124,7 @@ export function BoardFilterMenu({
       <button
         ref={trigger}
         type="button"
-        aria-haspopup="true"
+        aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={active === 0 ? 'Filter the board' : `Filter the board (${active} active)`}
         title="Narrow what the columns show"
@@ -137,12 +138,16 @@ export function BoardFilterMenu({
         <RiEqualizerLine aria-hidden />
         Filter
         {active > 0 ? (
-          <span className="rounded-full bg-ink text-brand px-1.5 tabular-nums">{active}</span>
+          <span className="rounded-full bg-accent text-white px-1.5 tabular-nums">{active}</span>
         ) : null}
       </button>
 
       {open ? (
-        <div className="absolute right-0 top-[calc(100%+6px)] z-40 w-[250px] bg-surface border-2 border-black rounded-md shadow-brutal p-3 flex flex-col gap-2.5">
+        <div
+          role="dialog"
+          aria-label="Board filters"
+          className="absolute right-0 top-[calc(100%+6px)] z-40 w-[268px] max-h-[75vh] overflow-y-auto bg-surface border border-line rounded-2xl shadow-panel p-3 flex flex-col gap-1"
+        >
           <SearchField
             value={filter.text}
             onChange={(text) => {
@@ -150,15 +155,15 @@ export function BoardFilterMenu({
             }}
           />
 
-          <label className="flex flex-col gap-1 font-mono text-[0.62rem] text-ink-soft">
+          <label className="mt-2 mb-1 flex flex-col gap-1.5 text-xs text-ink-soft">
             Assignee
-            <select
+            <SelectBox
               value={assigneeValue(filter.assignee)}
               aria-label="Filter cards by assignee"
               onChange={(event) => {
                 onChange({ ...filter, assignee: parseAssignee(event.target.value) });
               }}
-              className="border-2 border-black rounded-md bg-canvas px-1.5 py-1 font-mono text-[0.68rem] text-ink"
+              className="w-full h-9 text-[13px] text-ink"
             >
               <option value={ANYONE}>Anyone</option>
               <option value={UNASSIGNED}>Unassigned</option>
@@ -167,10 +172,10 @@ export function BoardFilterMenu({
                   @{agent.handle}
                 </option>
               ))}
-            </select>
+            </SelectBox>
           </label>
 
-          <label className="flex items-center gap-1.5 font-mono text-[0.68rem] cursor-pointer">
+          <label className="flex items-center gap-2.5 rounded-lg hover:bg-hover px-2 py-1.5 text-[13px] cursor-pointer accent-accent">
             <input
               type="checkbox"
               checked={filter.unreadOnly}
@@ -181,7 +186,7 @@ export function BoardFilterMenu({
             Unread only
           </label>
 
-          <label className="flex items-center gap-1.5 font-mono text-[0.68rem] cursor-pointer">
+          <label className="flex items-center gap-2.5 rounded-lg hover:bg-hover px-2 py-1.5 text-[13px] cursor-pointer accent-accent">
             <input
               type="checkbox"
               checked={filter.blockedOnly}
@@ -192,7 +197,7 @@ export function BoardFilterMenu({
             Blocked only
           </label>
 
-          <label className="flex items-center gap-1.5 font-mono text-[0.68rem] cursor-pointer">
+          <label className="flex items-center gap-2.5 rounded-lg hover:bg-hover px-2 py-1.5 text-[13px] cursor-pointer accent-accent">
             <input
               type="checkbox"
               checked={filter.failedOnly}
@@ -204,7 +209,7 @@ export function BoardFilterMenu({
           </label>
 
           <label
-            className="flex items-center gap-1.5 font-mono text-[0.68rem] cursor-pointer"
+            className="flex items-center gap-2.5 rounded-lg hover:bg-hover px-2 py-1.5 text-[13px] cursor-pointer accent-accent"
             title="Cards whose run the daily ceiling has stopped. Raise the ceiling in ⚙ Project settings to start them."
           >
             <input
@@ -217,7 +222,7 @@ export function BoardFilterMenu({
             Held on budget only
           </label>
 
-          <label className="flex items-center gap-1.5 font-mono text-[0.68rem] cursor-pointer">
+          <label className="flex items-center gap-2.5 rounded-lg hover:bg-hover px-2 py-1.5 text-[13px] cursor-pointer accent-accent">
             <input
               type="checkbox"
               checked={!filter.showCancelled}
@@ -234,7 +239,7 @@ export function BoardFilterMenu({
               onClick={() => {
                 onChange(EMPTY_FILTER);
               }}
-              className="self-start inline-flex items-center gap-1 border-2 border-black rounded-md bg-surface px-2 py-0.5 font-mono text-[0.62rem] hover:bg-brand/25"
+              className="flex items-center justify-center gap-1.5 mt-1 pt-2 border-t border-line text-[13px] text-ink-soft hover:text-ink"
             >
               <RiCloseLine aria-hidden /> Clear
             </button>

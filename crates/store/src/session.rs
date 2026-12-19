@@ -628,6 +628,23 @@ pub trait SessionStore: Send + Sync {
     /// without reading message contents.
     async fn count_active_messages(&self, session_id: &SessionId) -> Result<usize>;
 
+    /// A single display row, with the same visibility as history paging.
+    async fn display_message_at(
+        &self,
+        session_id: &SessionId,
+        ordinal: i64,
+    ) -> Result<Option<ChatMessage>> {
+        if ordinal < 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .load_active_session_messages_since(session_id, ordinal - 1, 1)
+            .await?
+            .into_iter()
+            .find(|row| row.0 == ordinal)
+            .map(|row| row.2))
+    }
+
     /// Reverse-paginated slice of the transcript for DISPLAY: at most
     /// `limit` rows whose `ordinal` is strictly below `before_ordinal`
     /// (or the tail when `before_ordinal` is `None`), in **ascending**

@@ -1,15 +1,15 @@
 import type { InputHTMLAttributes } from 'react';
-import { RiFilter3Line } from 'react-icons/ri';
+import { RiSearchLine } from 'react-icons/ri';
 
 export function SearchBox({ className = '', ...rest }: InputHTMLAttributes<HTMLInputElement>) {
   return (
     <div
-      className={`flex-1 flex items-center gap-3 px-4 border-2 border-black rounded-md bg-white ${className}`}
+      className={`min-w-48 flex-1 flex items-center gap-2 px-3 border border-line rounded-xl bg-surface focus-within:border-accent ${className}`}
     >
-      <RiFilter3Line className="text-ink-soft" />
+      <RiSearchLine className="text-ink-soft" />
       <input
         type="text"
-        className="w-full border-none outline-none py-1.5 bg-transparent font-mono text-[0.95rem]"
+        className="min-w-0 w-full border-none outline-none py-1.5 bg-transparent text-sm"
         {...rest}
       />
     </div>

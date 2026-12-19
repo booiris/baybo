@@ -11,7 +11,7 @@
   "display_override": ["standalone", "minimal-ui"],
   "orientation": "any",
   "background_color": "#ffffff",
-  "theme_color": "#faf6ec",
+  "theme_color": "#f8f9fa",
   "categories": ["productivity", "developer", "utilities"],
   "icons": [
     { "src": "/pwa-192.png", "type": "image/png", "sizes": "192x192", "purpose": "any" },

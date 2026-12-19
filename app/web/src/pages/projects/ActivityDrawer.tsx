@@ -8,7 +8,7 @@ import { eventAgo, feedLine, feedTone, TONE_DOT, type FeedEntry } from './timeli
 /// One row's frame, shared by a real line and by its placeholder — the
 /// placeholder is only worth anything if the rows do not move when it is
 /// replaced.
-const FEED_ROW = 'flex gap-2 px-3 py-2 border-b border-black/15 text-left';
+const FEED_ROW = 'flex gap-2 px-3 py-2 border-b border-line text-left';
 
 /// Ragged on purpose: sentences are not a column of equal bars, and equal
 /// bars read as a table that is about to arrive.
@@ -74,9 +74,9 @@ export function ActivityDrawer({
 
   const now = Date.now();
   return (
-    <aside className="w-[320px] border-l-2 border-black bg-canvas flex flex-col min-h-0">
-      <header className="flex items-center gap-2 px-3 py-2 border-b-2 border-black shrink-0">
-        <h2 className="font-mono text-[0.68rem] font-bold uppercase tracking-wider">Activity</h2>
+    <aside className="w-[320px] border-l border-line bg-canvas flex flex-col min-h-0">
+      <header className="flex items-center gap-2 px-3 py-2 border-b border-line shrink-0">
+        <h2 className="text-xs font-medium">Activity</h2>
         <button
           type="button"
           aria-label="Close the activity feed"
@@ -88,13 +88,13 @@ export function ActivityDrawer({
       </header>
       <div className="flex-1 overflow-y-auto overscroll-none flex flex-col">
         {error !== null ? (
-          <p className="m-2 border-2 border-err text-err rounded-md px-2 py-1 font-mono text-[0.66rem] break-words">
+          <p className="m-2 border border-err text-err rounded-md px-2 py-1 text-xs break-words">
             {error}
           </p>
         ) : null}
         {loading && error === null ? <FeedSkeleton /> : null}
         {!loading && error === null && events.length === 0 ? (
-          <p className="m-auto px-4 text-center font-mono text-[0.66rem] text-ink-soft">
+          <p className="m-auto px-4 text-center text-xs text-ink-soft">
             Nothing has happened on this board yet.
           </p>
         ) : null}
@@ -110,14 +110,14 @@ export function ActivityDrawer({
                 aria-hidden
                 className={`mt-1 h-2 w-2 shrink-0 rounded-full ${TONE_DOT[feedTone(event)]}`}
               />
-              <span className="min-w-0 font-mono text-[0.66rem] leading-snug break-words">
+              <span className="min-w-0 text-xs leading-snug break-words">
                 {/* The plain runs stay bare text nodes. Wrapped in spans they
                     each become their own contribution to the accessible name,
                     which is trimmed per element — the row announced itself as
                     "@dev-1opened#7", one run-on token. */}
                 {feedLine(event).map((span, at) =>
                   span.strong === true ? (
-                    <b key={at} className="font-bold">
+                    <b key={at} className="font-medium">
                       {span.text}
                     </b>
                   ) : (
@@ -129,7 +129,7 @@ export function ActivityDrawer({
                   accessible name has no columns — without this it announces
                   "#7" and "2h" as "#72h". */}
               <span className="sr-only">, </span>
-              <span className="ml-auto shrink-0 font-mono text-[0.56rem] text-ink-soft tabular-nums">
+              <span className="ml-auto shrink-0 text-[11px] text-ink-soft tabular-nums">
                 {eventAgo(event.created_at_ms, now)}
               </span>
             </>
