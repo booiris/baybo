@@ -423,10 +423,17 @@ pub(crate) fn build_responses_body(
 ) -> Result<Value, String> {
     let reasoning_effort = extras.effort;
     let mut input: Vec<Value> = Vec::new();
-    for message in request.chat_history.iter() {
-        for item in convert_message(message)? {
-            input.push(item);
+    // GPT-6.2+ renders top-level instructions after the last cache breakpoint.
+    // Keep the reusable prompt in input, but satisfy endpoints requiring instructions.
+    let instructions = match request.preamble.as_deref() {
+        Some(prompt) if !prompt.trim().is_empty() => {
+            input.push(developer_message(prompt));
+            "Follow the developer instructions."
         }
+        _ => "You are a helpful assistant.",
+    };
+    for message in request.chat_history.iter() {
+        input.extend(convert_message(message)?);
     }
 
     let tools: Vec<Value> = request
@@ -442,14 +449,6 @@ pub(crate) fn build_responses_body(
         })
         .collect();
 
-    // Always send `instructions`, even when the caller set no system
-    // message (`baybo llm probe` is the canonical example): a minimal
-    // placeholder is harmless, and an empty field has been refused with
-    // "400: Instructions are required".
-    let instructions = request
-        .preamble
-        .clone()
-        .unwrap_or_else(|| "You are a helpful assistant.".to_string());
     // store=false: we manage conversation state ourselves; don't ask
     // the server to retain it.
     let tool_choice = match request.tool_choice {
@@ -569,6 +568,14 @@ fn project_models_body(mut body: Value) -> crate::Result<Vec<crate::LiveModelInf
     Ok(out)
 }
 
+fn developer_message(text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": text}],
+    })
+}
+
 fn convert_message(message: &Message) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     match message {
@@ -666,16 +673,7 @@ fn convert_message(message: &Message) -> Result<Vec<Value>, String> {
                 }));
             }
         }
-        // System messages normally flow through `preamble` -> `instructions`.
-        // The Responses API input has no system-role item here; emit as user text so
-        // a stray System variant isn't silently dropped.
-        Message::System { content } => {
-            out.push(json!({
-                "type": "message",
-                "role": "user",
-                "content": [{ "type": "input_text", "text": content }],
-            }));
-        }
+        Message::System { content } => out.push(developer_message(content)),
     }
     Ok(out)
 }
@@ -1438,26 +1436,54 @@ mod tests {
     }
 
     #[test]
-    fn body_lifts_preamble_into_instructions() {
+    fn preamble_is_a_stable_developer_prefix_as_history_grows() {
         let mut req = empty_request();
-        req.preamble = Some("be terse".into());
-        let body = build_responses_body("gpt-5", Default::default(), &req).unwrap();
-        assert_eq!(body["instructions"], "be terse");
+        let prompt = "  Be terse.\n保留格式。\n";
+        req.preamble = Some(prompt.into());
+        let first = build_responses_body("gpt-6.3-astra", Default::default(), &req).unwrap();
+        assert_eq!(
+            first["input"],
+            json!([
+                {"type":"message", "role":"developer", "content":[{"type":"input_text", "text":prompt}]},
+                {"type":"message", "role":"user", "content":[{"type":"input_text", "text":"hi"}]}
+            ])
+        );
+        let instructions = first["instructions"].as_str().unwrap();
+        assert!(!instructions.trim().is_empty());
+        assert!(!instructions.contains(prompt.trim()));
+
+        req.chat_history.push(Message::assistant("hello"));
+        req.chat_history.push(Message::user("again"));
+        let next = build_responses_body("gpt-6.3-astra", Default::default(), &req).unwrap();
+        assert_eq!(next["instructions"], first["instructions"]);
+        let input = next["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert_eq!(&input[..2], first["input"].as_array().unwrap());
+        assert_eq!(input[2]["role"], "assistant");
+        assert_eq!(input[3]["role"], "user");
     }
 
-    /// Regression: requests without `instructions` have been refused
-    /// (400 "Instructions are required"). `baybo llm
-    /// probe` builds a request with no preamble, so the body builder
-    /// must inject a placeholder when the caller didn't provide one.
     #[test]
-    fn body_supplies_default_instructions_when_preamble_is_absent() {
-        let req = empty_request();
-        assert!(req.preamble.is_none());
+    fn system_items_in_history_keep_developer_authority() {
+        let mut req = empty_request();
+        req.chat_history.push(Message::system("new rule"));
         let body = build_responses_body("gpt-5", Default::default(), &req).unwrap();
-        let instructions = body["instructions"]
-            .as_str()
-            .expect("instructions must be present");
-        assert!(!instructions.is_empty());
+        assert_eq!(body["input"][1]["role"], "developer");
+        assert_eq!(body["input"][1]["content"][0]["text"], "new rule");
+    }
+
+    #[test]
+    fn empty_preambles_keep_default_instructions_without_a_developer_message() {
+        for preamble in [None, Some(String::new()), Some(" \n ".into())] {
+            let req = CompletionRequest {
+                preamble,
+                ..empty_request()
+            };
+            let body = build_responses_body("gpt-5", Default::default(), &req).unwrap();
+            assert!(!body["instructions"].as_str().unwrap().trim().is_empty());
+            assert_eq!(body["input"].as_array().unwrap().len(), 1);
+            assert_eq!(body["input"][0]["role"], "user");
+        }
     }
 
     /// Regression: the Responses endpoint returns 400 "Unsupported parameter:
