@@ -3,14 +3,14 @@
 
 use std::sync::Arc;
 
-#[cfg(test)]
-use crate::TurnStatus;
 use crate::cancellation_registry::{TurnCancellationGuard, TurnCancellationRegistry};
 use crate::{
-    CancelReason, Turn, TurnError, TurnInput, TurnInputKind, TurnStatusKind, TurnTransition,
+    CancelReason, Turn, TurnError, TurnIdle, TurnInputKind, TurnOutput, TurnSpec, TurnStatusKind,
 };
-use baybo_model::{SessionId, SpanId, TriggerKind, TurnId};
-use baybo_store::TurnStore;
+use crate::{TurnStatus, store::TurnState};
+use baybo_model::{SessionId, SpanId, TurnId};
+use baybo_store::{StorageError, TurnStore, turn::TurnHeader};
+use chrono::Utc;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -82,9 +82,13 @@ pub struct TurnLifecycleEvent {
     pub kind: TurnInputKind,
 }
 
-/// Owns the turn state machine + persistence orchestration. Pure
-/// passthrough to `Turn`'s internal transition validation —
-/// `TurnLifecycle` itself contains no state machine logic.
+pub enum TurnStart {
+    Started(TurnCancellationGuard),
+    Active(Turn),
+    Terminal(Turn),
+}
+
+/// Coordinates execution ownership, conditional writes and notifications.
 pub struct TurnLifecycle {
     store: Arc<dyn TurnStore>,
     /// Process-wide registry of `TurnId → CancellationToken` for
@@ -103,7 +107,7 @@ impl TurnLifecycle {
         let (lifecycle_events, _rx) = broadcast::channel(TURN_LIFECYCLE_EVENT_CAPACITY);
         Self {
             store,
-            cancellation: Arc::new(TurnCancellationRegistry::new()),
+            cancellation: Arc::new(TurnCancellationRegistry::default()),
             lifecycle_events,
         }
     }
@@ -118,37 +122,95 @@ impl TurnLifecycle {
         self.lifecycle_events.subscribe()
     }
 
-    /// Register an in-flight turn's cancellation token. The returned
-    /// guard unregisters on drop, so the agent loop's early-`?` paths
-    /// can't leak entries. `cancel(turn_id, ...)` while the guard is
-    /// alive will trip the token (and only afterwards flip the DB
-    /// row), so the in-flight execution sees the cancel before
-    /// terminal-state observers do.
-    pub fn register_running(
+    /// Allocate a fresh ID for callers that never redeliver.
+    pub async fn begin_fresh(
         &self,
-        turn_id: TurnId,
-        token: CancellationToken,
-    ) -> TurnCancellationGuard {
-        self.cancellation.register(turn_id, token);
-        TurnCancellationGuard::new(Arc::clone(&self.cancellation), turn_id)
+        spec: TurnSpec,
+        token: &CancellationToken,
+    ) -> Result<(TurnId, TurnCancellationGuard)> {
+        let id = TurnId::new();
+        match self.begin_turn(id, spec, token).await? {
+            TurnStart::Started(guard) => Ok((id, guard)),
+            TurnStart::Active(_) | TurnStart::Terminal(_) => Err(TurnError::AlreadyRunning(id)),
+        }
     }
 
-    /// Create a new turn in `Pending`.
-    ///
-    /// `origin` is the root trigger kind of the owning session — stored
-    /// on the turn as-is (see `baybo_turn::kind`), independent of `input`.
-    ///
-    /// **Production code does not call this directly** — it goes
-    /// through `agent::scope::with_turn` (which builds a `TurnSpec`
-    /// and owns the full create→start→run→complete chain) so the
-    /// cancel state machine can't be skipped. The method is left
-    /// `pub` only for tests in this crate (and downstream test
-    /// fixtures) that need to construct turns in arbitrary states.
+    /// Only the insert winner may enter execution. Keep its guard until
+    /// the body and terminal write have both unwound.
+    pub async fn begin_turn(
+        &self,
+        id: TurnId,
+        spec: TurnSpec,
+        token: &CancellationToken,
+    ) -> Result<TurnStart> {
+        let guard = self.cancellation.track(id);
+        let turn = Turn::with_id(id, spec);
+        if let Some(existing) = self.insert_or_load(&turn).await? {
+            return Ok(if existing.is_terminal() {
+                TurnStart::Terminal(existing)
+            } else {
+                TurnStart::Active(existing)
+            });
+        }
+        guard.register(token)?;
+        if !token.is_cancelled()
+            && let Err(error) = self.start_state(TurnState::from_turn(&turn)).await
+            && !token.is_cancelled()
+        {
+            let _ = self.fail(&id, format!("start failed: {error}")).await;
+            return Err(error);
+        }
+        if token.is_cancelled() {
+            self.cancel(&id, CancelReason::ParentCancelled, Vec::new())
+                .await?;
+            return Err(TurnError::CancelledBeforeStart(id));
+        }
+        Ok(TurnStart::Started(guard))
+    }
+
+    /// Stop a known delivery even before its first arrival. A cancelled
+    /// insert consumes the ID permanently without registering an execution.
+    pub async fn cancel_or_create(
+        &self,
+        id: TurnId,
+        spec: TurnSpec,
+        reason: CancelReason,
+    ) -> Result<()> {
+        let mut turn = Turn::with_id(id, spec);
+        let _ = turn.cancel(reason, Vec::new())?;
+        if self.insert_or_load(&turn).await?.is_some() {
+            self.cancel(&id, reason, Vec::new()).await?;
+        } else {
+            self.publish(&TurnState::from_turn(&turn), TurnPhase::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn insert_or_load(&self, turn: &Turn) -> Result<Option<Turn>> {
+        match self.store.create(&turn.to_row()?).await {
+            Ok(()) => Ok(None),
+            Err(StorageError::Conflict(_)) => {
+                let existing = self.load_turn(&turn.id).await?;
+                if existing.session_id != turn.session_id
+                    || existing.parent_turn_id != turn.parent_turn_id
+                    || existing.origin != turn.origin
+                    || existing.input != turn.input
+                {
+                    return Err(TurnError::IdentityConflict(turn.id));
+                }
+                Ok(Some(existing))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Create a pending row for fixtures. Execution uses [`Self::begin_turn`].
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn start_turn(
         &self,
         session_id: SessionId,
-        origin: TriggerKind,
-        input: TurnInput,
+        origin: baybo_model::TriggerKind,
+        input: crate::TurnInput,
         parent_turn_id: Option<TurnId>,
     ) -> Result<Turn> {
         let turn = Turn::new(session_id, origin, input, parent_turn_id);
@@ -156,109 +218,153 @@ impl TurnLifecycle {
         Ok(turn)
     }
 
-    /// Move `Pending → InProgress`. Publishes a [`TurnPhase::Started`]
-    /// event — the start edge the turn-state projector turns into the
-    /// web chat's "turn began".
     pub async fn start(&self, turn_id: &TurnId) -> Result<()> {
-        let turn = self.apply(turn_id, |j| j.start()).await?;
-        self.persist_and_publish(turn, TurnPhase::Started).await
+        self.start_state(self.load_state(turn_id).await?).await
     }
 
-    /// Move `InProgress → Completed` with a final output.
-    pub async fn complete(&self, turn_id: &TurnId, output: crate::TurnOutput) -> Result<()> {
-        // The reply's persisted ordinal rides the Completed edge so push reads
-        // exactly that row. `None` for a non-message output (maintenance /
-        // subagent) or an unpersisted reply.
+    async fn start_state(&self, state: TurnState) -> Result<()> {
+        state.status.require(TurnStatusKind::Pending, state.id)?;
+        self.apply(
+            state,
+            TurnStatus::InProgress,
+            None,
+            Some(TurnPhase::Started),
+        )
+        .await
+    }
+
+    pub async fn complete(&self, turn_id: &TurnId, output: TurnOutput) -> Result<()> {
         let reply_ordinal = match &output {
-            crate::TurnOutput::Message { ordinal, .. } => *ordinal,
-            crate::TurnOutput::Structured { .. } => None,
+            TurnOutput::Message { ordinal, .. } => *ordinal,
+            TurnOutput::Structured { .. } => None,
         };
-        let turn = self.apply(turn_id, |j| j.complete(output)).await?;
-        self.persist_and_publish(turn, TurnPhase::Completed { reply_ordinal })
-            .await
+        self.apply(
+            self.load_state(turn_id).await?,
+            TurnStatus::Completed,
+            Some(output),
+            Some(TurnPhase::Completed { reply_ordinal }),
+        )
+        .await
     }
 
-    /// Move to `Failed { reason }`.
     pub async fn fail(&self, turn_id: &TurnId, reason: impl Into<String>) -> Result<()> {
-        let reason = reason.into();
-        let turn = self.apply(turn_id, |j| j.fail(&reason)).await?;
-        self.persist_and_publish(turn, TurnPhase::Failed).await
+        self.apply(
+            self.load_state(turn_id).await?,
+            TurnStatus::Failed {
+                reason: reason.into(),
+            },
+            None,
+            Some(TurnPhase::Failed),
+        )
+        .await
     }
 
-    /// Move to `Cancelled { reason, partial_artifacts }`.
-    ///
-    /// Trips the in-flight cancellation token (if any) before flipping
-    /// the DB row, so the running execution observes the cancel and
-    /// can short-circuit instead of running to completion.
-    ///
-    /// Idempotent on terminal turns: a cancel that races against natural
-    /// completion returns `Ok(())` without touching the row, so admin
-    /// callers don't see a 500 for a turn that finished a moment earlier.
+    /// Signal the owner before the durable write. Already-terminal turns
+    /// are unchanged, including when another writer wins the race.
     pub async fn cancel(
         &self,
         turn_id: &TurnId,
         reason: CancelReason,
         partial_artifacts: Vec<SpanId>,
     ) -> Result<()> {
-        self.cancellation.cancel(turn_id);
-        let turn = self.load_turn(turn_id).await?;
-        if turn.is_terminal() {
-            return Ok(());
-        }
-        let turn = self
-            .apply(turn_id, |j| j.cancel(reason, partial_artifacts.clone()))
+        let turn = self.load_state(turn_id).await?;
+        self.cancel_loaded(turn, reason, partial_artifacts, None)
             .await?;
-        self.persist_and_publish(turn, TurnPhase::Cancelled).await
+        Ok(())
     }
 
-    /// Wait (bounded by `timeout`) until `turn_id`'s in-flight run has fully
-    /// unwound — its `with_turn` scope exited, so any partial row the cancelled
-    /// turn persists is already durable. `/stop` calls this after `cancel` so
-    /// its control events anchor after the cancelled turn's last row instead
-    /// of racing it. No-op once the run has deregistered.
-    pub async fn wait_until_idle(&self, turn_id: &TurnId, timeout: std::time::Duration) {
-        self.cancellation.wait_until_idle(turn_id, timeout).await;
-    }
-
-    /// Boot-time recovery cancel. Same state-machine semantics as
-    /// [`Self::cancel`], but `ended_at` is set to the supplied `at`
-    /// (typically `max(child_step.ended_at)`) instead of `Utc::now()` —
-    /// the process may have crashed long before the next start, so using
-    /// the wall-clock at recovery time would distort duration metrics.
-    ///
-    /// No registered token to trip (the turn is by definition no longer
-    /// running), so this skips the `cancellation.cancel` call.
+    /// Recovery backdates the end to the last observed activity or actor
+    /// crash. Returns true only when this call committed the cancellation.
     pub async fn cancel_at(
         &self,
         turn_id: &TurnId,
         reason: CancelReason,
         partial_artifacts: Vec<SpanId>,
         at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<()> {
-        let turn = self.load_turn(turn_id).await?;
-        if turn.is_terminal() {
-            return Ok(());
-        }
-        let turn = self
-            .apply(turn_id, |j| {
-                j.cancel_at(reason, partial_artifacts.clone(), at)
-            })
-            .await?;
-        self.persist_and_publish(turn, TurnPhase::Cancelled).await
+    ) -> Result<bool> {
+        let turn = self.load_state(turn_id).await?;
+        self.cancel_loaded(turn, reason, partial_artifacts, Some(at))
+            .await
     }
 
-    /// Move to `Stuck { reason }` from `InProgress`.
+    async fn cancel_loaded(
+        &self,
+        mut turn: TurnState,
+        reason: CancelReason,
+        artifacts: Vec<SpanId>,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<bool> {
+        if turn.status.is_terminal() {
+            return Ok(false);
+        }
+        let (reason, artifacts) = if at.is_some() {
+            (reason, artifacts)
+        } else {
+            self.cancellation.cancel(&turn.id, reason, artifacts)
+        };
+        let target = TurnStatus::Cancelled {
+            reason,
+            partial_artifacts: artifacts,
+        };
+        while !turn.status.is_terminal() {
+            if self
+                .commit(
+                    &turn,
+                    &target,
+                    None,
+                    at.unwrap_or_else(Utc::now),
+                    Some(TurnPhase::Cancelled),
+                )
+                .await?
+            {
+                return Ok(true);
+            }
+            // Start or recovery can win the first write. A cancellation
+            // remains valid against the new non-terminal state.
+            turn = self.load_state(&turn.id).await?;
+        }
+        Ok(false)
+    }
+
+    /// Check the durable fence before looking for the scope. Every local
+    /// execution is tracked before insert, so a terminal row with no scope
+    /// cannot acquire a new owner on redelivery.
+    pub async fn wait_until_idle(
+        &self,
+        id: &TurnId,
+        timeout: std::time::Duration,
+    ) -> Result<TurnIdle> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let Ok(row) = tokio::time::timeout_at(deadline, self.state(id)).await else {
+            return Ok(TurnIdle::TimedOut);
+        };
+        let Some(turn) = row? else {
+            return Ok(TurnIdle::Unconfirmed);
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        Ok(
+            match self.cancellation.wait_until_idle(id, remaining).await {
+                TurnIdle::Unconfirmed if turn.status.is_terminal() => TurnIdle::Exited,
+                outcome => outcome,
+            },
+        )
+    }
+
     pub async fn stuck(&self, turn_id: &TurnId, reason: impl Into<String>) -> Result<()> {
         let reason = reason.into();
-        let turn = self.apply(turn_id, |j| j.stuck(&reason)).await?;
-        self.persist(turn).await
+        self.apply(
+            self.load_state(turn_id).await?,
+            TurnStatus::Stuck { reason },
+            None,
+            None,
+        )
+        .await
     }
 
-    /// Move `Stuck → InProgress`.
-    pub async fn recover(&self, turn_id: &TurnId, reason: impl Into<String>) -> Result<()> {
-        let reason = reason.into();
-        let turn = self.apply(turn_id, |j| j.recover(&reason)).await?;
-        self.persist(turn).await
+    pub async fn recover(&self, turn_id: &TurnId, _reason: impl Into<String>) -> Result<()> {
+        let state = self.load_state(turn_id).await?;
+        state.status.require(TurnStatusKind::Stuck, state.id)?;
+        self.apply(state, TurnStatus::InProgress, None, None).await
     }
 
     pub async fn get(&self, turn_id: &TurnId) -> Result<Option<Turn>> {
@@ -276,7 +382,7 @@ impl TurnLifecycle {
             Some(k) => self.store.list_by_status_kind(k.as_snake_case()).await?,
             None => self.store.list_all().await?,
         };
-        rows.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+        rows.sort_by_key(|b| std::cmp::Reverse(b.header.created_at));
         rows.into_iter().map(Turn::from_row).collect()
     }
 
@@ -350,10 +456,7 @@ impl TurnLifecycle {
         Ok((turns, total))
     }
 
-    /// Non-terminal turns for one session, status-filtered at the store rather
-    /// than loaded whole and retained. Used by `/stop` to find the in-flight
-    /// turn + background children without a full-history load on a long-lived
-    /// session.
+    /// Full non-terminal turns for recovery, status-filtered at the store.
     pub async fn list_active_by_session(
         &self,
         session_id: &baybo_model::SessionId,
@@ -386,11 +489,8 @@ impl TurnLifecycle {
             .collect())
     }
 
-    /// Non-terminal turns for one session that represent user-visible
-    /// turn activity. This centralizes the `Turn::is_chat_turn` filter so
-    /// callers such as `/stop`, crash recovery, and TurnState projection
-    /// do not each re-define "active reply" for themselves. A `/compact`
-    /// has its own input kind, so it is correctly excluded here.
+    /// Full non-terminal chat turns. Callers that only interrupt work can
+    /// use [`Self::active_chat_turn_ids`] to skip loading input and output.
     pub async fn list_active_chat_turns_by_session(
         &self,
         session_id: &baybo_model::SessionId,
@@ -413,7 +513,7 @@ impl TurnLifecycle {
         &self,
         session_id: &baybo_model::SessionId,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-        let turns = self.list_active_chat_turns_by_session(session_id).await?;
+        let turns = self.active_chat_states(session_id).await?;
         Ok(turns
             .into_iter()
             .map(|j| j.started_at.unwrap_or(j.created_at))
@@ -431,13 +531,31 @@ impl TurnLifecycle {
         Ok(self.store.session_turn_bounds(session_ids).await?)
     }
 
-    /// Direct children of `parent_turn_id` (one level). Used by `/stop`'s
-    /// subtree walk to stamp `UserStopped` on (and back-stop the cancellation
-    /// of) in-flight descendant turns such as foreground subagents. Foreground
-    /// children are descendants of the turn's loop cancel token, so cancelling
-    /// the turn already cascades into them — this walk wins the
-    /// `UserStopped`-vs-`ParentCancelled` reason race and guards any future
-    /// child that re-anchors off the actor token.
+    /// IDs only, for interruption paths that do not need the original input.
+    pub async fn active_chat_turn_ids(&self, session: &SessionId) -> Result<Vec<TurnId>> {
+        Ok(self
+            .active_chat_states(session)
+            .await?
+            .into_iter()
+            .map(|s| s.id)
+            .collect())
+    }
+
+    async fn active_chat_states(&self, session: &SessionId) -> Result<Vec<TurnState>> {
+        let mut active = Vec::new();
+        for header in self.store.active_headers(session).await? {
+            let state = self.decode_state(header).await?;
+            if !state.status.is_terminal() && state.kind.is_chat_turn() {
+                active.push(state);
+            }
+        }
+        Ok(active)
+    }
+
+    pub async fn active_child_ids(&self, parent: &TurnId) -> Result<Vec<TurnId>> {
+        Ok(self.store.active_child_ids(parent).await?)
+    }
+
     pub async fn list_children(&self, parent_turn_id: &TurnId) -> Result<Vec<Turn>> {
         self.store
             .list_children(parent_turn_id)
@@ -447,51 +565,86 @@ impl TurnLifecycle {
             .collect()
     }
 
-    async fn apply<F>(&self, turn_id: &TurnId, f: F) -> Result<Turn>
-    where
-        F: FnOnce(&mut Turn) -> Result<TurnTransition>,
-    {
-        let mut turn = self.load_turn(turn_id).await?;
-        // The state machine returns a legality receipt for the edge; the
-        // edge has already mutated `turn`, and the per-transition audit
-        // table (`turn_transitions`) was retired in the 2026-07
-        // unused-column audit, so the receipt is dropped here.
-        let _transition = f(&mut turn)?;
-        Ok(turn)
+    async fn decode_state(&self, h: TurnHeader) -> Result<TurnState> {
+        if h.origin.is_some() {
+            return TurnState::from_header(h);
+        }
+        // A concurrent transition may have upgraded this row since the header read.
+        let row = self
+            .store
+            .get(&h.id)
+            .await?
+            .ok_or_else(|| TurnError::NotFound(h.id.to_string()))?;
+        if row.header.origin.is_some() {
+            return TurnState::from_header(row.header);
+        }
+        Ok(TurnState::legacy(Turn::from_row(row)?))
     }
 
-    async fn persist(&self, turn: Turn) -> Result<()> {
-        self.store.save(&turn.to_row()?).await?;
-        Ok(())
+    async fn state(&self, id: &TurnId) -> Result<Option<TurnState>> {
+        match self.store.header(id).await? {
+            Some(h) => Ok(Some(self.decode_state(h).await?)),
+            None => Ok(None),
+        }
     }
 
-    /// Persist a transition, then fire its lifecycle event on the
-    /// broadcast bus. Publish happens **after** the store write succeeds
-    /// so a subscriber that races back into the lifecycle (e.g. to look
-    /// the turn up by id, or to recompute `active_turn_started_at`) is
-    /// guaranteed to see the new row. Send errors are dropped on the
-    /// floor — broadcast `send` only fails when there are no subscribers,
-    /// which is the normal state for a process with no live chat tab and
-    /// no in-flight subagent.
-    async fn persist_and_publish(&self, turn: Turn, phase: TurnPhase) -> Result<()> {
-        let event = TurnLifecycleEvent {
+    async fn load_state(&self, id: &TurnId) -> Result<TurnState> {
+        self.state(id)
+            .await?
+            .ok_or_else(|| TurnError::NotFound(format!("turn {id}")))
+    }
+
+    async fn apply(
+        &self,
+        state: TurnState,
+        target: TurnStatus,
+        output: Option<TurnOutput>,
+        phase: Option<TurnPhase>,
+    ) -> Result<()> {
+        if self
+            .commit(&state, &target, output.as_ref(), Utc::now(), phase)
+            .await?
+        {
+            return Ok(());
+        }
+        let winner = self.load_state(&state.id).await?;
+        Err(TurnError::InvalidTransition(format!(
+            "turn {} changed to {} before {}",
+            state.id,
+            winner.status,
+            target.kind()
+        )))
+    }
+
+    async fn commit(
+        &self,
+        state: &TurnState,
+        target: &TurnStatus,
+        output: Option<&TurnOutput>,
+        at: chrono::DateTime<Utc>,
+        phase: Option<TurnPhase>,
+    ) -> Result<bool> {
+        let (update, upgrade) = state.update(target, output, at)?;
+        let changed = self.store.transition(update, upgrade).await?;
+        if changed && let Some(phase) = phase {
+            self.publish(state, phase);
+        }
+        Ok(changed)
+    }
+
+    fn publish(&self, turn: &TurnState, phase: TurnPhase) {
+        let _ = self.lifecycle_events.send(TurnLifecycleEvent {
             turn_id: turn.id,
             session_id: turn.session_id.clone(),
             parent_turn_id: turn.parent_turn_id,
             phase,
-            kind: turn.input_kind(),
-        };
-        self.persist(turn).await?;
-        let _ = self.lifecycle_events.send(event);
-        Ok(())
+            kind: turn.kind,
+        });
     }
 
     async fn load_turn(&self, turn_id: &TurnId) -> Result<Turn> {
-        self.store
-            .get(turn_id)
+        self.get(turn_id)
             .await?
-            .map(Turn::from_row)
-            .transpose()?
             .ok_or_else(|| TurnError::NotFound(format!("turn {turn_id}")))
     }
 }
@@ -499,8 +652,9 @@ impl TurnLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TurnInput;
     use crate::test_support::MemoryTurnStore;
-    use baybo_model::ContentBlock;
+    use baybo_model::{ContentBlock, TriggerKind};
 
     fn user_chat_input() -> TurnInput {
         TurnInput::UserChat {
@@ -541,6 +695,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_rechecks_a_stale_pending_snapshot_after_start() {
+        let lc = make_lifecycle();
+        let mut events = lc.subscribe_lifecycle_events();
+        let pending = lc
+            .start_turn(
+                SessionId::from("session"),
+                TriggerKind::User,
+                user_chat_input(),
+                None,
+            )
+            .await
+            .unwrap();
+        let id = pending.id;
+        let guard = lc.cancellation.track(id);
+        lc.start(&id).await.unwrap();
+        let started = lc.load_turn(&id).await.unwrap().started_at;
+        let artifact = SpanId::new();
+        assert!(
+            lc.cancel_loaded(
+                TurnState::from_turn(&pending),
+                CancelReason::UserStopped,
+                vec![artifact],
+                None
+            )
+            .await
+            .unwrap()
+        );
+        let token = CancellationToken::new();
+        guard.register(&token).unwrap();
+        assert!(token.is_cancelled());
+        let winner = lc.load_turn(&id).await.unwrap();
+        assert_eq!(winner.started_at, started);
+        assert_eq!(
+            winner.status,
+            TurnStatus::Cancelled {
+                reason: CancelReason::UserStopped,
+                partial_artifacts: vec![artifact],
+            }
+        );
+        assert_eq!(events.try_recv().unwrap().phase, TurnPhase::Started);
+        assert_eq!(events.try_recv().unwrap().phase, TurnPhase::Cancelled);
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_before_registration_cannot_confirm_exit_until_scope_drops() {
+        use std::time::Duration;
+        let lc = make_lifecycle();
+        let turn = lc
+            .start_turn(
+                SessionId::from("session"),
+                TriggerKind::User,
+                user_chat_input(),
+                None,
+            )
+            .await
+            .unwrap();
+        let id = turn.id;
+        assert_eq!(
+            lc.wait_until_idle(&id, Duration::ZERO).await.unwrap(),
+            TurnIdle::Unconfirmed
+        );
+        let guard = lc.cancellation.track(id);
+        lc.cancel(&id, CancelReason::UserStopped, vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            lc.wait_until_idle(&id, Duration::ZERO).await.unwrap(),
+            TurnIdle::TimedOut
+        );
+        let token = CancellationToken::new();
+        guard.register(&token).unwrap();
+        assert!(token.is_cancelled());
+        assert!(lc.start(&id).await.is_err());
+        drop(guard);
+        assert_eq!(
+            lc.wait_until_idle(&id, Duration::ZERO).await.unwrap(),
+            TurnIdle::Exited
+        );
+    }
+
+    #[tokio::test]
     async fn cancel_trips_registered_token_and_unregisters_via_guard() {
         let lc = make_lifecycle();
         let turn = lc
@@ -555,7 +791,8 @@ mod tests {
         lc.start(&turn.id).await.unwrap();
 
         let token = CancellationToken::new();
-        let guard = lc.register_running(turn.id, token.clone());
+        let guard = lc.cancellation.track(turn.id);
+        guard.register(&token).unwrap();
         assert!(!token.is_cancelled());
 
         // External cancel observes the token before flipping the row.
@@ -581,7 +818,8 @@ mod tests {
             .await
             .unwrap();
         lc.start(&turn2.id).await.unwrap();
-        let _turn2_guard = lc.register_running(turn2.id, unrelated_token.clone());
+        let turn2_guard = lc.cancellation.track(turn2.id);
+        turn2_guard.register(&unrelated_token).unwrap();
         // Cancelling turn (already terminal) should not trip turn2's token.
         let _ = lc.cancel(&turn.id, CancelReason::UserPreempt, vec![]).await;
         assert!(

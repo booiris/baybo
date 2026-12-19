@@ -195,6 +195,46 @@ fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> anyhow:
 /// here (databases created from this baseline).
 const ADD_COLUMNS: &[AddColumn] = &[
     AddColumn {
+        table: "turns",
+        column: "origin",
+        definition: "TEXT",
+    },
+    AddColumn {
+        table: "turns",
+        column: "status_detail",
+        definition: "TEXT",
+    },
+    AddColumn {
+        table: "turns",
+        column: "final_result",
+        definition: "TEXT",
+    },
+    AddColumn {
+        table: "turns",
+        column: "result_payload_hash",
+        definition: "BLOB",
+    },
+    AddColumn {
+        table: "turns",
+        column: "emitted_span_ids",
+        definition: "TEXT",
+    },
+    AddColumn {
+        table: "turns",
+        column: "created_subus_ns",
+        definition: "INTEGER NOT NULL DEFAULT 0",
+    },
+    AddColumn {
+        table: "turns",
+        column: "started_subus_ns",
+        definition: "INTEGER NOT NULL DEFAULT 0",
+    },
+    AddColumn {
+        table: "turns",
+        column: "ended_subus_ns",
+        definition: "INTEGER NOT NULL DEFAULT 0",
+    },
+    AddColumn {
         table: "sessions",
         column: "token_anchor_model",
         definition: "TEXT",
@@ -1069,6 +1109,16 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     created_at               INTEGER NOT NULL,
                     started_at               INTEGER,
                     ended_at                 INTEGER,
+                    created_subus_ns         INTEGER NOT NULL DEFAULT 0,
+                    started_subus_ns         INTEGER NOT NULL DEFAULT 0,
+                    ended_subus_ns           INTEGER NOT NULL DEFAULT 0,
+                    -- NULL origin marks a legacy snapshot. Once converted,
+                    -- data and its hash belong exclusively to the input.
+                    origin                   TEXT,
+                    status_detail            TEXT,
+                    final_result             TEXT,
+                    result_payload_hash      BLOB,
+                    emitted_span_ids         TEXT,
                     data                     TEXT NOT NULL,
                     data_payload_hash        BLOB
                 );
@@ -1580,6 +1630,9 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
     payload::migrate_text_hashes_to_blob(conn)?;
     drop_retired_schema_objects(conn)?;
     payload::install_refcount_triggers(conn)?;
+    if !has_column(conn, "turns_read", "result_payload_hash")? {
+        conn.execute("DROP VIEW IF EXISTS turns_read", [])?;
+    }
 
     // Views, indexes, and triggers are installed after migrations so future
     // entries may add columns that these objects reference. `IF NOT EXISTS`
@@ -1604,11 +1657,17 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
          CREATE VIEW IF NOT EXISTS turns_read AS
          SELECT t.id, t.session_id, t.parent_turn_id, t.kind, t.status_kind,
                 t.created_at, t.started_at, t.ended_at,
+                t.created_subus_ns, t.started_subus_ns, t.ended_subus_ns,
+                t.origin, t.status_detail, t.emitted_span_ids,
+                CASE WHEN t.result_payload_hash IS NULL
+                     THEN t.final_result ELSE result.data END AS final_result,
+                t.result_payload_hash,
                 CASE WHEN t.data_payload_hash IS NULL
                      THEN t.data ELSE cp.data END AS data,
                 t.data_payload_hash
            FROM turns t
-           LEFT JOIN content_payloads cp ON cp.hash = t.data_payload_hash;
+           LEFT JOIN content_payloads cp ON cp.hash = t.data_payload_hash
+           LEFT JOIN content_payloads result ON result.hash = t.result_payload_hash;
 
          CREATE VIEW IF NOT EXISTS steps_read AS
          SELECT s.id,
@@ -2700,7 +2759,7 @@ mod tests {
                 .await
                 .expect("load turn")
                 .expect("turn exists")
-                .data,
+                .input,
             turn_json
         );
 

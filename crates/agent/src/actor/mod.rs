@@ -867,7 +867,7 @@ impl AgentActor {
             &self.volatile.turn_lifecycle,
             // Nothing to interrupt: the turn only names an existing row.
             CancellationToken::new(),
-            crate::runtime::scope::TurnSpec {
+            baybo_turn::TurnSpec {
                 session_id: self.durable.session.id.clone(),
                 origin: self.durable.session.trigger.kind(),
                 input: TurnInput::CronNotification {
@@ -995,7 +995,7 @@ impl AgentActor {
             // Not a cancellable turn: the append is one store write with
             // nothing to interrupt. The token is never tripped.
             CancellationToken::new(),
-            crate::runtime::scope::TurnSpec {
+            baybo_turn::TurnSpec {
                 session_id: session_id.clone(),
                 origin,
                 input: TurnInput::CronNotification {
@@ -1565,10 +1565,7 @@ impl AgentActor {
         Ok(())
     }
 
-    /// Run the agent loop for a subagent-spawned session. Distinct from
-    /// `handle_user_input` because the TurnInput must be `Spawned` (not
-    /// `UserChat`) so `TurnLifecycle::start_turn`'s allowed-for check
-    /// passes regardless of the inherited trigger kind.
+    /// A spawned turn records its parent and inherits the session root trigger.
     async fn handle_subagent_spawned(
         &mut self,
         incoming: IncomingMessage,

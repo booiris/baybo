@@ -1,6 +1,7 @@
 # Baybo Work 设计与实施计划
 
-**状态　设计提案，尚未实现。** 适用范围是单 workspace、单常驻 Gateway 和 SQLite。
+**状态　Work 与 Personal 仍是设计提案。** 第 04 项的[通用 Turn 生命周期](../modules/turn.md#delivery-and-ownership)已实现，受限 Worker 和常驻调度尚未接入。
+适用范围是单 workspace、单常驻 Gateway 和 SQLite。
 本文定义跨轮工作的语义、Personal 首版的执行契约和交付顺序。
 [Personal Agent](personal-agent.md) 负责产品行为、权限及交互，
 [Event Log](event-log.md) 负责通用事件、消费进度与回放。
@@ -163,9 +164,10 @@ Personal 的一次派工一旦有了终态 Turn，真正重试必须使用新派
    预分配的 `turn_id`、`through_seq` 和本次授权，预留本地额度，追加 `AttemptClaimed`。
    失败者不占名额、不发消息。只把 `(consumed_seq, through_seq]` 内的输入交给本轮。
 4. **执行。** 先订阅 Turn 生命周期，再向指定 Worker 发送有界请求。
-   `with_turn` 按预分配 ID 创建或查回 Turn，只有首次创建者可以执行。
-   命中旧行须核对会话、Work、派工及输入范围，任一冲突都停止并告警。
-   注册取消令牌后复核派工资格，再开始推理。执行过程中每次能力调用都要重新核权。
+   Worker 调用 [`with_turn_id`](../modules/agent.md#turn-execution-and-redelivery)，只有首次插入成功者可以进入执行体。
+   Turn 核对会话、根触发来源、父 Turn 和完整输入。05 负责核对 Work、派工及输入范围，
+   重送时按领取快照重建同一份 `TurnSpec`。身份冲突时停止处理并告警。
+   在执行体内先复核派工资格，再调用模型。执行过程中每次能力调用都要重新核权。
 5. **结算。** 从持久 Turn 读取并校验结构化报告。按当前 Work、活跃派工、Turn 和允许的
    状态条件结算，同时释放预留、记录 `AttemptEnded`、更新消费水位和下一状态。
    如需交付，同事务写入 `NotificationRequested`。重复报告查回原结论，旧派工不能释放新派工的额度。
@@ -229,12 +231,15 @@ Worker 向 [`TurnOutput::Structured`](../../crates/turn/src/kind.rs) 写入带�
 | 已停止，旧闹钟或报告迟到 | 对照调度版本和派工 ID 记录抑制决定 | 重新激活终态任务 |
 | 消息已追加，游标尚未确认 | 使用通知事件 ID 查回原行再确认 | 第二条相同消息 |
 
-**取消有两个完成条件。** 持久化停止请求后立即禁用订阅、作废调度版本和未发报告。
-若没有活跃派工，直接取消。有派工时进入 `Stopping`，发送针对指定 Turn 的取消并等待
-执行作用域退出。启动路径要在停止已提交时拒绝旧请求，尚未创建 Turn 的派工也须确认不会再启动。
-确认退出后才能释放名额和提交 `Cancelled`。超时保留 `Stopping`，显示原因并继续对账。
-只看 Turn 终态或调用现有 [`wait_until_idle`](../../crates/turn/src/cancellation_registry.rs)
-都不足以证明退出，后者目前不区分正常退出和超时。
+**停止与释放名额。** 持久化停止请求时禁用订阅、作废调度版本和未发报告。
+若没有活跃派工，直接取消。有派工时进入 `Stopping`，启动路径据此拒绝旧请求。
+随后在事务外通过同一个 [`TurnLifecycle`](../modules/turn.md#cancellation-and-exit-confirmation) 完成两步操作。
+
+1. 用原派工的 `turn_id` 和 `TurnSpec` 调用 `cancel_or_create(turn_id, spec, reason)`。
+   Turn 尚未创建时，直接插入取消终态，阻止迟到投递。已有终态保持原样。身份冲突或写入失败时保留派工并告警。
+2. 调用 `wait_until_idle(&turn_id, timeout)`。只有 `TurnIdle::Exited` 确认本地执行作用域已退出，
+   才能按当前派工条件释放预留并提交 Work 的 `Cancelled`。`TimedOut`、`Unconfirmed` 或查询失败时
+   保留 `Stopping` 和名额，显示原因并继续对账。即使已经收到终态广播，也不能跳过这一步。
 
 运行中靠事件唤醒和分批补扫。进程停机时停止领取，限时等待已启动执行，把未决工作留给恢复。
 停机不等于用户停止。任何路径都保留会话、原始对话、摘要游标和绑定。
@@ -290,14 +295,15 @@ flowchart TB
 - 验收并发领取只有一个胜者、输入 11 先于 10 分派、执行中补充、旧问题回答、
   旧报告迟到和重复释放预算。每处事件写入失败都应回滚对应状态。
 
-**04　Turn 幂等启动与退出确认**　可与 01 并行。
+**04　Turn 幂等启动与退出确认**　已实现，独立于 01。
 
-- 扩展 [`with_turn`](../../crates/agent/src/runtime/scope.rs) 和
-  [`TurnLifecycle`](../../crates/turn/src/lifecycle.rs) 支持指定 ID 创建或查回，
-  普通调用保留自动生成 ID 的行为。为 [Turn 持久化](../../crates/storage/src/sqlite/turn.rs)
-  加入条件状态转换，冲突回读胜者，提供明确区分退出和超时的结果。
-- 同一 ID 重送执行体只运行一次。覆盖取消先于注册、启动与停止交错、完成和取消竞争、
-  Actor 异常退出及超时。已有 Chat、Cron 和 Subagent 的执行和取消均需回归。
+- [`with_turn_id`](../../crates/agent/src/runtime/scope.rs) 成功时返回 `TurnRun::Executed`、
+  `Active` 或 `Terminal`。后两者只返回已有快照。`Active` 包含待启动和卡住的行，
+  不能据此断定执行体仍然存活。普通 `with_turn` 仍自动生成 ID。
+- [`TurnLifecycle`](../../crates/turn/src/lifecycle.rs) 通过[条件写入](../modules/storage.md#transaction-boundaries)
+  处理完成、失败和取消竞争，只有成功写入者广播。05 复用执行入口，06 按[恢复与停止](#恢复与停止)对账。
+- 验收覆盖同一 ID 并发重送、身份冲突、注册前后取消、终态竞争、Actor 异常退出、启动恢复和超时。
+  普通 Chat、Cron 和 Subagent 的执行与取消仍需回归。
 
 ### 第二阶段　交付能随时接单的个人助手
 
@@ -367,7 +373,7 @@ flowchart TB
 
 ## 上线与验收
 
-**建议的第一批开发**　先并行做 01 和 04。01 合并后分开做 02 和 03。
+**建议的第一批开发**　04 已提供 Turn 执行基础。01 合并后可并行做 02 和 03。
 此时可用两个独立消费者读取真实的看板结算，另用测试执行器跑完 Work 的领取和结算。
 如果目标只是先验证主动触发，优先演示 01、02 的真实事件读取与回放。
 如果目标是让用户尽快试用，沿 03、04 汇合到 05 至 08，暂不依赖看板和时钟。

@@ -6,32 +6,51 @@ use crate::StorageError;
 
 pub type Result<T> = std::result::Result<T, StorageError>;
 
-/// Persistence row for a turn.
-///
-/// The full domain `Turn` (with its state machine and rich field types)
-/// is serialized into `data`; the remaining fields are projected out so
-/// the backend can index/filter without deserializing. `baybo-turn` owns
-/// the `Turn` type and converts to/from this row at the persistence
-/// boundary (`Turn::to_row` / `Turn::from_row`) — that keeps the turn state
-/// machine out of this leaf crate while still letting `TurnStore` live
-/// here alongside every other store contract.
+/// Columns needed to decide a transition or project activity without reading payloads.
 #[derive(Debug, Clone)]
-pub struct TurnRow {
+pub struct TurnHeader {
     pub id: TurnId,
     pub session_id: SessionId,
     pub parent_turn_id: Option<TurnId>,
-    /// The turn's input kind rendered as its wire string. Denormalised
-    /// for display only — never filtered in SQL (`from_row` rebuilds the
-    /// whole `Turn` from `data`).
+    /// NULL identifies rows whose original snapshot must be decoded by baybo-turn.
+    pub origin: Option<String>,
     pub kind: String,
-    /// `TurnStatusKind` rendered as its snake_case string — drives the
-    /// `list_by_status_kind` / `list_recoverable` filters.
     pub status_kind: String,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
-    /// The serialized `Turn` aggregate. Opaque to this layer.
-    pub data: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnRow {
+    pub header: TurnHeader,
+    /// Untagged input fields, or a legacy snapshot when the origin column is NULL.
+    pub input: String,
+    pub status_detail: Option<String>,
+    pub final_result: Option<String>,
+    pub emitted_span_ids: Option<String>,
+}
+
+/// A conditional lifecycle write. The existing input stays in place.
+#[derive(Debug)]
+pub struct TurnUpdate {
+    pub id: TurnId,
+    pub expected_status: String,
+    pub status_kind: String,
+    pub status_detail: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub final_result: Option<String>,
+}
+
+/// Immutable fields extracted once, only for a row with no origin column value.
+#[derive(Debug)]
+pub struct TurnUpgrade {
+    pub origin: String,
+    pub kind: String,
+    pub input: String,
+    pub created_at: DateTime<Utc>,
+    pub emitted_span_ids: Option<String>,
 }
 
 /// Per-session turn aggregates for list surfaces: how many turns a
@@ -43,7 +62,7 @@ pub struct SessionTurnStats {
     pub session_id: SessionId,
     pub turn_count: usize,
     /// `TurnStatusKind` of the latest turn, rendered as its snake_case
-    /// wire string (same encoding as [`TurnRow::status_kind`]).
+    /// wire string (same encoding as [`TurnHeader::status_kind`]).
     pub latest_status_kind: String,
 }
 
@@ -66,7 +85,7 @@ pub struct SessionTurnBounds {
     /// pending/in_progress/stuck spelling.
     pub live: bool,
     /// `status_kind` of the newest turn by `created_at`, same encoding as
-    /// [`TurnRow::status_kind`].
+    /// [`TurnHeader::status_kind`].
     pub latest_status_kind: String,
 }
 
@@ -76,21 +95,26 @@ impl SessionTurnBounds {
     pub fn fold(session_id: &SessionId, rows: &[TurnRow]) -> Option<Self> {
         let first_started_at = rows
             .iter()
-            .map(|r| r.started_at.unwrap_or(r.created_at))
+            .map(|r| r.header.started_at.unwrap_or(r.header.created_at))
             .min()?;
-        let live = rows.iter().any(|r| r.ended_at.is_none());
+        let live = rows.iter().any(|r| r.header.ended_at.is_none());
         // An open turn leaves the whole session open — a max over just the
         // closed ones would report a duration that quietly stopped growing
         // while the child was still working.
         let last_ended_at = if live {
             None
         } else {
-            rows.iter().filter_map(|r| r.ended_at).max()
+            rows.iter().filter_map(|r| r.header.ended_at).max()
         };
         let latest_status_kind = rows
             .iter()
-            .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)))
-            .map(|r| r.status_kind.clone())?;
+            .max_by(|a, b| {
+                a.header
+                    .created_at
+                    .cmp(&b.header.created_at)
+                    .then(a.header.id.cmp(&b.header.id))
+            })
+            .map(|r| r.header.status_kind.clone())?;
         Some(Self {
             session_id: session_id.clone(),
             first_started_at,
@@ -105,15 +129,19 @@ impl SessionTurnBounds {
 /// rich `baybo-turn` types so the contract stays in this leaf crate.
 #[async_trait]
 pub trait TurnStore: Send + Sync {
+    /// Insert once. An existing ID returns [`StorageError::Conflict`].
     async fn create(&self, turn: &TurnRow) -> Result<()>;
     async fn get(&self, turn_id: &TurnId) -> Result<Option<TurnRow>>;
-    /// Persist the mutable state of a turn (status, timestamps, payload).
-    async fn save(&self, turn: &TurnRow) -> Result<()>;
+    async fn header(&self, turn_id: &TurnId) -> Result<Option<TurnHeader>>;
+    async fn active_headers(&self, session_id: &SessionId) -> Result<Vec<TurnHeader>>;
+    async fn active_child_ids(&self, parent: &TurnId) -> Result<Vec<TurnId>>;
+    /// Atomically replace mutable state if the stored status still matches.
+    /// A lost race returns false, a missing row returns [`StorageError::NotFound`].
+    /// Only an unconverted row can accept an upgrade, in the same transaction.
+    async fn transition(&self, update: TurnUpdate, upgrade: Option<TurnUpgrade>) -> Result<bool>;
     async fn list_by_session(&self, session_id: &SessionId) -> Result<Vec<TurnRow>>;
-    /// Non-terminal turns (`pending` / `in_progress` / `stuck`) for one session,
-    /// scoped + status-filtered at the store. Lets callers (e.g. `/stop`) find
-    /// a session's live turns without loading a long-lived session's entire
-    /// turn history just to filter it down to the few in flight.
+    /// Full non-terminal rows for one session. Interruption and activity
+    /// queries use [`Self::active_headers`] to avoid reading payloads.
     async fn list_active_by_session(&self, session_id: &SessionId) -> Result<Vec<TurnRow>>;
     /// Every session that has at least one non-terminal turn, as one
     /// grouped query rather than a [`Self::list_active_by_session`] per

@@ -9,12 +9,12 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use baybo_model::{SessionId, TurnId};
-use baybo_store::turn::Result;
-use baybo_store::{SessionTurnStats, TurnRow, TurnStore};
+use baybo_store::turn::{Result, TurnHeader, TurnUpdate, TurnUpgrade};
+use baybo_store::{SessionTurnStats, StorageError, TurnRow, TurnStore};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 
-/// In-memory `TurnStore` for tests. Keyed by `row.id`.
+/// In-memory `TurnStore` for tests. Keyed by `row.header.id`.
 #[derive(Debug, Default)]
 pub struct MemoryTurnStore {
     turns: Mutex<HashMap<TurnId, TurnRow>>,
@@ -37,7 +37,13 @@ impl MemoryTurnStore {
 #[async_trait]
 impl TurnStore for MemoryTurnStore {
     async fn create(&self, turn: &TurnRow) -> Result<()> {
-        self.turns.lock().insert(turn.id, turn.clone());
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            self.turns.lock().entry(turn.header.id)
+        {
+            slot.insert(turn.clone());
+        } else {
+            return Err(StorageError::Conflict(turn.header.id.to_string()));
+        }
         Ok(())
     }
 
@@ -45,9 +51,55 @@ impl TurnStore for MemoryTurnStore {
         Ok(self.turns.lock().get(turn_id).cloned())
     }
 
-    async fn save(&self, turn: &TurnRow) -> Result<()> {
-        self.turns.lock().insert(turn.id, turn.clone());
-        Ok(())
+    async fn header(&self, id: &TurnId) -> Result<Option<TurnHeader>> {
+        Ok(self.turns.lock().get(id).map(|r| r.header.clone()))
+    }
+
+    async fn active_headers(&self, session: &SessionId) -> Result<Vec<TurnHeader>> {
+        Ok(self
+            .turns
+            .lock()
+            .values()
+            .map(|r| &r.header)
+            .filter(|h| &h.session_id == session && h.ended_at.is_none())
+            .cloned()
+            .collect())
+    }
+
+    async fn active_child_ids(&self, parent: &TurnId) -> Result<Vec<TurnId>> {
+        Ok(self
+            .turns
+            .lock()
+            .values()
+            .map(|r| &r.header)
+            .filter(|h| h.parent_turn_id.as_ref() == Some(parent) && h.ended_at.is_none())
+            .map(|h| h.id)
+            .collect())
+    }
+
+    async fn transition(&self, update: TurnUpdate, upgrade: Option<TurnUpgrade>) -> Result<bool> {
+        let mut turns = self.turns.lock();
+        let row = turns
+            .get_mut(&update.id)
+            .ok_or_else(|| StorageError::NotFound(update.id.to_string()))?;
+        if row.header.status_kind != update.expected_status
+            || row.header.origin.is_none() != upgrade.is_some()
+        {
+            return Ok(false);
+        }
+        if let Some(old) = upgrade {
+            row.header.origin = Some(old.origin);
+            row.header.kind = old.kind;
+            row.header.created_at = old.created_at;
+            row.input = old.input;
+            row.emitted_span_ids = old.emitted_span_ids;
+        }
+        row.header.status_kind = update.status_kind;
+        row.header.started_at = update.started_at;
+        row.header.ended_at = update.ended_at;
+        row.status_detail = update.status_detail;
+        row.final_result = update.final_result;
+        Ok(true)
     }
 
     async fn list_by_session(&self, session_id: &SessionId) -> Result<Vec<TurnRow>> {
@@ -55,7 +107,7 @@ impl TurnStore for MemoryTurnStore {
             .turns
             .lock()
             .values()
-            .filter(|j| &j.session_id == session_id)
+            .filter(|j| &j.header.session_id == session_id)
             .cloned()
             .collect())
     }
@@ -65,10 +117,7 @@ impl TurnStore for MemoryTurnStore {
             .turns
             .lock()
             .values()
-            .filter(|j| {
-                &j.session_id == session_id
-                    && matches!(j.status_kind.as_str(), "pending" | "in_progress" | "stuck")
-            })
+            .filter(|j| &j.header.session_id == session_id && j.header.ended_at.is_none())
             .cloned()
             .collect())
     }
@@ -78,8 +127,8 @@ impl TurnStore for MemoryTurnStore {
             .turns
             .lock()
             .values()
-            .filter(|j| matches!(j.status_kind.as_str(), "pending" | "in_progress" | "stuck"))
-            .map(|j| j.session_id.clone())
+            .filter(|j| j.header.ended_at.is_none())
+            .map(|j| j.header.session_id.clone())
             .collect();
         out.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         out.dedup();
@@ -91,7 +140,7 @@ impl TurnStore for MemoryTurnStore {
             .turns
             .lock()
             .values()
-            .filter(|j| j.status_kind == status_kind)
+            .filter(|j| j.header.status_kind == status_kind)
             .cloned()
             .collect())
     }
@@ -101,7 +150,7 @@ impl TurnStore for MemoryTurnStore {
             .turns
             .lock()
             .values()
-            .filter(|j| matches!(j.status_kind.as_str(), "pending" | "in_progress" | "stuck"))
+            .filter(|j| j.header.ended_at.is_none())
             .cloned()
             .collect())
     }
@@ -111,7 +160,7 @@ impl TurnStore for MemoryTurnStore {
             .turns
             .lock()
             .values()
-            .filter(|j| j.parent_turn_id.as_ref() == Some(parent_turn_id))
+            .filter(|j| j.header.parent_turn_id.as_ref() == Some(parent_turn_id))
             .cloned()
             .collect())
     }
@@ -130,10 +179,10 @@ impl TurnStore for MemoryTurnStore {
             .turns
             .lock()
             .values()
-            .filter(|j| status_kind.is_none_or(|k| j.status_kind == k))
+            .filter(|j| status_kind.is_none_or(|k| j.header.status_kind == k))
             .cloned()
             .collect();
-        rows.sort_by_key(|j| std::cmp::Reverse(j.created_at));
+        rows.sort_by_key(|j| std::cmp::Reverse(j.header.created_at));
         let total = rows.len();
         let page = rows.into_iter().skip(offset).take(limit).collect();
         Ok((page, total))
@@ -144,22 +193,22 @@ impl TurnStore for MemoryTurnStore {
             .turns
             .lock()
             .values()
-            .filter(|j| j.status_kind == status_kind)
+            .filter(|j| j.header.status_kind == status_kind)
             .count())
     }
 
     async fn session_turn_stats(&self) -> Result<Vec<SessionTurnStats>> {
         let mut by_session: HashMap<SessionId, (usize, DateTime<Utc>, String)> = HashMap::new();
         for j in self.turns.lock().values() {
-            let entry = by_session.entry(j.session_id.clone()).or_insert((
+            let entry = by_session.entry(j.header.session_id.clone()).or_insert((
                 0,
-                j.created_at,
-                j.status_kind.clone(),
+                j.header.created_at,
+                j.header.status_kind.clone(),
             ));
             entry.0 += 1;
-            if j.created_at >= entry.1 {
-                entry.1 = j.created_at;
-                entry.2 = j.status_kind.clone();
+            if j.header.created_at >= entry.1 {
+                entry.1 = j.header.created_at;
+                entry.2 = j.header.status_kind.clone();
             }
         }
         Ok(by_session

@@ -680,9 +680,9 @@ pass (the session has one), failure notices user-facing (one helper,
 `actor/mod.rs:606`; the `UserChat` match at `agent_loop.rs:1028` gates only the
 title pass and stays `UserChat`-only), included in the push dispatcher's
 kind filter (`push/mod.rs:516`) — the user answered and may have walked away.
-`parent_turn_id = None`; the link is in the payload. Exhaustive matches to
-extend: `input_kind()`, `turn/src/store.rs` (`turns.kind` = `"resume"`, and
-`"ask_settlement"` for the prelude's kind, below),
+`parent_turn_id = None`. The link lives in the payload. `turns.kind` takes
+the input's serde tag (`"resume"` or `"ask_settlement"` for the prelude).
+The exhaustive matches include `input_kind()`,
 `query/src/lib.rs` `turn_input_text` (no title text), `dto.rs:615-624`,
 `web_trace_types_sync.rs:312-320` with `app/web/src/types/trace.ts:403-419`.
 

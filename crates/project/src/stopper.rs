@@ -55,12 +55,12 @@ impl IssueRunStopper for TurnRunStopper {
         };
         let turns = self
             .turns
-            .list_active_chat_turns_by_session(session)
+            .active_chat_turn_ids(session)
             .await
             .map_err(|e| format!("issue run turns: {e}"))?;
-        for turn in turns {
+        for turn_id in turns {
             self.turns
-                .cancel(&turn.id, reason, vec![])
+                .cancel(&turn_id, reason, vec![])
                 .await
                 .map_err(|e| format!("cancel issue run: {e}"))?;
         }

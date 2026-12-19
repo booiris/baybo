@@ -1,9 +1,11 @@
 use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::types::Value;
 
+use super::payload::EncodedText;
 use super::{SqlitePool, row::RowDecoder};
 use baybo_model::{SessionId, TurnId};
-use baybo_store::turn::Result;
+use baybo_store::turn::{Result, TurnHeader, TurnUpdate, TurnUpgrade};
 use baybo_store::{SessionTurnBounds, SessionTurnStats, StorageError, TurnRow, TurnStore};
 
 pub struct SqliteTurnStore {
@@ -16,15 +18,30 @@ impl SqliteTurnStore {
     }
 }
 
-const SELECT_COLS: &str = "id, session_id, parent_turn_id, kind, status_kind, \
-     created_at, started_at, ended_at, data";
+const HEADER_COLS: &str = "id, session_id, parent_turn_id, origin, kind, status_kind,
+     created_at, started_at, ended_at, created_subus_ns, started_subus_ns, ended_subus_ns";
 
-/// `status_kind` values of a turn that has NOT settled — the SQL spelling of
-/// `baybo_turn::TurnStatusKind::needs_recovery`. Three queries filter on
-/// exactly this set (recover at boot, list a session's live turns, find who
-/// is mid-turn
-/// right now), and the same three literals in three places is how they drift
-/// apart; `status_sql_matches_the_enum` pins this against the enum.
+fn encode_body(body: String) -> Result<EncodedText> {
+    EncodedText::prepare(body, "{}".into()).map_err(StorageError::Internal)
+}
+
+// Keep exact instants (including recovery's trace timestamps) without
+// putting per-turn timestamps in the content-addressed payload.
+const NS_PER_US: u32 = 1_000;
+
+fn subus_ns(at: DateTime<Utc>) -> u32 {
+    at.timestamp_subsec_nanos() % NS_PER_US
+}
+
+fn turn_time(us: i64, ns: u32) -> anyhow::Result<DateTime<Utc>> {
+    anyhow::ensure!(ns < NS_PER_US, "invalid turn timestamp remainder");
+    super::time::from_us(us)
+        .and_then(|at| at.checked_add_signed(TimeDelta::nanoseconds(ns.into())))
+        .ok_or_else(|| anyhow::anyhow!("turn timestamp out of range"))
+}
+
+/// Shared by recovery, activity and interruption queries. The enum parity
+/// test prevents a new state silently dropping out of recovery.
 const NON_TERMINAL_STATUS_SQL: &str = "'pending', 'in_progress', 'stuck'";
 
 fn parse_turn_id(s: String) -> anyhow::Result<TurnId> {
@@ -32,7 +49,7 @@ fn parse_turn_id(s: String) -> anyhow::Result<TurnId> {
         .map_err(|e| anyhow::anyhow!("parse turn id: {e}"))
 }
 
-const TURN: RowDecoder<TurnRow> = RowDecoder {
+const HEADER: RowDecoder<TurnHeader> = RowDecoder {
     table: "turns",
     key: "id",
     decode: |row| {
@@ -42,17 +59,42 @@ const TURN: RowDecoder<TurnRow> = RowDecoder {
         let created_at: i64 = row.get("created_at")?;
         let started_at: Option<i64> = row.get("started_at")?;
         let ended_at: Option<i64> = row.get("ended_at")?;
-        Ok(TurnRow {
+        Ok(TurnHeader {
+            origin: row.get("origin")?,
             id: parse_turn_id(id)?,
             session_id: SessionId::from(session_id),
             parent_turn_id: parent_turn_id.map(parse_turn_id).transpose()?,
             kind: row.get("kind")?,
             status_kind: row.get("status_kind")?,
-            created_at: super::time::from_us(created_at)
-                .ok_or_else(|| anyhow::anyhow!("created_at: out of range"))?,
-            started_at: started_at.and_then(super::time::from_us),
-            ended_at: ended_at.and_then(super::time::from_us),
-            data: super::payload::read_text(row, "data")?,
+            created_at: turn_time(created_at, row.get("created_subus_ns")?)?,
+            started_at: started_at
+                .map(|us| turn_time(us, row.get("started_subus_ns")?))
+                .transpose()?,
+            ended_at: ended_at
+                .map(|us| turn_time(us, row.get("ended_subus_ns")?))
+                .transpose()?,
+        })
+    },
+};
+
+const TURN: RowDecoder<TurnRow> = RowDecoder {
+    table: "turns",
+    key: "id",
+    decode: |row| {
+        let final_result = if row.get_ref("final_result")?.data_type()
+            == rusqlite::types::Type::Null
+            && row.get_ref("result_payload_hash")?.data_type() == rusqlite::types::Type::Null
+        {
+            None
+        } else {
+            Some(super::payload::read_text(row, "final_result")?)
+        };
+        Ok(TurnRow {
+            header: (HEADER.decode)(row)?,
+            input: super::payload::read_text(row, "data")?,
+            status_detail: row.get("status_detail")?,
+            final_result,
+            emitted_span_ids: row.get("emitted_span_ids")?,
         })
     },
 };
@@ -60,38 +102,50 @@ const TURN: RowDecoder<TurnRow> = RowDecoder {
 #[async_trait]
 impl TurnStore for SqliteTurnStore {
     async fn create(&self, turn: &TurnRow) -> Result<()> {
-        let id = turn.id.to_string();
-        let session_id = turn.session_id.as_str().to_string();
-        let parent_turn_id = turn.parent_turn_id.map(|p| p.to_string());
-        let kind = turn.kind.clone();
-        let status_kind = turn.status_kind.clone();
-        let created_at = super::time::to_us(turn.created_at);
-        let started_at = turn.started_at.map(super::time::to_us);
-        let ended_at = turn.ended_at.map(super::time::to_us);
-        let data = super::payload::EncodedText::prepare(turn.data.clone(), "{}".to_string())
-            .map_err(StorageError::Internal)?;
+        let h = turn.header.clone();
+        let id = h.id.to_string();
+        let input = encode_body(turn.input.clone())?;
+        let output = turn.final_result.clone().map(encode_body).transpose()?;
+        let status_detail = turn.status_detail.clone();
+        let emitted = turn.emitted_span_ids.clone();
         self.pool
             .interact_write("turns.create", move |conn| {
                 let tx = conn.transaction()?;
-                data.persist(&tx)?;
+                input.persist(&tx)?;
+                if let Some(body) = &output {
+                    body.persist(&tx)?;
+                }
                 tx.execute(
-                    "INSERT INTO turns \
-                     (id, session_id, parent_turn_id, kind, status_kind, \
-                      created_at, started_at, ended_at, data, data_payload_hash) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    r#"INSERT INTO turns
+                       (id, session_id, parent_turn_id, origin, kind, status_kind,
+                        created_at, started_at, ended_at,
+                        created_subus_ns, started_subus_ns, ended_subus_ns,
+                        data, data_payload_hash, status_detail,
+                        final_result, result_payload_hash, emitted_span_ids)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                               ?13, ?14, ?15, ?16, ?17, ?18)"#,
                     rusqlite::params![
                         id,
-                        session_id,
-                        parent_turn_id,
-                        kind,
-                        status_kind,
-                        created_at,
-                        started_at,
-                        ended_at,
-                        data.inline,
-                        data.hash,
+                        h.session_id.as_str(),
+                        h.parent_turn_id.map(|p| p.to_string()),
+                        h.origin,
+                        h.kind,
+                        h.status_kind,
+                        super::time::to_us(h.created_at),
+                        h.started_at.map(super::time::to_us),
+                        h.ended_at.map(super::time::to_us),
+                        subus_ns(h.created_at),
+                        h.started_at.map_or(0, subus_ns),
+                        h.ended_at.map_or(0, subus_ns),
+                        input.inline,
+                        input.hash,
+                        status_detail,
+                        output.as_ref().map(|o| &o.inline),
+                        output.as_ref().and_then(|o| o.hash),
+                        emitted,
                     ],
-                )?;
+                )
+                .map_err(|e| super::unique_conflict(e, &id))?;
                 tx.commit()?;
                 Ok(())
             })
@@ -103,59 +157,122 @@ impl TurnStore for SqliteTurnStore {
         self.pool
             .interact("turns.get", move |conn| {
                 TURN.optional(
-                    conn.prepare(&format!(
-                        "SELECT {SELECT_COLS} FROM turns_read WHERE id = ?1"
-                    ))?
-                    .query(rusqlite::params![id])?,
+                    conn.prepare("SELECT * FROM turns_read WHERE id = ?1")?
+                        .query(rusqlite::params![id])?,
                 )
             })
             .await
     }
 
-    async fn save(&self, turn: &TurnRow) -> Result<()> {
-        let status_kind = turn.status_kind.clone();
-        let started_at = turn.started_at.map(super::time::to_us);
-        let ended_at = turn.ended_at.map(super::time::to_us);
-        let data = super::payload::EncodedText::prepare(turn.data.clone(), "{}".to_string())
-            .map_err(StorageError::Internal)?;
-        let id = turn.id.to_string();
-        let rows_affected = self
-            .pool
-            .interact_write("turns.save", move |conn| {
+    async fn header(&self, turn_id: &TurnId) -> Result<Option<TurnHeader>> {
+        let id = turn_id.to_string();
+        self.pool
+            .interact("turns.header", move |conn| {
+                HEADER.optional(
+                    conn.prepare(&format!("SELECT {HEADER_COLS} FROM turns WHERE id=?1"))?
+                        .query([id])?,
+                )
+            })
+            .await
+    }
+
+    async fn active_headers(&self, session_id: &SessionId) -> Result<Vec<TurnHeader>> {
+        let session = session_id.as_str().to_owned();
+        self.pool
+            .interact("turns.active_headers", move |conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {HEADER_COLS} FROM turns WHERE session_id = ?1 \
+                     AND status_kind IN ({NON_TERMINAL_STATUS_SQL}) ORDER BY created_at"
+                ))?;
+                HEADER.complete(stmt.query([session])?)
+            })
+            .await
+    }
+
+    async fn active_child_ids(&self, parent: &TurnId) -> Result<Vec<TurnId>> {
+        let parent = parent.to_string();
+        self.pool
+            .interact("turns.active_child_ids", move |conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT id FROM turns WHERE parent_turn_id = ?1 \
+                     AND status_kind IN ({NON_TERMINAL_STATUS_SQL}) ORDER BY created_at"
+                ))?;
+                stmt.query([parent])?
+                    .and_then(|row| parse_turn_id(row.get(0)?))
+                    .collect()
+            })
+            .await
+    }
+
+    async fn transition(&self, update: TurnUpdate, upgrade: Option<TurnUpgrade>) -> Result<bool> {
+        let id = update.id.to_string();
+        let output = update.final_result.map(encode_body).transpose()?;
+        let upgrade = upgrade
+            .map(|mut old| encode_body(std::mem::take(&mut old.input)).map(|input| (old, input)))
+            .transpose()?;
+        self.pool
+            .interact_write("turns.transition", move |conn| {
                 let tx = conn.transaction()?;
-                data.persist(&tx)?;
-                let rows_affected = tx.execute(
-                    "UPDATE turns SET status_kind = ?1, started_at = ?2, ended_at = ?3, \
-                                      data = ?4, data_payload_hash = ?5 \
-                     WHERE id = ?6",
+                if let Some(body) = &output {
+                    body.persist(&tx)?;
+                }
+                let changed = tx.execute(
+                    r#"UPDATE turns SET status_kind = ?1, status_detail = ?2,
+                                        started_at = ?3, ended_at = ?4,
+                                        started_subus_ns = ?5, ended_subus_ns = ?6,
+                                        final_result = ?7, result_payload_hash = ?8
+                       WHERE id = ?9 AND status_kind = ?10 AND (origin IS NULL) = ?11"#,
                     rusqlite::params![
-                        status_kind,
-                        started_at,
-                        ended_at,
-                        data.inline,
-                        data.hash,
+                        update.status_kind,
+                        update.status_detail,
+                        update.started_at.map(super::time::to_us),
+                        update.ended_at.map(super::time::to_us),
+                        update.started_at.map_or(0, subus_ns),
+                        update.ended_at.map_or(0, subus_ns),
+                        output.as_ref().map(|o| &o.inline),
+                        output.as_ref().and_then(|o| o.hash),
                         id,
+                        update.expected_status,
+                        upgrade.is_some(),
                     ],
                 )?;
-                if rows_affected > 0 {
-                    tx.commit()?;
+                if changed == 0 {
+                    if !tx
+                        .prepare("SELECT 1 FROM turns WHERE id = ?1")?
+                        .exists([&id])?
+                    {
+                        return Err(StorageError::NotFound(id.clone()).into());
+                    }
+                    return Ok(false);
                 }
-                Ok(rows_affected)
+                if let Some((old, input)) = &upgrade {
+                    input.persist(&tx)?;
+                    tx.execute(
+                        r#"UPDATE turns SET origin = ?1, kind = ?2, created_subus_ns = ?3,
+                                            emitted_span_ids = ?4, data = ?5, data_payload_hash = ?6
+                           WHERE id = ?7"#,
+                        rusqlite::params![
+                            old.origin,
+                            old.kind,
+                            subus_ns(old.created_at),
+                            old.emitted_span_ids,
+                            input.inline,
+                            input.hash,
+                            id,
+                        ],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(true)
             })
-            .await?;
-        if rows_affected == 0 {
-            return Err(StorageError::NotFound(turn.id.to_string()));
-        }
-        Ok(())
+            .await
     }
 
     async fn list_by_session(&self, session_id: &SessionId) -> Result<Vec<TurnRow>> {
         self.collect(
             "turns.list_by_session",
             RowDecoder::list,
-            format!(
-                "SELECT {SELECT_COLS} FROM turns_read WHERE session_id = ?1 ORDER BY created_at"
-            ),
+            "SELECT * FROM turns_read WHERE session_id = ?1 ORDER BY created_at".to_string(),
             vec![Value::from(session_id.as_str().to_string())],
         )
         .await
@@ -166,7 +283,7 @@ impl TurnStore for SqliteTurnStore {
             "turns.list_active_by_session",
             RowDecoder::complete,
             format!(
-                "SELECT {SELECT_COLS} FROM turns_read \
+                "SELECT * FROM turns_read \
                  WHERE session_id = ?1 AND status_kind IN ({NON_TERMINAL_STATUS_SQL}) \
                  ORDER BY created_at"
             ),
@@ -195,9 +312,7 @@ impl TurnStore for SqliteTurnStore {
         self.collect(
             "turns.list_by_status_kind",
             RowDecoder::list,
-            format!(
-                "SELECT {SELECT_COLS} FROM turns_read WHERE status_kind = ?1 ORDER BY created_at"
-            ),
+            "SELECT * FROM turns_read WHERE status_kind = ?1 ORDER BY created_at".to_string(),
             vec![Value::from(status_kind.to_string())],
         )
         .await
@@ -208,7 +323,7 @@ impl TurnStore for SqliteTurnStore {
             "turns.list_recoverable",
             RowDecoder::complete,
             format!(
-                "SELECT {SELECT_COLS} FROM turns_read \
+                "SELECT * FROM turns_read \
                  WHERE status_kind IN ({NON_TERMINAL_STATUS_SQL}) ORDER BY created_at"
             ),
             vec![],
@@ -220,9 +335,7 @@ impl TurnStore for SqliteTurnStore {
         self.collect(
             "turns.list_children",
             RowDecoder::list,
-            format!(
-                "SELECT {SELECT_COLS} FROM turns_read WHERE parent_turn_id = ?1 ORDER BY created_at"
-            ),
+            "SELECT * FROM turns_read WHERE parent_turn_id = ?1 ORDER BY created_at".to_string(),
             vec![Value::from(parent_turn_id.to_string())],
         )
         .await
@@ -232,7 +345,7 @@ impl TurnStore for SqliteTurnStore {
         self.collect(
             "turns.list_all",
             RowDecoder::list,
-            format!("SELECT {SELECT_COLS} FROM turns_read"),
+            "SELECT * FROM turns_read".into(),
             vec![],
         )
         .await
@@ -267,7 +380,7 @@ impl TurnStore for SqliteTurnStore {
                     ("?1", "?2")
                 };
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT {SELECT_COLS} FROM turns_read {filter} \
+                    "SELECT * FROM turns_read {filter} \
                      ORDER BY created_at DESC, id DESC LIMIT {limit_ref} OFFSET {offset_ref}"
                 ))?;
                 let rows = TURN.complete(stmt.query(rusqlite::params_from_iter(page_params))?)?;
@@ -435,6 +548,19 @@ mod tests {
     use baybo_model::{ContentBlock, TriggerKind};
     use baybo_turn::{Turn, TurnInput, TurnStatus};
 
+    fn update(turn: &Turn, expected: &str) -> TurnUpdate {
+        let row = turn.to_row().unwrap();
+        TurnUpdate {
+            id: turn.id,
+            expected_status: expected.to_string(),
+            status_kind: row.header.status_kind,
+            status_detail: row.status_detail,
+            started_at: turn.started_at,
+            ended_at: turn.ended_at,
+            final_result: row.final_result,
+        }
+    }
+
     fn test_turn() -> Turn {
         Turn::new(
             SessionId::from("sess-1"),
@@ -546,6 +672,90 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn concurrent_delivery_and_terminal_race_publish_only_committed_edges() {
+        use baybo_turn::{CancelReason, TurnLifecycle, TurnOutput, TurnPhase, TurnSpec, TurnStart};
+        use tokio_util::sync::CancellationToken;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::open(tmpdir.path().join("test.db"))
+            .await
+            .unwrap();
+        let lifecycle = TurnLifecycle::new(std::sync::Arc::new(SqliteTurnStore::new(pool)));
+        let mut events = lifecycle.subscribe_lifecycle_events();
+        let turn = test_turn();
+        let id = turn.id;
+        let spec = TurnSpec {
+            session_id: turn.session_id,
+            origin: turn.origin,
+            input: turn.input,
+            parent_turn_id: turn.parent_turn_id,
+        };
+        let first = CancellationToken::new();
+        let second = CancellationToken::new();
+        let (a, b) = tokio::join!(
+            lifecycle.begin_turn(id, spec.clone(), &first),
+            lifecycle.begin_turn(id, spec.clone(), &second)
+        );
+        let _guard = match (a.unwrap(), b.unwrap()) {
+            (TurnStart::Started(guard), TurnStart::Active(_))
+            | (TurnStart::Active(_), TurnStart::Started(guard)) => guard,
+            _ => panic!("expected exactly one insert winner"),
+        };
+        assert_eq!(events.try_recv().unwrap().phase, TurnPhase::Started);
+        let started = lifecycle.get(&id).await.unwrap().unwrap().started_at;
+        let output = TurnOutput::Message {
+            content: vec![ContentBlock::Text("answer".repeat(2000))],
+            ordinal: Some(17),
+        };
+        let (complete, fail, cancel) = tokio::join!(
+            lifecycle.complete(&id, output),
+            lifecycle.fail(&id, "failed"),
+            lifecycle.cancel(&id, CancelReason::UserStopped, vec![]),
+        );
+        cancel.unwrap();
+        let winner = lifecycle.get(&id).await.unwrap().unwrap();
+        assert_eq!(winner.started_at, started);
+        assert!(winner.ended_at.is_some());
+        let phase = events.try_recv().unwrap().phase;
+        assert_eq!(phase.terminal_status(), Some(winner.status.kind()));
+        assert_eq!(
+            complete.is_ok(),
+            matches!(winner.status, TurnStatus::Completed)
+        );
+        assert_eq!(
+            fail.is_ok(),
+            matches!(winner.status, TurnStatus::Failed { .. })
+        );
+        if complete.is_ok() {
+            assert_eq!(
+                phase,
+                TurnPhase::Completed {
+                    reply_ordinal: Some(17)
+                }
+            );
+            assert!(matches!(
+                winner.final_result,
+                Some(TurnOutput::Message {
+                    ordinal: Some(17),
+                    ..
+                })
+            ));
+        } else {
+            assert!(winner.final_result.is_none());
+        }
+        assert!(
+            !lifecycle
+                .cancel_at(&id, CancelReason::SystemCrash, vec![], winner.created_at)
+                .await
+                .unwrap()
+        );
+        assert!(
+            matches!(lifecycle.begin_turn(id, spec, &first).await.unwrap(), TurnStart::Terminal(stored) if stored.ended_at == winner.ended_at)
+        );
+        assert!(events.is_empty());
+    }
+
     async fn load(store: &SqliteTurnStore, id: &TurnId) -> Option<Turn> {
         store
             .get(id)
@@ -567,27 +777,281 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_turn_upgrades_only_on_successful_save() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = tmpdir.path().join("legacy.db");
+        let mut turn = test_turn();
+        turn.created_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        let snapshot = serde_json::to_string(&turn).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"CREATE TABLE turns (
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, parent_turn_id TEXT,
+                    kind TEXT NOT NULL, status_kind TEXT NOT NULL, created_at INTEGER NOT NULL,
+                    started_at INTEGER, ended_at INTEGER, data TEXT NOT NULL, data_payload_hash BLOB
+                );
+                CREATE VIEW turns_read AS
+                SELECT id, session_id, parent_turn_id, kind, status_kind, created_at,
+                       started_at, ended_at, data, data_payload_hash FROM turns;"#,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turns (id, session_id, kind, status_kind, created_at, data) \
+                 VALUES (?1, ?2, 'user', 'pending', ?3, ?4)",
+                rusqlite::params![
+                    turn.id.to_string(),
+                    turn.session_id.as_str(),
+                    turn.created_at.timestamp_micros(),
+                    snapshot
+                ],
+            )
+            .unwrap();
+        }
+        let store = SqliteTurnStore::new(SqlitePool::open(&path).await.unwrap());
+        let lc = baybo_turn::TurnLifecycle::new(std::sync::Arc::new(SqliteTurnStore::new(
+            store.pool.clone(),
+        )));
+        assert_eq!(
+            lc.active_turn_started_at(&turn.session_id).await.unwrap(),
+            Some(turn.created_at)
+        );
+        let mut started = turn.clone();
+        started.start().unwrap();
+        assert!(
+            !store
+                .transition(update(&started, "pending"), None)
+                .await
+                .unwrap()
+        );
+        let fields = turn.to_row().unwrap();
+        let upgrade = TurnUpgrade {
+            origin: fields.header.origin.unwrap(),
+            kind: fields.header.kind,
+            input: fields.input,
+            created_at: turn.created_at,
+            emitted_span_ids: fields.emitted_span_ids,
+        };
+        assert!(
+            !store
+                .transition(update(&started, "stuck"), Some(upgrade))
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.get(&turn.id).await.unwrap().unwrap().input, snapshot);
+        lc.start(&turn.id).await.unwrap();
+        let started_at = lc.active_turn_started_at(&turn.session_id).await.unwrap();
+        drop(lc);
+        drop(store);
+        let store = SqliteTurnStore::new(SqlitePool::open(&path).await.unwrap());
+        let saved = store.get(&turn.id).await.unwrap().unwrap();
+        assert_eq!(saved.input, turn.to_row().unwrap().input);
+        assert_eq!(saved.header.origin.as_deref(), Some("user"));
+        let back = Turn::from_row(saved).unwrap();
+        assert_eq!(back.created_at, turn.created_at);
+        assert_eq!(back.started_at, started_at);
+        assert_eq!(back.input, turn.input);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_and_activity_leave_compressed_inputs_untouched() {
+        use baybo_turn::{CancelReason, TurnIdle, TurnLifecycle, TurnOutput};
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::open(dir.path().join("turns.db")).await.unwrap();
+        let store = std::sync::Arc::new(SqliteTurnStore::new(pool.clone()));
+        let lc = TurnLifecycle::new(store.clone());
+        let mut parent = test_turn();
+        parent.input = TurnInput::UserChat {
+            content: vec![ContentBlock::Text("compress me ".repeat(2000))],
+        };
+        let mut child = parent.clone();
+        child.id = TurnId::new();
+        child.session_id = SessionId::from("child");
+        child.parent_turn_id = Some(parent.id);
+        create(&store, &parent).await;
+        create(&store, &child).await;
+
+        // A full read now fails, and any UPDATE mentioning input columns aborts.
+        pool.interact_write("test.block_turn_input", |conn| {
+            assert_eq!(
+                conn.execute("UPDATE content_payloads SET data = x'00'", [])?,
+                1
+            );
+            conn.execute_batch(
+                r#"CREATE TRIGGER forbid_input_update
+                   BEFORE UPDATE OF data, data_payload_hash, kind, origin, emitted_span_ids ON turns
+                   BEGIN SELECT RAISE(ABORT, 'unexpected input update'); END;"#,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(lc.get(&parent.id).await.is_err());
+        assert_eq!(
+            lc.active_turn_started_at(&parent.session_id).await.unwrap(),
+            Some(parent.created_at)
+        );
+        assert_eq!(
+            lc.active_chat_turn_ids(&parent.session_id).await.unwrap(),
+            [parent.id]
+        );
+        assert_eq!(lc.active_child_ids(&parent.id).await.unwrap(), [child.id]);
+        lc.start(&parent.id).await.unwrap();
+        let started = lc.active_turn_started_at(&parent.session_id).await.unwrap();
+        lc.stuck(&parent.id, "timeout").await.unwrap();
+        lc.recover(&parent.id, "resumed").await.unwrap();
+        assert_eq!(
+            lc.active_turn_started_at(&parent.session_id).await.unwrap(),
+            started
+        );
+        lc.cancel(&child.id, CancelReason::UserStopped, vec![])
+            .await
+            .unwrap();
+        assert!(lc.active_child_ids(&parent.id).await.unwrap().is_empty());
+        lc.complete(
+            &parent.id,
+            TurnOutput::Structured {
+                value: serde_json::json!(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            lc.wait_until_idle(&parent.id, std::time::Duration::from_secs(1))
+                .await
+                .unwrap(),
+            TurnIdle::Exited
+        );
+        assert!(
+            lc.active_chat_turn_ids(&parent.session_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_snapshot_preserves_its_input_and_span_index_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::open(dir.path().join("turns.db")).await.unwrap();
+        let store = std::sync::Arc::new(SqliteTurnStore::new(pool));
+        let lc = baybo_turn::TurnLifecycle::new(store.clone());
+        let mut turn = test_turn();
+        turn.start().unwrap();
+        turn.stuck("waiting").unwrap();
+        let span = baybo_model::SpanId::new();
+        let mut old = turn.to_row().unwrap();
+        old.header.origin = None;
+        old.status_detail = None;
+        old.input = serde_json::json!({
+            "origin": "cron",
+            "input": {"content": [{"Text": "hi"}]},
+            "status": {"reason": "waiting"},
+            "emitted_span_ids": [span],
+        })
+        .to_string();
+        store.create(&old).await.unwrap();
+        let before = lc.get(&turn.id).await.unwrap().unwrap();
+        assert_eq!(before.status, turn.status);
+        lc.recover(&turn.id, "resume").await.unwrap();
+        let row = store.get(&turn.id).await.unwrap().unwrap();
+        assert_eq!(row.header.origin.as_deref(), Some("cron"));
+        assert!(row.status_detail.is_none());
+        let after = Turn::from_row(row).unwrap();
+        assert_eq!(after.started_at, before.started_at);
+        assert_eq!(after.status, TurnStatus::InProgress);
+        assert_eq!(after.input, turn.input);
+        assert_eq!(after.emitted_span_ids, [span]);
+    }
+
+    #[tokio::test]
+    async fn distinct_turns_share_identical_compressed_payloads() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::open(tmpdir.path().join("test.db"))
+            .await
+            .unwrap();
+        let store = SqliteTurnStore::new(pool.clone());
+        let mut first = test_turn();
+        first.input = TurnInput::UserChat {
+            content: vec![ContentBlock::Text("same content ".repeat(2000))],
+        };
+        let mut second = first.clone();
+        second.id = TurnId::new();
+        second.session_id = SessionId::from("another");
+        second.created_at += TimeDelta::nanoseconds(1234);
+        second.start().unwrap();
+        create(&store, &first).await;
+        create(&store, &second).await;
+        let refs: Vec<i64> = pool
+            .interact("test.shared_turn_payload", |conn| {
+                Ok(conn
+                    .prepare("SELECT ref_count FROM content_payloads")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(refs, [2]);
+        let mut loaded = load(&store, &second.id).await.unwrap();
+        assert_eq!(loaded.status, TurnStatus::InProgress);
+        assert_eq!(loaded.created_at, second.created_at);
+        loaded.fail("failed").unwrap();
+        assert!(
+            store
+                .transition(update(&loaded, "in_progress"), None)
+                .await
+                .unwrap()
+        );
+        let saved = load(&store, &second.id).await.unwrap();
+        assert_eq!(saved.ended_at, loaded.ended_at);
+        assert_eq!(saved.status, loaded.status);
+        let original = load(&store, &first.id).await.unwrap();
+        assert_eq!(original.status, TurnStatus::Pending);
+        assert_eq!(original.input, first.input);
+    }
+
+    #[tokio::test]
     async fn large_turn_data_is_compressed_on_create_and_save() {
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = SqlitePool::open(tmpdir.path().join("test.db"))
             .await
             .unwrap();
         let store = SqliteTurnStore::new(pool.clone());
-        let mut row = test_turn().to_row().unwrap();
-        let mut value: serde_json::Value = serde_json::from_str(&row.data).unwrap();
-        value["payload_test"] = serde_json::Value::String("first body ".repeat(2_000));
-        row.data = serde_json::to_string(&value).unwrap();
-        store.create(&row).await.unwrap();
-
-        value["payload_test"] = serde_json::Value::String("replacement body ".repeat(2_000));
-        row.data = serde_json::to_string(&value).unwrap();
-        store.save(&row).await.unwrap();
-
-        let loaded = store.get(&row.id).await.unwrap().unwrap();
-        assert_eq!(loaded.data, row.data);
+        let mut turn = test_turn();
+        turn.input = TurnInput::UserChat {
+            content: vec![ContentBlock::Text("first body ".repeat(2_000))],
+        };
+        let mut legacy = turn.to_row().unwrap();
+        legacy.input = serde_json::to_string(&turn).unwrap();
+        legacy.header.origin = None;
+        store.create(&legacy).await.unwrap();
+        let lc =
+            baybo_turn::TurnLifecycle::new(std::sync::Arc::new(SqliteTurnStore::new(pool.clone())));
+        lc.start(&turn.id).await.unwrap();
+        let mut upgraded = lc.get(&turn.id).await.unwrap().unwrap();
+        assert_eq!(upgraded.input, turn.input);
+        upgraded
+            .complete(baybo_turn::TurnOutput::Message {
+                content: vec![ContentBlock::Text("reply ".repeat(2000))],
+                ordinal: Some(9),
+            })
+            .unwrap();
+        assert!(
+            !store
+                .transition(update(&upgraded, "pending"), None)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            store.create(&upgraded.to_row().unwrap()).await,
+            Err(StorageError::Conflict(_))
+        ));
+        let loaded = store.get(&turn.id).await.unwrap().unwrap();
+        assert_eq!(loaded.input, turn.to_row().unwrap().input);
+        assert!(loaded.final_result.is_none());
         let (backed, payloads, references): (bool, i64, i64) = pool
             .interact("test.read_turn_payload", {
-                let id = row.id.to_string();
+                let id = turn.id.to_string();
                 move |conn| {
                     Ok(conn.query_row(
                         "SELECT data_payload_hash IS NOT NULL, \
@@ -603,6 +1067,30 @@ mod tests {
             .unwrap();
         assert!(backed);
         assert_eq!((payloads, references), (1, 1));
+        lc.complete(&turn.id, upgraded.final_result.unwrap())
+            .await
+            .unwrap();
+        let back = lc.get(&turn.id).await.unwrap().unwrap();
+        assert_eq!(back.input, turn.input);
+        assert!(matches!(
+            back.final_result,
+            Some(baybo_turn::TurnOutput::Message {
+                ordinal: Some(9),
+                ..
+            })
+        ));
+        let counts: (i64, i64, i64) = pool
+            .interact("test.split_turn", |conn| {
+                Ok(conn.query_row(
+                    "SELECT length(data_payload_hash),length(result_payload_hash),
+                 (SELECT SUM(ref_count) FROM content_payloads) FROM turns",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(counts, (32, 32, 2));
     }
 
     #[tokio::test]
@@ -615,7 +1103,7 @@ mod tests {
         let mut j = test_turn();
         create(&store, &j).await;
         j.start().unwrap();
-        store.save(&j.to_row().unwrap()).await.unwrap();
+        assert!(store.transition(update(&j, "pending"), None).await.unwrap());
         let loaded = load(&store, &j.id).await.unwrap();
         assert!(matches!(loaded.status, TurnStatus::InProgress));
         assert!(loaded.started_at.is_some());
@@ -629,7 +1117,10 @@ mod tests {
             .unwrap();
         let store = SqliteTurnStore::new(pool);
         let j = test_turn();
-        let err = store.save(&j.to_row().unwrap()).await.unwrap_err();
+        let err = store
+            .transition(update(&j, "pending"), None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, StorageError::NotFound(_)));
     }
 
@@ -680,7 +1171,7 @@ mod tests {
         let recoverable = store.list_recoverable().await.unwrap();
         assert_eq!(recoverable.len(), 3);
         for r in &recoverable {
-            assert_ne!(r.status_kind, "completed");
+            assert_ne!(r.header.status_kind, "completed");
         }
     }
 
@@ -726,8 +1217,8 @@ mod tests {
         let active = store.list_active_by_session(&sess_a).await.unwrap();
         assert_eq!(active.len(), 2, "only sess-a's non-terminal turns");
         for j in &active {
-            assert_eq!(j.session_id, sess_a);
-            assert_ne!(j.status_kind, "completed");
+            assert_eq!(j.header.session_id, sess_a);
+            assert_ne!(j.header.status_kind, "completed");
         }
     }
 

@@ -1,9 +1,9 @@
 //! `TurnInputKind`, `TurnInput`, `TurnOutput`.
 //!
-//! A turn carries three orthogonal descriptors, each with a single
+//! A turn carries two orthogonal descriptors, each with a single
 //! source of truth:
 //! - **input kind** ([`TurnInputKind`]) — what payload fed it; a
-//!   projection of [`TurnInput`]. Display / denormalisation only.
+//!   projection of [`TurnInput`].
 //! - **origin** ([`baybo_model::TriggerKind`], stored on `Turn`) — the
 //!   owning session's root trigger, recorded as-is at creation. Not
 //!   asserted against the payload: a maintenance turn runs inside a
@@ -13,9 +13,8 @@ use baybo_model::{ContentBlock, TurnId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// What payload fed this turn — a projection of [`TurnInput`]. Used for
-/// display and the denormalised `turns.kind` column only; behaviour
-/// branches on [`TurnInput`] itself, never on this.
+/// What payload fed this turn, projected from [`TurnInput`] for display
+/// and kind-level predicates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnInputKind {
@@ -76,7 +75,7 @@ impl TurnInputKind {
 /// router (currently `{cron_job_id, prompt}`). Kept as `Value` here so
 /// `baybo-turn` does not depend on `baybo-cron`, which would invert the
 /// layer order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnInput {
     UserChat {
@@ -225,23 +224,38 @@ mod tests {
     }
 
     #[test]
-    fn input_round_trips_through_serde() {
+    fn input_round_trips_through_serde_and_storage() {
+        use crate::Turn;
+        use baybo_model::{IssueRunId, SessionId, TriggerKind};
+
         for input in [
             TurnInput::UserChat { content: vec![] },
             TurnInput::Cron {
-                action_payload: serde_json::json!({"cron_job_id": "c1", "prompt": "run"}),
+                action_payload: serde_json::json!({"cron_job_id": "c1", "kind": "nested"}),
             },
+            TurnInput::CronNotification { content: vec![] },
             TurnInput::Compact,
             TurnInput::Spawned {
                 initial_prompt: vec![ContentBlock::Text("task".into())],
             },
             TurnInput::SubagentNotification { content: vec![] },
+            TurnInput::IssueRun {
+                run_id: IssueRunId::generate(),
+                brief: vec![],
+            },
             resume_input(),
             TurnInput::AskSettlement,
         ] {
             let s = serde_json::to_string(&input).unwrap();
             let back: TurnInput = serde_json::from_str(&s).unwrap();
-            assert_eq!(back.input_kind(), input.input_kind());
+            assert_eq!(back, input);
+            let turn = Turn::new(SessionId::from("s"), TriggerKind::User, input, None);
+            let row = turn.to_row().unwrap();
+            assert_eq!(
+                serde_json::to_value(turn.input_kind()).unwrap(),
+                row.header.kind
+            );
+            assert_eq!(Turn::from_row(row).unwrap().input, turn.input);
         }
     }
 

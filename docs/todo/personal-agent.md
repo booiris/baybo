@@ -233,7 +233,7 @@ Personal 从自己的游标续读，通过 [`ProjectManager`](../modules/project
 Worker 接收目标、完成条件、权限上限、输入序号上界和证据引用。报告限定为
 `Ready(summary, artifacts)`、`NeedInput(question)`、`Wait(condition)` 或 `Blocked(reason)`。
 [校验报告](work.md#如何判定做完了)后，Home 展示结果、所缺资料、等待条件或阻塞原因。
-普通进展由运行时采样。Turn 结束只表示本次执行结束。
+普通进展由运行时采样。Turn 终态记录本轮结果，执行作用域可能仍在退出，Work 也可能还需继续跟进。
 
 **防止漏掉补充**　领取时固定 `through_seq`。结算时在同一事务内检查后续输入和当前派工。
 若 B 完成时“隐去客户名”已入队但尚未消费，保留草稿为内部产物，先续办，再交付修订版。
@@ -242,7 +242,8 @@ Worker 接收目标、完成条件、权限上限、输入序号上界和证据�
 
 **停止的范围**　所有停止操作都关闭本任务的订阅、作废定时动作和未发出的报告。
 排队或等待中可以直接停止。运行中先把 `Stopping` 和目标 `attempt_id` 记入库，
-再通过 `TurnLifecycle` 取消精确的 Turn，等待退出。
+再按[停止流程](work.md#恢复与停止)阻止迟到派工启动，并等待指定 Turn 的执行作用域退出。
+未能确认退出时保留 `Stopping` 和 Worker 名额。
 迟到报告只做审计。完成与停止以领域事务提交顺序为准，终态不回滚。停止 A 不停止
 被观察的看板运行，不影响 B，普通 Chat 的 `/stop` 保留原语义。停止不会撤回已发生的外部效果。
 
@@ -315,7 +316,8 @@ PR 07 需要验证在收到回执后立刻重启、尚未生成 Home 行时仍�
 
 **跨领域交接**　参照[看板执行路径](../../crates/agent/src/actor/router/issue.rs)先订阅
 `TurnLifecycle` 再送执行消息。领取时固定 Worker 会话、`attempt_id` 和预分配的 `turn_id`。
-重送沿用同一组 ID，真正重试才更换派工和 Turn ID。观察者收到终态、广播丢失或 Actor
+重送沿用同一组 ID 和领取时的[原始执行请求](../modules/turn.md#delivery-and-ownership)，
+真正重试才更换派工和 Turn ID。观察者收到终态、广播丢失或 Actor
 退出时均反查对应的持久 Turn，从已校验的结构化报告结算。
 
 **投递**　Home 消费者按请求顺序交给 Home Actor。Actor 通过
