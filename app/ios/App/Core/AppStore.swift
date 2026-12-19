@@ -1220,6 +1220,14 @@ final class AppStore: ObservableObject {
         }
     }
 
+    var canEditCronPreflight: Bool {
+        #if DEBUG
+            return !demoHomeMode
+        #else
+            return true
+        #endif
+    }
+
     /// Fetch the owner's live scheduled jobs for `CronJobsScreen`.
     ///
     /// Deliberately a plain async read that throws, not an optimistic mutation
@@ -1352,6 +1360,7 @@ final class AppStore: ObservableObject {
             let now = Date()
             return [
                 CronJobSummary(
+                    preflight: nil,
                     id: "demo-job",
                     title: "Morning brief",
                     prompt: "Summarize overnight CI and the open PRs",
@@ -1362,6 +1371,7 @@ final class AppStore: ObservableObject {
                     lastTriggeredAt: iso.string(from: now.addingTimeInterval(-21 * 3600)),
                     builtin: false),
                 CronJobSummary(
+                    preflight: nil,
                     id: "demo-job-paused",
                     title: "Weekly digest",
                     prompt: "Round up the week",
@@ -1372,6 +1382,7 @@ final class AppStore: ObservableObject {
                     lastTriggeredAt: nil,
                     builtin: false),
                 CronJobSummary(
+                    preflight: nil,
                     id: "demo-job-nameless",
                     title: "",
                     prompt: "Remind me to renew the TLS certificate",

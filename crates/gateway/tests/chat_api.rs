@@ -1384,6 +1384,7 @@ async fn a_cron_group_is_labelled_by_the_live_job_title_and_falls_back_to_the_sn
         .deps
         .cron_scheduler
         .create_job(NewCronJob {
+            preflight: None,
             user_id: operator.id.clone(),
             channel: ChannelType::owner(),
             title: "Morning brief".into(),
@@ -2537,6 +2538,7 @@ async fn a_cron_group_pin_rides_the_job_and_reads_unpinned_once_deleted() {
         .deps
         .cron_scheduler
         .create_job(NewCronJob {
+            preflight: None,
             user_id: operator.id.clone(),
             channel: ChannelType::owner(),
             title: String::new(),
@@ -2654,6 +2656,7 @@ async fn a_cron_pin_reaches_across_the_owner_pool_but_not_outside_it() {
     let device_id = device_proto::delegation::device_id_for(&device_key.verifying_key());
 
     let mk = |channel: ChannelType, title: &str| NewCronJob {
+        preflight: None,
         user_id: baybo_gateway::auth::OWNER_USER_ID.into(),
         channel,
         title: title.into(),

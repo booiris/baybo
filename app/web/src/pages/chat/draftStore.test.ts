@@ -186,6 +186,15 @@ describe('loadDrafts — what survives a reload', () => {
   const store = (key: string, value: unknown) =>
     window.localStorage.setItem(`baybo.draft.${key}`, JSON.stringify(value));
 
+  it('restores both entry-only drafts and concrete model picks', () => {
+    const draft = { text: '', attachments: [], model: 'work' };
+    store('old', draft);
+    store('new', { ...draft, modelId: 'fast' });
+    const loaded = loadDrafts();
+    expect(loaded.old?.model).toEqual({ llm: 'work', model: null, reasoning_effort: null });
+    expect(loaded.new?.model).toEqual({ llm: 'work', model: 'fast', reasoning_effort: null });
+  });
+
   it('reads every conversation back, keyed by session id', () => {
     store('sess-1', { text: 'half written', attachments: [] });
     store('sess-2', { text: 'and another', attachments: [] });

@@ -156,12 +156,29 @@ pub async fn build_test_deps(admin_bind: SocketAddr) -> TestGateway {
     ));
 
     let shutdown = ShutdownSignal::new();
-    let (cron_tx, _cron_rx) = mpsc::channel(16);
-    let cron_scheduler = Arc::new(CronScheduler::new(
-        stores.cron.clone(),
-        cron_tx,
-        Arc::new(shutdown.clone()) as Arc<dyn baybo_cron::Shutdown>,
+    let process_manager = baybo_process::ProcessManager::transient();
+    let leak_detector = Arc::new(baybo_security::LeakDetector::with_default_rules());
+    let workspace_paths = Arc::new(baybo_workspace::WorkspacePaths::new(
+        tempdir.path().to_path_buf(),
     ));
+    let work = workspace_paths.work_dir();
+    tokio::fs::create_dir_all(&work).await.unwrap();
+    let (cron_tx, _cron_rx) = mpsc::channel(16);
+    let cron_scheduler = Arc::new(
+        CronScheduler::new(
+            stores.cron.clone(),
+            cron_tx,
+            Arc::new(shutdown.clone()) as Arc<dyn baybo_cron::Shutdown>,
+        )
+        .with_preflight(baybo_cron::PreflightRunner::new(
+            Arc::clone(&process_manager),
+            work.canonicalize().unwrap(),
+            Arc::new(baybo_tools::builtin::LivePermissionMode::new(
+                baybo_tools::builtin::PermissionMode::Auto,
+            )),
+            Arc::clone(&leak_detector),
+        )),
+    );
 
     let skill_registry = Arc::new(SkillRegistry::new());
     let tool_registry = Arc::new(ToolRegistry::new());
@@ -234,7 +251,7 @@ pub async fn build_test_deps(admin_bind: SocketAddr) -> TestGateway {
 
     let deck_manager = baybo_deck::DeckManager::from_config(baybo_deck::DeckManagerConfig {
         store: stores.deck.clone(),
-        process_manager: baybo_process::ProcessManager::transient(),
+        process_manager,
         vault: Arc::clone(&secret_vault),
         events: Arc::new(crate::deck_events::GatewayDeckEvents::new(Arc::clone(
             &channel_registry,
@@ -282,9 +299,7 @@ pub async fn build_test_deps(admin_bind: SocketAddr) -> TestGateway {
         inbound_dedup: Arc::new(baybo_channels::InboundDedup::new()),
         relay_dialer: crate::relay::dial::RelayDialer::direct(),
         device_links: crate::channel::links::DeviceLinks::new(),
-        workspace_paths: Arc::new(baybo_workspace::WorkspacePaths::new(
-            tempdir.path().to_path_buf(),
-        )),
+        workspace_paths,
         runtime_config,
         session_manager,
         turn_lifecycle,
@@ -300,7 +315,7 @@ pub async fn build_test_deps(admin_bind: SocketAddr) -> TestGateway {
         incoming_tx,
         channel_tokens: channel_tokens.clone(),
         security_gateway: Arc::new(baybo_agent::SecurityGateway::new(
-            Arc::new(baybo_security::LeakDetector::with_default_rules()),
+            leak_detector,
             Arc::clone(&secret_vault),
         )),
         secret_vault,

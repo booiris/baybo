@@ -2309,6 +2309,7 @@ mod tests {
 
     fn job(title: &str) -> CronJob {
         CronJob {
+            preflight: None,
             id: "cj-1".into(),
             user_id: "u1".into(),
             channel: ChannelType::tui(),

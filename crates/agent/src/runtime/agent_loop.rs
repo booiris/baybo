@@ -11,7 +11,7 @@ use baybo_model::{
     ChatMessage, ContentBlock, LlmEntryName, MessageSource, TOOL_DENIED_INFIX, TOOL_DENIED_PREFIX,
     TOOL_RESULT_ERROR_PREFIX, ThinkingContent, TurnId,
 };
-use baybo_turn::{TurnInput, TurnInputKind, TurnLifecycle, TurnOutput};
+use baybo_turn::{TurnInput, TurnInputKind, TurnLifecycle, TurnOutput, TurnSpec};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 
@@ -32,7 +32,6 @@ use crate::runtime::progress_observer::{
     ObserverState, ProgressObserverRunner, build_observer_prompt, channel_wants_progress,
     should_fire_observer,
 };
-use crate::runtime::scope::TurnSpec;
 use crate::runtime::tool_executor::{ExecutedTool, PreExecuteGate, ToolExecutor};
 use crate::security::SecurityGateway;
 use tokio_util::sync::CancellationToken;
@@ -974,7 +973,7 @@ impl AgentLoop {
         let memory_agent_id = session.state.agent_id_or_builtin();
         // The `on_turn_complete` spawn is intentionally OUTSIDE `with_turn`'s
         // body: `with_turn`'s post-body window can still mark the turn
-        // `Cancelled` (cancel-race case 3 in `scope.rs`), in which case the
+        // `Cancelled`, in which case the
         // body's Ok is suppressed and `with_turn` returns Err — so a spawn
         // launched inside the body would persist memory for a turn the
         // runtime later treats as cancelled. Carry `PendingMemoryWrite` up

@@ -236,7 +236,8 @@ impl TurnRecovery {
                 .cancel_at(&turn.id, RECOVERY_CANCEL_REASON, Vec::new(), ended_at)
                 .await
             {
-                Ok(()) => summary.turns_cancelled += 1,
+                Ok(true) => summary.turns_cancelled += 1,
+                Ok(false) => {}
                 Err(error) => {
                     warn!(session_id = %turn.session_id, turn_id = %turn.id, %error, "failed to cancel recovered turn")
                 }
