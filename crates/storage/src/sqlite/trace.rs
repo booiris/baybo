@@ -232,7 +232,7 @@ impl TraceStore for SqliteTraceStore {
                      (hash, data, data_payload_hash) VALUES (?1, ?2, ?3)",
                     rusqlite::params![hash, data.inline, data.hash],
                 )?;
-                if let Some(hash) = data.hash.as_deref() {
+                if let Some(hash) = data.hash.as_ref() {
                     super::payload::delete_unreferenced(&tx, hash)?;
                 }
                 tx.commit()?;

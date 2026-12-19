@@ -743,7 +743,7 @@ mod tests {
             .await
             .unwrap();
 
-        let payload_hash: Option<String> = pool
+        let payload_hash: Option<Vec<u8>> = pool
             .interact("test.read_payload_hash", |conn| {
                 Ok(conn.query_row(
                     "SELECT content_payload_hash FROM session_messages \
@@ -754,9 +754,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(
-            payload_hash.is_some(),
-            "large messages must be compressed on write"
+        assert_eq!(
+            payload_hash.as_deref().map(<[u8]>::len),
+            Some(super::super::payload::PAYLOAD_HASH_LEN),
+            "large messages must be compressed on write under a 32-byte SHA-256 digest"
         );
         let store = SqliteMessageSearchStore::new(pool);
 

@@ -886,7 +886,7 @@ impl SessionStore for SqliteSessionStore {
                             "idempotent session_message insert returned no row and no existing key"
                         )
                     })?;
-                if let Some(hash) = content.hash.as_deref() {
+                if let Some(hash) = content.hash.as_ref() {
                     super::payload::delete_unreferenced(&tx, hash)?;
                 }
                 tx.commit()?;
@@ -1082,7 +1082,7 @@ impl SessionStore for SqliteSessionStore {
                         params.push(rusqlite::types::Value::Text(row.source.clone()));
                         params.push(rusqlite::types::Value::Text(row.platform_msg_id.clone()));
                         params.push(match &row.content.hash {
-                            Some(hash) => rusqlite::types::Value::Text(hash.clone()),
+                            Some(hash) => rusqlite::types::Value::Blob(hash.to_vec()),
                             None => rusqlite::types::Value::Null,
                         });
                         if let Some(segmented) = row.segmented.as_deref() {

@@ -283,6 +283,8 @@ All store implementations are rusqlite over a file-backed SQLite database, and t
 
 The database file path is not a user-facing config knob. Bootstrap composes it from the project root via `boot::storage_db_path()` — storage always lives at `<workspace.path>/state/storage.db`. Operators pick the project root; the storage layout underneath it is fixed by convention.
 
+Fresh databases set `PRAGMA page_size = 16384` before entering WAL mode so 1–4 KiB compressed payloads pack multiple rows per leaf page instead of stranding ~24% of every 4 KiB page as unused slack. When `SqlitePool::open` encounters an older 4 KiB database, the single bootstrap connection probes `PRAGMA journal_mode = DELETE` with a zero busy-timeout, repacks the file onto 16 KiB pages via `VACUUM`, and restores WAL mode before opening the rest of the pool; if another process holds a WAL handle (e.g. a CLI command running alongside a live gateway), the probe skips immediately without waiting.
+
 ### The database file is owner-only, and that is load-bearing
 
 `SqlitePool::open` creates the database at `0o600` and re-asserts that mode on
@@ -330,10 +332,11 @@ tick retries from the current row.
 Every owner write evaluates its serialized value immediately. Values smaller
 than 1 KiB stay inline. For a larger value, zstd level 3 is used only when the
 compressed bytes are smaller; the canonical bytes are inserted once into
-`content_payloads`, keyed by `sha256:<digest>`, while the owner stores the hash
-and a tiny valid-JSON projection. Exact repeats deduplicate, while unique tool
-text still benefits from compression. The payload and owner writes share one
-SQLite transaction, so neither side can become durable without the other.
+`content_payloads`, keyed by the raw 32-byte SHA-256 `BLOB` digest, while the
+owner stores that 32-byte digest and a tiny valid-JSON projection. Exact repeats
+deduplicate, while unique tool text still benefits from compression. The payload
+and owner writes share one SQLite transaction, so neither side can become
+durable without the other.
 
 This covers `session_messages.content`, `turns.data`, `steps.data`, `spans.data`,
 `span_events.data`, and `llm_tool_sets.data`. There is no age cutoff or tier
@@ -356,23 +359,30 @@ session, message, turn, step, or span.
 
 ### Schema baseline and migrations
 
-The current `CREATE TABLE` batch is the schema baseline; it already contains
-every live column. `init_db` still runs on every open and remains the migration
-runner, but `ADD_COLUMNS` is intentionally empty at this baseline.
+The current `CREATE TABLE` batch is the schema baseline for fresh databases, and
+`init_db` runs on every open as the migration runner:
 
-A future additive column must be declared in two places: its table's `CREATE`
-statement for fresh databases and `ADD_COLUMNS` for databases created from this
-baseline. `AddColumn::apply` probes `pragma_table_xinfo` before issuing `ALTER
-TABLE`, so repeated opens are idempotent and generated VIRTUAL columns are
-visible to the guard (`pragma_table_info` would omit them). Views, indexes, and
-triggers are installed after the migration loop so they may safely reference a
-newly added column. The migration-mechanism tests cover add-once behavior and
-surface a missing target table as a programming error.
+- `ADD_COLUMNS` handles additive columns introduced after the baseline.
+  A future additive column must be declared in two places: its table's `CREATE`
+  statement for fresh databases and `ADD_COLUMNS` for existing databases.
+  `AddColumn::apply` probes `pragma_table_xinfo` before issuing `ALTER TABLE`,
+  so repeated opens are idempotent and generated VIRTUAL columns are visible to
+  the guard (`pragma_table_info` would omit them).
+- `payload::migrate_text_hashes_to_blob` is a transactional, self-disarming pass
+  that converts pre-binary `content_payloads` (`sha256:<hex>` TEXT keys +
+  `codec` column) and all six owner foreign columns to 32-byte SHA-256 `BLOB`s
+  once, dropping and reinstalling the `*_read` views and `ref_count` triggers so
+  bulk conversion does not fire per-row refcount updates.
+- `drop_retired_schema_objects` removes redundant prefix indexes and retired
+  pre-baseline tables/indexes (`DROP INDEX/TABLE IF EXISTS`) so compacted
+  deployments reclaim their pages.
 
-If a future change cannot be expressed as an additive column, add an explicit,
-transactional, self-disarming pass to `init_db` and test it against the exact
-pre-change schema. Serde field names and enum tags inside `data` blobs are schema
-too; changing one requires migrating the blob in the same transaction.
+Views, post-migration indexes, and triggers are installed after the migration
+passes so they always see the converged schema. If a future change cannot be
+expressed as an additive column, add an explicit, transactional, self-disarming
+pass to `init_db` and test it against the exact pre-change schema. Serde field
+names and enum tags inside `data` blobs are schema too; changing one requires
+migrating the blob in the same transaction.
 
 ### Transaction boundaries
 
