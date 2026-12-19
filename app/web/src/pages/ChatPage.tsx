@@ -1,6 +1,7 @@
 import {
   Component,
   memo,
+  startTransition,
   useCallback,
   useEffect,
   useId,
@@ -599,6 +600,7 @@ export function ChatPage() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [creating, setCreating] = useState(false);
+  const [newSessionId, setNewSessionId] = useState<string>();
   const [slashCommands, setSlashCommands] = useState<{ command: string; description: string }[]>([]);
   // Switchable models for the header picker + the name of the global
   // `default-llm`, both from `GET /v1/llm/models`. Fetched once on
@@ -1266,6 +1268,32 @@ export function ChatPage() {
     [outbox, markSendRow, resendOutboxEntry],
   );
 
+  const openNewSession = useCallback((sid: string, options: { folderId?: string; replace?: boolean }) => {
+    const now = new Date().toISOString();
+    // The Created broadcast can add the sidebar row before the POST returns.
+    setSessions((prev) =>
+      prev.some((s) => s.session_id === sid)
+        ? prev
+        : [
+            {
+              session_id: sid,
+              created_at: now,
+              last_active: now,
+              unread: 0,
+              archived: false,
+              pinned: false,
+              folder_id: options.folderId,
+            },
+            ...prev,
+          ],
+    );
+    // Change the welcome layout with the route, never on the outgoing chat.
+    startTransition(() => {
+      setNewSessionId(sid);
+      navigateRef.current(`/chat/${sid}`, { replace: options.replace });
+    });
+  }, []);
+
   // ── Bootstrap: load session list + slash manifest ──────────────────
   // Runs once on mount. Anchor selection priority:
   //   1. URL's `sessionId` if it names an existing http session — opening
@@ -1354,44 +1382,21 @@ export function ChatPage() {
           navigateRef.current(`/chat/${preferred}`, { replace: true });
         }
       } else {
-        const anchorId = await createAnchorSession();
-        if (!anchorId) return;
-        anchorSessionIdRef.current = anchorId;
-        if (!sessionId || sessionId !== anchorId) {
-          navigateRef.current(`/chat/${anchorId}`, { replace: true });
-        }
-      }
-
-      async function createAnchorSession(): Promise<string | null> {
         const { data, error } = await client.POST('/v1/chat/sessions', { body: {} });
-        if (cancelled) return null;
-        if (error || !data?.session_id) {
+        if (cancelled) return;
+        if (!data?.session_id) {
           console.warn('chat bootstrap: create session failed', error);
-          return null;
+          return;
         }
-        setSessions((prev) =>
-          prev.some((s) => s.session_id === data.session_id)
-            ? prev
-            : [
-                {
-                  session_id: data.session_id,
-                  created_at: new Date().toISOString(),
-                  last_active: new Date().toISOString(),
-                  unread: 0,
-                  archived: false,
-                  pinned: false,
-                },
-                ...prev,
-              ],
-        );
-        return data.session_id;
+        anchorSessionIdRef.current = data.session_id;
+        openNewSession(data.session_id, { replace: true });
       }
     })();
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, folderStore]); // intentionally NOT depending on sessionId — bootstrap is one-shot
+  }, [client, folderStore, openNewSession]); // intentionally NOT depending on sessionId — bootstrap is one-shot
 
   /** Re-read a session's compaction boundaries (the light `?limit=1` meta
    *  fetch, whose transcript slice is ignored). Fired when a live `compacted`
@@ -1850,6 +1855,7 @@ export function ChatPage() {
     pinnedToBottomRef.current = true;
     setHasNewBelow(false);
     currentSessionIdRef.current = sessionId;
+    setNewSessionId((id) => (id === sessionId ? id : undefined));
     // A refiltered popup starts at the top, and the input ring's walk does not
     // cross a switch: left mid-walk in one conversation, a Down here would
     // write that conversation's next entry into the draft of this one, where it
@@ -3270,40 +3276,25 @@ export function ChatPage() {
     },
     [client],
   );
-  const handleNewChatInFolder = useCallback(
-    async (folderId: string) => {
+  const handleNewChat = useCallback(
+    async (folderId?: string) => {
       setCreating(true);
       try {
         const { data } = await client.POST('/v1/chat/sessions', { body: {} });
-        if (data?.session_id) {
-          const sid = data.session_id;
-          setSessions((prev) =>
-            prev.some((s) => s.session_id === sid)
-              ? prev
-              : [
-                  {
-                    session_id: sid,
-                    created_at: new Date().toISOString(),
-                    last_active: new Date().toISOString(),
-                    unread: 0,
-                    archived: false,
-                    pinned: false,
-                    folder_id: folderId,
-                  },
-                  ...prev,
-                ],
-          );
+        if (!data?.session_id) return;
+        const sid = data.session_id;
+        if (folderId !== undefined) {
           await client.PUT('/v1/chat/sessions/{session_id}/folder', {
             params: { path: { session_id: sid } },
             body: { folder_id: folderId },
           });
-          navigateRef.current(`/chat/${sid}`);
         }
+        openNewSession(sid, { folderId });
       } finally {
         setCreating(false);
       }
     },
-    [client],
+    [client, openNewSession],
   );
 
   const cancelHideSession = useCallback(() => {
@@ -3404,39 +3395,6 @@ export function ChatPage() {
     [client, sessionId],
   );
 
-  const handleNewChat = useCallback(async () => {
-    setCreating(true);
-    try {
-      const { data } = await client.POST('/v1/chat/sessions', { body: {} });
-      if (data?.session_id) {
-        // The server's Created broadcast (Frame::SessionUpdated, full
-        // patch) reaches this tab too and `applySessionPatch` adds the
-        // row for an unknown session_id. If that frame lands before the
-        // POST response returns, an unconditional prepend here would
-        // double the row. Guard with the same check createAnchorSession
-        // uses — whichever path runs first wins; the second is a no-op.
-        setSessions((prev) =>
-          prev.some((s) => s.session_id === data.session_id)
-            ? prev
-            : [
-                {
-                  session_id: data.session_id,
-                  created_at: new Date().toISOString(),
-                  last_active: new Date().toISOString(),
-                  unread: 0,
-                  archived: false,
-                  pinned: false,
-                },
-                ...prev,
-              ],
-        );
-        navigateRef.current(`/chat/${data.session_id}`);
-      }
-    } finally {
-      setCreating(false);
-    }
-  }, [client]);
-
   const pendingAskIds = useMemo(() => {
     const ids = new Set<string>();
     for (const [id, v] of Object.entries(views)) {
@@ -3449,7 +3407,10 @@ export function ChatPage() {
   }, [views, sessions]);
 
   const lastRow = currentView.transcript.at(-1)?.key;
-  const empty = !currentView.historyLoading && currentView.transcript.length === 0 &&
+  const showWelcome =
+    sessionId !== undefined &&
+    sessionId === newSessionId &&
+    currentView.transcript.length === 0 &&
     currentView.pendingAsks.length === 0;
 
   return (
@@ -3462,7 +3423,7 @@ export function ChatPage() {
         pendingIds={pendingAskIds}
         creating={creating}
         loading={sessionsLoading}
-        onNewChat={handleNewChat}
+        onNewChat={() => void handleNewChat()}
         onHide={handleHideSession}
         onTogglePin={handleTogglePin}
         onToggleCronPin={handleToggleCronPin}
@@ -3473,7 +3434,7 @@ export function ChatPage() {
         onMoveFolder={handleMoveFolder}
         onReorderFolders={handleReorderFolders}
         onDeleteFolder={handleDeleteFolder}
-        onNewChatInFolder={handleNewChatInFolder}
+        onNewChatInFolder={handleNewChat}
       />
 
       {/* Main column */}
@@ -3528,11 +3489,11 @@ export function ChatPage() {
           onScroll={handleTranscriptScroll}
           className="chat-scroll-centered relative w-full overflow-y-auto overflow-x-hidden px-6 pt-4"
         >
-          {currentView.historyLoading ? (
+          {showWelcome ? null : currentView.historyLoading ? (
             <div className="flex justify-center py-12 text-ink-soft">
               <RiLoader4Line className="text-3xl animate-spin" />
             </div>
-          ) : empty ? null : (
+          ) : (
             <ThreadView
               toolSource={sessionId !== undefined ? { client, sessionId } : undefined}
               rows={currentView.transcript}
@@ -3622,14 +3583,14 @@ export function ChatPage() {
         ) : null}
 
         <div className={`pointer-events-none absolute inset-x-0 z-20 flex justify-center px-6 ${
-          empty ? 'top-1/2 -translate-y-1/2' : 'bottom-0 pb-7'
+          showWelcome ? 'top-1/2 -translate-y-1/2' : 'bottom-0 pb-7'
         }`}>
           <form
             ref={composerFormRef}
             onSubmit={handleSend}
             className="pointer-events-auto relative w-full max-w-composer"
           >
-            {empty ? (
+            {showWelcome ? (
               <h1 className="absolute bottom-full mb-10 w-full flex items-center justify-center gap-3 text-[26px] tracking-tight">
                 <img src="/pwa-192.png" alt="" className="size-8 rounded-lg" />
                 How can I help?
@@ -3655,7 +3616,7 @@ export function ChatPage() {
                   Anchored to the pill (not the form) so the queue panel sitting
                   above the pill can't push it up. */}
               {filteredSlash.length > 0 ? (
-                <div className={`absolute bottom-full left-0 right-0 mb-2 z-30 overflow-auto bg-surface rounded-2xl shadow-panel p-2 flex flex-col gap-0.5 ${empty ? 'max-h-[32vh]' : 'max-h-[45vh]'}`}>
+                <div className={`absolute bottom-full left-0 right-0 mb-2 z-30 overflow-auto bg-surface rounded-2xl shadow-panel p-2 flex flex-col gap-0.5 ${showWelcome ? 'max-h-[32vh]' : 'max-h-[45vh]'}`}>
                   <div className="px-2 pb-1 text-[11px] font-medium text-ink-soft">
                     Slash commands
                   </div>
@@ -3766,7 +3727,7 @@ export function ChatPage() {
                 aria-label="Message Baybo"
                 className="block w-full px-3.5 pt-3 pb-2 text-sm bg-transparent resize-none focus:outline-none leading-6 placeholder:text-ink-soft"
               />
-              <div className={`flex items-center justify-between gap-2 px-2 pb-2 ${empty ? 'pt-8' : 'pt-4'}`}>
+              <div className={`flex items-center justify-between gap-2 px-2 pb-2 ${showWelcome ? 'pt-8' : 'pt-4'}`}>
                 <div className="flex items-center gap-2 min-w-0 flex-1">
                   <input
                     ref={fileInputRef}
@@ -3785,7 +3746,7 @@ export function ChatPage() {
                   >
                     <RiAddLine className="text-lg" />
                   </button>
-                  {empty && slashCommands.length > 0 && !composer && (
+                  {showWelcome && slashCommands.length > 0 && !composer && (
                     <button
                       type="button"
                       className="text-[13px] text-ink-soft hover:text-ink rounded-lg px-2 py-1 hover:bg-hover"

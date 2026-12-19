@@ -187,7 +187,7 @@ Gotchas / invariants: a stale or unreachable `folder_id` never hides a chat (it 
 
 ## Composer: send, stop, attachments, model
 
-The same form stays mounted across a conversation. It starts at the center of an empty thread with a Commands shortcut. After the first message, the composer floats at the bottom with a gradient behind it. Its controls include attachments, an optional per-session model picker and send/stop. Keyboard shortcuts are covered below.
+The same form stays mounted across a conversation. Only a newly created chat shows the centered composer and Commands shortcut. After the first message or when opening an existing chat, the composer stays at the bottom with a gradient behind it, even while history loads. Its controls include attachments, an optional per-session model picker and send/stop. Keyboard shortcuts are covered below.
 
 **Session usage.** For a nonempty thread, `SessionUsage` reads `GET /v1/chat/sessions/{session_id}/usage` after the conversation becomes idle. A short debounce combines the final reply with its sync echo. During streaming the previous totals stay visible. Changing conversations cancels the request and clears the panel. The control stays hidden when there are no records or the request fails. The totals cover all recorded model calls in the session, including calls for earlier pages. Cache reads and writes are already part of the input count. Select the summary beneath the composer for exact counts.
 

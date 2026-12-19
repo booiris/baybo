@@ -34,7 +34,7 @@
       "count": 41
     },
     "@typescript-eslint/strict-boolean-expressions": {
-      "count": 99
+      "count": 97
     }
   },
   "src/pages/chat/AttachmentImage.tsx": {
