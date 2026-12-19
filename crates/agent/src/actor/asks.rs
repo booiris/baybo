@@ -5,6 +5,7 @@
 use super::{AgentActor, VolatileResources};
 use crate::runtime::agent_loop::settled_transcript::SettledTranscript;
 use baybo_model::human_ask::AskId;
+use baybo_turn::{ResumeInput, TurnInput};
 
 impl VolatileResources {
     pub(super) async fn settle_unapplied_asks(
@@ -38,9 +39,9 @@ impl AgentActor {
         let response_tx = self.volatile.response_tx.clone();
         let response = self
             .run_agent_loop(
-                baybo_turn::TurnInput::Resume {
+                TurnInput::Resume(ResumeInput {
                     resumed_turn_id: row.turn_id,
-                },
+                }),
                 None,
                 Some(response_tx),
                 None,

@@ -1034,7 +1034,7 @@ mod tests {
     async fn actor_panic_closes_the_recorded_turn_step_and_span_in_sqlite() {
         use baybo_llm::{ChatRequest, LlmResponse, LlmStream, ModelInfo};
         use baybo_trace::{LifecycleOutcome, LifecycleState, Span, SpanKind, Step};
-        use baybo_turn::{CancelReason, TurnStatus};
+        use baybo_turn::{CancelReason, CancellationDetails, TurnStatus};
 
         struct PanickingLlm(StubLlm);
 
@@ -1094,10 +1094,10 @@ mod tests {
         };
         assert!(matches!(
             turn.status,
-            TurnStatus::Cancelled {
+            TurnStatus::Cancelled(CancellationDetails {
                 reason: CancelReason::SystemCrash,
                 ..
-            }
+            })
         ));
         let crashed = LifecycleState::Done(LifecycleOutcome::Cancelled {
             reason: CancelReason::SystemCrash,

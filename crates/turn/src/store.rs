@@ -50,10 +50,7 @@ impl Turn {
                 started_at: self.started_at,
                 ended_at: self.ended_at,
             },
-            input: self
-                .input
-                .encode_fields()?
-                .unwrap_or_else(|| fields::EMPTY.into()),
+            input: self.input.encode_fields()?,
             status_detail: self.status.encode_fields()?,
             final_result: self.final_result.as_ref().map(encode).transpose()?,
             emitted_span_ids: (!self.emitted_span_ids.is_empty())

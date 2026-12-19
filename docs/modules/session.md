@@ -41,9 +41,9 @@ The same `User` has independent sessions on different channels. Sessions are key
 
 ### Trigger and lineage are orthogonal
 
-`Session.trigger: TriggerSource` records the **business source** that started this session (`User`, `Cron { cron_job_id }`). `Session.lineage: Option<Lineage>` records the **parent relationship** when the session was spawned from another (`Subagent`).
+`Session.trigger: TriggerSource` records the **business source** that started this session (`User`, `Cron(CronTrigger)`, or `Issue(IssueTrigger)`). `Session.lineage: Option<Lineage>` records the **parent relationship** when the session was spawned from another (`Subagent`).
 
-A spawned session's `trigger` is **inherited from the root** session (so a subagent spawned by a cron-triggered session has `trigger = Cron { ... }`), making "is this work cron-driven?" an O(1) field read. `Lineage` separately records the direct parent.
+A spawned session's `trigger` is **inherited from the root** session (so a subagent spawned by a cron-triggered session has `trigger = Cron(...)`), making "is this work cron-driven?" an O(1) field read. `Lineage` separately records the direct parent.
 
 ### Root-session ancestry
 

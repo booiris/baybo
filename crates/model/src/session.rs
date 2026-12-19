@@ -88,6 +88,51 @@ impl std::fmt::Display for ChannelType {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CronTrigger {
+    pub cron_job_id: String,
+    /// The conversation that created the cron job, carried onto every
+    /// fire session so a `CronCreate` invoked *inside* a fire inherits
+    /// the real user conversation as its origin instead of pointing at
+    /// the (transient, invisible) fire session.
+    #[serde(default)]
+    pub origin_session_id: Option<SessionId>,
+    /// Whether this fire session is a first-class conversation: listed
+    /// in the chat sidebar, replyable, pushable. True for recurring
+    /// fires — each one *is* the notification. False for one-shot fires
+    /// (their result is delivered into the origin conversation instead)
+    /// and, via the serde default, for every session persisted before
+    /// this field existed — so historical fires stay out of the sidebar
+    /// with no migration.
+    #[serde(default)]
+    pub conversation: bool,
+    /// The job's title at the moment this fire was minted. A tombstone,
+    /// not a source of truth: clients group a job's fires into one
+    /// chat-list row (see `docs/cron-groups.md`) and the gateway labels
+    /// that group with the job's *live* title, so a rename propagates
+    /// with no rewrite here. This snapshot answers only the one question
+    /// the live lookup cannot — "the turn is gone; what was this history
+    /// called?" — which is why it is written once at mint and never
+    /// updated, and why it cannot go stale. `None` for fires persisted
+    /// before it existed; those group only while their turn is alive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_title: Option<String>,
+    /// The board this fire files work on, snapshotted from the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<crate::ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueTrigger {
+    pub project_id: crate::ProjectId,
+    pub issue_id: crate::IssueId,
+    /// The issue's human address, so a reader does not need a join to
+    /// say which card this belongs to.
+    pub number: i64,
+}
+
 /// What externally observable signal started this session.
 ///
 /// `Cron` carries its own contextual reference; `User` is purely "a person
@@ -108,49 +153,12 @@ impl std::fmt::Display for ChannelType {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TriggerSource {
     User,
-    Cron {
-        cron_job_id: String,
-        /// The conversation that created the cron job, carried onto every
-        /// fire session so a `CronCreate` invoked *inside* a fire inherits
-        /// the real user conversation as its origin instead of pointing at
-        /// the (transient, invisible) fire session.
-        #[serde(default)]
-        origin_session_id: Option<SessionId>,
-        /// Whether this fire session is a first-class conversation: listed
-        /// in the chat sidebar, replyable, pushable. True for recurring
-        /// fires — each one *is* the notification. False for one-shot fires
-        /// (their result is delivered into the origin conversation instead)
-        /// and, via the serde default, for every session persisted before
-        /// this field existed — so historical fires stay out of the sidebar
-        /// with no migration.
-        #[serde(default)]
-        conversation: bool,
-        /// The job's title at the moment this fire was minted. A tombstone,
-        /// not a source of truth: clients group a job's fires into one
-        /// chat-list row (see `docs/cron-groups.md`) and the gateway labels
-        /// that group with the job's *live* title, so a rename propagates
-        /// with no rewrite here. This snapshot answers only the one question
-        /// the live lookup cannot — "the turn is gone; what was this history
-        /// called?" — which is why it is written once at mint and never
-        /// updated, and why it cannot go stale. `None` for fires persisted
-        /// before it existed; those group only while their turn is alive.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        job_title: Option<String>,
-        /// The board this fire files work on, snapshotted from the job.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        project_id: Option<crate::ProjectId>,
-    },
+    Cron(CronTrigger),
     /// The session an issue's work happens in. One per **agent that works
     /// the issue**, reused by every run of that agent on it — so a
     /// follow-up sees what the same agent did last time — and never listed
     /// in the chat surface: its transcript belongs to the issue.
-    Issue {
-        project_id: crate::ProjectId,
-        issue_id: crate::IssueId,
-        /// The issue's human address, so a reader does not need a join to
-        /// say which card this belongs to.
-        number: i64,
-    },
+    Issue(IssueTrigger),
 }
 
 impl TriggerSource {
@@ -158,27 +166,30 @@ impl TriggerSource {
     pub fn kind(&self) -> TriggerKind {
         match self {
             TriggerSource::User => TriggerKind::User,
-            TriggerSource::Cron { .. } => TriggerKind::Cron,
-            TriggerSource::Issue { .. } => TriggerKind::Issue,
+            TriggerSource::Cron(_) => TriggerKind::Cron,
+            TriggerSource::Issue(_) => TriggerKind::Issue,
         }
     }
 
     /// The board this session belongs to, if it belongs to one.
     pub fn project(&self) -> Option<&crate::ProjectId> {
         match self {
-            TriggerSource::Issue { project_id, .. } => Some(project_id),
-            TriggerSource::Cron { project_id, .. } => project_id.as_ref(),
+            TriggerSource::Issue(issue) => Some(&issue.project_id),
+            TriggerSource::Cron(cron) => cron.project_id.as_ref(),
             TriggerSource::User => None,
         }
     }
 
-    /// The cron job this session fired for, or `None` for any session no
-    /// cron job started.
-    pub fn cron_job_id(&self) -> Option<&str> {
+    fn cron(&self) -> Option<&CronTrigger> {
         match self {
-            TriggerSource::Cron { cron_job_id, .. } => Some(cron_job_id),
-            TriggerSource::User | TriggerSource::Issue { .. } => None,
+            Self::Cron(cron) => Some(cron),
+            Self::User | Self::Issue(_) => None,
         }
+    }
+
+    /// The cron job this session fired for.
+    pub fn cron_job_id(&self) -> Option<&str> {
+        Some(&self.cron()?.cron_job_id)
     }
 
     /// The trigger half of [`Session::can_host_background_jobs`]. Lives here
@@ -192,8 +203,8 @@ impl TriggerSource {
     pub fn can_host_background_jobs(&self) -> bool {
         match self {
             TriggerSource::User => true,
-            TriggerSource::Cron { .. } => self.is_cron_conversation(),
-            TriggerSource::Issue { .. } => false,
+            TriggerSource::Cron(_) => self.is_cron_conversation(),
+            TriggerSource::Issue(_) => false,
         }
     }
 
@@ -210,20 +221,16 @@ impl TriggerSource {
     /// session pin refuses one here rather than storing a pin nothing reads.
     pub fn can_pin_its_own_llm(&self) -> bool {
         match self {
-            TriggerSource::User | TriggerSource::Cron { .. } => true,
-            TriggerSource::Issue { .. } => false,
+            TriggerSource::User | TriggerSource::Cron(_) => true,
+            TriggerSource::Issue(_) => false,
         }
     }
 
     /// The issue this session works on, if it is an issue session.
-    pub fn issue(&self) -> Option<(&crate::ProjectId, &crate::IssueId, i64)> {
+    pub fn issue(&self) -> Option<&IssueTrigger> {
         match self {
-            TriggerSource::Issue {
-                project_id,
-                issue_id,
-                number,
-            } => Some((project_id, issue_id, *number)),
-            TriggerSource::User | TriggerSource::Cron { .. } => None,
+            Self::Issue(issue) => Some(issue),
+            Self::User | Self::Cron(_) => None,
         }
     }
 
@@ -231,42 +238,33 @@ impl TriggerSource {
     /// surface, pushed, or fed to the dream pass: its transcript belongs to
     /// the issue.
     pub fn is_issue_session(&self) -> bool {
-        match self {
-            TriggerSource::Issue { .. } => true,
-            TriggerSource::User | TriggerSource::Cron { .. } => false,
-        }
+        self.issue().is_some()
     }
 
     /// The conversation that created this session's cron job, if any. Used
     /// for chained-creation origin inheritance (a `CronCreate` run inside a
     /// fire) and as the delivery target of a one-shot fire's result.
     pub fn cron_origin_session_id(&self) -> Option<&SessionId> {
-        match self {
-            TriggerSource::Cron {
-                origin_session_id, ..
-            } => origin_session_id.as_ref(),
-            TriggerSource::User | TriggerSource::Issue { .. } => None,
-        }
+        self.cron()?.origin_session_id.as_ref()
     }
 
     /// True for a cron fire session that is a first-class conversation
     /// (recurring fires). Chat-list filtering and the push allowlist key off
     /// this: a cron session that is *not* a conversation stays invisible.
     pub fn is_cron_conversation(&self) -> bool {
-        match self {
-            TriggerSource::Cron { conversation, .. } => *conversation,
-            TriggerSource::User | TriggerSource::Issue { .. } => false,
-        }
+        self.cron().is_some_and(|cron| cron.conversation)
+    }
+
+    /// One-shot workspaces and historical fires have no conversation of their own.
+    pub fn is_private_cron_session(&self) -> bool {
+        self.cron().is_some_and(|cron| !cron.conversation)
     }
 
     /// The job's title as it stood when this fire was minted — the fallback
     /// label for a cron group whose job has since been deleted. Prefer the
     /// job's live title when the job still exists.
     pub fn cron_job_title(&self) -> Option<&str> {
-        match self {
-            TriggerSource::Cron { job_title, .. } => job_title.as_deref(),
-            TriggerSource::User | TriggerSource::Issue { .. } => None,
-        }
+        self.cron()?.job_title.as_deref()
     }
 }
 
@@ -1047,23 +1045,34 @@ mod tests {
 
     #[test]
     fn trigger_source_cron_round_trip() {
-        let t = TriggerSource::Cron {
+        let t = TriggerSource::Cron(CronTrigger {
             cron_job_id: "cron-1".into(),
             origin_session_id: Some(SessionId::from("sess-origin")),
             conversation: true,
             job_title: Some("Morning brief".into()),
             project_id: None,
-        };
+        });
         let s = serde_json::to_string(&t).unwrap();
         let back: TriggerSource = serde_json::from_str(&s).unwrap();
         assert_eq!(back, t);
         assert_eq!(back.kind(), TriggerKind::Cron);
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::json!({
+                "kind": "cron",
+                "cron_job_id": "cron-1",
+                "origin_session_id": "sess-origin",
+                "conversation": true,
+                "job_title": "Morning brief"
+            })
+        );
         assert_eq!(back.cron_job_id(), Some("cron-1"));
         assert_eq!(
             back.cron_origin_session_id().map(|s| s.as_str()),
             Some("sess-origin")
         );
         assert!(back.is_cron_conversation());
+        assert!(!back.is_private_cron_session());
         assert_eq!(back.cron_job_title(), Some("Morning brief"));
     }
 
@@ -1079,6 +1088,7 @@ mod tests {
         let back: TriggerSource =
             serde_json::from_str(r#"{"kind":"cron","cron_job_id":"cron-old"}"#).unwrap();
         assert!(!back.is_cron_conversation());
+        assert!(back.is_private_cron_session());
         assert!(back.cron_origin_session_id().is_none());
         assert!(back.cron_job_title().is_none());
     }
@@ -1088,13 +1098,13 @@ mod tests {
     /// been deleted keeps its name.
     #[test]
     fn cron_job_title_snapshot_survives_a_blob_round_trip() {
-        let t = TriggerSource::Cron {
+        let t = TriggerSource::Cron(CronTrigger {
             cron_job_id: "cron-1".into(),
             origin_session_id: None,
             conversation: true,
             job_title: Some("每日晨报".into()),
             project_id: None,
-        };
+        });
         let back: TriggerSource =
             serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
         assert_eq!(back.cron_job_title(), Some("每日晨报"));
@@ -1103,37 +1113,38 @@ mod tests {
     #[test]
     fn every_accessor_answers_for_every_trigger() {
         let project_id = crate::ProjectId::generate();
-        let cron = TriggerSource::Cron {
+        let cron = TriggerSource::Cron(CronTrigger {
             cron_job_id: "cron-1".into(),
             origin_session_id: None,
             conversation: false,
             job_title: None,
             project_id: Some(project_id.clone()),
-        };
+        });
         assert_eq!(cron.project(), Some(&project_id));
         assert!(!cron.is_issue_session());
         assert!(!TriggerSource::User.is_issue_session());
         assert!(TriggerSource::User.project().is_none());
         assert!(TriggerSource::User.issue().is_none());
         assert!(!TriggerSource::User.is_cron_conversation());
+        assert!(!TriggerSource::User.is_private_cron_session());
         assert_eq!(TriggerSource::User.kind(), TriggerKind::User);
     }
 
     #[test]
     fn issue_trigger_answers_every_accessor() {
         let project_id = crate::ProjectId::generate();
-        let issue = TriggerSource::Issue {
+        let issue = TriggerSource::Issue(IssueTrigger {
             project_id: project_id.clone(),
             issue_id: crate::IssueId::from("issue-1"),
             number: 7,
-        };
+        });
         assert!(issue.cron_job_id().is_none());
         assert!(issue.cron_origin_session_id().is_none());
         assert!(issue.cron_job_title().is_none());
         assert!(!issue.is_cron_conversation());
         assert_eq!(issue.project(), Some(&project_id));
         assert!(issue.is_issue_session());
-        assert_eq!(issue.issue().map(|(_, _, number)| number), Some(7));
+        assert_eq!(issue.issue().map(|issue| issue.number), Some(7));
     }
 
     #[test]

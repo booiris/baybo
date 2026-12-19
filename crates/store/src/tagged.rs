@@ -3,9 +3,14 @@
 use std::{fmt, marker::PhantomData};
 
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
+
+/// Payload for a unit variant whose tag is stored separately.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Empty {}
 
 /// Serde structs also accept positional arrays. Persisted fields must be
 /// named so a reordered struct cannot silently change the meaning of a row.

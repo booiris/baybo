@@ -1047,7 +1047,7 @@ mod tests {
     /// RECURRING fire is a real conversation and must stay findable.
     #[tokio::test]
     async fn cron_workspaces_drop_out_but_recurring_fires_stay() {
-        use baybo_model::{ChannelType, Session, SessionState, TriggerSource, User};
+        use baybo_model::{ChannelType, CronTrigger, Session, SessionState, TriggerSource, User};
 
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = super::super::SqlitePool::open(tmpdir.path().join("test.db"))
@@ -1090,12 +1090,14 @@ mod tests {
                 .unwrap();
         };
 
-        let cron = |conversation: bool| TriggerSource::Cron {
-            cron_job_id: "job-1".into(),
-            origin_session_id: None,
-            conversation,
-            job_title: None,
-            project_id: None,
+        let cron = |conversation: bool| {
+            TriggerSource::Cron(CronTrigger {
+                cron_job_id: "job-1".into(),
+                origin_session_id: None,
+                conversation,
+                job_title: None,
+                project_id: None,
+            })
         };
         mk("workspace", cron(false), "共同的检索词 一次性").await;
         mk("recurring", cron(true), "共同的检索词 周期性").await;
@@ -1744,15 +1746,17 @@ mod tests {
     /// resurfaces what the user hid or a conversation no client can open.
     #[tokio::test]
     async fn title_search_honours_every_scope_axis() {
-        use baybo_model::{ChannelType, TriggerSource};
+        use baybo_model::{ChannelType, CronTrigger, TriggerSource};
 
         let (_dir, pool, sessions) = title_fixture().await;
-        let cron = |conversation: bool| TriggerSource::Cron {
-            cron_job_id: "job-1".into(),
-            origin_session_id: None,
-            conversation,
-            job_title: None,
-            project_id: None,
+        let cron = |conversation: bool| {
+            TriggerSource::Cron(CronTrigger {
+                cron_job_id: "job-1".into(),
+                origin_session_id: None,
+                conversation,
+                job_title: None,
+                project_id: None,
+            })
         };
         for (id, channel, trigger) in [
             ("plain", "owner", TriggerSource::User),

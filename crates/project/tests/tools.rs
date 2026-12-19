@@ -53,13 +53,13 @@ impl Fixture {
     /// these tools when the caller is not working from inside one card.
     fn ctx(&self, project: &ProjectId, agent: &baybo_model::AgentProfileId) -> ToolContext {
         ToolContext {
-            session_trigger: baybo_model::TriggerSource::Cron {
+            session_trigger: baybo_model::TriggerSource::Cron(baybo_model::CronTrigger {
                 cron_job_id: "project-tools-test".to_owned(),
                 origin_session_id: None,
                 conversation: false,
                 job_title: None,
                 project_id: Some(project.clone()),
-            },
+            }),
             agent_id: agent.clone(),
             workspace_paths: self.paths.clone(),
             ..ToolContext::for_test()
@@ -76,11 +76,11 @@ impl Fixture {
         issue: &baybo_store::project::IssueRow,
     ) -> ToolContext {
         ToolContext {
-            session_trigger: baybo_model::TriggerSource::Issue {
+            session_trigger: baybo_model::TriggerSource::Issue(baybo_model::IssueTrigger {
                 project_id: project.clone(),
                 issue_id: issue.id.clone(),
                 number: issue.number,
-            },
+            }),
             ..self.ctx(project, agent)
         }
     }
@@ -780,7 +780,7 @@ mod approvals {
         AskCore, AskQueues, ChannelAskGate, HumanAskManager, HumanAskManagerConfig,
     };
     use baybo_model::human_ask::AskResolution;
-    use baybo_model::{ApprovalDecision, SessionId, TriggerSource};
+    use baybo_model::{ApprovalDecision, IssueTrigger, SessionId, TriggerSource};
     use baybo_store::project::IssueEventBody;
     use baybo_tools::{ApprovalGate, ApprovalRequest};
 
@@ -883,11 +883,11 @@ mod approvals {
                 ..baybo_model::SessionState::default()
             },
             root_session_id: id.clone(),
-            trigger: TriggerSource::Issue {
+            trigger: TriggerSource::Issue(IssueTrigger {
                 project_id: project.clone(),
                 issue_id,
                 number,
-            },
+            }),
             lineage: None,
             hidden: false,
             pinned: false,
@@ -1653,7 +1653,7 @@ async fn a_search_reaches_past_the_cap_and_into_cancelled_cards() {
 
 mod dedupe {
     use super::*;
-    use baybo_model::TriggerSource;
+    use baybo_model::{CronTrigger, TriggerSource};
 
     fn fire_ctx(
         f: &Fixture,
@@ -1662,13 +1662,13 @@ mod dedupe {
         job: &str,
     ) -> ToolContext {
         ToolContext {
-            session_trigger: TriggerSource::Cron {
+            session_trigger: TriggerSource::Cron(CronTrigger {
                 cron_job_id: job.to_owned(),
                 origin_session_id: None,
                 conversation: true,
                 job_title: Some("nightly check".to_owned()),
                 project_id: Some(project.clone()),
-            },
+            }),
             agent_id: agent.clone(),
             workspace_paths: f.paths.clone(),
             ..ToolContext::for_test()

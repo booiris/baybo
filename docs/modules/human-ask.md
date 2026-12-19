@@ -667,7 +667,7 @@ close the second card under the user. The answer stays `resolved`, and
 the last answer's `ResumeAsk` applies them all in one Resume turn — the
 turn carries on once every call it parked has an answer, as the live batch
 would. A new message still abandons whatever is left unanswered.
-Otherwise `run_agent_loop(TurnInput::Resume { resumed_turn_id }, …)`
+Otherwise `run_agent_loop(TurnInput::Resume(ResumeInput { resumed_turn_id }), …)`
 exactly like `handle_user_input`, including `send_user_reply`. The
 settlement applies the answer; the first LLM iteration then runs on a window
 whose tail is `assistant(tool_use) + tool_result` — a legal starting state,
@@ -689,7 +689,7 @@ The exhaustive matches include `input_kind()`,
 **Two kinds, not one.** The chat Resume door and a door's prelude are
 different turns and have their own kinds:
 
-| | `Resume { resumed_turn_id }` | `AskSettlement` |
+| | `Resume(ResumeInput { resumed_turn_id })` | `AskSettlement` |
 | --- | --- | --- |
 | opened by | `handle_resume_ask`, on an answer | `settle_before_append`, ahead of any door |
 | body | settlement, then LLM iterations, ends in a reply | settlement only; `Structured { "settled_asks": n }` |
@@ -1106,7 +1106,7 @@ pub struct QuestionHandle { gate: Arc<dyn QuestionGate>, tool_call_id: String, p
 // Tool gains `fn sole_call(&self) -> bool { false }`.
 
 // baybo_turn::kind
-TurnInputKind::{Resume, AskSettlement}; TurnInput::Resume { resumed_turn_id: TurnId }; TurnInput::AskSettlement
+TurnInputKind::{Resume, AskSettlement}; TurnInput::Resume(ResumeInput); TurnInput::AskSettlement
 TurnInputKind::is_attended(self) -> bool; TurnInputKind::is_user_facing(self) -> bool
 
 // baybo_human_ask

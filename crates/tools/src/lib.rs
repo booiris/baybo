@@ -346,7 +346,7 @@ pub enum ToolTriggerScope {
     #[default]
     Any,
     /// Only a recurring cron fire's own conversation
-    /// (`TriggerSource::Cron { conversation: true }`). `report_nothing` can
+    /// (`CronTrigger::conversation` is true). `report_nothing` can
     /// suppress nothing else, so elsewhere it is an action that can only fail.
     CronConversation,
     /// Only a session that names a project board — an issue run or a
@@ -1463,14 +1463,14 @@ mod output_source_tests {
 #[cfg(test)]
 mod background_scope_tests {
     use super::*;
-    use baybo_model::TriggerSource;
+    use baybo_model::{IssueTrigger, TriggerSource};
 
     fn issue_run() -> TriggerSource {
-        TriggerSource::Issue {
+        TriggerSource::Issue(IssueTrigger {
             project_id: baybo_model::ProjectId::generate(),
             issue_id: baybo_model::IssueId::generate(),
             number: 1,
-        }
+        })
     }
 
     /// A card's run never sees `JobList`/`JobStop`. Nothing can be in flight

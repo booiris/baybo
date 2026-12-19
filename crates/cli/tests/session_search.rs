@@ -8,7 +8,9 @@ use baybo_cli::{
     CliError, CommandContext, CommandOutput, Commands, ContextBuilder, Invocation, OutputFormat,
 };
 use baybo_config::BayboConfig;
-use baybo_model::{ChannelType, ChatMessage, ContentBlock, SessionId, TriggerSource, User};
+use baybo_model::{
+    ChannelType, ChatMessage, ContentBlock, CronTrigger, SessionId, TriggerSource, User,
+};
 use baybo_session::SessionManager;
 use baybo_session::search::{
     DEFAULT_SEARCH_LIMIT, MAX_HITS_PER_SESSION, SEARCH_SCAN_LIMIT, SessionSearch,
@@ -43,13 +45,13 @@ fn user(channel: &ChannelType) -> User {
 }
 
 fn one_shot_cron() -> TriggerSource {
-    TriggerSource::Cron {
+    TriggerSource::Cron(CronTrigger {
         cron_job_id: "cj-1".into(),
         origin_session_id: None,
         conversation: false,
         job_title: None,
         project_id: None,
-    }
+    })
 }
 
 async fn seeded() -> Fixture {

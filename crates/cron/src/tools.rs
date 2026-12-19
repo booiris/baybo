@@ -817,7 +817,7 @@ mod tests {
     use super::*;
     use crate::shutdown::NeverShutdown;
     use crate::test_support::InMemoryCronStore;
-    use baybo_model::{CronStatus, TriggerSource};
+    use baybo_model::{CronStatus, CronTrigger, TriggerSource};
     use tokio::sync::mpsc;
 
     fn create_tool(scheduler: Arc<CronScheduler>) -> CronCreateTool {
@@ -1285,13 +1285,13 @@ mod tests {
     fn origin_inherits_through_a_one_shot_fire_workspace() {
         let ctx = ctx_with_trigger(
             "cron-fire-1",
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-1".into(),
                 origin_session_id: Some("sess-user".into()),
                 conversation: false,
                 job_title: None,
                 project_id: None,
-            },
+            }),
         );
         assert_eq!(origin_session(&ctx).as_str(), "sess-user");
     }
@@ -1306,13 +1306,13 @@ mod tests {
     fn origin_is_the_recurring_fire_conversation_the_user_is_in() {
         let ctx = ctx_with_trigger(
             "cron-daily-news",
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-news".into(),
                 origin_session_id: Some("sess-somewhere-else".into()),
                 conversation: true,
                 job_title: Some("Daily news".into()),
                 project_id: None,
-            },
+            }),
         );
         assert_eq!(origin_session(&ctx).as_str(), "cron-daily-news");
     }
@@ -1324,13 +1324,13 @@ mod tests {
     fn origin_falls_back_to_the_fire_session_when_it_has_none() {
         let ctx = ctx_with_trigger(
             "cron-fire-2",
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-legacy".into(),
                 origin_session_id: None,
                 conversation: false,
                 job_title: None,
                 project_id: None,
-            },
+            }),
         );
         assert_eq!(origin_session(&ctx).as_str(), "cron-fire-2");
     }

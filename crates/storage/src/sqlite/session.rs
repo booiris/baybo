@@ -1766,7 +1766,7 @@ impl SqliteSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use baybo_model::{ChannelType, SessionState, TriggerSource, User};
+    use baybo_model::{ChannelType, CronTrigger, IssueTrigger, SessionState, TriggerSource, User};
 
     fn make_root_session(id: &str) -> Session {
         let id = SessionId::from(id);
@@ -1798,25 +1798,25 @@ mod tests {
         let mut session = make_root_session("trigger");
         for trigger in [
             TriggerSource::User,
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "job".into(),
                 origin_session_id: None,
                 conversation: false,
                 job_title: None,
                 project_id: None,
-            },
-            TriggerSource::Cron {
+            }),
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "job".into(),
                 origin_session_id: Some(SessionId::from("origin")),
                 conversation: true,
                 job_title: Some("title".into()),
                 project_id: Some(project_id.clone()),
-            },
-            TriggerSource::Issue {
+            }),
+            TriggerSource::Issue(IssueTrigger {
                 project_id,
                 issue_id: baybo_model::IssueId::generate(),
                 number: 42,
-            },
+            }),
         ] {
             session.trigger = trigger;
             let (kind, json) = data::encode(&session).unwrap();
@@ -2033,21 +2033,21 @@ mod tests {
 
         let project_id = baybo_model::ProjectId::parse("01JCONTRACT").unwrap();
         let mut on_a_card = make_root_session("issue-1");
-        on_a_card.trigger = TriggerSource::Issue {
+        on_a_card.trigger = TriggerSource::Issue(IssueTrigger {
             project_id: project_id.clone(),
             issue_id: baybo_model::IssueId::generate(),
             number: 7,
-        };
+        });
         store.save(&on_a_card).await.unwrap();
 
         let mut swept = make_root_session("cron-1");
-        swept.trigger = TriggerSource::Cron {
+        swept.trigger = TriggerSource::Cron(CronTrigger {
             cron_job_id: "j1".to_owned(),
             origin_session_id: None,
             conversation: false,
             job_title: None,
             project_id: Some(project_id.clone()),
-        };
+        });
         store.save(&swept).await.unwrap();
 
         store.save(&make_root_session("chat-1")).await.unwrap();
@@ -2295,13 +2295,13 @@ mod tests {
 
         let cron_fire = |id: &str| {
             let mut session = make_root_session(id);
-            session.trigger = TriggerSource::Cron {
+            session.trigger = TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-1".into(),
                 origin_session_id: None,
                 conversation: true,
                 job_title: None,
                 project_id: None,
-            };
+            });
             session
         };
 

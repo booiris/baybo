@@ -180,10 +180,10 @@ impl SessionManager {
 
     /// Mint a brand-new session with an explicit `TriggerSource`. Used
     /// by the cron router so each fire gets an isolated session
-    /// (`TriggerSource::Cron { cron_job_id }` stamped at creation,
+    /// ([`baybo_model::CronTrigger::cron_job_id`] stamped at creation,
     /// continuity across fires deferred to long-term memory rather
     /// than a shared mutable transcript). The id is prefixed by trigger
-    /// kind (`cron-` / `system-`) so logs and admin listings can
+    /// kind (`cron-` / `issue-`) so logs and admin listings can
     /// recognize machine-triggered sessions at a glance; `User`
     /// sessions stay bare-UUID.
     pub async fn create_session_with_trigger(
@@ -212,8 +212,8 @@ impl SessionManager {
     ) -> Result<Session> {
         let prefix = match &trigger {
             TriggerSource::User => "",
-            TriggerSource::Cron { .. } => "cron-",
-            TriggerSource::Issue { .. } => "issue-",
+            TriggerSource::Cron(_) => "cron-",
+            TriggerSource::Issue(_) => "issue-",
         };
         let id = if prefix.is_empty() {
             SessionId::new()

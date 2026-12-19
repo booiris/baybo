@@ -510,7 +510,7 @@ mod tests {
     }
     use super::*;
     use baybo_model::{ContentBlock, TriggerKind};
-    use baybo_turn::{Turn, TurnInput, TurnStatus};
+    use baybo_turn::{ContentInput, Turn, TurnInput, TurnStatus};
 
     fn update(turn: &Turn, expected: &str) -> TurnUpdate {
         let row = turn.to_row().unwrap();
@@ -529,9 +529,9 @@ mod tests {
         Turn::new(
             SessionId::from("sess-1"),
             TriggerKind::User,
-            TurnInput::UserChat {
+            TurnInput::UserChat(ContentInput {
                 content: vec![ContentBlock::Text("hi".into())],
-            },
+            }),
             None,
         )
     }
@@ -687,10 +687,7 @@ mod tests {
             complete.is_ok(),
             matches!(winner.status, TurnStatus::Completed)
         );
-        assert_eq!(
-            fail.is_ok(),
-            matches!(winner.status, TurnStatus::Failed { .. })
-        );
+        assert_eq!(fail.is_ok(), matches!(winner.status, TurnStatus::Failed(_)));
         if complete.is_ok() {
             assert_eq!(
                 phase,
@@ -763,9 +760,9 @@ mod tests {
         let store = std::sync::Arc::new(SqliteTurnStore::new(pool.clone()));
         let lc = TurnLifecycle::new(store.clone());
         let mut parent = test_turn();
-        parent.input = TurnInput::UserChat {
+        parent.input = TurnInput::UserChat(ContentInput {
             content: vec![ContentBlock::Text("compress me ".repeat(2000))],
-        };
+        });
         let mut child = parent.clone();
         child.id = TurnId::new();
         child.session_id = SessionId::from("child");
@@ -840,9 +837,9 @@ mod tests {
             .unwrap();
         let store = SqliteTurnStore::new(pool.clone());
         let mut first = test_turn();
-        first.input = TurnInput::UserChat {
+        first.input = TurnInput::UserChat(ContentInput {
             content: vec![ContentBlock::Text("same content ".repeat(2000))],
-        };
+        });
         let mut second = first.clone();
         second.id = TurnId::new();
         second.session_id = SessionId::from("another");
@@ -886,9 +883,9 @@ mod tests {
             .unwrap();
         let store = SqliteTurnStore::new(pool.clone());
         let mut turn = test_turn();
-        turn.input = TurnInput::UserChat {
+        turn.input = TurnInput::UserChat(ContentInput {
             content: vec![ContentBlock::Text("first body ".repeat(2_000))],
-        };
+        });
         create(&store, &turn).await;
         let lc =
             baybo_turn::TurnLifecycle::new(std::sync::Arc::new(SqliteTurnStore::new(pool.clone())));
@@ -1045,9 +1042,9 @@ mod tests {
             Turn::new(
                 s.clone(),
                 TriggerKind::User,
-                TurnInput::UserChat {
+                TurnInput::UserChat(ContentInput {
                     content: vec![ContentBlock::Text("hi".into())],
-                },
+                }),
                 None,
             )
         };
@@ -1095,9 +1092,9 @@ mod tests {
             Turn::new(
                 s.clone(),
                 TriggerKind::User,
-                TurnInput::UserChat {
+                TurnInput::UserChat(ContentInput {
                     content: vec![ContentBlock::Text("hi".into())],
-                },
+                }),
                 None,
             )
         };

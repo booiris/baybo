@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn trigger_scope_shows_cron_tools_only_to_a_recurring_conversation() {
         use crate::{Tool, ToolContext, ToolOutput, ToolTriggerScope};
-        use baybo_model::TriggerSource;
+        use baybo_model::{CronTrigger, TriggerSource};
 
         struct FireOnly;
         #[async_trait::async_trait]
@@ -760,12 +760,14 @@ mod tests {
                 .into_iter()
                 .any(|d| d.name == "report_nothing")
         };
-        let cron = |conversation: bool| TriggerSource::Cron {
-            cron_job_id: "cj".into(),
-            origin_session_id: None,
-            conversation,
-            job_title: None,
-            project_id: None,
+        let cron = |conversation: bool| {
+            TriggerSource::Cron(CronTrigger {
+                cron_job_id: "cj".into(),
+                origin_session_id: None,
+                conversation,
+                job_title: None,
+                project_id: None,
+            })
         };
 
         // A recurring fire (its own conversation) sees it; an ordinary session
@@ -778,7 +780,7 @@ mod tests {
     #[test]
     fn trigger_scope_shows_board_tools_only_to_project_linked_sessions() {
         use crate::{Tool, ToolContext, ToolOutput, ToolTriggerScope};
-        use baybo_model::TriggerSource;
+        use baybo_model::{CronTrigger, IssueTrigger, TriggerSource};
 
         struct BoardOnly;
         #[async_trait::async_trait]
@@ -827,26 +829,26 @@ mod tests {
                 .into_iter()
                 .any(|d| d.name == "IssueList")
         };
-        assert!(has(&TriggerSource::Issue {
+        assert!(has(&TriggerSource::Issue(IssueTrigger {
             project_id: baybo_model::ProjectId::generate(),
             issue_id: baybo_model::IssueId::generate(),
             number: 1,
-        }));
-        assert!(has(&TriggerSource::Cron {
+        })));
+        assert!(has(&TriggerSource::Cron(CronTrigger {
             cron_job_id: "cj".into(),
             origin_session_id: None,
             conversation: true,
             job_title: None,
             project_id: Some(baybo_model::ProjectId::generate()),
-        }));
+        })));
         assert!(!has(&TriggerSource::User));
-        assert!(!has(&TriggerSource::Cron {
+        assert!(!has(&TriggerSource::Cron(CronTrigger {
             cron_job_id: "cj".into(),
             origin_session_id: None,
             conversation: true,
             job_title: None,
             project_id: None,
-        }));
+        })));
     }
 
     /// The allowlist is a third axis over the other two, not a replacement:
@@ -854,7 +856,7 @@ mod tests {
     #[test]
     fn a_profile_s_tool_list_narrows_what_the_other_axes_already_allow() {
         use crate::{Tool, ToolContext, ToolOutput, ToolTriggerScope};
-        use baybo_model::TriggerSource;
+        use baybo_model::{IssueTrigger, TriggerSource};
 
         struct Named(&'static str, ToolTriggerScope);
         #[async_trait::async_trait]
@@ -899,11 +901,11 @@ mod tests {
             );
         }
 
-        let run = TriggerSource::Issue {
+        let run = TriggerSource::Issue(IssueTrigger {
             project_id: baybo_model::ProjectId::generate(),
             issue_id: baybo_model::IssueId::generate(),
             number: 1,
-        };
+        });
         let names = |allow: Option<&[String]>| {
             registry
                 .tool_definitions_for_session(
@@ -1040,13 +1042,13 @@ mod tests {
     #[test]
     fn a_run_is_not_offered_the_tools_that_act_outside_it() {
         use crate::{Tool, ToolTriggerScope};
-        use baybo_model::TriggerSource;
+        use baybo_model::{IssueTrigger, TriggerSource};
 
-        let run = TriggerSource::Issue {
+        let run = TriggerSource::Issue(IssueTrigger {
             project_id: baybo_model::ProjectId::generate(),
             issue_id: baybo_model::IssueId::generate(),
             number: 1,
-        };
+        });
         for tool in [
             Arc::new(crate::builtin::secret::SecretAddTool) as Arc<dyn Tool>,
             Arc::new(crate::builtin::echo::EchoTool) as Arc<dyn Tool>,
@@ -1067,7 +1069,7 @@ mod tests {
     #[test]
     fn a_shared_workspace_tool_reaches_every_session_but_a_card_s_run() {
         use crate::{Tool, ToolContext, ToolOutput, ToolTriggerScope};
-        use baybo_model::TriggerSource;
+        use baybo_model::{CronTrigger, IssueTrigger, TriggerSource};
 
         struct WatchedOnly;
         #[async_trait::async_trait]
@@ -1119,31 +1121,31 @@ mod tests {
         };
         assert!(has(&TriggerSource::User));
         assert!(
-            has(&TriggerSource::Cron {
+            has(&TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj".into(),
                 origin_session_id: None,
                 conversation: true,
                 job_title: None,
                 project_id: None,
-            }),
+            })),
             "a cron fire may browse"
         );
         assert!(
-            has(&TriggerSource::Cron {
+            has(&TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj".into(),
                 origin_session_id: None,
                 conversation: false,
                 job_title: None,
                 project_id: Some(baybo_model::ProjectId::generate()),
-            }),
+            })),
             "a board-patrol fire carries a project id and is still not a card's run"
         );
         assert!(
-            !has(&TriggerSource::Issue {
+            !has(&TriggerSource::Issue(IssueTrigger {
                 project_id: baybo_model::ProjectId::generate(),
                 issue_id: baybo_model::IssueId::generate(),
                 number: 1,
-            }),
+            })),
             "a card's run has its own checkout; the shared browser is not its to hold"
         );
     }
@@ -1209,7 +1211,7 @@ mod tests {
 #[cfg(test)]
 mod offered_schema_tests {
     use super::*;
-    use baybo_model::TriggerSource;
+    use baybo_model::{IssueTrigger, TriggerSource};
     use baybo_storage::test_support::MemoryBlobStore;
     use std::sync::Arc;
 
@@ -1227,11 +1229,11 @@ mod offered_schema_tests {
     }
 
     fn issue_run() -> TriggerSource {
-        TriggerSource::Issue {
+        TriggerSource::Issue(IssueTrigger {
             project_id: baybo_model::ProjectId::generate(),
             issue_id: baybo_model::IssueId::generate(),
             number: 1,
-        }
+        })
     }
 
     fn props(def: &ToolDefinition) -> Vec<String> {

@@ -295,13 +295,13 @@ conversation takes effect on the next query, with no reindex and no fingerprint 
 `include_cron_workspaces` is the axis the other three do not cover, and it exists because the corpus
 is wider than any client's list. A cron fire that is **not a conversation of its own** — a one-shot's
 private workspace, or any fire from before recurring fires became conversations — is dropped by
-`/v1/chat/sessions` (`is_private_cron_session`) and 404s on the REST attach path. Its prose is still
+`/v1/chat/sessions` (`TriggerSource::is_private_cron_session`) and 404s on the REST attach path. Its prose is still
 indexed (`MessageSource::Cron` is searchable), so without this flag search returns conversations no
 client can list, and the phone can then subscribe to and even post into them — the read path
 (`load_scoped_chat_session`) and the device channel's `Subscribe` both scope by channel **only**.
 A *recurring* fire is a real conversation and is never affected.
 
-The predicate mirrors `is_private_cron_session` in SQL:
+The predicate mirrors `TriggerSource::is_private_cron_session` in SQL:
 
 ```sql
 AND (?6 OR NOT (COALESCE(s.trigger_kind, '') = 'cron'

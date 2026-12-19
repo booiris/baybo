@@ -327,7 +327,8 @@ The `trigger.project_id`, `trigger.conversation` and `state.cron_report_awaited`
 paths serve board queries, search visibility and cron recovery. The writer
 borrows the trigger fields while serializing the session. On read,
 `trigger_kind` selects the typed fields to decode directly inside the session
-JSON. A user trigger has an empty object. Spawned sessions inherit the root
+JSON. The model owns both `CronTrigger` and `IssueTrigger`, including defaults
+and optional fields. A user trigger has an empty object. Spawned sessions inherit the root
 trigger, so `spawned` is valid only as a turn origin.
 
 `created_at` and `last_active` keep their indexed microsecond values.

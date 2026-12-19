@@ -1,10 +1,8 @@
-use baybo_model::{ContentBlock, IssueRunId, SpanId, TurnId};
-use baybo_store::tagged::Object;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use baybo_store::tagged::{Empty, Object};
+use serde::de::DeserializeOwned;
 
 use super::{decode_error, encode};
-use crate::{CancelReason, Result, TurnInput, TurnInputKind, TurnStatus, TurnStatusKind};
+use crate::{Result, TurnInput, TurnInputKind, TurnStatus, TurnStatusKind};
 
 pub(super) const EMPTY: &str = "{}";
 
@@ -14,58 +12,54 @@ fn decode_object<T: DeserializeOwned>(json: &str) -> Result<T> {
         .map_err(decode_error)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Empty {}
-
-// One field list drives both the borrowed writer and the owned reader.
-// Exhaustive matches keep the row shapes in sync with the domain enums.
-macro_rules! row_fields {
-    ($value:ident, $kind:ident, empty [$($unit:ident),+],
-        $($variant:ident { $($field:ident: $ty:ty),+ }),+ $(,)?) => {
-        impl $value {
-            pub(super) fn encode_fields(&self) -> Result<Option<String>> {
-                match self {
-                    $(Self::$unit => Ok(None),)+
-                    $(Self::$variant { $($field),+ } => {
-                        #[derive(Serialize)]
-                        struct Fields<'a> { $($field: &'a $ty),+ }
-                        encode(&Fields { $($field),+ }).map(Some)
-                    })+
-                }
-            }
-
-            pub(super) fn decode_fields(kind: $kind, json: &str) -> Result<Self> {
-                match kind {
-                    $($kind::$unit => {
-                        decode_object::<Empty>(json)?;
-                        Ok(Self::$unit)
-                    })+
-                    $($kind::$variant => {
-                        #[derive(Deserialize)]
-                        #[serde(deny_unknown_fields)]
-                        struct Fields { $($field: $ty),+ }
-                        let Fields { $($field),+ } = decode_object(json)?;
-                        Ok(Self::$variant { $($field),+ })
-                    })+
-                }
-            }
+impl TurnInput {
+    pub(super) fn encode_fields(&self) -> Result<String> {
+        match self {
+            Self::UserChat(input)
+            | Self::CronNotification(input)
+            | Self::SubagentNotification(input) => encode(input),
+            Self::Cron(input) => encode(input),
+            Self::Spawned(input) => encode(input),
+            Self::IssueRun(input) => encode(input),
+            Self::Resume(input) => encode(input),
+            Self::Compact | Self::AskSettlement => Ok(EMPTY.into()),
         }
-    };
+    }
+
+    pub(super) fn decode_fields(kind: TurnInputKind, json: &str) -> Result<Self> {
+        match kind {
+            TurnInputKind::UserChat => decode_object(json).map(Self::UserChat),
+            TurnInputKind::Cron => decode_object(json).map(Self::Cron),
+            TurnInputKind::CronNotification => decode_object(json).map(Self::CronNotification),
+            TurnInputKind::Spawned => decode_object(json).map(Self::Spawned),
+            TurnInputKind::SubagentNotification => {
+                decode_object(json).map(Self::SubagentNotification)
+            }
+            TurnInputKind::IssueRun => decode_object(json).map(Self::IssueRun),
+            TurnInputKind::Resume => decode_object(json).map(Self::Resume),
+            TurnInputKind::Compact => decode_object(json).map(|Empty {}| Self::Compact),
+            TurnInputKind::AskSettlement => decode_object(json).map(|Empty {}| Self::AskSettlement),
+        }
+    }
 }
 
-row_fields!(TurnInput, TurnInputKind, empty [Compact, AskSettlement],
-    UserChat { content: Vec<ContentBlock> },
-    Cron { action_payload: Value },
-    CronNotification { content: Vec<ContentBlock> },
-    Spawned { initial_prompt: Vec<ContentBlock> },
-    SubagentNotification { content: Vec<ContentBlock> },
-    IssueRun { run_id: IssueRunId, brief: Vec<ContentBlock> },
-    Resume { resumed_turn_id: TurnId },
-);
+impl TurnStatus {
+    pub(super) fn encode_fields(&self) -> Result<Option<String>> {
+        match self {
+            Self::Pending | Self::InProgress | Self::Completed => Ok(None),
+            Self::Stuck(detail) | Self::Failed(detail) => encode(detail).map(Some),
+            Self::Cancelled(detail) => encode(detail).map(Some),
+        }
+    }
 
-row_fields!(TurnStatus, TurnStatusKind, empty [Pending, InProgress, Completed],
-    Stuck { reason: String },
-    Failed { reason: String },
-    Cancelled { reason: CancelReason, partial_artifacts: Vec<SpanId> },
-);
+    pub(super) fn decode_fields(kind: TurnStatusKind, json: &str) -> Result<Self> {
+        match kind {
+            TurnStatusKind::Pending => decode_object(json).map(|Empty {}| Self::Pending),
+            TurnStatusKind::InProgress => decode_object(json).map(|Empty {}| Self::InProgress),
+            TurnStatusKind::Completed => decode_object(json).map(|Empty {}| Self::Completed),
+            TurnStatusKind::Stuck => decode_object(json).map(Self::Stuck),
+            TurnStatusKind::Cancelled => decode_object(json).map(Self::Cancelled),
+            TurnStatusKind::Failed => decode_object(json).map(Self::Failed),
+        }
+    }
+}

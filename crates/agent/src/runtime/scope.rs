@@ -411,8 +411,8 @@ mod tests {
     use baybo_store::TurnStore;
     use baybo_trace::test_support::MemoryTraceStore;
     use baybo_trace::{LifecycleState, Span, ToolCallBegin, TraceEventStream, TraceStore};
-    use baybo_turn::TurnInput;
     use baybo_turn::test_support::MemoryTurnStore;
+    use baybo_turn::{ContentInput, TurnInput};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -420,9 +420,9 @@ mod tests {
         TurnSpec {
             session_id: SessionId::from("sess"),
             origin: TriggerKind::User,
-            input: TurnInput::UserChat {
+            input: TurnInput::UserChat(ContentInput {
                 content: Vec::new(),
-            },
+            }),
             parent_turn_id: None,
         }
     }
@@ -447,7 +447,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_turn_id_redelivery_never_reenters_or_replaces_the_token() {
-        use baybo_turn::{TurnIdle, TurnPhase, TurnStatus};
+        use baybo_turn::{CancellationDetails, TurnIdle, TurnPhase, TurnStatus};
         let lifecycle = TurnLifecycle::new(Arc::new(MemoryTurnStore::new()));
         let mut events = lifecycle.subscribe_lifecycle_events();
         let id = TurnId::new();
@@ -493,7 +493,7 @@ mod tests {
                 TurnIdle::TimedOut
             );
             assert!(
-                matches!(redeliver().await.unwrap(), TurnRun::Terminal(turn) if matches!(turn.status, TurnStatus::Cancelled { reason: CancelReason::UserStopped, .. }))
+                matches!(redeliver().await.unwrap(), TurnRun::Terminal(turn) if matches!(turn.status, TurnStatus::Cancelled(CancellationDetails { reason: CancelReason::UserStopped, .. })))
             );
             release.send(()).unwrap();
         };
@@ -540,9 +540,9 @@ mod tests {
                 ..spec()
             },
             TurnSpec {
-                input: TurnInput::UserChat {
+                input: TurnInput::UserChat(ContentInput {
                     content: vec![baybo_model::ContentBlock::Text("different".into())],
-                },
+                }),
                 ..spec()
             },
         ] {
@@ -626,7 +626,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_turn_id_panic_releases_guard_and_recovery_prevents_restart() {
-        use baybo_turn::{TurnIdle, TurnStatus};
+        use baybo_turn::{CancellationDetails, TurnIdle, TurnStatus};
         let lifecycle = Arc::new(TurnLifecycle::new(Arc::new(MemoryTurnStore::new())));
         let id = TurnId::new();
         let actor = lifecycle.clone();
@@ -667,10 +667,10 @@ mod tests {
         assert_eq!(stored.ended_at, Some(crash_at));
         assert!(matches!(
             stored.status,
-            TurnStatus::Cancelled {
+            TurnStatus::Cancelled(CancellationDetails {
                 reason: CancelReason::SystemCrash,
                 ..
-            }
+            })
         ));
         assert_eq!(
             lifecycle
