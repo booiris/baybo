@@ -454,6 +454,8 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
     func chatHideSession(sessionId: String) async throws { throw Self.unsupported }
     func chatHideMany(sessionIds: [String]) async throws { throw Self.unsupported }
     func chatListCronJobs() async throws -> [CronJobSummary] { throw Self.unsupported }
+    func chatSetCronPreflight(jobId: String, preflight: CronPreflight?) async throws { throw Self.unsupported }
+    func chatTestCronPreflight(preflight: CronPreflight) async throws -> CronPreflightPreview { throw Self.unsupported }
     func chatSetCronPaused(jobId: String, paused: Bool) async throws { throw Self.unsupported }
     func chatDeleteCronJob(jobId: String) async throws { throw Self.unsupported }
     func chatListSessions() async throws -> [ChatSessionSummary] { throw Self.unsupported }

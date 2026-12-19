@@ -16,11 +16,14 @@ test-support = []
 
 [dependencies]
 baybo-model = { workspace = true }
+baybo-process = { workspace = true }
+baybo-security = { workspace = true }
 baybo-store = { workspace = true }
 baybo-tools = { workspace = true }
 
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
+futures = { workspace = true }
 iana-time-zone = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
@@ -34,5 +37,6 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 # `ToolContext::for_test` — the tool tests build a context per trigger kind.
 baybo-tools = { workspace = true, features = ["test-support"] }

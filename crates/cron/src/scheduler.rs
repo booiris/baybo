@@ -1,19 +1,21 @@
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use baybo_model::{ChannelType, SessionId};
+use baybo_model::{
+    BuiltinCronJob, ChannelType, CronExecution, CronJob, CronJobPatch, CronPreflight, CronSchedule,
+    CronStatus, ExecutionStatus, PreflightDecision, PreflightResult, SessionId,
+};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
+use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
-use crate::Result;
 use crate::error::CronError;
 use crate::shutdown::Shutdown;
-use baybo_model::{
-    BuiltinCronJob, CronExecution, CronJob, CronJobPatch, CronSchedule, CronStatus, ExecutionStatus,
-};
+use crate::{PreflightRunner, Result, preflight};
 use baybo_store::{CronFire, CronStore, ExecutionCompletion};
 
 // ── Scheduler ──────────────────────────────────────────────────────────
@@ -69,7 +71,7 @@ impl CronTriggerEvent {
             channel: execution.channel.clone(),
             title: execution.display_title(),
             timezone: execution.timezone.clone(),
-            prompt: execution.prompt.clone(),
+            prompt: preflight::prompt(&execution.prompt, execution.preflight_result.as_ref()),
             one_shot: execution.is_one_shot(),
             origin_session_id: execution.origin_session_id.clone(),
             project_id: execution.project_id.clone(),
@@ -83,6 +85,7 @@ impl CronTriggerEvent {
 /// transposing them at a call site would compile.
 #[derive(Debug, Clone)]
 pub struct NewCronJob {
+    pub preflight: Option<CronPreflight>,
     pub user_id: String,
     pub channel: ChannelType,
     /// Short human name for the job (`CronCreate` requires one).
@@ -154,9 +157,27 @@ Your memory and your own identity files are yours alone — every other agent ke
 
 Say what you cut and what you moved, with the numbers. If there was nothing new worth remembering *and* the files were already lean, use `report_nothing` rather than inventing work to report."#;
 
+const MAX_CONCURRENT_PREFLIGHTS: usize = 8;
+
+#[derive(Default)]
+struct InFlight<'a> {
+    jobs: HashSet<String>,
+    checks: FuturesUnordered<BoxFuture<'a, String>>,
+}
+
+impl InFlight<'_> {
+    async fn finish_one(&mut self) {
+        if let Some(id) = self.checks.next().await {
+            self.jobs.remove(&id);
+        }
+    }
+}
+
 /// Manages cron job lifecycle and runs a background tick loop
 /// that fires due jobs on schedule.
 pub struct CronScheduler {
+    preflight: Option<PreflightRunner>,
+    preview_slots: tokio::sync::Semaphore,
     store: Arc<dyn CronStore>,
     trigger_tx: mpsc::Sender<CronTriggerEvent>,
     shutdown: Arc<dyn Shutdown>,
@@ -228,10 +249,39 @@ impl CronScheduler {
         shutdown: Arc<dyn Shutdown>,
     ) -> Self {
         Self {
+            preflight: None,
+            preview_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_PREFLIGHTS),
             store,
             trigger_tx,
             shutdown,
         }
+    }
+
+    pub fn with_preflight(mut self, runner: PreflightRunner) -> Self {
+        self.preflight = Some(runner);
+        self
+    }
+
+    /// Run an operator preview without creating an execution or consuming a slot.
+    pub async fn test_preflight(&self, check: &CronPreflight) -> Result<PreflightResult> {
+        let _permit = self
+            .preview_slots
+            .try_acquire()
+            .map_err(|_| CronError::PreviewBusy)?;
+        self.run_preflight(check).await
+    }
+
+    async fn run_preflight(&self, check: &CronPreflight) -> Result<PreflightResult> {
+        preflight::validate(check)?;
+        Ok(match &self.preflight {
+            Some(runner) => runner.run(check).await,
+            None => PreflightResult {
+                decision: PreflightDecision::Unavailable,
+                duration_ms: 0,
+                exit_code: None,
+                output: None,
+            },
+        })
     }
 
     /// Create a new cron job. Validates the schedule and computes the first
@@ -239,6 +289,7 @@ impl CronScheduler {
     /// is rejected.
     pub async fn create_job(&self, spec: NewCronJob) -> Result<CronJob> {
         let NewCronJob {
+            preflight,
             user_id,
             channel,
             title,
@@ -250,11 +301,13 @@ impl CronScheduler {
         } = spec;
 
         validate_prompt(&prompt)?;
+        validate_preflight(&schedule, preflight.as_ref())?;
 
         let now = Utc::now();
         let next_trigger_at = arm_schedule(&schedule, &timezone, now)?;
 
         let job = CronJob {
+            preflight,
             id: uuid::Uuid::new_v4().to_string(),
             user_id,
             channel,
@@ -345,6 +398,7 @@ impl CronScheduler {
         let now = Utc::now();
         let next_trigger_at = arm_schedule(&schedule, &spec.timezone, now)?;
         let job = CronJob {
+            preflight: None,
             id: job_id.to_string(),
             user_id: spec.user_id,
             channel: spec.channel,
@@ -427,10 +481,13 @@ impl CronScheduler {
             // turn the system's only privileged fire into whatever a
             // prompt-injected `CronUpdate` asked for. Retiming it is fine —
             // that is what the pause and schedule controls are for.
-            if job.builtin && (patch.prompt.is_some() || patch.title.is_some()) {
+            if job.builtin
+                && (patch.prompt.is_some() || patch.title.is_some() || patch.preflight.is_some())
+            {
                 return Err(CronError::Builtin(job.id.clone()));
             }
             patch.apply_to(job);
+            validate_preflight(&job.schedule, job.preflight.as_ref())?;
 
             if patch.reschedules() {
                 // Validated even for a paused job, which is not armed with it: a
@@ -548,6 +605,14 @@ impl CronScheduler {
     /// The recycle bin: every soft-deleted job, most recently deleted first.
     pub async fn list_deleted_jobs(&self) -> Result<Vec<CronJob>> {
         self.store.list_deleted().await.map_err(CronError::from)
+    }
+
+    async fn advance_slot(&self, job: &CronJob, now: DateTime<Utc>) {
+        if job.is_one_shot() {
+            self.mark_one_shot_executed(job, now).await;
+        } else {
+            self.advance_recurring(job, now).await;
+        }
     }
 
     /// Advance a recurring job to its next fire slot. Used by both the tick-loop
@@ -669,7 +734,7 @@ impl CronScheduler {
             .map_err(CronError::from)
     }
 
-    /// Manually fire a cron job now, outside the regular schedule.
+    /// Manually fire a cron job now, bypassing the schedule and preflight.
     ///
     /// Records an execution row (so the run is auditable) and dispatches the
     /// trigger event. Recurring (`Cron`) jobs keep their existing
@@ -704,23 +769,14 @@ impl CronScheduler {
                 continue;
             }
 
-            self.trigger_tx
-                .send(CronTriggerEvent::for_execution(&execution))
-                .await
-                .map_err(|e| CronError::Storage(format!("failed to dispatch trigger: {e}")))?;
-
-            self.store
-                .update_execution_status(&execution.id, ExecutionStatus::Dispatched)
-                .await?;
+            let dispatched = self.dispatch(execution).await?;
 
             if job.is_one_shot() {
                 info!(job_id = %job.id, "marking one-shot cron job as executed after manual trigger");
                 self.mark_one_shot_executed(&job, now).await;
             }
 
-            let mut updated = execution;
-            updated.status = ExecutionStatus::Dispatched;
-            return Ok(updated);
+            return Ok(dispatched);
         }
 
         Err(CronError::Contended(job_id.to_string()))
@@ -739,6 +795,7 @@ impl CronScheduler {
     pub async fn run(&self) {
         self.recover_pending().await;
 
+        let mut active = InFlight::default();
         let mut interval = tokio::time::interval(TICK_INTERVAL);
         debug!(
             tick_secs = TICK_INTERVAL.as_secs(),
@@ -748,8 +805,9 @@ impl CronScheduler {
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    self.tick().await;
+                    self.schedule_due(&mut active).await;
                 }
+                _ = active.finish_one(), if !active.checks.is_empty() => {}
                 _ = self.shutdown.wait() => {
                     debug!("cron scheduler shutting down");
                     break;
@@ -810,28 +868,24 @@ impl CronScheduler {
                 "re-dispatching pending cron execution after restart"
             );
 
-            if let Err(e) = self
-                .trigger_tx
-                .send(CronTriggerEvent::for_execution(&exec))
-                .await
-            {
-                error!(execution_id = %exec.id, error = %e, "failed to re-dispatch pending execution");
-                continue;
-            }
-
-            if let Err(e) = self
-                .store
-                .update_execution_status(&exec.id, ExecutionStatus::Dispatched)
-                .await
-            {
-                error!(execution_id = %exec.id, error = %e, "failed to mark recovered execution as dispatched");
+            if let Err(e) = self.dispatch(exec).await {
+                error!(error = %e, "failed to recover pending cron execution");
             }
         }
     }
 
+    #[cfg(test)]
     async fn tick(&self) {
+        let mut active = InFlight::default();
+        self.schedule_due(&mut active).await;
+        while !active.checks.is_empty() {
+            active.finish_one().await;
+        }
+    }
+
+    async fn schedule_due<'a>(&'a self, active: &mut InFlight<'a>) {
         let now = Utc::now();
-        let due = match self.store.list_due(now.timestamp_micros()).await {
+        let mut due = match self.store.list_due(now.timestamp_micros()).await {
             Ok(jobs) => jobs,
             Err(e) => {
                 error!(error = %e, "failed to query due cron jobs");
@@ -839,7 +893,12 @@ impl CronScheduler {
             }
         };
 
+        // When saturated, the oldest slot must win over a fast recurring job.
+        due.sort_by_key(|job| job.next_trigger_at);
         for job in due {
+            if active.jobs.contains(&job.id) {
+                continue;
+            }
             // The scheduled_fire_time is the next_trigger_at that was due.
             let scheduled_fire_time = match job.next_trigger_at {
                 Some(t) => t,
@@ -854,7 +913,7 @@ impl CronScheduler {
             {
                 Ok(true) => {
                     // Already recorded — advance past the slot and skip
-                    self.advance_recurring(&job, now).await;
+                    self.advance_slot(&job, now).await;
                     continue;
                 }
                 Ok(false) => {}
@@ -864,65 +923,132 @@ impl CronScheduler {
                 }
             }
 
-            // Phase 1: Record execution as Pending, but only if no edit (in
-            // particular, no grant revocation) committed after `list_due`.
-            let execution = CronExecution::pending(&job, scheduled_fire_time, now);
-            match self
-                .store
-                .record_execution_if_job_unchanged(&execution, &job)
-                .await
-                .map_err(CronError::from)
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    debug!(
-                        job_id = %job.id,
-                        "job changed before its execution snapshot was recorded; retrying from the current row on a later tick"
-                    );
+            if job.preflight.is_some() && !job.builtin && !job.is_one_shot() {
+                // Leave excess slots due. Slow checks never block the tick loop or
+                // make the same job start another check on the next tick.
+                if active.jobs.len() >= MAX_CONCURRENT_PREFLIGHTS {
                     continue;
                 }
-                Err(CronError::AlreadyDispatched(key)) => {
-                    debug!(job_id = %job.id, slot = %key, "skipping duplicate cron execution slot");
-                    continue;
-                }
-                Err(e) => {
-                    error!(job_id = %job.id, error = %e, "failed to record cron execution");
-                    continue;
-                }
-            }
-
-            // Phase 2: Advance job schedule (before dispatch, so crash won't re-fire)
-            if job.is_one_shot() {
-                info!(job_id = %job.id, "marking one-shot cron job as executed");
-                self.mark_one_shot_executed(&job, now).await;
+                active.jobs.insert(job.id.clone());
+                active.checks.push(
+                    async move {
+                        let id = job.id.clone();
+                        self.fire_due(job, scheduled_fire_time).await;
+                        id
+                    }
+                    .boxed(),
+                );
             } else {
-                self.advance_recurring(&job, now).await;
-            }
-
-            // Phase 3: Dispatch trigger
-            if let Err(e) = self
-                .trigger_tx
-                .send(CronTriggerEvent::for_execution(&execution))
-                .await
-            {
-                error!(job_id = %execution.job_id, error = %e, "failed to send cron trigger");
-                // Execution stays Pending — will be recovered on next restart
-                continue;
-            }
-
-            // Phase 4: Mark as Dispatched
-            if let Err(e) = self
-                .store
-                .update_execution_status(&execution.id, ExecutionStatus::Dispatched)
-                .await
-            {
-                error!(execution_id = %execution.id, error = %e, "failed to mark execution as dispatched");
+                self.record_and_dispatch(job, scheduled_fire_time, now, None)
+                    .await;
             }
         }
+    }
+
+    async fn fire_due(&self, job: CronJob, scheduled_fire_time: DateTime<Utc>) {
+        let Some(check) = &job.preflight else {
+            return;
+        };
+        let result = match self.run_preflight(check).await {
+            Ok(result) => result,
+            Err(e) => {
+                warn!(job_id = %job.id, error = %e, "invalid stored preflight");
+                PreflightResult {
+                    decision: PreflightDecision::Error,
+                    duration_ms: 0,
+                    exit_code: None,
+                    output: None,
+                }
+            }
+        };
+        self.record_and_dispatch(job, scheduled_fire_time, Utc::now(), Some(result))
+            .await;
+    }
+
+    async fn record_and_dispatch(
+        &self,
+        job: CronJob,
+        scheduled_fire_time: DateTime<Utc>,
+        now: DateTime<Utc>,
+        result: Option<PreflightResult>,
+    ) {
+        // Insert a skip as terminal so a crash cannot replay it as Pending.
+        let mut execution = CronExecution::pending(&job, scheduled_fire_time, now);
+        if let Some(result) = result {
+            if result.decision == PreflightDecision::Skip {
+                execution.status = ExecutionStatus::Skipped;
+            }
+            execution.preflight_result = Some(result);
+        }
+        match self
+            .store
+            .record_execution_if_job_unchanged(&execution, &job)
+            .await
+            .map_err(CronError::from)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                debug!(
+                    job_id = %job.id,
+                    "job changed before its execution snapshot was recorded; retrying from the current row on a later tick"
+                );
+                return;
+            }
+            Err(CronError::AlreadyDispatched(key)) => {
+                debug!(job_id = %job.id, slot = %key, "skipping duplicate cron execution slot");
+                return;
+            }
+            Err(e) => {
+                error!(job_id = %job.id, error = %e, "failed to record cron execution");
+                return;
+            }
+        }
+
+        // Phase 2: Advance job schedule (before dispatch, so crash won't re-fire)
+        self.advance_slot(&job, now).await;
+
+        if execution.status == ExecutionStatus::Skipped {
+            debug!(job_id = %job.id, "cron preflight skipped slot");
+            return;
+        }
+
+        if let Err(e) = self.dispatch(execution).await {
+            error!(job_id = %job.id, error = %e, "failed to dispatch scheduled execution");
+        }
+    }
+
+    async fn dispatch(&self, mut execution: CronExecution) -> Result<CronExecution> {
+        self.trigger_tx
+            .send(CronTriggerEvent::for_execution(&execution))
+            .await
+            .map_err(|_| {
+                CronError::Storage(format!(
+                    "trigger channel closed for execution {}",
+                    execution.id
+                ))
+            })?;
+        execution.status = ExecutionStatus::Dispatched;
+        self.store
+            .update_execution_status(&execution.id, execution.status)
+            .await?;
+        Ok(execution)
     }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
+
+fn validate_preflight(schedule: &CronSchedule, check: Option<&CronPreflight>) -> Result<()> {
+    if let Some(check) = check {
+        if matches!(schedule, CronSchedule::At { .. }) {
+            return Err(CronError::InvalidPreflight(
+                "only recurring jobs support preflight; clear it before switching to a one-shot"
+                    .into(),
+            ));
+        }
+        preflight::validate(check)?;
+    }
+    Ok(())
+}
 
 /// Normalize a cron expression to the 6/7-field format expected by the `cron` crate.
 ///
@@ -1310,6 +1436,7 @@ mod tests {
     /// A `NewCronJob` spec with test defaults; override fields per test.
     fn spec(user_id: &str, schedule: CronSchedule, prompt: &str) -> NewCronJob {
         NewCronJob {
+            preflight: None,
             user_id: user_id.to_string(),
             channel: ChannelType::tui(),
             title: "test job".to_string(),
@@ -1463,6 +1590,70 @@ mod tests {
 
         let err = scheduler.enable_job(&job.id).await.unwrap_err();
         assert!(matches!(err, CronError::InvalidSchedule(_)));
+    }
+
+    #[tokio::test]
+    async fn skipped_slot_advances_without_trigger_or_recovery() {
+        use baybo_tools::builtin::{LivePermissionMode, PermissionMode};
+        let work = tempfile::tempdir().unwrap();
+        let (scheduler, mut rx) = make_scheduler(InMemoryCronStore::new());
+        let scheduler = scheduler.with_preflight(PreflightRunner::new(
+            baybo_process::ProcessManager::transient(),
+            work.path().canonicalize().unwrap(),
+            Arc::new(LivePermissionMode::new(PermissionMode::Auto)),
+            Arc::new(baybo_security::LeakDetector::with_default_rules()),
+        ));
+        let mut spec = spec("u1", CronSchedule::cron("* * * * *"), "work");
+        spec.preflight = Some(
+            serde_json::from_str(r#"{"command":"printf checked >> marker && exit 10"}"#).unwrap(),
+        );
+        let job = scheduler.create_job(spec).await.unwrap();
+        backdate_next_trigger(&scheduler, &job.id).await;
+        scheduler.tick().await;
+        scheduler.recover_pending().await;
+        scheduler.tick().await;
+        assert!(rx.try_recv().is_err());
+        let rows = scheduler.list_executions(&job.id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, ExecutionStatus::Skipped);
+        assert_eq!(rows[0].preflight, job.preflight);
+        assert_eq!(
+            rows[0].preflight_result.as_ref().unwrap().exit_code,
+            Some(10)
+        );
+        let advanced = scheduler.get_job(&job.id).await.unwrap().unwrap();
+        assert!(advanced.next_trigger_at.unwrap() > advanced.last_triggered_at.unwrap());
+        scheduler.trigger_now(&job.id).await.unwrap();
+        assert_eq!(rx.try_recv().unwrap().prompt, "work");
+        assert_eq!(
+            tokio::fs::read_to_string(work.path().join("marker"))
+                .await
+                .unwrap(),
+            "checked"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_preflight_dispatches_once_and_checks_do_not_hold_up_other_jobs() {
+        let (scheduler, mut rx) = make_scheduler(InMemoryCronStore::new());
+        let mut spec = spec("u1", CronSchedule::cron("* * * * *"), "work");
+        spec.preflight = Some(serde_json::from_str(r#"{"command":"exit 10"}"#).unwrap());
+        let job = scheduler.create_job(spec).await.unwrap();
+        let plain = create_prompt_cron(&scheduler, "u1", "* * * * *", "no check").await;
+        for id in [&job.id, &plain.id] {
+            backdate_next_trigger(&scheduler, id).await;
+        }
+        let mut active = InFlight::default();
+        scheduler.schedule_due(&mut active).await;
+        scheduler.schedule_due(&mut active).await;
+        assert_eq!(rx.try_recv().unwrap().job_id, plain.id);
+        assert_eq!(active.checks.len(), 1);
+        active.finish_one().await;
+        assert!(rx.try_recv().unwrap().prompt.contains("Unavailable"));
+        assert!(rx.try_recv().is_err());
+        let rows = scheduler.list_executions(&job.id).await.unwrap();
+        assert_eq!(rows[0].status, ExecutionStatus::Dispatched);
+        assert_eq!(rows[0].prompt, "work");
     }
 
     #[tokio::test]
@@ -2809,6 +3000,7 @@ mod tests {
             .update_job(
                 &job.id,
                 CronJobPatch {
+                    preflight: None,
                     title: Some("new title".to_string()),
                     prompt: Some("new prompt".to_string()),
                     schedule: Some(CronSchedule::cron("0 9 * * *")),
@@ -2921,6 +3113,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dedup_finishes_a_one_shot_interrupted_before_advancing_its_slot() {
+        let (scheduler, mut rx) = make_scheduler(InMemoryCronStore::new());
+        let at = Utc::now() + chrono::Duration::minutes(1);
+        let job = scheduler
+            .create_job(spec("u1", CronSchedule::at(at), "once"))
+            .await
+            .unwrap();
+        backdate_next_trigger(&scheduler, &job.id).await;
+        let due = scheduler.get_job(&job.id).await.unwrap().unwrap();
+        let execution = CronExecution::pending(&due, due.next_trigger_at.unwrap(), Utc::now());
+        assert!(
+            scheduler
+                .store
+                .record_execution_if_job_unchanged(&execution, &due)
+                .await
+                .unwrap()
+        );
+        scheduler.tick().await;
+        assert!(rx.try_recv().is_err());
+        let done = scheduler.get_job(&job.id).await.unwrap().unwrap();
+        assert_eq!(done.status, CronStatus::Executed);
+        assert!(done.next_trigger_at.is_none());
+    }
+
+    #[tokio::test]
     async fn tick_idempotent_does_not_double_fire() {
         let store = InMemoryCronStore::new();
         let (scheduler, mut rx) = make_scheduler(store);
@@ -2954,6 +3171,7 @@ mod tests {
 
         // Manually insert a pending execution row (simulating a crash)
         let mut job = CronJob {
+            preflight: None,
             id: "cj-1".to_string(),
             user_id: "u1".to_string(),
             channel: ChannelType::tui(),

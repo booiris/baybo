@@ -445,6 +445,22 @@ pub struct SessionModelPin {
     pub effort: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Record)]
+pub struct CronPreflight {
+    pub command: String,
+    pub workdir: Option<String>,
+    #[serde(default = "baybo_model::CronPreflight::default_timeout")]
+    pub timeout_seconds: u64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, uniffi::Record)]
+pub struct CronPreflightPreview {
+    pub decision: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub output: Option<String>,
+}
+
 /// One RECURRING scheduled job, as the phone's cron list renders it — a
 /// read-only mirror of the gateway's `CronJob` DTO, minus what a list has no use
 /// for.
@@ -461,6 +477,7 @@ pub struct SessionModelPin {
 /// schedule is a bare `expr` and not a sum type — see `list_cron_jobs`.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct CronJobSummary {
+    pub preflight: Option<CronPreflight>,
     pub id: String,
     /// Short human name — **empty** on a row minted before the field existed, in
     /// which case clients fall back to the prompt. The fallback stays on the

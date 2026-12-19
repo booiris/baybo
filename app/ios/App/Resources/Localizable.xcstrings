@@ -2779,6 +2779,125 @@
         }
       }
     },
+    "cronJobs.preflight": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bash preflight"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bash 预检"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightCommand": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Command"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "命令"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightDir": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Directory under work/"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "work/ 下的目录"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightTimeout": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Timeout (seconds)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "超时（秒）"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightHint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exit 10 skips this run. Exit 0 passes output to the agent. Errors also start the agent. Tests and scheduled checks run directly on the gateway host and can modify files and use the network. Clear the command to remove the check."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出码 10 跳过本次执行，0 将输出交给助手。异常时也会唤醒助手。测试和定时预检都直接在网关主机上执行，可修改文件和联网。清空命令可移除预检。"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightTest": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test preflight"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "试跑预检"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightFailed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t complete the preflight request. Check the directory, command and gateway version."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预检请求失败，请检查目录、命令和网关版本。"
+          }
+        }
+      }
+    },
     "cronJobs.resume": {
       "extractionState": "stale",
       "localizations": {

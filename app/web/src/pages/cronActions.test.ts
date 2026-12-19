@@ -561,3 +561,15 @@ describe('failure mapping', () => {
     expect(mutationErrorSlot(NOT_FOUND, 'trash')).toBe('trash');
   });
 });
+
+it('edits a preflight without moving the schedule, and clears it on one-shot conversion', () => {
+  const original = job({ id: 'watch', preflight: { command: 'bash check.sh', timeout_seconds: 15 } });
+  const form = jobToEditForm(original);
+  expect(cronEditPatch(original, form)).toEqual({});
+  expect(cronEditPatch(original, { ...form, workdir: 'queue' })).toEqual({
+    preflight: { command: 'bash check.sh', timeout_seconds: 15, workdir: 'queue' },
+  });
+  expect(cronEditPatch(original, { ...form, command: '' })).toEqual({ preflight: null });
+  expect(cronEditPatch(original, { ...form, scheduleKind: 'at', at: '2030-01-01T01:00' }).preflight).toBeNull();
+  expect(cronEditIncomplete({ ...form, timeout: '61' })).toBe(true);
+});
