@@ -155,11 +155,12 @@ mod tests {
     }
 
     #[test]
-    fn sparse_cron_fields_use_the_domain_defaults() {
-        let fields = r#"{"cron_job_id":"j1"}"#;
+    fn cron_fields_allow_absent_optional_metadata() {
+        let fields = r#"{"cron_job_id":"j1","conversation":false}"#;
         let stored = decode_data("cron", &row(fields)).unwrap();
         let expected: TriggerSource =
-            serde_json::from_str(r#"{"kind":"cron","cron_job_id":"j1"}"#).unwrap();
+            serde_json::from_str(r#"{"kind":"cron","cron_job_id":"j1","conversation":false}"#)
+                .unwrap();
         assert_eq!(stored.trigger, expected);
     }
 
@@ -169,7 +170,11 @@ mod tests {
             ("user", "[]"),
             ("user", r#"{"kind":"user"}"#),
             ("issue", "{}"),
-            ("cron", r#"{"cron_job_id":"j1","kind":"user"}"#),
+            ("cron", r#"{"cron_job_id":"j1"}"#),
+            (
+                "cron",
+                r#"{"cron_job_id":"j1","conversation":false,"kind":"user"}"#,
+            ),
             ("spawned", "{}"),
             ("unknown", "{}"),
         ] {

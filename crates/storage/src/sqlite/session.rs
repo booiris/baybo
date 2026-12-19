@@ -1940,66 +1940,6 @@ mod tests {
         );
     }
 
-    /// A database from before the anchor columns gets them on the next open,
-    /// and a session that predates them reads as unanchored.
-    #[tokio::test]
-    async fn token_anchor_columns_are_migrated_onto_an_existing_database() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let path = tmpdir.path().join("test.db");
-        let pool = SqlitePool::open(&path).await.unwrap();
-        let store = SqliteSessionStore::new(pool.clone());
-        let s = make_root_session("cli-anchor-migrate");
-        store.save(&s).await.unwrap();
-        pool.interact_write("test.drop_anchor_columns", |conn| {
-            for column in [
-                "token_anchor_model",
-                "token_anchor_tokens",
-                "token_anchor_message_count",
-                "token_anchor_request_overhead",
-                "token_anchor_through_ordinal",
-            ] {
-                conn.execute(&format!("ALTER TABLE sessions DROP COLUMN {column}"), [])?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-        drop(store);
-        drop(pool);
-
-        let store = SqliteSessionStore::new(SqlitePool::open(&path).await.unwrap());
-        assert_eq!(store.load_token_anchor(&s.id).await.unwrap(), None);
-        store
-            .append_session_message(
-                &s.id,
-                &ChatMessage::user(vec![baybo_model::ContentBlock::Text("one".into())]),
-            )
-            .await
-            .unwrap();
-        store
-            .record_token_anchor(
-                &s.id,
-                NewTokenAnchor {
-                    model_id: "gpt-x",
-                    actual_tokens: 50,
-                    message_count: 1,
-                    request_overhead: 0,
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            store.load_token_anchor(&s.id).await.unwrap(),
-            Some(TokenAnchor {
-                model_id: "gpt-x".into(),
-                actual_tokens: 50,
-                message_count: 1,
-                request_overhead: 0,
-                through_ordinal: 0,
-            })
-        );
-    }
-
     #[tokio::test]
     async fn round_trip_session() {
         let tmpdir = tempfile::tempdir().unwrap();

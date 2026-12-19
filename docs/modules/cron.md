@@ -285,9 +285,7 @@ Sessions are ephemeral (30-min default timeout). A cron job is a long-lived inte
 
 ### The visibility marker is on the trigger, not the `hidden` flag
 
-`TriggerSource::Cron` carries `conversation: bool` (and `origin_session_id`), both `#[serde(default)]`. The Router sets `conversation: true` only for recurring fires. Effects: new recurring fires are listed; one-shot workspaces are not; and **every session persisted before this field existed deserializes `false`** — so a backlog of historical fires stays out of the sidebar with no migration. `include_cron=true` remains the operator escape hatch that shows all of them.
-
-Rejected: marking one-shot fire sessions `hidden = true` at birth. `hidden` is the user's own "remove from my list" affordance; conflating the two would pollute un-hide semantics and admin views, and it would do nothing for legacy rows.
+The router sets `CronTrigger::conversation` to `true` for recurring fires and `false` for one-shot workspaces. The flag controls chat visibility independently of the user’s `hidden` setting. The `include_cron=true` filter also shows private workspaces.
 
 ### Pre-computed next_trigger_at
 
@@ -374,7 +372,7 @@ Three surfaces drive `update_job`: the `CronUpdate` tool, `PATCH /v1/cron/{id}` 
 
 ### Cron expressions are timezone-aware
 
-Each `CronJob` carries an IANA `timezone` field (e.g. `"Asia/Shanghai"`, `"UTC"`). Cron expressions are evaluated **in that timezone**: `0 9 * * *` with `timezone = "Asia/Shanghai"` fires at 09:00 Shanghai time daily, not 09:00 UTC. The scheduler uses `chrono-tz` to convert the current UTC instant into the target zone, asks the `cron` crate for the next match in that zone, and converts the result back to `DateTime<Utc>` for persistence and the storage index. `At { time }` carries an absolute UTC instant and ignores `timezone`. Old rows persisted before this field existed deserialize with `"UTC"` — preserving their original behavior. The timezone also dates a recurring fire's conversation title, so a job that fires at 07:30 Shanghai is filed under its own local day.
+Each `CronJob` carries an IANA `timezone` field (e.g. `"Asia/Shanghai"`, `"UTC"`). Cron expressions are evaluated **in that timezone**: `0 9 * * *` with `timezone = "Asia/Shanghai"` fires at 09:00 Shanghai time daily, not 09:00 UTC. The scheduler uses `chrono-tz` to convert the current UTC instant into the target zone, asks the `cron` crate for the next match in that zone, and converts the result back to `DateTime<Utc>` for persistence and the storage index. `At { time }` carries an absolute UTC instant and ignores `timezone`. The timezone also dates a recurring fire's conversation title, so a job that fires at 07:30 Shanghai is filed under its own local day.
 
 ### Schedule as a typed enum
 
@@ -393,7 +391,7 @@ A fire is delivered to the model as a *user* turn, so a bare prompt is ambiguous
 
 ### Every job has a title
 
-`CronCreate` requires a `title` — the creating model names the job, having the full conversation in context. It names the conversation a recurring fire opens, heads a one-shot's notification, and labels the job in `baybo cron list` and the admin cron page. Legacy rows (title-less) fall back to a truncated prompt via `CronJob::display_title`, so no surface renders an empty name.
+`CronCreate` requires a `title` — the creating model names the job, having the full conversation in context. It names the conversation a recurring fire opens, heads a one-shot's notification, and labels the job in `baybo cron list` and the admin cron page. Blank titles fall back to a truncated prompt via `CronJob::display_title`, so no surface renders an empty name.
 
 ### LLM-invocable cron tools live in baybo-cron
 
@@ -428,7 +426,7 @@ A fire owns when it ran and where the schedule goes next. It owns nothing the us
 
 Dropping the write-back whole costs that fire its `last_triggered_at` stamp: the job's "last run" under-reports a fire that a pause, a delete or a reschedule raced. That is deliberate and it is the cheap half of the trade — the fire itself is not lost (its `CronExecution` row is written before dispatch, so the history is intact and the fire's own conversation exists), and the alternative is to split the write-back so the stamp lands even when the slot moved, which re-opens exactly the hole the conditional write closes: a schedule the user has just replaced getting re-armed by the fire that was already in the air.
 
-Rejected: matching the blob text itself as the CAS. A stored blob that lacks a field a newer job carries (a title-less legacy row) does not re-serialize byte-identically, so its job would never advance again — a permanently dead schedule. `updated_at` as a version is the same class of fragility (an RFC3339 text comparison), and a dedicated version column would be a schema change to answer a question `status` and `next_trigger_at` already answer.
+Rejected: matching the blob text itself as the CAS. A stored blob that lacks a field a newer job carries (a row with an omitted optional field) does not re-serialize byte-identically, so its job would never advance again — a permanently dead schedule. `updated_at` as a version is the same class of fragility (an RFC3339 text comparison), and a dedicated version column would be a schema change to answer a question `status` and `next_trigger_at` already answer.
 
 ## Constraints
 

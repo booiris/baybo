@@ -40,7 +40,6 @@ tracing = { workspace = true }
 baybo-session = { workspace = true, features = ["test-support"] }
 baybo-trace = { workspace = true }
 baybo-turn = { workspace = true }
-hex = { workspace = true }
 libc = { workspace = true }
 tempfile = { workspace = true }
 # `test-util` backs `#[tokio::test(start_paused = true)]` in the retry-backoff

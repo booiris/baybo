@@ -1156,7 +1156,6 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
- "hex",
  "libc",
  "parking_lot",
  "rand 0.10.1",

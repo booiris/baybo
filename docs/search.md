@@ -207,10 +207,10 @@ project `$[*].Text`, filter on `is_searchable()`, `normalize`, `segment`, insert
 transaction as the `session_messages` insert**; otherwise one crash silently drops a row from the
 index forever.
 
-**Rebuild** — `init_db` compares `search_meta.segmenter_fingerprint` against
-`SEGMENTER_FINGERPRINT`. On mismatch: drop and recreate **both** `message_fts` and
-`session_title_fts`, rescan, reinsert, restamp — one transaction, one stamp. It runs on the `init_db` connection before `warm()` opens the pool, so `Store::open` blocks
-until the index is correct — never half-built, never half-stale, never a schema behind.
+**Rebuild** — `init_db` checks the fingerprint and the presence of both FTS tables.
+A missing table or a missing or changed fingerprint triggers a single transaction
+that recreates both tables, repopulates them and records the fingerprint before
+the pool opens its remaining connections.
 
 There is no incremental backfill and no per-row version column, because a full rebuild of the live
 94.8 MB database is **59 ms**, start to finish, inside `Store::open`. The fingerprint mechanism *is*
@@ -305,12 +305,11 @@ The predicate mirrors `TriggerSource::is_private_cron_session` in SQL:
 
 ```sql
 AND (?6 OR NOT (COALESCE(s.trigger_kind, '') = 'cron'
-     AND COALESCE(json_extract(s.data, '$.trigger.conversation'), 0) = 0))
+     AND json_extract(s.data, '$.trigger.conversation') = 0))
 ```
 
 `trigger_kind` is flat and is tested first so the `json_extract` is reached only by cron rows;
-`conversation` lives in the `data` blob and is absent on every historical fire, which the
-`COALESCE(..., 0)` reads as "not a conversation". **`COALESCE(s.trigger_kind, '')` is load-bearing:**
+cron triggers store an explicit `conversation` boolean. **`COALESCE(s.trigger_kind, '')` is load-bearing:**
 the join is `LEFT`, so a row whose session is missing yields `NULL` there, and a bare
 `s.trigger_kind = 'cron'` makes the whole predicate `NULL` — dropping exactly the rows the `LEFT`
 join exists to keep findable. `a_row_with_no_session_survives_the_cron_predicate` pins it.

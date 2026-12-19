@@ -101,11 +101,7 @@ pub struct CronTrigger {
     /// Whether this fire session is a first-class conversation: listed
     /// in the chat sidebar, replyable, pushable. True for recurring
     /// fires — each one *is* the notification. False for one-shot fires
-    /// (their result is delivered into the origin conversation instead)
-    /// and, via the serde default, for every session persisted before
-    /// this field existed — so historical fires stay out of the sidebar
-    /// with no migration.
-    #[serde(default)]
+    /// (their result is delivered into the origin conversation instead).
     pub conversation: bool,
     /// The job's title at the moment this fire was minted. A tombstone,
     /// not a source of truth: clients group a job's fires into one
@@ -1074,23 +1070,6 @@ mod tests {
         assert!(back.is_cron_conversation());
         assert!(!back.is_private_cron_session());
         assert_eq!(back.cron_job_title(), Some("Morning brief"));
-    }
-
-    /// A cron session persisted before the visibility marker existed must
-    /// deserialize as "not a conversation" — that default is what keeps
-    /// historical fires out of the chat sidebar with no migration.
-    ///
-    /// The same default carries the cron-group tombstone: a fire minted before
-    /// `job_title` existed has no snapshot, so it can only be grouped while its
-    /// turn is alive to supply the label (see `docs/cron-groups.md`).
-    #[test]
-    fn legacy_cron_trigger_defaults_to_invisible() {
-        let back: TriggerSource =
-            serde_json::from_str(r#"{"kind":"cron","cron_job_id":"cron-old"}"#).unwrap();
-        assert!(!back.is_cron_conversation());
-        assert!(back.is_private_cron_session());
-        assert!(back.cron_origin_session_id().is_none());
-        assert!(back.cron_job_title().is_none());
     }
 
     /// The snapshot is a tombstone, not a source of truth — it must survive a

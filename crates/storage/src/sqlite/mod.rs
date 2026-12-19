@@ -1,5 +1,5 @@
 mod agent_profile;
-mod blob;
+pub(crate) mod blob;
 mod channel_bot;
 mod channel_pairing;
 mod channel_session;
@@ -51,7 +51,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// exist, so a bigger pool buys read parallelism and nothing else.
 const POOL_SIZE: usize = 8;
 
-/// Page size for new and compacted databases.
+/// Page size for new databases.
 ///
 /// Compressed payloads in `content_payloads` cluster around 1–4 KiB. On
 /// SQLite's 4 KiB default page, any 2–4 KiB row sits one-per-leaf-page without
@@ -193,33 +193,7 @@ fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> anyhow:
 /// Keep the migration runner even when the list is empty. A future additive
 /// change belongs both in the table's `CREATE` statement (fresh databases) and
 /// here (databases created from this baseline).
-const ADD_COLUMNS: &[AddColumn] = &[
-    AddColumn {
-        table: "sessions",
-        column: "token_anchor_model",
-        definition: "TEXT",
-    },
-    AddColumn {
-        table: "sessions",
-        column: "token_anchor_tokens",
-        definition: "INTEGER",
-    },
-    AddColumn {
-        table: "sessions",
-        column: "token_anchor_message_count",
-        definition: "INTEGER",
-    },
-    AddColumn {
-        table: "sessions",
-        column: "token_anchor_request_overhead",
-        definition: "INTEGER",
-    },
-    AddColumn {
-        table: "sessions",
-        column: "token_anchor_through_ordinal",
-        definition: "INTEGER",
-    },
-];
+const ADD_COLUMNS: &[AddColumn] = &[];
 
 /// Pool of sqlite connections.
 ///
@@ -310,83 +284,6 @@ fn open_connection(path: &std::path::Path) -> anyhow::Result<rusqlite::Connectio
     Ok(conn)
 }
 
-/// Repack an existing database onto [`DB_PAGE_SIZE`] when no other process
-/// holds it open.
-///
-/// Fresh files already start at [`DB_PAGE_SIZE`] from [`open_connection`], so
-/// this runs at most once over an older deployment's lifetime — right after
-/// [`init_db`], while the caller still holds only a single handle.
-fn upgrade_page_size_if_needed(
-    conn: &mut rusqlite::Connection,
-    path: &std::path::Path,
-) -> anyhow::Result<()> {
-    let current_page_size: i64 = conn
-        .query_row("PRAGMA page_size", [], |r| r.get(0))
-        .map_err(|e| anyhow::anyhow!("failed to query page_size for {}: {e}", path.display()))?;
-    if current_page_size == DB_PAGE_SIZE {
-        return Ok(());
-    }
-
-    // Leaving WAL requires exclusive database access. Probe with a zero
-    // timeout so a short-lived CLI sharing the file with a running gateway
-    // skips immediately rather than waiting out BUSY_TIMEOUT.
-    conn.busy_timeout(std::time::Duration::ZERO)
-        .map_err(|e| anyhow::anyhow!("failed to zero busy_timeout for {}: {e}", path.display()))?;
-    let switched = conn
-        .query_row("PRAGMA journal_mode = DELETE", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .ok()
-        .is_some_and(|mode| mode.eq_ignore_ascii_case("delete"));
-    conn.busy_timeout(BUSY_TIMEOUT).map_err(|e| {
-        anyhow::anyhow!("failed to restore busy_timeout for {}: {e}", path.display())
-    })?;
-
-    if !switched {
-        return Ok(());
-    }
-
-    let repack = (|| -> rusqlite::Result<()> {
-        conn.pragma_update(None, "page_size", DB_PAGE_SIZE)?;
-        conn.execute_batch("VACUUM;")?;
-        Ok(())
-    })();
-
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(|e| anyhow::anyhow!("failed to restore WAL mode for {}: {e}", path.display()))?;
-    conn.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT)
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "failed to restore journal_size_limit for {}: {e}",
-                path.display()
-            )
-        })?;
-    conn.pragma_update(None, "synchronous", "NORMAL")
-        .map_err(|e| {
-            anyhow::anyhow!("failed to restore synchronous for {}: {e}", path.display())
-        })?;
-
-    if let Err(error) = repack {
-        tracing::warn!(
-            target: "baybo::storage",
-            path = %path.display(),
-            from_page_size = current_page_size,
-            to_page_size = DB_PAGE_SIZE,
-            %error,
-            "failed to repack sqlite database to target page size; keeping current page size"
-        );
-    } else {
-        tracing::info!(
-            target: "baybo::storage",
-            path = %path.display(),
-            from_page_size = current_page_size,
-            to_page_size = DB_PAGE_SIZE,
-            "repacked sqlite database to target page size"
-        );
-    }
-    Ok(())
-}
-
 impl SqlitePool {
     /// Open (or create) a local sqlite database at the given path.
     pub async fn open(path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
@@ -447,7 +344,6 @@ impl SqlitePool {
                     init_db(&mut first).map_err(|e| {
                         anyhow::anyhow!("failed to initialize schema for {}: {e}", path.display())
                     })?;
-                    upgrade_page_size_if_needed(&mut first, &path)?;
                     let mut connections = Vec::with_capacity(POOL_SIZE);
                     connections.push(first);
                     for _ in 1..POOL_SIZE {
@@ -959,9 +855,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     session_id                      TEXT    NOT NULL,
                     turn_id                         TEXT    NOT NULL,
                     span_id                         TEXT    NOT NULL,
-                    -- Call purpose (CallReason). Nullable: rows written before
-                    -- this column read NULL and map to the default reason.
-                    reason                          TEXT,
+                    reason                          TEXT    NOT NULL,
                     model                           TEXT    NOT NULL,
                     -- Reasoning effort carried by the call request. Nullable
                     -- for requests without the setting.
@@ -1173,7 +1067,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     mime_type         TEXT NOT NULL,
                     size              INTEGER NOT NULL,
                     uploader_identity TEXT,
-                    read_token        TEXT,
+                    read_token        TEXT NOT NULL,
                     created_at        INTEGER NOT NULL,
                     last_accessed_at  INTEGER NOT NULL
                 );
@@ -1275,8 +1169,8 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     position       INTEGER NOT NULL,
                     size           TEXT    NOT NULL,
                     -- Comma-separated grid sizes the card implements; the ⤢
-                    -- cycle stays inside this set. Empty falls back to [size].
-                    sizes          TEXT    NOT NULL DEFAULT '',
+                    -- cycle stays inside this set.
+                    sizes          TEXT    NOT NULL CHECK (sizes <> ''),
                     -- Whether the card declares a maximized layout (⛶).
                     maximize       INTEGER NOT NULL DEFAULT 0,
                     enabled        INTEGER NOT NULL DEFAULT 1,
@@ -1322,19 +1216,10 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     -- plan, where every `cost_records.cost_usd` is 0.
                     daily_budget_tokens INTEGER,
                     -- How many runs this board may start on its own by
-                    -- promoting Todo cards. NULL on a row written before
-                    -- the column existed, and resolved on the way out to
-                    -- `DEFAULT_MAX_PARALLEL_ISSUE_RUNS` rather than to a SQL
-                    -- default that would be the number's second home.
-                    max_parallel_issue_runs INTEGER,
-                    -- Whether this board's agents may land a card's branch
-                    -- in the repository's own checkout, through
-                    -- `IssueMerge`. NULL resolves to
-                    -- `DEFAULT_AGENTS_MAY_MERGE`, for the reason above.
-                    agents_may_merge INTEGER,
-                    -- Last time a scheduling rule changed; ordinary metadata
-                    -- edits leave it untouched.
-                    rules_changed_at INTEGER,
+                    -- promoting Todo cards.
+                    max_parallel_issue_runs INTEGER NOT NULL,
+                    agents_may_merge INTEGER NOT NULL,
+                    rules_changed_at INTEGER NOT NULL,
                     archived_at INTEGER,
                     created_at  INTEGER NOT NULL,
                     updated_at  INTEGER NOT NULL
@@ -1527,8 +1412,6 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
         session::SESSION_COLUMNS
     ))
     .map_err(|e| anyhow::anyhow!("invalid session schema, expected split session rows: {e}"))?;
-    payload::migrate_text_hashes_to_blob(conn)?;
-    drop_retired_schema_objects(conn)?;
     payload::install_refcount_triggers(conn)?;
 
     // Views, indexes, and triggers are installed after migrations so future
@@ -1651,8 +1534,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
          -- The other half of the budget gate's membership test: every
          -- session whose trigger names the board, which is what brings a
          -- board-bound cron fire — and every subagent of one — inside the
-         -- ceiling. Kept after the migration loop so the generated column may
-         -- be introduced additively in a future schema revision.
+         -- ceiling.
          CREATE INDEX IF NOT EXISTS idx_sessions_project
              ON sessions(project_id) WHERE project_id IS NOT NULL;
          -- Serves the budget gate: one board's run sessions, which the
@@ -1685,37 +1567,6 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
     search::rebuild_if_stale(conn)
         .map_err(|e| anyhow::anyhow!("search index rebuild failed: {e}"))?;
 
-    Ok(())
-}
-
-const RETIRED_INDEXES: &[&str] = &[
-    // Redundant leftmost prefix of `idx_cost_user_ts(user_id, timestamp)`.
-    "idx_cost_user_id",
-    // Superseded by partial index `idx_cron_jobs_live_due` (`WHERE deleted_at IS NULL`).
-    "idx_cron_jobs_due",
-    // Pre-baseline leftovers still present on older deployments.
-    "idx_span_events_kind",
-    "idx_cron_executions_triggered_at",
-    "idx_cron_executions_user_id",
-    "idx_cron_jobs_user_id",
-    "idx_skill_risk_jobs_status",
-];
-
-const RETIRED_TABLES: &[&str] = &[
-    "content_payload_meta",
-    "job_transitions",
-    "session_summaries",
-];
-
-fn drop_retired_schema_objects(conn: &rusqlite::Connection) -> anyhow::Result<()> {
-    for index in RETIRED_INDEXES {
-        conn.execute(&format!("DROP INDEX IF EXISTS {index}"), [])
-            .map_err(|e| anyhow::anyhow!("failed to drop retired index {index}: {e}"))?;
-    }
-    for table in RETIRED_TABLES {
-        conn.execute(&format!("DROP TABLE IF EXISTS {table}"), [])
-            .map_err(|e| anyhow::anyhow!("failed to drop retired table {table}: {e}"))?;
-    }
     Ok(())
 }
 
@@ -2385,434 +2236,5 @@ mod tests {
             .await
             .expect("read");
         assert_eq!(n, 0, "pools must not share an in-memory database");
-    }
-
-    fn legacy_zstd_entry(body: &str) -> (String, i64, Vec<u8>) {
-        use sha2::{Digest, Sha256};
-
-        let compressed = zstd::bulk::compress(body.as_bytes(), 3).expect("compress fixture");
-        let hex_digest = hex::encode(Sha256::digest(body.as_bytes()));
-        (
-            format!("sha256:{hex_digest}"),
-            body.len() as i64,
-            compressed,
-        )
-    }
-
-    #[tokio::test]
-    async fn legacy_4k_text_hash_database_migrates_to_16k_blob_hashes_and_drops_retired_objects() {
-        use baybo_model::{
-            ChatMessage, ContentBlock, SessionId, SpanId, StepId, ToolSetHash, TurnId,
-        };
-        use baybo_store::{
-            session::SessionStore,
-            trace::{SpanRow, TraceStore},
-            turn::TurnStore,
-        };
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("legacy.db");
-
-        let msg_text = "compressed transcript message ".repeat(120);
-        let msg = ChatMessage::user(vec![ContentBlock::Text(msg_text)]);
-        let msg_json = serde_json::to_string(&msg.content).expect("serialize message");
-
-        let turn_id = TurnId::new();
-        let input_json = serde_json::json!({
-            "content": [ContentBlock::Text("turn body ".repeat(300))]
-        })
-        .to_string();
-
-        let step_id = StepId::new();
-        let step_json = serde_json::json!({
-            "id": step_id.to_string(),
-            "turn_id": turn_id.to_string(),
-            "started_at": "2026-08-01T00:00:00Z",
-            "ended_at": "2026-08-01T00:00:01Z",
-            "detail": "step body ".repeat(300),
-        })
-        .to_string();
-        let step_proj = serde_json::json!({
-            "turn_id": turn_id.to_string(),
-            "started_at": "2026-08-01T00:00:00Z",
-            "ended_at": "2026-08-01T00:00:01Z",
-        })
-        .to_string();
-
-        let span_id = SpanId::new();
-        let span_json = serde_json::json!({
-            "id": span_id.to_string(),
-            "step_id": step_id.to_string(),
-            "started_at": "2026-08-01T00:00:00Z",
-            "ended_at": "2026-08-01T00:00:01Z",
-            "detail": "span body ".repeat(300),
-        })
-        .to_string();
-        let span_proj = serde_json::json!({
-            "step_id": step_id.to_string(),
-            "started_at": "2026-08-01T00:00:00Z",
-            "ended_at": "2026-08-01T00:00:01Z",
-        })
-        .to_string();
-
-        let event_json = serde_json::json!({
-            "event": "tool output ".repeat(300),
-        })
-        .to_string();
-
-        let tool_set_hash = ToolSetHash::from_digest(&[0x42; 32]);
-        let tool_set_json = serde_json::json!({
-            "tools": "schema ".repeat(400),
-        })
-        .to_string();
-
-        {
-            let mut conn = rusqlite::Connection::open(&db_path).expect("open raw");
-            conn.pragma_update(None, "page_size", 4096_i64)
-                .expect("4k page_size");
-            conn.pragma_update(None, "journal_mode", "WAL")
-                .expect("wal");
-            init_db(&mut conn).expect("seed current baseline tables");
-
-            // Downgrade `content_payloads`, owner columns, views, triggers, and
-            // retired objects back to the exact pre-change 4 KiB TEXT-hash shape.
-            conn.execute_batch(
-                r#"DROP VIEW IF EXISTS session_messages_read;
-                   DROP VIEW IF EXISTS turns_read;
-                   DROP VIEW IF EXISTS steps_read;
-                   DROP VIEW IF EXISTS spans_read;
-                   DROP VIEW IF EXISTS span_events_read;
-                   DROP VIEW IF EXISTS llm_tool_sets_read;
-                   DROP TABLE content_payloads;
-                   CREATE TABLE content_payloads (
-                       hash          TEXT PRIMARY KEY,
-                       codec         TEXT NOT NULL CHECK (codec = 'zstd'),
-                       original_size INTEGER NOT NULL,
-                       data          BLOB NOT NULL,
-                       ref_count     INTEGER NOT NULL DEFAULT 0 CHECK (ref_count >= 0)
-                   );
-                   CREATE TABLE content_payload_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                   INSERT INTO content_payload_meta VALUES ('refcounts-v1', 'complete');
-                   CREATE TABLE job_transitions (id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, data TEXT NOT NULL);
-                   CREATE INDEX idx_job_transitions_job_id ON job_transitions(job_id);
-                   CREATE TABLE session_summaries (session_id TEXT PRIMARY KEY);
-                   CREATE INDEX idx_cost_user_id ON cost_records(user_id);
-                   CREATE INDEX idx_cron_jobs_due ON cron_jobs(status, next_trigger_at);
-                   CREATE INDEX idx_span_events_kind ON span_events(seq);
-                   CREATE INDEX idx_cron_executions_triggered_at ON cron_executions(triggered_at);
-                   CREATE INDEX idx_cron_executions_user_id ON cron_executions(user_id);
-                   CREATE INDEX idx_cron_jobs_user_id ON cron_jobs(user_id);
-                   CREATE INDEX idx_skill_risk_jobs_status ON skill_risk_assessment_jobs(status);"#,
-            )
-            .expect("downgrade to legacy payload schema");
-            payload::install_refcount_triggers(&conn).expect("legacy triggers");
-
-            let (msg_h, msg_sz, msg_z) = legacy_zstd_entry(&msg_json);
-            let (turn_h, turn_sz, turn_z) = legacy_zstd_entry(&input_json);
-            let (step_h, step_sz, step_z) = legacy_zstd_entry(&step_json);
-            let (span_h, span_sz, span_z) = legacy_zstd_entry(&span_json);
-            let (ev_h, ev_sz, ev_z) = legacy_zstd_entry(&event_json);
-            let (ts_h, ts_sz, ts_z) = legacy_zstd_entry(&tool_set_json);
-            let (orphan_h, orphan_sz, orphan_z) =
-                legacy_zstd_entry(&"unreferenced payload ".repeat(150));
-
-            for (h, sz, z) in [
-                (&msg_h, msg_sz, &msg_z),
-                (&turn_h, turn_sz, &turn_z),
-                (&step_h, step_sz, &step_z),
-                (&span_h, span_sz, &span_z),
-                (&ev_h, ev_sz, &ev_z),
-                (&ts_h, ts_sz, &ts_z),
-                (&orphan_h, orphan_sz, &orphan_z),
-            ] {
-                conn.execute(
-                    "INSERT INTO content_payloads (hash, codec, original_size, data) \
-                     VALUES (?1, 'zstd', ?2, ?3)",
-                    rusqlite::params![h, sz, z],
-                )
-                .expect("insert legacy payload");
-            }
-
-            // Two deduplicated transcript rows + one inline row.
-            conn.execute(
-                r#"INSERT INTO session_messages
-                   (session_id, ordinal, role, content, created_at, source, content_payload_hash)
-                   VALUES ('s-legacy', 0, 'user', '[]', 1, 'user', ?1),
-                          ('s-legacy', 1, 'user', '[]', 2, 'user', ?1),
-                          ('s-legacy', 2, 'assistant', '[{"Text":"short"}]', 3, 'agent', NULL)"#,
-                rusqlite::params![msg_h],
-            )
-            .expect("insert legacy messages");
-            conn.execute(
-                "INSERT INTO turns \
-                 (id, session_id, origin, kind, status_kind, created_at, data, data_payload_hash) \
-                 VALUES (?1, 's-legacy', 'user', 'user_chat', 'pending', 1, '{}', ?2)",
-                rusqlite::params![turn_id.to_string(), turn_h],
-            )
-            .expect("insert turn with a text payload hash");
-            conn.execute(
-                "INSERT INTO steps (id, data, data_payload_hash) VALUES (?1, ?2, ?3)",
-                rusqlite::params![step_id.to_string(), step_proj, step_h],
-            )
-            .expect("insert legacy step");
-            conn.execute(
-                "INSERT INTO spans (id, data, data_payload_hash) VALUES (?1, ?2, ?3)",
-                rusqlite::params![span_id.to_string(), span_proj, span_h],
-            )
-            .expect("insert legacy span");
-            conn.execute(
-                "INSERT INTO span_events (span_id, seq, data, data_payload_hash) \
-                 VALUES (?1, 0, '{}', ?2)",
-                rusqlite::params![span_id.to_string(), ev_h],
-            )
-            .expect("insert legacy span_event");
-            conn.execute(
-                "INSERT INTO llm_tool_sets (hash, data, data_payload_hash) VALUES (?1, '{}', ?2)",
-                rusqlite::params![tool_set_hash.to_string(), ts_h],
-            )
-            .expect("insert legacy tool_set");
-
-            let ps: i64 = conn
-                .query_row("PRAGMA page_size", [], |r| r.get(0))
-                .expect("pre page_size");
-            assert_eq!(ps, 4096);
-        }
-
-        let pool = SqlitePool::open(&db_path).await.expect("open and migrate");
-
-        pool.interact("test.verify_migrated_physical_layout", |conn| {
-            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-            let journal_mode: String =
-                conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-            assert_eq!(page_size, DB_PAGE_SIZE);
-            assert_eq!(journal_mode, "wal");
-            assert!(
-                !has_column(conn, "content_payloads", "codec")?,
-                "codec column must be removed by binary payload migration"
-            );
-
-            let (total_payloads, non_blob_32, total_refs): (i64, i64, i64) = conn.query_row(
-                "SELECT COUNT(*), \
-                        COALESCE(SUM(CASE WHEN typeof(hash) != 'blob' OR length(hash) != 32 THEN 1 ELSE 0 END), 0), \
-                        COALESCE(SUM(ref_count), 0) \
-                   FROM content_payloads",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            // 6 live payloads survived (the ref_count=0 orphan was pruned); 7 total refs (msg_h has 2).
-            assert_eq!((total_payloads, non_blob_32, total_refs), (6, 0, 7));
-
-            for (table, col) in [
-                ("session_messages", "content_payload_hash"),
-                ("turns", "data_payload_hash"),
-                ("steps", "data_payload_hash"),
-                ("spans", "data_payload_hash"),
-                ("span_events", "data_payload_hash"),
-                ("llm_tool_sets", "data_payload_hash"),
-            ] {
-                let remaining_text: i64 = conn.query_row(
-                    &format!(
-                        "SELECT COUNT(*) FROM {table} \
-                          WHERE {col} IS NOT NULL AND (typeof({col}) != 'blob' OR length({col}) != 32)"
-                    ),
-                    [],
-                    |r| r.get(0),
-                )?;
-                assert_eq!(remaining_text, 0, "{table}.{col} still holds non-32B hash");
-            }
-
-            for retired in RETIRED_INDEXES.iter().chain(RETIRED_TABLES.iter()) {
-                let exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
-                    [retired],
-                    |r| r.get(0),
-                )?;
-                assert!(!exists, "retired schema object {retired} should be dropped");
-            }
-            Ok(())
-        })
-        .await
-        .expect("verify physical layout");
-
-        // All six owner domains decompress cleanly through their store impls.
-        let sessions = SqliteSessionStore::new(pool.clone());
-        let active = sessions
-            .load_active_session_messages(&SessionId::from("s-legacy"))
-            .await
-            .expect("load migrated messages");
-        assert_eq!(active.len(), 3);
-        assert_eq!(active[0], msg);
-        assert_eq!(active[1], msg);
-        assert_eq!(
-            active[2],
-            ChatMessage::assistant(vec![ContentBlock::Text("short".into())])
-        );
-
-        let turns = SqliteTurnStore::new(pool.clone());
-        let row = turns.get(&turn_id).await.unwrap().unwrap();
-        assert_eq!(row.input, input_json);
-
-        let traces = SqliteTraceStore::new(pool.clone());
-        assert_eq!(
-            traces
-                .load_step(&step_id)
-                .await
-                .expect("load step")
-                .expect("step exists")
-                .data,
-            step_json
-        );
-        assert_eq!(
-            traces
-                .load_span(&span_id)
-                .await
-                .expect("load span")
-                .expect("span exists")
-                .data,
-            span_json
-        );
-        assert_eq!(
-            traces
-                .list_span_events(&span_id)
-                .await
-                .expect("load span events")[0]
-                .data,
-            event_json
-        );
-        assert_eq!(
-            traces
-                .load_tool_set(&tool_set_hash)
-                .await
-                .expect("load tool set")
-                .expect("tool set exists")
-                .data,
-            tool_set_json
-        );
-
-        // Updating a migrated payload-backed row to a small inline JSON body
-        // fires the reinstalled trigger against the 32-byte BLOB hash and
-        // deletes the unreferenced payload row.
-        traces
-            .save_span(&SpanRow {
-                id: span_id,
-                data: span_proj,
-            })
-            .await
-            .expect("replace span with inline body");
-        let (remaining_payloads, remaining_refs): (i64, i64) = pool
-            .interact("test.verify_trigger_after_migration", |conn| {
-                Ok(conn.query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(ref_count), 0) FROM content_payloads",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
-            })
-            .await
-            .expect("read payload counts");
-        assert_eq!((remaining_payloads, remaining_refs), (5, 6));
-
-        drop(traces);
-        drop(turns);
-        drop(sessions);
-        drop(pool);
-
-        // Reopening an already-migrated 16 KiB database is an idempotent no-op.
-        let reopened = SqlitePool::open(&db_path).await.expect("reopen migrated");
-        let count: i64 = reopened
-            .interact("test.reopen_count", |conn| {
-                Ok(conn.query_row("SELECT COUNT(*) FROM content_payloads", [], |r| r.get(0))?)
-            })
-            .await
-            .expect("count after reopen");
-        assert_eq!(count, 5);
-    }
-
-    #[tokio::test]
-    async fn page_size_repack_skips_without_blocking_when_another_handle_holds_wal() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("shared.db");
-
-        let peer = rusqlite::Connection::open(&db_path).expect("open peer");
-        peer.pragma_update(None, "page_size", 4096_i64)
-            .expect("4k page_size");
-        peer.pragma_update(None, "journal_mode", "WAL")
-            .expect("wal");
-        peer.execute_batch(
-            "CREATE TABLE peer_marker (x INTEGER); INSERT INTO peer_marker VALUES (1);",
-        )
-        .expect("seed peer");
-        let _: i64 = peer
-            .query_row("SELECT x FROM peer_marker", [], |r| r.get(0))
-            .expect("attach peer to wal shm");
-
-        let start = std::time::Instant::now();
-        let pool = SqlitePool::open(&db_path)
-            .await
-            .expect("open alongside peer");
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "shared open must skip repack immediately rather than waiting out BUSY_TIMEOUT"
-        );
-        let shared_ps: i64 = pool
-            .interact("test.shared_ps", |conn| {
-                Ok(conn.query_row("PRAGMA page_size", [], |r| r.get(0))?)
-            })
-            .await
-            .expect("read shared page_size");
-        assert_eq!(shared_ps, 4096);
-
-        drop(pool);
-        drop(peer);
-
-        let exclusive = SqlitePool::open(&db_path)
-            .await
-            .expect("reopen exclusively");
-        let upgraded_ps: i64 = exclusive
-            .interact("test.upgraded_ps", |conn| {
-                Ok(conn.query_row("PRAGMA page_size", [], |r| r.get(0))?)
-            })
-            .await
-            .expect("read upgraded page_size");
-        assert_eq!(upgraded_ps, DB_PAGE_SIZE);
-    }
-
-    #[test]
-    fn blob_hash_migration_refuses_malformed_legacy_hash_without_data_loss() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut conn = rusqlite::Connection::open(dir.path().join("corrupt.db")).expect("open");
-        init_db(&mut conn).expect("baseline");
-        conn.execute_batch(
-            r#"DROP TABLE content_payloads;
-               CREATE TABLE content_payloads (
-                   hash          TEXT PRIMARY KEY,
-                   codec         TEXT NOT NULL CHECK (codec = 'zstd'),
-                   original_size INTEGER NOT NULL,
-                   data          BLOB NOT NULL,
-                   ref_count     INTEGER NOT NULL DEFAULT 1
-               );
-               INSERT INTO turns
-                   (id, session_id, origin, kind, status_kind, created_at, data, data_payload_hash)
-               VALUES ('t-bad', 's-1', 'user', 'user_chat', 'completed', 1, '{}', 'sha256:not-hex');"#,
-        )
-        .expect("seed malformed legacy hash");
-
-        let err = payload::migrate_text_hashes_to_blob(&mut conn)
-            .expect_err("malformed legacy hash must abort migration");
-        assert!(
-            err.to_string().contains("turns.data_payload_hash"),
-            "error should pinpoint the table and column, got {err}"
-        );
-        assert!(
-            has_column(&conn, "content_payloads", "codec").expect("inspect codec"),
-            "failed migration must leave legacy schema untouched"
-        );
-        let preserved: String = conn
-            .query_row(
-                "SELECT data_payload_hash FROM turns WHERE id = 't-bad'",
-                [],
-                |r| r.get(0),
-            )
-            .expect("read preserved value");
-        assert_eq!(preserved, "sha256:not-hex");
     }
 }

@@ -283,7 +283,7 @@ All store implementations are rusqlite over a file-backed SQLite database, and t
 
 The database file path is not a user-facing config knob. Bootstrap composes it from the project root via `boot::storage_db_path()` — storage always lives at `<workspace.path>/state/storage.db`. Operators pick the project root; the storage layout underneath it is fixed by convention.
 
-Fresh databases set `PRAGMA page_size = 16384` before entering WAL mode so 1–4 KiB compressed payloads pack multiple rows per leaf page instead of stranding ~24% of every 4 KiB page as unused slack. When `SqlitePool::open` encounters an older 4 KiB database, the single bootstrap connection probes `PRAGMA journal_mode = DELETE` with a zero busy-timeout, repacks the file onto 16 KiB pages via `VACUUM`, and restores WAL mode before opening the rest of the pool; if another process holds a WAL handle (e.g. a CLI command running alongside a live gateway), the probe skips immediately without waiting.
+Fresh databases set `PRAGMA page_size = 16384` before entering WAL mode so 1–4 KiB compressed payloads pack multiple rows per leaf page instead of stranding ~24% of every 4 KiB page as unused slack. Opening an existing file leaves its page size unchanged.
 
 ### The database file is owner-only, and that is load-bearing
 
@@ -393,25 +393,23 @@ session, message, turn, step, or span.
 
 ### Schema baseline and migrations
 
-The current `CREATE TABLE` batch is the schema baseline for fresh databases, and
-`init_db` runs on every open as the migration runner:
+Existing databases need the five `sessions.token_anchor_*` columns and 32-byte
+binary payload hashes in `content_payloads` and all owner references. Opening
+a database no longer converts text hashes, repacks files or drops retired objects.
 
-- `ADD_COLUMNS` handles additive columns introduced after the baseline.
-  A future additive column must be declared in two places: its table's `CREATE`
-  statement for fresh databases and `ADD_COLUMNS` for existing databases.
-  `AddColumn::apply` probes `pragma_table_xinfo` before issuing `ALTER TABLE`,
-  so repeated opens are idempotent and generated VIRTUAL columns are visible to
-  the guard (`pragma_table_info` would omit them).
-- `payload::migrate_text_hashes_to_blob` is a transactional, self-disarming pass
-  that converts pre-binary `content_payloads` (`sha256:<hex>` TEXT keys +
-  `codec` column) and all owner foreign columns to 32-byte SHA-256 `BLOB`s
-  once, dropping and reinstalling the `*_read` views and `ref_count` triggers so
-  bulk conversion does not fire per-row refcount updates.
-- `drop_retired_schema_objects` removes redundant prefix indexes and retired
-  pre-baseline tables/indexes (`DROP INDEX/TABLE IF EXISTS`) so compacted
-  deployments reclaim their pages.
+Before upgrading an older deployment, back up the database. Both approval
+event variants in `issue_events.body` require `ask_id`. Rename `call_id` without
+changing its value and fill missing resolved-event `resolution` with `answered`.
+Comments still omit empty attachments. Cron jobs require a title and timezone.
+An empty title preserves the prompt preview. Use `UTC` for jobs that predate
+timezones and `false` for fire sessions that predate `trigger.conversation`.
+Store explicit project rules, blob read tokens, deck sizes and cost reasons.
 
-After column and hash changes, `init_db` installs views, indexes and triggers.
+`init_db` applies `ADD_COLUMNS` before installing views, indexes and triggers.
+The list starts empty at this baseline. Add future columns to both the
+table definition and the list. `AddColumn::apply` uses `pragma_table_xinfo`
+so repeated opens also recognize generated columns.
+
 If a change requires more than an additive column, add an explicit,
 transactional, self-disarming pass to `init_db` and test it against the
 exact pre-change schema. Serde field names
