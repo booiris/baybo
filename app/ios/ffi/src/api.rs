@@ -8,6 +8,18 @@ use crate::binding::NOT_BOUND_MSG;
 use crate::direct::INVALID_TOKEN_CODE;
 use crate::transport::{NOT_CONNECTED_MSG, SESSION_CLOSED_MSG};
 
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum ToolCallSource {
+    Chat {
+        session_id: String,
+    },
+    ProjectRun {
+        project_id: String,
+        number: i64,
+        attempt: i64,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ConnectionLogStage {
     Lifecycle,
@@ -567,6 +579,14 @@ pub struct MessageLookup {
     pub found: bool,
     /// Ordinal of the newest persisted row carrying the key, when found.
     pub ordinal: Option<i64>,
+}
+
+/// A single independently acknowledged row in a group sent after a reply.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ChatSendItem {
+    pub text: String,
+    pub msg_id: String,
+    pub attachments: Vec<AttachmentRef>,
 }
 
 /// A content-addressed attachment reference on an outbound message (already

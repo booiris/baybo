@@ -17,7 +17,8 @@ contract.
 the cap that are idle (not in `chatPath` — the pushed session, or the one docked
 beside the list in the split view) are evicted via
 `ChatStore.evict()`, which cancels the store's timers so it can deallocate and calls
-`chat_unsubscribe` to drop just that session's sink.
+`chat_unsubscribe` to drop just that session's sink. Routine eviction also
+keeps stores waiting for a live reply to advance a queue or send a deferred batch.
 
 A memory warning (`AppDelegate.applicationDidReceiveMemoryWarning` →
 `evictAllIdleStores`) evicts every idle store regardless of the cap.
@@ -358,7 +359,7 @@ either means storing the KEY beside the text and re-resolving at render.
 WebContent process) / `fetchHistory` / `requestBlob` /
 `queryFileState` / `downloadFile` / `previewFile` / `shareFile` / `viewImage` /
 `audioToggle` / `audioSeek` / `queryAudioState` / `playVideo` / `requestVideoPoster` /
-`retry` / `openUrl` / `copy` / `log` / `jumpVisible` / `runState` / `outline` /
+`retry` / `openUrl` / `copy` / `log` / `jumpVisible` / `outline` /
 `outlineHere` / `subagents` / `htmlPreviewMaximized`.
 
 (The blob/file/audio/video messages are covered in [attachments.md](attachments.md).)
@@ -370,26 +371,37 @@ Tool approvals deliberately add **NO** bridge message in either direction: the c
 native and reads the frame stream directly, and the transcript's own badges come off
 frames it already receives (see [approvals.md](approvals.md)).
 
-### `runState` and the stop button
+### The stop button
 
-`runState` mirrors whether a turn is in flight to `ChatStore.agentRunning`, which flips
-the composer's send button to a stop control; a tap sends `/stop` as an ordinary
-`chatSend` (the agent Router cancels the turn out-of-band; the channel-echoed `/stop`
-user message is dropped client-side by `isStopCommand`, so no `/stop` bubble).
+`ChatStore.agentRunning` derives directly from the native turn phase. An empty
+composer shows Stop while waiting for a new turn or receiving live work. Typing
+a draft changes the button to queue it. The transcript reserves space for its
+own progress indicator and has no authority over the native button.
 
-Run state is derived from SELF-CORRECTING signals — `awaitingReply` (optimistic post-send
-window) `|| workLive` (active work block) `|| streaming` — **never** the raw `turnActive`
-latch, which strands true if its closing `turn_state` is lost (offscreen buffer
-overflow).
+Removing a parked message leaves a running turn stoppable. When the turn
+ends, the button returns to Send even if the user is confirming removal.
+A send or manual retry opens a bounded wait for its turn. If all sends in
+that window fail, the wait ends immediately. An older failure cannot clear
+the next send's window. Only a live completion can advance the
+[interjection queue](sync-and-outbox.md#interjection-queue).
 
-`awaitingReply` is cleared ONLY by race-free signals — an effect on `workLive||streaming`
-(real output takes over), the turn's terminal message/notice, `turn_state{inactive}`,
-`markFailed`, and an `AWAITING_MAX_MS` timeout backstop — **NEVER by a `sync_page` /
-`subscribe_state`**: a session-open/reconnect sync is async and lands just after a send,
-so clearing there dropped the stop button back to send until first output (the "stop
-appears late" bug).
+A user echo confirms delivery before the actor decides which turn can take
+the message. A mid-turn send stays visible below the ongoing work and streamed
+reply until its placement is known. Reasoning and tool events keep updating
+the same work block. When the reply lands, one newest-page sync places
+interjections by platform message ID and durable ordinal. A difference from
+the reply's ordinal would skip all the messages that made the last tool
+boundary. Messages that missed it stay together after the reply. The sync
+keeps older loaded history and the relative order of newer live rows, including
+sends whose echoes have no ordinal yet. Later tool results and approval
+decisions locate the original step by ID across intervening bubbles.
 
-The webview is the single source of turn state — native never re-derives it.
+A native `chat_deferred` frame replaces the temporary dimmed bubbles below the
+streaming answer. They are scoped to the mounted session and kept separate
+from the mirror and outbox replay. The bridge delivers a final reply and its
+automatic sends in one WebKit evaluation. Each optimistic row replaces the
+deferred bubble with the same ID in the same React commit. Clearing the
+deferred batch first could collapse a long thread's scroll range for a frame.
 
 ### The turn indicator claims its box at send
 
@@ -406,10 +418,9 @@ the optimistic row (one bridge message, one commit), so the box now rides the se
 motion instead. The handoff was already free: `.work-pending` and a step-less
 `.work.active` head both measure 19px, so pending → live costs 0px.
 
-The slot's lifetime IS the stop button's, which is why one flag drives both — a failed
-send, a turn that never starts (`AWAITING_MAX_MS`), and turn end retire the two together.
-`app/web` has always done it this way (`sendToSession` writes `awaitingReply: true` in the
-same `setViews` that appends the pending row); iOS was the divergent one.
+The reserved slot expires after `AWAITING_MAX_MS` if no turn starts.
+A failure or terminal reply also clears it. A sync page or subscription
+snapshot can race the send, so neither clears the reservation on its own.
 
 Other paths also pin the transcript to `maxScrollTop(el)`. The
 ResizeObserver on `.chat-log` re-pins any height change the layout effect misses, so a fix
@@ -447,6 +458,17 @@ each layer's anchor point, with the original animation timing. A presentation
 offset compensates for WebKit committing the new scroll
 position asynchronously. Short threads move only as their content reaches the
 dock. Interactive drags return control to the scroll view.
+
+When only the composer's height changes, the dock's bottom stays put. The
+bridge resets the native correction and lets WebKit settle the spacer. An
+automatic send can remove a queue row and append a long bubble in the same
+frame. Applying the keyboard offset calculated from the previous document in
+that case can move the visible content entirely offscreen. Sending a bubble
+also retires any keyboard correction already in progress. During keyboard
+motion, a scroll range or offset change larger than the dock's travel cancels
+the correction, including when WebKit reports the offset before its new content
+size. Automatic sends preserve the current follow state so a reader in history
+keeps their place.
 
 During navigation SwiftUI can measure the incoming composer near the middle of
 the screen before docking it at the bottom. Keyboard motion requires two
@@ -638,6 +660,11 @@ live view. The web chat implements the same rule under the same function name
 (`app/web/src/pages/ChatPage.tsx`), with the same case table in both test suites — there
 is no gate enforcing that, so change the two together.
 
+A finished run with a measured duration under one second displays “Worked <1s”
+(「处理了不到 1 秒」), including runs closed by an interjection in the same millisecond.
+Missing or invalid bounds still give a bare “Worked”. The live counter and cancelled
+label continue to omit subsecond durations.
+
 The zh label is 「处理中」/「处理了 Xs」, deliberately NOT 「思考」. It used to say "thinking",
 which was already loose and became wrong once the collapse stopped covering narration: what is
 left behind the toggle is reasoning, tool calls and status lines, so a tool-heavy turn was being
@@ -687,6 +714,34 @@ in, so either side carrying it cancels the card. A reloaded notice keeps its
 `notice_level` (the same warn/error ramp a folded notice step uses), and a persisted tool
 step with no `tool_status` stays NEUTRAL — the old "ok" default painted every
 result-less call green.
+
+### Tool inputs and results
+
+Tap a tool step to inspect its input. A small sanitized `tool_input` comes
+with live starts, reconnect snapshots and REST history and works offline.
+Show output fetches the result after `result_ordinal` arrives. If the input
+is absent, opening the step fetches both the input and any available result.
+The mounted step keeps the response across collapse. A remounted step checks
+the native disk cache before contacting the gateway. The loading indicator
+appears after 150 ms so a quick disk read stays quiet. Only the inline input
+and lookup fields go into the mirror. AskUser keeps its question renderer.
+
+`ToolCallLookup` saves each valid response on demand in the gateway's
+`tool-details/` directory under Application Support, excluded from backups.
+Each filename hashes the chat or run identity, session, call ID, declaring
+message ordinal and optional result ordinal. An input fetched while a tool
+is running cannot mask the finished result. There is no per-entry or total
+size limit and no expiry. A damaged file falls back to the gateway. An
+unbound client skips disk caching, and a failed write still returns the
+response to the page.
+
+`TranscriptHost` registers the WebKit reply handler `toolCallDetail` for chat
+and project run readers. Only the transcript's main frame can use it.
+The native target supplies the chat session or the project, issue and attempt.
+The page supplies the call ID and the declaring step's `message_ordinal`,
+which can differ from the work row's ordinal. The bridge checks the session
+before dispatch and the target again before replying. A subagent has no
+lineage-scoped detail route and can display inline input only.
 
 ### Scroll-up paging and row containment
 
@@ -929,7 +984,9 @@ flipped below, and the jump ring's `inset: -4px` paper channel lost its top and
 right edges on a user row and the entire ring on an assistant one. Any future
 mark that hangs outside its row needs the same treatment, and only a PIXEL
 assertion can catch its absence — `CopyPillUITests` reads ink out of the band
-above the bubble for precisely that reason.
+above the bubble for precisely that reason. The pill unmounts on its own
+`animationend` event, restoring row containment. A second long press mounts a
+fresh animation. The pixel test pauses the animation with a DEBUG launch flag.
 
 Two ways out, both the same morph home:
 

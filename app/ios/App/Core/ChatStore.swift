@@ -88,10 +88,9 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// refetched on re-attach (`overflowBufferedFrames`) instead of growing
     /// without bound. Generous enough that a normal turn flushes intact.
     static let maxBufferedFrames = 2000
-    /// Full leading-slash form of the stop command (mirrors the gateway's
-    /// `STOP_COMMAND`). Delivered as an ordinary chat send; the agent Router
-    /// recognises it out-of-band and cancels the in-flight turn.
-    static let stopCommand = "/stop"
+    // Mirrors baybo_channels::STOP_CANCELLED_REPLY_LINE.
+    private static let cancelledReplyLine = "Cancelled the in-progress reply"
+    private static let idleStopNotice = "Nothing in progress to stop."
 
     let sessionId: String
     /// Whether this session already exists on the gateway — an existing
@@ -202,14 +201,48 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// A long-pressed attachment awaiting the system share sheet.
     @Published var fileShare: FilePreview?
     /// A tapped image attachment, decoded and awaiting the full-screen viewer.
-    @Published var viewedImage: ViewedImage?
+    @Published var viewedImage: ImageGallery?
     /// A tapped (downloaded) video attachment, awaiting the full-screen player.
     @Published var videoPlayback: VideoPlayback?
-    /// Whether a turn is in flight for this session — mirrored from the transcript
-    /// webview (the single source of truth for turn state) over the bridge. Drives
-    /// the composer's send↔stop button. Native never re-derives turn state; it
-    /// only reflects what the webview reports.
-    @Published private(set) var agentRunning = false
+    let interjections: InterjectionQueue
+    private enum TurnPhase: Equatable {
+        case idle, awaitingStart, working, streaming, awaitingFinalReply, stopped
+
+        var running: Bool { self == .awaitingStart || self == .working || self == .streaming }
+    }
+    private var turnPhase = TurnPhase.idle {
+        willSet {
+            // Switching between tool work and streaming leaves the composer's controls unchanged.
+            if newValue.running != turnPhase.running
+                || (newValue == .awaitingFinalReply) != (turnPhase == .awaitingFinalReply) {
+                objectWillChange.send()
+            }
+        }
+    }
+    private var awaitingStartIDs: Set<String> = []
+    private var turnStart: String?
+    private var endedTurnStarts: [String] = []
+    private var lastReplyOrdinal: Int64?
+    private var startTimeout: Task<Void, Never>?
+    private var pendingTransmission: Task<Void, Never>?
+    private var removedFromIndex = false
+    private var unavailableForQueue: Bool {
+        (listed || removedFromIndex) && !index.contains(sessionId: sessionId)
+    }
+
+    var needsLiveQueue: Bool {
+        !unavailableForQueue && (agentRunning || turnPhase == .awaitingFinalReply)
+            && (!interjections.deferred.isEmpty || (!interjections.paused && !interjections.items.isEmpty))
+    }
+
+    var canResumeQueue: Bool {
+        !hasPendingQuestion && !unavailableForQueue
+            && (interjections.paused || (!agentRunning && turnPhase != .awaitingFinalReply))
+    }
+    var agentRunning: Bool { turnPhase.running }
+    var queuesComposerMessages: Bool {
+        agentRunning || hasPendingQuestion || waitingForQuestionTurnEnd || interjections.count > 0
+    }
     /// Tool calls blocked on this user's decision, oldest first — the composer's
     /// approval card renders the head and counts the rest. Derived NATIVELY from
     /// the frame stream (`pushFrame`), not mirrored from the webview: the
@@ -273,10 +306,8 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     }
     @Published private(set) var writingQuestionAnswer = false
     private var waitingForQuestionTurnEnd = false
-    private var queuesComposerMessages: Bool { waitingForQuestionTurnEnd || queuedQuestionMessages > 0 }
     @Published private(set) var questionDraft: QuestionDraft?
     var hasPendingQuestion: Bool { questionDraft != nil }
-    @Published private(set) var queuedQuestionMessages = 0
     /// Monotonic guard for model-pin traffic: a slow `refreshModelPin` fetch or
     /// an out-of-order PUT failure must never clobber a newer selection.
     private var modelPinEpoch = 0
@@ -389,7 +420,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         self.client = client
         self.index = index
         self.outbox = outbox
-        queuedQuestionMessages = outbox.entries().filter { $0.state == .waitingForAnswer }.count
+        interjections = InterjectionQueue(outbox: outbox)
         self.pasteboard = pasteboard
         self.supportDirectory = supportDirectory
         let listed = index.contains(sessionId: sessionId)
@@ -556,12 +587,9 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         scheduleRetry()
     }
 
-    /// Binding teardown (logout/rebind): cancel timers and drop the global pump
-    /// deliberately, so the disconnected callback does not fire. The composer's
-    /// draft machine is retired for the same reason `evict` does it — an upload
-    /// Task can keep it alive past this store, so the old draft machine must be
-    /// made inert before the binding is detached or replaced.
-    func disconnect() async {
+    private func retireSessionTasks() {
+        startTimeout?.cancel()
+        startTimeout = nil
         composerDraft?.retire()
         composerDraft = nil
         retryTask?.cancel()
@@ -574,14 +602,15 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         sendRecoveryTask = nil
         connectTask?.cancel()
         connectTask = nil
-        // Mute every sink, including one handed to a dial still in flight.
-        issuedGeneration += 1
-        generation = issuedGeneration
-        connState = remoteSessionEnsured ? .connecting : .draft
-        // The `.connecting` write above just armed the debounce on a store
-        // being torn down — disarm it (nothing will ever dial this store again).
         legDownTask?.cancel()
         legDownTask = nil
+        issuedGeneration += 1
+        generation = issuedGeneration
+    }
+
+    func disconnect() async {
+        connState = remoteSessionEnsured ? .connecting : .draft
+        retireSessionTasks()
         await client.chatDisconnect()
     }
 
@@ -600,22 +629,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// and two live machines over one draft directory is how a sent draft comes
     /// back from the dead. See `ComposerStaging.retire`.
     func evict() async {
-        composerDraft?.retire()
-        composerDraft = nil
-        retryTask?.cancel()
-        retryTask = nil
-        debounceTask?.cancel()
-        debounceTask = nil
-        outboxTimer?.cancel()
-        outboxTimer = nil
-        sendRecoveryTask?.cancel()
-        sendRecoveryTask = nil
-        connectTask?.cancel()
-        connectTask = nil
-        legDownTask?.cancel()
-        legDownTask = nil
-        issuedGeneration += 1
-        generation = issuedGeneration
+        retireSessionTasks()
         await client.chatUnsubscribe(sessionId: sessionId)
     }
 
@@ -650,6 +664,12 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// flushes, so a machine still holding the draft would write it back over
     /// the file `SessionIndex.beginHide` had just deleted (and the resurrected
     /// one, having no row, would then read as an unsent new-chat draft).
+    func sessionWasHidden() {
+        removedFromIndex = true
+        interjections.sessionWasHidden()
+        discardDraft()
+    }
+
     func discardDraft() {
         composerDraft?.discardDraft()
         DraftStore.delete(key: .chat(sessionId), in: supportDirectory)
@@ -726,7 +746,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// `userSent` for a row it already holds, so a mirror that carries the
     /// bubble takes this as a no-op and only a thread missing it gains one.
     func replayUnconfirmedSends(to transcript: any TranscriptSurface) {
-        for entry in unconfirmedSends() where entry.state != .waitingForAnswer {
+        for entry in unconfirmedSends() where entry.state != .parked {
             transcript.userSent(
                 msgId: entry.platformMsgId, text: entry.text,
                 attachments: entry.attachments.map(Self.toAttachmentRef))
@@ -735,9 +755,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     }
 
     /// The outbox's entries oldest first, so the re-seeded bubbles come back in
-    /// the order they were sent. Not `private`: `replayUnconfirmedSends` is its
-    /// only production caller, but a test pins the ordering (the outbox is a
-    /// dictionary — `entries()` has none) without standing up a webview.
+    /// the order they were sent. Recovery and the retry sweep use the same order.
     func unconfirmedSends() -> [OutboxEntry] {
         outbox.entries().sorted { $0.createdAt < $1.createdAt }
     }
@@ -751,7 +769,10 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         self.bridge = bridge
         defer {
             media.attach(bridge)
-            if bridge.ready { publishQuestionPresentation() }
+            if bridge.ready {
+                publishQuestionPresentation()
+                publishDeferred()
+            }
         }
         // Before the frame flush / sync branch: both are idempotent against a
         // retired send (the replay skips ids the outbox no longer owes). Only
@@ -819,9 +840,12 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         // rebuild. An approval in particular: `sync_page` carries rows, not
         // pending prompts, and a re-attach doesn't re-Subscribe, so a card
         // dropped here would only return on the next subscription.
+        // The reply must reach the transcript before the next optimistic bubble.
+        var observed: [String: Any]?
         if let data = frameJson.data(using: .utf8),
             let frame = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         {
+            observed = frame
             outboxObserveFrame(frame)
             noteChatListPreview(frame)
             approvalObserveFrame(frame)
@@ -829,15 +853,20 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         }
         // Already overflowed while offscreen: the webview re-syncs on the next
         // attach, so don't buffer past the hole the dropped frames left.
-        if bridge == nil && needsSyncOnAttach { return }
         if let bridge {
+            if interjections.count > 0, let observed, observed["kind"] as? String == "message",
+               observed["role"] as? String != "user" {
+                bridge.pushReply(frameJson) { observeTurn(observed) }
+                return
+            }
             bridge.pushFrame(frameJson)
-        } else {
+        } else if !needsSyncOnAttach {
             bufferedFrames.append(frameJson)
             if bufferedFrames.count > Self.maxBufferedFrames {
                 overflowBufferedFrames()
             }
         }
+        if let observed { observeTurn(observed) }
     }
 
     /// The offscreen buffer blew its cap (a long agent turn on a backgrounded
@@ -887,29 +916,183 @@ final class ChatStore: ObservableObject, TranscriptTarget {
 
     // MARK: - Sending
 
-    /// Optimistic send: mint the idempotency key, seed the webview's bubble +
-    /// echo-dedup FIRST, enrol the persisted outbox entry, then enqueue on the
-    /// live leg.
     func send(text: String, attachments: [AttachmentRef]) {
-        let msgId = UUID().uuidString
-        if text.trimmingCharacters(in: .whitespacesAndNewlines) == Self.stopCommand, waitingForQuestionTurnEnd {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        if ChatCommand.isStop(trimmed) {
             stopAgent()
-            return
+        } else if queuesComposerMessages {
+            interjections.append(text: text, attachments: attachments.map(Self.toOutboxAttachment))
+        } else {
+            let message = ChatSendItem(text: text, msgId: UUID().uuidString, attachments: attachments)
+            outbox.beginSend(
+                platformMsgId: message.msgId, text: text, attachments: attachments.map(Self.toOutboxAttachment))
+            transmit([message])
         }
-        if queuesComposerMessages {
-            outbox.beginSend(platformMsgId: msgId, text: text, attachments: attachments.map(Self.toOutboxAttachment), waitingForAnswer: true)
-            queuedQuestionMessages += 1
-            return
-        }
-        sendNow(msgId: msgId, text: text, attachments: attachments)
     }
 
-    private func sendNow(msgId: String, text: String, attachments: [AttachmentRef]) {
-        bridge?.userSent(msgId: msgId, text: text, attachments: attachments)
-        outbox.beginSend(
-            platformMsgId: msgId, text: text, attachments: attachments.map(Self.toOutboxAttachment))
+    func fireQueued(_ id: String, resume: Bool = false) {
+        guard connState == .connected, !hasPendingQuestion, !unavailableForQueue else { return }
+        let streaming = turnPhase == .streaming
+        let entries = interjections.fire(id, streaming: streaming, resume: resume)
+        if streaming { publishDeferred() }
+        dispatchQueued(entries)
+    }
+
+    private func setPhase(_ phase: TurnPhase) {
+        startTimeout?.cancel()
+        startTimeout = nil
+        if turnPhase != phase { turnPhase = phase }
+        if phase != .awaitingStart && !awaitingStartIDs.isEmpty { awaitingStartIDs.removeAll() }
+        guard phase == .awaitingStart || phase == .awaitingFinalReply else { return }
+        startTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(OutboxStore.queuedTimeout))
+            guard !Task.isCancelled, let self else { return }
+            setPhase(.idle)
+            restoreDeferred()
+        }
+    }
+
+    private func endTurn(_ phase: TurnPhase = .idle) {
+        if let turnStart {
+            endedTurnStarts.append(turnStart)
+            if endedTurnStarts.count > 8 { endedTurnStarts.removeFirst() }
+            self.turnStart = nil
+        }
+        if !hasPendingQuestion { waitingForQuestionTurnEnd = false }
+        setPhase(phase)
+    }
+
+    private func stopQueue() {
+        endTurn(.stopped)
+        interjections.pause()
+        publishDeferred()
+    }
+
+    private func observeTurn(_ frame: [String: Any]) {
+        guard let kind = frame["kind"] as? String else { return }
+        if let session = frame["session_id"] as? String, session != sessionId { return }
+        switch kind {
+        case "gap":
+            // Sync restores rows only. Re-subscribe for the authoritative turn and pending asks.
+            if connState == .connected, !unavailableForQueue { startConnect() }
+        case "turn_state", "subscribe_state":
+            let snapshot = kind == "subscribe_state"
+            let turn = snapshot ? frame["turn"] as? [String: Any] : frame
+            guard let active = turn?["active"] as? Bool else { return }
+            if active {
+                let start = turn?["started_at"] as? String
+                if let start, endedTurnStarts.contains(start) { return }
+                if snapshot && turnPhase == .stopped && start == nil { return }
+                turnStart = start
+                let steps = frame["work_steps"] as? [[String: Any]]
+                let streaming = steps?.last?["kind"] as? String == "prose"
+                setPhase(streaming ? .streaming : .working)
+            } else {
+                // A previous turn's closing edge can follow the next optimistic send.
+                guard turnPhase != .awaitingStart else { return }
+                // The live inactive edge can race ahead of the final message.
+                // An idle snapshot must never release an old send.
+                if !snapshot, turnPhase == .awaitingFinalReply { return }
+                if !snapshot, turnPhase.running, interjections.count > 0 {
+                    endTurn(.awaitingFinalReply)
+                } else {
+                    endTurn()
+                    restoreDeferred()
+                }
+            }
+        case "answer_delta", "reasoning", "tool_started", "tool_completed", "status":
+            guard turnPhase != .stopped, turnPhase != .awaitingFinalReply else { return }
+            if kind == "tool_completed" && (turnPhase == .idle || turnPhase == .awaitingStart) { return }
+            // Background compaction can finish after the chat turn has ended.
+            if kind == "status" && turnPhase == .idle { return }
+            setPhase(kind == "answer_delta" ? .streaming : .working)
+        case "notice":
+            if frame["transient"] as? Bool == true {
+                if turnPhase == .streaming { setPhase(.working) }
+                return
+            }
+            guard frame["mid_turn"] as? Bool != true else { return }
+            let notice = frame["text"] as? String
+            if frame["level"] as? String == "error" || notice == Self.idleStopNotice ||
+                notice?.contains(Self.cancelledReplyLine) == true {
+                stopQueue()
+            } else if frame["mid_turn"] as? Bool == false && turnPhase == .awaitingStart {
+                // A command can finish with just a notice and no chat turn.
+                endTurn()
+            }
+        case "message":
+            guard frame["role"] as? String != "user", !hasPendingQuestion else { return }
+            if let ordinal = frame["ordinal"] as? Int64 {
+                if let lastReplyOrdinal, ordinal <= lastReplyOrdinal { return }
+                lastReplyOrdinal = ordinal
+            }
+            // A quick reply can beat the turn-start frame. A durable ordinal
+            // distinguishes it from a repeat of the previous closing message.
+            let quickReply = turnPhase == .awaitingStart && frame["ordinal"] is Int64
+            guard turnPhase == .working || turnPhase == .streaming
+                || turnPhase == .awaitingFinalReply || quickReply else { return }
+            endTurn()
+            guard connState == .connected, !unavailableForQueue else {
+                restoreDeferred()
+                return
+            }
+            let hadDeferred = !interjections.deferred.isEmpty
+            let entries = interjections.complete()
+            // Successful promotions replace each deferred row inside userSent's React commit.
+            if hadDeferred && entries.isEmpty { publishDeferred() }
+            dispatchQueued(entries, automatic: true)
+        default: break
+        }
+    }
+
+    private func restoreDeferred() {
+        guard !interjections.deferred.isEmpty else { return }
+        interjections.restoreDeferred()
+        publishDeferred()
+    }
+
+    private func dispatchQueued(_ entries: [OutboxEntry], automatic: Bool = false) {
+        transmit(entries.map {
+            ChatSendItem(text: $0.text, msgId: $0.id, attachments: $0.attachments.map(Self.toAttachmentRef))
+        }, automatic: automatic)
+    }
+
+    private func transmit(_ messages: [ChatSendItem], automatic: Bool = false) {
+        guard !messages.isEmpty else { return }
+        expectTurn(for: messages)
+        for message in messages {
+            bridge?.userSent(msgId: message.msgId, text: message.text, attachments: message.attachments, automatic: automatic)
+        }
         startOutboxTimerIfNeeded()
-        Task { await dispatchSend(msgId: msgId, text: text, attachments: attachments) }
+        enqueueTransmission { await self.dispatchSend(messages) }
+    }
+
+    private func expectTurn(for messages: [ChatSendItem]) {
+        guard turnPhase != .working && turnPhase != .streaming else { return }
+        awaitingStartIDs.formUnion(messages.map(\.msgId))
+        setPhase(.awaitingStart)
+    }
+
+    private func enqueueTransmission(_ send: @escaping @MainActor () async -> Void) {
+        // Separate taps can reach the async FFI executor out of order.
+        let previous = pendingTransmission
+        pendingTransmission = Task {
+            await previous?.value
+            await send()
+        }
+    }
+
+    func publishDeferred() {
+        guard let bridge else { return }
+        let rows = interjections.deferred.map { entry in
+            ["id": entry.id, "text": ([entry.text] + entry.attachments.map { $0.filename ?? $0.mimeType })
+                .filter { !$0.isEmpty }.joined(separator: "\n")]
+        }
+        let frame: [String: Any] = ["kind": "chat_deferred", "session_id": sessionId, "rows": rows]
+        if let data = try? JSONSerialization.data(withJSONObject: frame) {
+            bridge.pushFrame(String(decoding: data, as: UTF8.self))
+        }
     }
 
     /// Retry a send the webview flagged failed (its red dot tap). Reuses the
@@ -918,10 +1101,16 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// exists (the webview flipped it back to sending), so no fresh `userSent`.
     /// The manual retry resets the automatic-transmission budget.
     func retrySend(msgId: String, text: String, attachments: [AttachmentRef]) {
+        guard !ChatCommand.isStop(text) else {
+            failOutboxEntry(msgId)
+            return
+        }
         outbox.resetForManualRetry(
             platformMsgId: msgId, text: text, attachments: attachments.map(Self.toOutboxAttachment))
         startOutboxTimerIfNeeded()
-        Task { await dispatchSend(msgId: msgId, text: text, attachments: attachments) }
+        let message = ChatSendItem(text: text, msgId: msgId, attachments: attachments)
+        expectTurn(for: [message])
+        enqueueTransmission { await self.dispatchSend([message]) }
     }
 
     /// Enqueue on the live leg (dialing first if needed). A transport failure
@@ -935,12 +1124,21 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// prematurely on the single failed dial the outbox is about to retry (the old
     /// catch flagged `sendFailed` on every offline send, then the outbox auto-sent
     /// it anyway).
-    private func dispatchSend(msgId: String, text: String, attachments: [AttachmentRef]) async {
+    private func dispatchSend(_ messages: [ChatSendItem]) async {
+        guard !unavailableForQueue, let last = messages.last else { return }
         do {
             try await ensureRemoteSession()
-            index.recordUserSend(
-                sessionId: sessionId, text: text, attachments: attachments)
-            try await sendWhenReady(text: text, msgId: msgId, attachments: attachments)
+            guard !unavailableForQueue else { return }
+            index.recordUserSend(sessionId: sessionId, text: last.text, attachments: last.attachments)
+            if messages.count == 1 {
+                try await sendWhenReady(text: last.text, msgId: last.msgId, attachments: last.attachments)
+            } else {
+                do {
+                    try await client.chatSendBatch(sessionId: sessionId, messages: messages)
+                } catch BayboError.NotConnected {
+                    legLost()
+                }
+            }
         } catch {
             // Queued, not failed: the outbox owns redelivery (see above). A
             // draft is the one state the outbox can't drain on its own — arm
@@ -1020,8 +1218,8 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// is made visible for redelivery. Best-effort — a failure stays `unknown`
     /// and retries on the next launch or foreground.
     func resumePersistedSends() {
-        guard !persistedSendRecoveryInFlight,
-            outbox.entries().contains(where: { $0.state != .failed })
+        guard !unavailableForQueue, !persistedSendRecoveryInFlight,
+            outbox.entries().contains(where: \.canRecover)
         else { return }
         persistedSendRecoveryInFlight = true
         Task {
@@ -1056,6 +1254,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
                 // pending message is visible while it redelivers. An already
                 // listed row is left alone — `recordUserSend` would rewind its
                 // preview to the user's question.
+                guard !unavailableForQueue else { return }
                 if !index.contains(sessionId: sessionId), let text = strandedPreviewText() {
                     index.recordUserSend(sessionId: sessionId, text: text)
                 }
@@ -1070,7 +1269,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// real. Sequential lookup keeps the state transition deterministic and the
     /// outboxes involved here are normally one entry deep.
     private func reconcileStrandedOutboxBeforeListing() async {
-        for entry in outbox.entries() where entry.state.canReconcile {
+        for entry in unconfirmedSends() where entry.state.canReconcile {
             outbox.markUnknown(platformMsgId: entry.platformMsgId)
             await lookUpUnknownEntry(platformMsgId: entry.platformMsgId)
         }
@@ -1351,14 +1550,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     }
 
     func composerShowsStop(hasDraft: Bool) -> Bool {
-        agentRunning && !(queuesComposerMessages && hasDraft)
-    }
-
-    /// The transcript reported whether a turn is in flight (from its turn state
-    /// plus the optimistic post-send window). Deduped so an unchanged report
-    /// doesn't publish a redundant `objectWillChange`.
-    func setAgentRunning(_ running: Bool) {
-        if agentRunning != running { agentRunning = running }
+        agentRunning && !hasDraft
     }
 
     /// Cancel the session's in-flight turn: deliver `/stop` over the live leg.
@@ -1375,11 +1567,14 @@ final class ChatStore: ObservableObject, TranscriptTarget {
             if connState != .draft { connect() }
             return
         }
+        // Keep the stop button available until the gateway confirms termination.
+        interjections.pause()
+        publishDeferred()
         let msgId = UUID().uuidString
         Task {
             do {
                 try await client.chatSend(
-                    sessionId: sessionId, text: Self.stopCommand, msgId: msgId, attachments: [])
+                    sessionId: sessionId, text: ChatCommand.stop, msgId: msgId, attachments: [])
             } catch BayboError.NotConnected {
                 // A stop that died on a stale leg must still exit `.connected`,
                 // or the redial that could deliver a retried stop never comes.
@@ -1389,6 +1584,12 @@ final class ChatStore: ObservableObject, TranscriptTarget {
                 NSLog("baybo: stop: %@", bayboErrorText(error))
             }
         }
+    }
+
+    var toolCallLookup: ToolCallLookup? {
+        ToolCallLookup(
+            client: client, source: .chat(sessionId: sessionId),
+            sessionId: sessionId, supportDirectory: supportDirectory)
     }
 
     func fetchHistory(beforeOrdinal: Int64?, limit: UInt32) {
@@ -1525,23 +1726,6 @@ final class ChatStore: ObservableObject, TranscriptTarget {
             if hasPendingQuestion { waitingForQuestionTurnEnd = true }
             publishQuestionPresentation()
         }
-        let turn = kind == "subscribe_state" ? frame["turn"] as? [String: Any] : frame
-        guard (kind == "turn_state" || kind == "subscribe_state"),
-            turn?["active"] as? Bool == false, !hasPendingQuestion else { return }
-        waitingForQuestionTurnEnd = false
-        guard queuedQuestionMessages > 0 else { return }
-        let queued = unconfirmedSends().filter { $0.state == .waitingForAnswer }
-        for entry in queued {
-            bridge?.userSent(msgId: entry.platformMsgId, text: entry.text, attachments: entry.attachments.map(Self.toAttachmentRef))
-            outbox.recordTransmission(platformMsgId: entry.platformMsgId)
-        }
-        queuedQuestionMessages = 0
-        startOutboxTimerIfNeeded()
-        Task {
-            for entry in queued {
-                await dispatchSend(msgId: entry.platformMsgId, text: entry.text, attachments: entry.attachments.map(Self.toAttachmentRef))
-            }
-        }
     }
 
     func answerQuestion(askId: String, reply: QuestionReply) {
@@ -1652,10 +1836,17 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// Found → release; provably absent → the retry machine resumes.
     private func resolveUnknownEntry(platformMsgId: String) {
         outbox.markUnknown(platformMsgId: platformMsgId)
+        pendingLookups[platformMsgId, default: 0] += 1
         Task {
             await lookUpUnknownEntry(platformMsgId: platformMsgId)
+            pendingLookups[platformMsgId, default: 1] -= 1
+            if pendingLookups[platformMsgId] == 0 {
+                pendingLookups.removeValue(forKey: platformMsgId)
+            }
         }
     }
+
+    private var pendingLookups: [String: Int] = [:]
 
     /// Complete a point lookup for an entry already parked as `unknown`. A
     /// transport error deliberately leaves it there; reconnect and persisted
@@ -1690,7 +1881,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         // release; provably absent → the retry timer resends (or fails at the
         // cap); a lookup error defers to the next reconnect (never a blind
         // resend). This is the iOS analogue of the web loop's "sync first".
-        for entry in outbox.entries() {
+        for entry in unconfirmedSends() {
             guard entry.state.canReconcile else { continue }
             // The send that DROVE this dial is microseconds old: the gateway has
             // not persisted it yet, so the lookup races its own write, answers
@@ -1704,26 +1895,21 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         startOutboxTimerIfNeeded()
     }
 
-    /// One (re)transmission of an outbox entry on the live leg (same
-    /// `platform_msg_id`, safe inside the gateway's dedup window). Replays the
-    /// entry's attachments too, so a retried image/file send stays that message
-    /// rather than degrading to text-only. Only `sweepOutbox` calls this, and it
-    /// holds the `connected` check — a second guard here would silently swallow
-    /// the transmission it was already counted for.
     private func resendOutboxEntry(_ entry: OutboxEntry) {
-        outbox.recordTransmission(platformMsgId: entry.platformMsgId)
-        let attachments = entry.attachments.map(Self.toAttachmentRef)
-        Task {
+        enqueueTransmission { [self] in
+            // An earlier send can lose the leg, or the echo can arrive while we wait.
+            guard connState == .connected, !unavailableForQueue,
+                  let current = outbox.entry(entry.id), outbox.dueForBlindResend(current) else { return }
+            if ChatCommand.isStop(current.text) {
+                failOutboxEntry(current.id)
+                return
+            }
+            outbox.recordTransmission(platformMsgId: current.id)
             do {
                 try await client.chatSend(
-                    sessionId: sessionId, text: entry.text, msgId: entry.platformMsgId,
-                    attachments: attachments)
+                    sessionId: sessionId, text: current.text, msgId: current.id,
+                    attachments: current.attachments.map(Self.toAttachmentRef))
             } catch BayboError.NotConnected {
-                // The registry disowned the leg while the sweep still saw
-                // `.connected` — blind-resending into that verdict would just
-                // burn the transmission cap. Exit the state so the reconnect
-                // ladder redials; its reconcile resends this entry.
-                NSLog("baybo: outbox resend on a stale connected leg; redialing")
                 legLost()
             } catch {
                 NSLog("baybo: outbox resend: %@", bayboErrorText(error))
@@ -1766,6 +1952,9 @@ final class ChatStore: ObservableObject, TranscriptTarget {
 
     private func failOutboxEntry(_ platformMsgId: String) {
         outbox.markFailed(platformMsgId: platformMsgId)
+        if awaitingStartIDs.remove(platformMsgId) != nil && awaitingStartIDs.isEmpty {
+            endTurn()
+        }
         bridge?.sendFailed(platformMsgId)
     }
 
@@ -1796,7 +1985,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     @discardableResult
     func stepSendRecovery() -> Bool {
         guard connState == .draft,
-            outbox.entries().contains(where: { $0.state != .failed })
+            outbox.entries().contains(where: { $0.state.canReconcile })
         else {
             sendRecoveryTask = nil
             return true
@@ -1827,8 +2016,14 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// `retryTick` on every assertion.
     @discardableResult
     func sweepOutbox() -> Bool {
+        guard !unavailableForQueue else {
+            outboxTimer = nil
+            return true
+        }
         var active = false
-        for entry in outbox.entries() {
+        for entry in unconfirmedSends() {
+            // A later lookup may finish first. Never retry past an unresolved predecessor.
+            if entry.state == .unknown && connState == .connected && pendingLookups[entry.id] != nil { return false }
             guard entry.state == .sending || entry.state == .sent else { continue }
             active = true
             if entry.state != .sending { continue }
@@ -1883,8 +2078,8 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         media.shareFile(blobId: blobId, filename: filename, mimeType: mimeType)
     }
 
-    func viewImage(blobId: String, filename: String, mimeType: String) {
-        media.viewImage(blobId: blobId, filename: filename, mimeType: mimeType)
+    func viewImage(_ images: [ImageReference], selected: Int) {
+        media.viewImage(images, selected: selected)
     }
 
     func audioToggle(blobId: String, filename: String, mimeType: String) {

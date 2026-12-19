@@ -456,6 +456,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/chat/sessions/{session_id}/tool-calls/{call_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_tool_call"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/chat/sessions/{session_id}/unhide": {
         parameters: {
             query?: never;
@@ -466,6 +482,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["unhide_session"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/chat/sessions/{session_id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["session_usage"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1266,6 +1298,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["retry_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project_id}/issues/{number}/runs/{attempt}/tool-calls/{call_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["issue_run_tool_call"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2073,6 +2121,14 @@ export interface components {
              */
             unread_count: number;
         };
+        ChatSessionUsage: {
+            cache_creation_input_tokens: number;
+            cached_input_tokens: number;
+            calls: number;
+            /** @description Includes cache reads and writes. */
+            input_tokens: number;
+            output_tokens: number;
+        };
         ChatSessionsList: {
             items: components["schemas"]["ChatSessionSummary"][];
         };
@@ -2175,6 +2231,17 @@ export interface components {
              *     the client's thread; on a difference response it appends/merges.
              */
             rows: components["schemas"]["ChatTranscriptItem"][];
+        };
+        ChatToolCall: {
+            call_id: string;
+            input: unknown;
+            result?: null | components["schemas"]["ChatToolResult"];
+            tool: string;
+        };
+        ChatToolResult: {
+            /** Format: int64 */
+            elapsed_ms?: number | null;
+            output: string;
         };
         /**
          * @description One transcript row, flattened from `ChatMessage` into a shape the
@@ -2328,10 +2395,15 @@ export interface components {
              */
             call_id?: string | null;
             kind: components["schemas"]["WorkStepKind"];
+            /** Format: int64 */
+            message_ordinal?: number | null;
+            /** Format: int64 */
+            result_ordinal?: number | null;
             /** @description Reasoning trace or mid-turn narration body. Empty for `tool` steps. */
             text?: string;
             /** @description Tool name, set when `kind == Tool`. */
             tool?: string | null;
+            tool_input?: unknown;
             /**
              * @description Short, best-effort label for the call (a path / command / url
              *     pulled from the call input), absent the live `progress_label`.
@@ -5769,6 +5841,52 @@ export interface operations {
             };
         };
     };
+    get_tool_call: {
+        parameters: {
+            query: {
+                /** @description Ordinal of the assistant row that declared this call. */
+                message_ordinal: number;
+                /** @description Include the matching persisted tool result when available. */
+                result_ordinal?: number | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                call_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tool input and requested result from the transcript */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatToolCall"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Session or call not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     unhide_session: {
         parameters: {
             query?: never;
@@ -5787,6 +5905,46 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    session_usage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recorded model calls and tokens across the session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatSessionUsage"];
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -8797,6 +8955,54 @@ export interface operations {
             };
         };
     };
+    issue_run_tool_call: {
+        parameters: {
+            query: {
+                /** @description Ordinal of the assistant row that declared this call. */
+                message_ordinal: number;
+                /** @description Include the matching persisted tool result when available. */
+                result_ordinal?: number | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                number: number;
+                attempt: number;
+                call_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tool input and requested result from the run conversation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatToolCall"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Run or call not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     issue_run_transcript: {
         parameters: {
             query?: {
@@ -9188,7 +9394,13 @@ export interface operations {
                 since?: string;
                 /** @description Exclusive upper bound on `last_active`. */
                 until?: string;
-                /** @description Case-insensitive substring on session id. */
+                /** @description Minimum number of turns in the session. */
+                min_turns?: number;
+                /** @description Ordering applied before pagination. Defaults to last_active. */
+                sort?: "last_active" | "created_at" | "turn_count" | "session_id" | "status";
+                /** @description Sort ascending instead of the default descending order. */
+                ascending?: boolean;
+                /** @description Case-insensitive substring on session id or stored title. */
                 q?: string;
                 /** @description Filter on coarse trigger/lineage label. */
                 kind?: components["schemas"]["SessionKind"];
@@ -9201,7 +9413,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Paginated session summaries (newest active first) */
+            /** @description Paginated session summaries (newest active first by default) */
             200: {
                 headers: {
                     [name: string]: unknown;

@@ -867,6 +867,8 @@ pub trait ProjectStore: Send + Sync {
 
     async fn set_issue_branch(&self, id: &IssueId, branch: &str) -> Result<bool>;
 
+    async fn run_by_attempt(&self, issue: &IssueId, attempt: i64) -> Result<Option<IssueRunRow>>;
+
     async fn list_runs(&self, issue: &IssueId) -> Result<Vec<IssueRunRow>>;
 
     /// What each of an issue's runs spent. Derived from `cost_records`

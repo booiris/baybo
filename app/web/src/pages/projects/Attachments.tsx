@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, ClipboardEvent, DragEvent } from 'react';
 import { RiAttachment2, RiCloseLine, RiDownloadLine, RiFileLine, RiLoader4Line } from 'react-icons/ri';
 
@@ -101,12 +101,13 @@ export function useAttachmentDraft(projectId: string) {
   /// the card. Both `setState`s below are batched into one commit, so
   /// "seeded" and "the files" become true together or not at all.
   const [seededFor, setSeededFor] = useState<string | null>(null);
-  const countRef = useRef(0);
-  countRef.current = attachments.length;
+  const latest = useRef(attachments);
+  latest.current = attachments;
+  useEffect(() => () => revokePreviews(latest.current), []);
 
   const add = useCallback(
     (files: File[]) => {
-      const room = MAX_ISSUE_ATTACHMENTS - countRef.current;
+      const room = MAX_ISSUE_ATTACHMENTS - latest.current.length;
       for (const file of files.slice(0, Math.max(room, 0))) {
         const localId = `a${String(nextLocalId++)}`;
         const mimeType = file.type || 'application/octet-stream';
@@ -217,7 +218,7 @@ export function anyUploading(attachments: DraftAttachment[]): boolean {
 }
 
 const CHIP =
-  'flex items-center gap-1.5 max-w-[220px] px-2 py-1 bg-canvas border-2 border-black rounded-md font-mono text-[0.7rem]';
+  'flex items-center gap-1.5 max-w-[220px] px-2 py-1 bg-canvas border border-line rounded-md text-xs';
 
 function humanSize(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -278,7 +279,7 @@ export function AttachButton({
         className={`flex h-7 w-7 items-center justify-center rounded-md disabled:opacity-40 disabled:cursor-not-allowed ${
           subtle === true
             ? '-ml-1.75 text-ink-soft hover:bg-canvas hover:text-ink'
-            : 'border-2 border-black bg-surface text-ink hover:bg-brand'
+            : 'border border-line bg-surface text-ink hover:bg-brand'
         }`}
       >
         <RiAttachment2 className="text-sm" />
@@ -328,11 +329,11 @@ function TrayChip({
       }}
       className={
         drawable
-          ? 'absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border-2 border-black bg-white text-ink hover:bg-err hover:text-white'
+          ? 'absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-line bg-surface text-ink hover:bg-err hover:text-white'
           : 'shrink-0 text-ink-soft hover:text-err'
       }
     >
-      <RiCloseLine className={drawable ? 'text-[0.6rem]' : 'text-sm'} />
+      <RiCloseLine className={drawable ? 'text-[11px]' : 'text-sm'} />
     </button>
   );
 
@@ -340,7 +341,7 @@ function TrayChip({
     return (
       <span className="relative inline-flex shrink-0">
         {src == null ? (
-          <span className="flex h-14 w-14 items-center justify-center rounded-md border-2 border-black bg-canvas">
+          <span className="flex h-14 w-14 items-center justify-center rounded-md border border-line bg-canvas">
             <RiLoader4Line className="animate-spin text-base" />
           </span>
         ) : (
@@ -359,14 +360,14 @@ function TrayChip({
             <img
               src={src}
               alt={name}
-              className={`h-14 w-14 rounded-md border-2 border-black object-cover ${
+              className={`h-14 w-14 rounded-md border border-line object-cover ${
                 a.status === 'error' ? 'opacity-40' : ''
               }`}
             />
           </button>
         )}
         {a.status === 'uploading' && src != null ? (
-          <span className="absolute inset-0 flex items-center justify-center rounded-md bg-white/60">
+          <span className="absolute inset-0 flex items-center justify-center rounded-md bg-surface/60">
             <RiLoader4Line className="animate-spin text-base" />
           </span>
         ) : null}

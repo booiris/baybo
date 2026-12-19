@@ -7,6 +7,7 @@
 
 import type { components } from '../../api/schema';
 import { queryChunks } from './searchSnippet';
+import './searchJump.css';
 
 /** Highlight registry entry, styled by `::highlight(chat-search-hit)`. */
 const HIGHLIGHT_NAME = 'chat-search-hit';

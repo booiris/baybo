@@ -108,6 +108,11 @@ cargo build --release       # 产出 target/release/baybo
 `BAYBO_SKIP_WEBUI=1` 跳过面板。把二进制放进 `PATH`:
 `cargo install --path crates/baybo`。
 
+如果 macOS 已通过 launchd 运行 `~/.local/bin/baybo`，每次本地构建 Release 版后，
+运行 `scripts/deploy-macos.sh` 更新网关。脚本使用 Apple Development 证书签名，
+确认后台进程可以访问工作区后再重启。首次切换签名时，系统可能再次请求访问外接盘。
+详见[本地签名与证书选择](docs/modules/gateway.md#signed-local-upgrades-on-macos)。
+
 ## 快速开始
 
 ```bash

@@ -35,7 +35,7 @@ export const PRIORITY_MARK: Record<
 export function BlockedBadge({ reason }: { reason: string }) {
   return (
     <span
-      className="self-start border border-warn/50 bg-warn/10 text-warn rounded px-1.5 font-mono text-[0.56rem] font-bold uppercase"
+      className="self-start border border-warn/50 bg-warn/10 text-warn rounded px-1.5 text-[11px] font-medium"
       title={reason}
     >
       ⚑ Blocked
@@ -51,7 +51,7 @@ export function BlockedBadge({ reason }: { reason: string }) {
 export function FailedBadge() {
   return (
     <span
-      className="self-start border border-err/50 bg-err/10 text-err rounded px-1.5 font-mono text-[0.56rem] font-bold uppercase"
+      className="self-start border border-err/50 bg-err/10 text-err rounded px-1.5 text-[11px] font-medium"
       title="This card's newest run failed. Open it to retry."
     >
       ✕ Run failed
@@ -68,7 +68,7 @@ export function BranchChip({ branch }: { branch: string }) {
     <button
       type="button"
       title={`${branch} — click to copy`}
-      className="self-start max-w-full truncate border border-black/25 bg-canvas rounded px-1.5 font-mono text-[0.56rem] text-ink-soft cursor-pointer hover:border-black"
+      className="self-start max-w-full truncate border border-line bg-canvas rounded px-1.5 text-[11px] text-ink-soft cursor-pointer hover:border-accent/50"
       onClick={(event) => {
         event.stopPropagation();
         try {
@@ -113,7 +113,7 @@ export function FiledFromChip({ number }: { number: number }) {
   return (
     <span
       title={`Filed from #${number} — this card came out of that card's work. It is not a step of it: nothing here waits on it and finishing this wakes nobody.`}
-      className="self-start shrink-0 border border-black/25 bg-canvas rounded px-1.5 font-mono text-[0.56rem] text-ink-soft"
+      className="self-start shrink-0 border border-line bg-canvas rounded px-1.5 text-[11px] text-ink-soft"
     >
       ↳ #{number}
     </span>
@@ -177,10 +177,10 @@ export function SubIssueRing({ progress }: { progress: { done: number; total: nu
           strokeLinecap="round"
           strokeDasharray={`${circumference * fraction} ${circumference}`}
           transform="rotate(-90 7 7)"
-          className={done === total ? 'text-ok' : 'text-brand'}
+          className={done === total ? 'text-ok' : 'text-accent'}
         />
       </svg>
-      <span className="font-mono text-[0.54rem] text-ink-soft tabular-nums">
+      <span className="text-[11px] text-ink-soft tabular-nums">
         {done}/{total}
       </span>
     </span>
@@ -229,11 +229,11 @@ export function PinButton({
       }}
       className={`shrink-0 leading-none transition-opacity disabled:opacity-30 disabled:cursor-not-allowed ${
         pinned
-          ? 'text-brand-hover hover:text-ink'
+          ? 'text-accent-hover hover:text-ink'
           : 'text-ink-soft opacity-0 hover:text-ink focus-visible:opacity-100 group-hover:opacity-100'
       }`}
     >
-      <Glyph aria-hidden className="text-[0.8rem]" />
+      <Glyph aria-hidden className="text-[13px]" />
     </button>
   );
 }
@@ -257,7 +257,7 @@ export function AssigneeFace({
   const face = (
     <>
       <Avatar handle={handle} src={src} run={run} size="sm" />
-      <span className="min-w-0 truncate font-mono text-[0.58rem] text-ink-soft">@{handle}</span>
+      <span className="min-w-0 truncate text-[11px] text-ink-soft">@{handle}</span>
     </>
   );
   if (onOpen === undefined) {
@@ -285,8 +285,8 @@ export function AssigneeFace({
 export function UnassignedMark() {
   return (
     <>
-      <span className="w-4 h-4 rounded-full border-2 border-dashed border-black/40 shrink-0" />
-      <span className="font-mono text-[0.58rem] text-ink-soft italic">unassigned</span>
+      <span className="w-4 h-4 rounded-full border border-dashed border-line shrink-0" />
+      <span className="text-[11px] text-ink-soft italic">unassigned</span>
     </>
   );
 }
@@ -347,7 +347,7 @@ export function RunnerFace({
 /// card and the card's page say the same thing in the same colour.
 ///
 /// The `why` is in the title rather than the cell because the cell is 0.54rem
-/// of uppercase mono — it has room for a state, not for a reason.
+/// of label text — it has room for a state, not for a reason.
 const RUN_WORD: Record<Exclude<AvatarRun, null>, { word: string; tone: string }> = {
   running: { word: 'working', tone: 'text-ok' },
   queued: { word: 'queued', tone: 'text-ink-soft' },
@@ -360,7 +360,7 @@ export function RunWord({ run, className = '' }: { run: AvatarRun; className?: s
   return (
     <span
       title={`This card's run${runNote(run)}`}
-      className={`shrink-0 font-mono text-[0.54rem] font-bold uppercase ${tone} ${className}`}
+      className={`shrink-0 text-[11px] font-medium ${tone} ${className}`}
     >
       {word}
     </span>
@@ -384,7 +384,7 @@ export function UnreadPill({ unread }: { unread: number }) {
     <span
       title={unreadTitle(unread)}
       aria-label={unreadTitle(unread)}
-      className="shrink-0 min-w-[1rem] h-4 px-1 rounded-full border-2 border-black bg-err text-white text-[0.55rem] font-bold leading-[0.75rem] text-center tabular-nums"
+      className="shrink-0 min-w-[1rem] h-4 px-1 rounded-full border border-line bg-err text-white text-[11px] font-medium leading-[0.75rem] text-center tabular-nums"
     >
       {unread}
     </span>

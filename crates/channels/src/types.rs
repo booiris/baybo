@@ -117,6 +117,8 @@ pub enum AgentEvent {
     /// (`Tool::progress_label`), falling back to the tool name client-side;
     /// `call_id` pairs this with the matching [`AgentEvent::ToolCompleted`].
     ToolStarted {
+        message_ordinal: Option<i64>,
+        tool_input: Option<baybo_model::ToolInput>,
         call_id: String,
         tool: String,
         label: Option<String>,
@@ -127,6 +129,7 @@ pub enum AgentEvent {
     /// (`None` when it never prompted) so clients can label the step —
     /// the same value persisted in `ToolResultMeta::approval`.
     ToolCompleted {
+        result_ordinal: i64,
         call_id: String,
         status: ToolStatus,
         summary: String,

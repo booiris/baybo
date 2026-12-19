@@ -53,20 +53,20 @@ function Highlighted({ segments }: { segments: Segment[] }) {
 
 function Excerpt({ hit, query }: { hit: Hit; query: string }) {
   return (
-    <div className="border-l-2 border-black/15 pl-2">
+    <div className="border-l border-line pl-2">
       <p className="text-[0.78rem] leading-snug break-words line-clamp-2">
         <Highlighted segments={snippet(hit.text, query)} />
       </p>
       <div className="flex items-center gap-2">
-        <span className="text-[0.6rem] font-bold uppercase tracking-wider text-ink-soft">
+        <span className="text-[11px] font-medium text-ink-soft">
           {hit.role}
         </span>
-        <span className="text-[0.6rem] font-mono text-ink-soft">{timeLabel(hit.created_at)}</span>
+        <span className="text-[11px] text-ink-soft">{timeLabel(hit.created_at)}</span>
         {hit.superseded_by !== undefined && hit.superseded_by !== null ? (
           // The chat view renders only live rows, so this hit exists in history
           // but is not on screen in the conversation it belongs to.
           <span
-            className="text-[0.55rem] font-bold uppercase tracking-wider text-ink-soft border border-ink-soft/40 rounded px-1"
+            className="text-[11px] font-medium text-ink-soft border border-ink-soft/40 rounded px-1"
             title="This message was compacted away — the conversation no longer shows it"
           >
             compacted
@@ -105,8 +105,8 @@ function GroupCard({
   const title = group.session_title ?? 'Untitled';
   return (
     <div
-      className={`w-full px-2 py-2 border-2 rounded-md flex flex-col gap-1.5 ${
-        active ? 'bg-selected border-black' : 'bg-white border-black/20 hover:border-black'
+      className={`w-full px-2 py-2 border rounded-md flex flex-col gap-1.5 ${
+        active ? 'bg-selected border-line' : 'bg-white border-line hover:border-accent/50'
       }`}
     >
       <button
@@ -114,11 +114,11 @@ function GroupCard({
         onClick={() => onOpen(group.session_id, groupOpenOrdinal(group))}
         className="flex items-baseline gap-2 text-left cursor-pointer"
       >
-        <span className="text-[0.75rem] font-bold truncate flex-1">
+        <span className="text-[0.75rem] font-medium truncate flex-1">
           {group.title_match ? <Highlighted segments={highlightAll(title, query)} /> : title}
         </span>
         {group.total_hits > 0 ? (
-          <span className="text-[0.6rem] font-mono text-ink-soft shrink-0">
+          <span className="text-[11px] text-ink-soft shrink-0">
             {group.total_hits}
           </span>
         ) : null}
@@ -134,7 +134,7 @@ function GroupCard({
         </button>
       ))}
       {more > 0 ? (
-        <span className="text-[0.6rem] font-mono text-ink-soft">and {more} more</span>
+        <span className="text-[11px] text-ink-soft">and {more} more</span>
       ) : null}
     </div>
   );
@@ -196,7 +196,7 @@ export function SearchPanel({
     return (
       <div className="flex flex-col items-center gap-2 py-8 text-ink-soft">
         <RiSearchLine className="text-2xl" />
-        <span className="text-xs font-mono text-center px-4">
+        <span className="text-xs text-center px-4">
           Type {MIN_QUERY_LEN}+ characters to search every conversation
         </span>
       </div>
@@ -211,12 +211,12 @@ export function SearchPanel({
   }
   if (state.kind === 'failed') {
     return (
-      <div className="text-center text-err text-xs py-6 font-mono px-2 break-words">{state.message}</div>
+      <div className="text-center text-err text-xs py-6 px-2 break-words">{state.message}</div>
     );
   }
   if (state.groups.length === 0) {
     return (
-      <div className="text-center text-ink-soft text-sm py-6 font-mono">No matches.</div>
+      <div className="text-center text-ink-soft text-sm py-6">No matches.</div>
     );
   }
   return (
@@ -231,7 +231,7 @@ export function SearchPanel({
         />
       ))}
       {state.truncated ? (
-        <div className="text-center text-ink-soft text-[0.7rem] py-2 font-mono">
+        <div className="text-center text-ink-soft text-[0.7rem] py-2">
           More matches — refine the search.
         </div>
       ) : null}

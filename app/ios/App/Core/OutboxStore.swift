@@ -26,9 +26,9 @@ enum OutboxEntryState: String, Codable {
     case sent
     case failed
     case unknown
-    case waitingForAnswer
+    case parked = "waitingForAnswer"
 
-    var canReconcile: Bool { self != .failed && self != .waitingForAnswer }
+    var canReconcile: Bool { self != .failed && self != .parked }
 }
 
 /// Blob-ref metadata for an outbox entry's attachments — a Codable mirror of
@@ -44,7 +44,13 @@ struct OutboxAttachment: Codable {
     var filename: String?
 }
 
-struct OutboxEntry: Codable {
+struct OutboxEntry: Codable, Identifiable {
+    var id: String { platformMsgId }
+    var suspendedWhileHidden: Bool?
+    var canRecover: Bool { state.canReconcile && suspendedWhileHidden != true }
+    var queuePosition: Int?
+    var paused: Bool?
+    var deferred: Bool?
     let platformMsgId: String
     var text: String
     var attachments: [OutboxAttachment]
@@ -98,6 +104,8 @@ final class OutboxStore {
 
     // MARK: - Reads
 
+    func entry(_ id: String) -> OutboxEntry? { items[id] }
+
     /// Every live entry (any state — a `failed` row stays with its retry
     /// affordance until released).
     func entries() -> [OutboxEntry] {
@@ -148,20 +156,53 @@ final class OutboxStore {
             .map { $0.deletingPathExtension().lastPathComponent }
     }
 
+    nonisolated static func recoverableSessionIds(in supportDirectory: URL) -> [String] {
+        let dir = directory(in: supportDirectory)
+        return pendingSessionIds(in: supportDirectory).filter { id in
+            read(sessionId: id, in: dir).values.contains { $0.canRecover }
+        }
+    }
+
     // MARK: - Mutations
 
-    /// Record a fresh send: state `sending`, the transmission already counted
-    /// (only sends that actually hit the wire are enrolled).
-    func beginSend(platformMsgId: String, text: String, attachments: [OutboxAttachment], waitingForAnswer: Bool = false) {
-        let at = now().timeIntervalSince1970
-        items[platformMsgId] = OutboxEntry(
-            platformMsgId: platformMsgId, text: text, attachments: attachments,
-            state: waitingForAnswer ? .waitingForAnswer : .sending, transmissions: waitingForAnswer ? 0 : 1, createdAt: at, lastSentAt: at)
+    // A hidden conversation must not look like an interrupted first send on next launch.
+    func suspendRecovery() {
+        let pending = items.values.filter(\.canRecover)
+        guard !pending.isEmpty else { return }
+        for entry in pending { items[entry.id]?.suspendedWhileHidden = true }
         persist()
     }
 
-    /// Echo observed: transport confirmed, in-connection retries stop. The entry
-    /// is retained until durability confirms.
+    /// Record a fresh send: state `sending`, the transmission already counted
+    /// (only sends that actually hit the wire are enrolled).
+    func beginSend(platformMsgId: String, text: String, attachments: [OutboxAttachment]) {
+        let at = now().timeIntervalSince1970
+        items[platformMsgId] = OutboxEntry(
+            platformMsgId: platformMsgId, text: text, attachments: attachments,
+            state: .sending, transmissions: 1, createdAt: at, lastSentAt: at)
+        persist()
+    }
+
+    /// Promotion and removal from the parked list share one atomic file write.
+    func updateQueue(_ waiting: [OutboxEntry], deferred: [OutboxEntry], paused: Bool, sending: [OutboxEntry]) {
+        items = items.filter { $0.value.state != .parked }
+        for (position, var entry) in (deferred + waiting).enumerated() {
+            entry.queuePosition = position
+            entry.paused = paused
+            entry.deferred = position < deferred.count
+            items[entry.id] = entry
+        }
+        let at = now().timeIntervalSince1970
+        for (offset, entry) in sending.enumerated() {
+            let timestamp = at + Double(offset) * at.ulp
+            items[entry.id] = OutboxEntry(
+                platformMsgId: entry.id, text: entry.text, attachments: entry.attachments,
+                state: .sending, transmissions: 1, createdAt: timestamp, lastSentAt: at)
+        }
+        persist()
+    }
+
+    /// Echo stops in-connection retries. Durability confirmation releases the entry.
     func markEchoed(platformMsgId: String) {
         mutate(platformMsgId) { entry in
             if entry.state == .sending || entry.state == .unknown { entry.state = .sent }
@@ -180,6 +221,7 @@ final class OutboxStore {
         let at = now().timeIntervalSince1970
         mutate(platformMsgId) { entry in
             entry.state = .sending
+            entry.suspendedWhileHidden = nil
             entry.transmissions += 1
             entry.lastSentAt = at
         }
@@ -216,6 +258,7 @@ final class OutboxStore {
         let at = now().timeIntervalSince1970
         if var entry = items[platformMsgId] {
             entry.state = .sending
+            entry.suspendedWhileHidden = nil
             entry.transmissions = 0
             entry.createdAt = at
             entry.lastSentAt = 0

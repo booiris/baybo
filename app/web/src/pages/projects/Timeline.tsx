@@ -54,15 +54,15 @@ function Note({ event, now }: { event: IssueEvent; now: number }) {
   const sentence = describeEvent(event.body);
   if (sentence == null) return null;
   return (
-    <li className="relative flex items-baseline gap-2.5 py-1.5 pl-3.5 font-mono text-[0.7rem] text-ink-soft">
+    <li className="relative flex items-baseline gap-2.5 py-1.5 pl-3.5 text-xs text-ink-soft">
       <RailDot tone={eventTone(event.body)} size="sm" top="12px" />
-      <span className="font-bold text-ink">{actorLabel(event)}</span>
+      <span className="font-medium text-ink">{actorLabel(event)}</span>
       <span className="min-w-0 break-words">{sentence}</span>
       {/* Trailing the sentence, the way a comment's time trails its header —
           not flushed to the pane's far edge. A note is a dozen words and the
           column is the width of a report, so `ml-auto` stranded every
           timestamp a hand's width from the line it belonged to. */}
-      <span className="shrink-0 tabular-nums text-[0.62rem] opacity-60">
+      <span className="shrink-0 tabular-nums text-[11px] opacity-60">
         {eventTime(event.created_at_ms, now)}
       </span>
     </li>
@@ -80,7 +80,7 @@ function Comment({
 }) {
   const text = event.body.kind === 'comment' ? event.body.text : '';
   const attachments = event.body.kind === 'comment' ? (event.body.attachments ?? []) : [];
-  // The operator's own words carry the chat page's amber user bubble; an
+  // The operator's own words carry a tinted user bubble; an
   // agent's report is surface. Rendering both identically made a timeline
   // where you could not tell what you had asked for from what came back.
   const mine = event.actor.kind === 'user';
@@ -98,12 +98,12 @@ function Comment({
           lets it shrink to that ceiling rather than a long unbroken token (a
           path, a URL) pushing the column past the row. */}
       <div className="min-w-0">
-        <div className="flex items-baseline gap-2 font-mono text-[0.6rem] font-bold text-ink-soft">
+        <div className="flex items-baseline gap-2 text-[11px] font-medium text-ink-soft">
           <span>{actorLabel(event)} · comment</span>
           <span className="tabular-nums font-normal">{eventTime(event.created_at_ms, now)}</span>
         </div>
         <div
-          className={`mt-1 border-2 border-black rounded-md px-3 py-2 shadow-brutal-xs chat-prose timeline-prose break-words ${
+          className={`mt-1 border border-line rounded-md px-3 py-2 chat-prose timeline-prose break-words ${
             mine ? 'bg-brand/60' : 'bg-surface'
           }`}
         >
@@ -127,7 +127,7 @@ function Comment({
 /// the whole question, so it does not get to share a paragraph with the ask.
 function ApprovalCommand({ tool, summary }: { tool: string; summary: string }) {
   return (
-    <pre className="mt-1.5 overflow-x-auto rounded border border-black/30 bg-canvas px-2.5 py-1.5 font-mono text-[0.7rem] whitespace-pre-wrap break-words">
+    <pre className="mt-1.5 overflow-x-auto rounded border border-line bg-canvas px-2.5 py-1.5 font-mono text-xs whitespace-pre-wrap break-words">
       {`${tool} · ${summary}`}
     </pre>
   );
@@ -152,19 +152,19 @@ function ResolvedApproval({
     <li className="relative py-2 pl-3.5">
       <RailDot tone={approved ? 'ok' : 'err'} size="lg" top="16px" />
       <div
-        className={`max-w-[480px] border-2 border-black rounded-md bg-surface px-3.5 py-2.5 shadow-brutal-xs ${
-          approved ? 'border-l-[6px] border-l-ok' : 'border-l-[6px] border-l-err'
+        className={`max-w-[480px] border border-line rounded-md bg-surface px-3.5 py-2.5 ${
+          approved ? 'border-l-[3px] border-l-ok' : 'border-l-[3px] border-l-err'
         }`}
       >
         <p
-          className={`font-mono text-[0.62rem] font-bold uppercase tracking-wider ${
+          className={`text-[11px] font-medium ${
             approved ? 'text-ok' : 'text-err'
           }`}
         >
           {approved ? '✓ Approved · run continued' : '✕ Denied'}
         </p>
         {ask === undefined ? null : <ApprovalCommand tool={ask.tool} summary={ask.summary} />}
-        <p className="mt-1.5 font-mono text-[0.56rem] text-ink-soft">
+        <p className="mt-1.5 text-[11px] text-ink-soft">
           {actorLabel(event)} · {eventTime(event.created_at_ms, now)}
         </p>
       </div>
@@ -184,8 +184,8 @@ function PendingApproval({
   return (
     <li className="relative py-2 pl-3.5">
       <RailDot tone="warn" size="lg" top="16px" />
-      <div className="max-w-[480px] border-2 border-black border-l-[6px] border-l-warn rounded-md bg-surface px-3.5 py-2.5 shadow-brutal-sm">
-        <p className="font-mono text-[0.62rem] font-bold uppercase tracking-wider text-warn">
+      <div className="max-w-[480px] border border-line border-l-[3px] border-l-warn rounded-md bg-surface px-3.5 py-2.5 shadow-card">
+        <p className="text-[11px] font-medium text-warn">
           ⚑ Waiting on you
           {approval.attempt == null ? '' : ` · ${turnLabel(approval.attempt)}`}
         </p>
@@ -197,7 +197,7 @@ function PendingApproval({
             onClick={() => {
               onResolve(approval.askId, 'approve');
             }}
-            className="border-2 border-black rounded-md px-2 py-0.5 font-mono text-[0.66rem] font-bold bg-brand text-ink disabled:opacity-50"
+            className="border border-line rounded-md px-2 py-0.5 text-xs font-medium bg-brand text-ink disabled:opacity-50"
           >
             Approve
           </button>
@@ -207,7 +207,7 @@ function PendingApproval({
             onClick={() => {
               onResolve(approval.askId, 'approve_always');
             }}
-            className="border-2 border-black rounded-md px-2 py-0.5 font-mono text-[0.66rem] bg-surface disabled:opacity-50"
+            className="border border-line rounded-md px-2 py-0.5 text-xs bg-surface disabled:opacity-50"
           >
             Approve always
           </button>
@@ -217,11 +217,11 @@ function PendingApproval({
             onClick={() => {
               onResolve(approval.askId, 'deny');
             }}
-            className="border-2 border-err rounded-md px-2 py-0.5 font-mono text-[0.66rem] text-err bg-surface disabled:opacity-50"
+            className="border border-err rounded-md px-2 py-0.5 text-xs text-err bg-surface disabled:opacity-50"
           >
             Deny
           </button>
-          <span className="font-mono text-[0.56rem] text-ink-soft">
+          <span className="text-[11px] text-ink-soft">
             Mirrored into the activity feed · closes itself if it times out
           </span>
         </div>
@@ -340,20 +340,20 @@ export function Timeline({
     // list can absorb the slack and leave the composer at the foot even on a
     // card with two lines of history. `sticky` alone only pins once the page
     // is long enough to scroll.
-    <section ref={contentRef} className="mt-2 flex flex-1 flex-col border-t border-black/20 pt-4">
-      <h2 className="font-mono text-[0.62rem] font-bold uppercase tracking-[0.14em] text-ink-soft">
+    <section ref={contentRef} className="mt-2 flex flex-1 flex-col border-t border-line pt-4">
+      <h2 className="text-[11px] font-medium text-ink-soft">
         Activity
       </h2>
 
       <div className="flex-1">
         {events.length === 0 ? (
-          <p className="mt-2 font-mono text-[0.7rem] text-ink-soft">Nothing has happened yet.</p>
+          <p className="mt-2 text-xs text-ink-soft">Nothing has happened yet.</p>
         ) : (
           <ul
             // No right inset: entries end where the composer does, and the gap
             // to the rail's divider is the pane's own right padding — one
             // number for the whole column rather than two that have to agree.
-            className="mt-2 ml-[5px] border-l-2 border-black/20"
+            className="mt-2 ml-[5px] border-l border-line"
           >
             {events.map((event) => {
               if (eventShape(event) === 'comment') {
@@ -404,7 +404,7 @@ export function Timeline({
           aria-hidden
           className="pointer-events-none absolute -inset-x-2 -bottom-5 -top-16 bg-linear-to-t from-surface from-45% to-transparent"
         />
-        <div className="relative border-2 border-black rounded-2xl bg-white shadow-brutal">
+        <div className="relative rounded-2xl bg-surface shadow-composer">
           {/* Above the box, where the chat composer puts its own: what you
               have attached belongs with what you have typed, not down among
               the controls that act on it. Renders nothing when empty, so an
@@ -453,7 +453,7 @@ export function Timeline({
                 the screen. */}
             {candidates.length === 0 || point === null ? null : (
               <ul
-                className="absolute z-30 max-h-40 min-w-[9rem] overflow-y-auto border-2 border-black rounded-md bg-surface py-0.5 shadow-brutal-sm"
+                className="absolute z-30 max-h-40 min-w-[9rem] overflow-y-auto border border-line rounded-2xl bg-surface py-0.5 shadow-panel"
                 style={{ bottom: point.fieldHeight - point.top + 4, left: point.left }}
               >
                 {candidates.map((agent, index) => (
@@ -468,12 +468,12 @@ export function Timeline({
                       onClick={() => {
                         complete(agent.handle);
                       }}
-                      className={`flex w-full items-baseline gap-2 px-2 py-1 text-left font-mono text-[0.66rem] ${
-                        index === 0 ? 'bg-brand/40 font-bold' : 'hover:bg-canvas'
+                      className={`flex w-full items-baseline gap-2 px-2 py-1 text-left text-xs ${
+                        index === 0 ? 'bg-brand/40 font-medium' : 'hover:bg-canvas'
                       }`}
                     >
                       <span>@{agent.handle}</span>
-                      <span className="truncate text-[0.58rem] text-ink-soft">{agent.name}</span>
+                      <span className="truncate text-[11px] text-ink-soft">{agent.name}</span>
                     </button>
                   </li>
                 ))}
@@ -492,7 +492,7 @@ export function Timeline({
               aria-label="Comment"
               disabled={!sendable}
               onClick={send}
-              className="shrink-0 h-8 w-8 flex items-center justify-center bg-brand text-ink border-2 border-black rounded-full shadow-brutal-xs hover:bg-brand-hover active:translate-x-[1px] active:translate-y-[1px] active:shadow-none disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              className="shrink-0 h-8 w-8 flex items-center justify-center bg-accent text-white rounded-full hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               <RiSendPlane2Line className="text-base" />
             </button>

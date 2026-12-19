@@ -133,6 +133,19 @@ describe('failureCount', () => {
     expect(failureCount(trace)).toBe(1);
   });
 
+  it('visits the same failure targets as the count, in display order', () => {
+    const targets: unknown[] = [];
+    const trace = mkTrace('j', [
+      mkStep('s1', failed, [mkSpan('a', 's1', ok), mkSpan('b', 's1', failed)]),
+      mkStep('s2', failed, []),
+    ]);
+    expect(failureCount(trace, target => targets.push(target))).toBe(2);
+    expect(targets).toEqual([
+      { turnId: 'j', stepId: 's1', spanId: 'b' },
+      { turnId: 'j', stepId: 's2', spanId: null },
+    ]);
+  });
+
   it('is zero for an all-ok trace', () => {
     const trace = mkTrace('j', [mkStep('s1', ok, [mkSpan('a', 's1', ok)])]);
     expect(failureCount(trace)).toBe(0);
@@ -178,6 +191,12 @@ describe('neededTurnIds', () => {
 
   it('includes every turn by default (all expanded)', () => {
     expect(neededTurnIds(turns, new Map(), null).sort()).toEqual(['a', 'b', 'c']);
+  });
+
+  it('keeps the selection outside the visible window and skips collapsed rows', () => {
+    const visible = new Set(['a', 'b']);
+    expect(neededTurnIds(turns, new Map([['b', false]]), 'c', visible)).toEqual(['a', 'c']);
+    expect(neededTurnIds(turns, new Map(), null, visible)).toEqual(['a', 'b']);
   });
 
   it('excludes a turn the user explicitly collapsed', () => {

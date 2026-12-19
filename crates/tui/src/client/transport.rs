@@ -655,6 +655,8 @@ mod tests {
         let target = sid("alpha");
         match map_frame(
             Frame::ToolStarted {
+                message_ordinal: Some(7),
+                tool_input: None,
                 session_id: target.clone(),
                 user_id: String::new(),
                 call_id: "c1".into(),
@@ -677,6 +679,7 @@ mod tests {
         }
         match map_frame(
             Frame::ToolCompleted {
+                result_ordinal: Some(8),
                 session_id: target.clone(),
                 user_id: String::new(),
                 call_id: "c1".into(),

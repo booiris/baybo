@@ -1697,15 +1697,21 @@ impl ContextManager {
     /// and the `<tool_output>` wrap stay separate — the caller runs the
     /// `baybo-security` scan and calls
     /// [`baybo_model::wrap_tool_output`] with the capped text.
-    pub async fn cap_tool_output(&self, content: String) -> String {
+    pub async fn cap_tool_output(
+        &self,
+        content: String,
+    ) -> (String, Option<baybo_model::ToolOutputSpill>) {
         use crate::prompts::tool_output;
         if content.len() <= baybo_model::MAX_TOOL_OUTPUT_BYTES {
-            return content;
+            return (content, None);
         }
-        let spill =
-            tool_output::spill_tool_output(&self.workspace.tool_spills_dir(), content.as_bytes())
-                .await;
-        tool_output::cap_tool_output(content, spill.as_deref())
+        let dir = self.workspace.tool_spills_dir();
+        let spill = tool_output::spill_tool_output(&dir, content.as_bytes()).await;
+        let path = spill.as_ref().map(|s| tool_output::spill_path(&dir, s));
+        (
+            tool_output::cap_tool_output(content, path.as_deref()),
+            spill,
+        )
     }
 
     async fn persist_appended(&self, msg: &ChatMessage) -> Result<i64> {

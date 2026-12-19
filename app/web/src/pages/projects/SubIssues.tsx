@@ -76,7 +76,7 @@ export function SubIssues({
     label: COLUMN_LABEL[status],
     node: (
       <span
-        className={`rounded-full border px-2 font-mono text-[0.54rem] uppercase tracking-wider ${STATUS_PILL[status]}`}
+        className={`rounded-full border px-2 text-[11px] ${STATUS_PILL[status]}`}
       >
         {COLUMN_PILL_LABEL[status]}
       </span>
@@ -86,7 +86,7 @@ export function SubIssues({
   return (
     <section className="mt-[18px]">
       <h2
-        className="font-mono text-[0.62rem] font-bold uppercase tracking-[0.14em] text-ink-soft"
+        className="text-[11px] font-medium text-ink-soft"
         title={`${done} of ${total} steps done`}
       >
         Sub-issues
@@ -94,9 +94,9 @@ export function SubIssues({
 
       <div className="mt-2 flex flex-col gap-2.5">
         {stages.map((stage) => (
-          <div key={stage.stage} className="border-2 border-black rounded-md bg-surface overflow-hidden">
+          <div key={stage.stage} className="border border-line rounded-md bg-surface overflow-hidden">
             <div
-              className={`flex items-center gap-2 px-3 py-1.5 border-b-2 border-black font-mono text-[0.62rem] font-bold uppercase tracking-[0.1em] ${
+              className={`flex items-center gap-2 px-3 py-1.5 border-b border-line text-[11px] font-medium ${
                 STAGE_TONE[stage.state]
               }`}
             >
@@ -104,7 +104,7 @@ export function SubIssues({
               <span className="tabular-nums normal-case tracking-normal">
                 {stageProgress(stage.issues).done}/{stageProgress(stage.issues).total} done
               </span>
-              <span className="ml-auto text-[0.56rem] normal-case tracking-normal font-normal text-ink-soft">
+              <span className="ml-auto text-[11px] normal-case tracking-normal font-normal text-ink-soft">
                 {STAGE_NOTE[stage.state]}
               </span>
             </div>
@@ -114,15 +114,15 @@ export function SubIssues({
                 return (
                   <li
                     key={child.number}
-                    className="flex items-center gap-2.5 px-3 py-1.5 border-b border-black/15 last:border-b-0"
+                    className="flex items-center gap-2.5 px-3 py-1.5 border-b border-line last:border-b-0"
                   >
-                    <span className="shrink-0 font-mono text-[0.6rem] font-bold text-ink-soft">
+                    <span className="shrink-0 text-[11px] font-medium text-ink-soft">
                       #{child.number}
                     </span>
                     <Link
                       to={issuePath(projectId, child.number)}
                       state={{ from: here }}
-                      className={`min-w-0 flex-1 truncate font-mono text-[0.7rem] hover:underline ${
+                      className={`min-w-0 flex-1 truncate text-xs hover:underline ${
                         cancelled ? 'line-through opacity-55' : ''
                       }`}
                     >
@@ -137,7 +137,7 @@ export function SubIssues({
                       onPick={(picked) => {
                         onStatus(child.number, picked as IssueStatus);
                       }}
-                      triggerClassName={`rounded-full border px-2 font-mono text-[0.54rem] uppercase tracking-wider ${
+                      triggerClassName={`rounded-full border px-2 text-[11px] ${
                         STATUS_PILL[child.status]
                       }`}
                     >

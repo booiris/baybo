@@ -103,15 +103,13 @@ describe("outbound posts", () => {
     expect(bridge.currentConnEpoch()).toBe(7);
   });
 
-  it("posts ready / sync / runState in the shapes native parses", async () => {
+  it("posts ready and sync in the shapes native parses", async () => {
     const bridge = await loadBridge();
     bridge.postReady();
     bridge.postSyncRequest(null, 50);
-    bridge.postRunState(true);
     expect(posted).toEqual([
       { type: "ready" },
       { type: "sync", sinceOrdinal: null, limit: 50 },
-      { type: "runState", running: true },
     ]);
   });
 

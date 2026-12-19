@@ -56,6 +56,30 @@ struct ChatStoreOutboxSweepTests {
         return await waitUntil { store.connState == .connected }
     }
 
+    @Test func failedSendClearsOnlyItsOwnOptimisticStopButton() {
+        outbox.beginSend(platformMsgId: "older", text: "old", attachments: [])
+        clock.advance(OutboxStore.queuedTimeout + 1)
+        store.send(text: "current", attachments: [])
+        store.sweepOutbox()
+        #expect(store.composerShowsStop(hasDraft: false))
+        clock.advance(OutboxStore.queuedTimeout + 1)
+        store.sweepOutbox()
+        #expect(!store.composerShowsStop(hasDraft: false))
+    }
+
+    @Test func batchRetriesKeepTheOriginalSendOrder() async {
+        #expect(await connect())
+        let queue = store.interjections
+        let texts = (1...12).map { "message \($0)" }
+        for text in texts { queue.append(text: text, attachments: []) }
+        for item in queue.items { _ = queue.fire(item.id, streaming: true) }
+        _ = queue.complete()
+        clock.advance(OutboxStore.echoTimeout + 1)
+        store.sweepOutbox()
+        #expect(await waitUntil { client.transmissions.count == texts.count })
+        #expect(client.transmissions.map(\.text) == texts)
+    }
+
     /// A down leg can't resend — the entry keeps its budget (it never reached the
     /// wire) — but it is NOT parked: the sweep HOLDS the entry while its
     /// queued-lifetime cap ticks. Short of the cap it stays `sending`; nothing is
@@ -107,8 +131,9 @@ struct ChatStoreOutboxSweepTests {
         #expect(await connect())
         enrolAndLapse()
 
-        for _ in 1..<OutboxStore.maxAutoTransmissions {
+        for attempt in 1..<OutboxStore.maxAutoTransmissions {
             store.sweepOutbox()
+            #expect(await waitUntil { client.transmissions.count == attempt })
             clock.advance(OutboxStore.echoTimeout + 1)
         }
         #expect(entry()?.transmissions == OutboxStore.maxAutoTransmissions)

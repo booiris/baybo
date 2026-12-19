@@ -124,10 +124,26 @@ type WorkSegment = ReturnType<typeof segmentWorkSteps>[number];
 describe('WorkBlock — the ladder', () => {
   it('renders one header per stretch of work, each with its own duration', () => {
     const { container } = render(<WorkBlock row={LADDER_BLOCK} />);
-    expect(headers(container)).toEqual(['Worked 12s', 'Worked 40s', 'Worked 8s']);
+    expect(headers(container)).toEqual(['Worked 12s', 'Worked 40s · 2 tool calls', 'Worked 8s · 1 tool call']);
     expect(spoken(container)).toEqual(['我先找一下 fold 在哪', '找到了']);
     // Collapsed: every run's machinery is shut, every remark is on screen.
     expect(openPanels(container)).toHaveLength(0);
+  });
+
+  it('keeps failures and denials visible with the folded tools out of the tab order', async () => {
+    const user = userEvent.setup();
+    const row = block([
+      { ...tool('c1', 1), toolStatus: 'denied' },
+      { ...tool('c2', 2), toolStatus: 'error' },
+    ]);
+    const { getByRole } = render(<WorkBlock row={row} />);
+    const toggle = getByRole('button', { name: /2 tool calls.*1 failed.*1 denied/ });
+    const panel = document.getElementById(toggle.getAttribute('aria-controls') ?? '');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(panel).toHaveAttribute('inert');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(panel).not.toHaveAttribute('inert');
   });
 
   it('opens one run without inserting the others', async () => {
@@ -144,7 +160,7 @@ describe('WorkBlock — the ladder', () => {
     const { container } = render(<WorkBlock row={block(LADDER, { workActive: true })} />);
     const labels = headers(container);
     expect(labels[0]).toBe('Worked 12s');
-    expect(labels[1]).toBe('Worked 40s');
+    expect(labels[1]).toBe('Worked 40s · 2 tool calls');
     expect(labels[2]).toContain('Working');
   });
 
@@ -162,7 +178,7 @@ describe('WorkBlock — the ladder', () => {
 
   it('marks only the run the stop landed on as cancelled', () => {
     const { container } = render(<WorkBlock row={block(LADDER, { workCancelled: true })} />);
-    expect(headers(container)).toEqual(['Worked 12s', 'Worked 40s', 'Cancelled · Worked 8s']);
+    expect(headers(container)).toEqual(['Worked 12s', 'Worked 40s · 2 tool calls', 'Cancelled · Worked 8s · 1 tool call']);
   });
 
   it('still renders nothing for a finished, stepless block', () => {

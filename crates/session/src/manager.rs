@@ -451,6 +451,14 @@ impl SessionManager {
             .map_err(SessionError::from)
     }
 
+    pub async fn display_message_at(
+        &self,
+        session_id: &SessionId,
+        ordinal: i64,
+    ) -> Result<Option<ChatMessage>> {
+        Ok(self.store.display_message_at(session_id, ordinal).await?)
+    }
+
     /// Reverse-paginated slice of the active transcript: the
     /// most-recent `limit` rows whose `ordinal` is strictly below
     /// `before_ordinal` (or the tail when `before_ordinal` is `None`),

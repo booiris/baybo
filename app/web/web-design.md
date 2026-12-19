@@ -2,90 +2,85 @@
 
 This document outlines the design principles, visual identity, and component patterns used in the Baybo Dashboard.
 
-## Design Aesthetic: Neo-Brutalism
+## Visual identity
 
-The Baybo Dashboard follows a **warm** "Neo-Brutalist" design language characterized by:
+The dashboard uses a light theme inspired by DeepSeek Harness.
+Baybo owns the React components and Tailwind v4 theme in [src/index.css](src/index.css).
+Projects uses white issue cards on a neutral canvas. Reserve panel shadows for
+overlays and use a subtle border to distinguish adjacent sections.
+The admin lists share sticky headers and spacing through `data-table`. Use
+`TablePagination` for paged tables and keep scrolling inside the table panel.
 
-- **Warm, high contrast:** A cream canvas with warm near-black ink/borders and an amber action color (a deliberate warm-yellow lean, not the original cool blue).
-- **Heavy Borders:** Consistent use of 2px or 3px solid borders. `border-black` is revalued to warm near-black (`#2a2520`) globally, so existing utilities pick up the warm tone without a per-component sweep.
-- **Hard Shadows:** Off-set warm-black shadows without blur (`shadow-brutal`).
-- **Geometric Rigidity:** Minimal use of soft rounded corners (standard radius is 6px).
-- **Technical Typography:** Monospace by default to emphasize the "system" nature of the tool; the chat thread renders assistant prose in Inter sans (`.chat-prose`) for readability, keeping mono for metadata/code.
+| Role | Utilities |
+| --- | --- |
+| Navigation and workspace | `bg-canvas`, `bg-surface` |
+| Headings and secondary labels | `text-ink`, `text-ink-soft` |
+| Primary action | `bg-accent text-white`, `hover:bg-accent-hover` |
+| Hover and selected rows | `bg-hover`, `bg-selected text-accent` |
+| User messages and highlights | `bg-bubble`, `bg-brand/60 text-ink` |
+| Thin dividers and elevated surfaces | `border-line`, `shadow-card`, `shadow-panel`, `shadow-composer` |
 
-## Visual Identity
-
-### Color Palette
-
-| Name            | Hex       | Usage                                          |
-| :-------------- | :-------- | :--------------------------------------------- |
-| **Canvas**      | `#faf6ec` | Primary background (warm cream)                |
-| **Surface**     | `#fffdf7` | Raised panels / cards (revalues `white`)       |
-| **Ink**         | `#2a2520` | Primary text + borders (revalues `black`)      |
-| **Ink Soft**    | `#6b6258` | Secondary text and metadata                    |
-| **Brand**       | `#f2c14e` | Warm gold — primary actions, active states, the icon rail, and the user message bubble (at 60%). Pair with `text-ink` (dark on gold), never `text-white` |
-| **Brand Hover** | `#f5b400` | Action hover states                            |
-| **Selected**    | `#f08a5d` | Warm coral-orange for the *selected* row (chat + agents sidebars). Light enough that **dark `text-ink`** reads best on it (same dark-on-warm pairing as the brand) |
-| **Error**       | `#e53e3e` | Destructive actions, Error logs                |
-| **Warning**     | `#dd6b20` | Warning logs                                   |
-| **Info**        | `#3182ce` | Informational logs                             |
-| **OK**          | `#2f855a` | Success states                                 |
-| **Violet**      | `#6b46c1` | Categorical only (trace step kinds) — never a status colour |
-| **Magenta**     | `#b83280` | Categorical only (trace step kinds) — never a status colour |
-
-> The gold brand is light, so **dark `text-ink` on `bg-brand`** is the readable pairing (white-on-gold fails contrast). `black`/`white` are revalued in the `@theme` block of `index.css`, so the pervasive `border-black` / `bg-white` utilities warm automatically.
-
-### Typography
-
-- **Primary Font:** `Space Mono` (Monospace) - Used for body text, UI labels, and data.
-- **Secondary Font:** `Inter` (Sans-serif) - Used as a fallback or for specific readability needs.
-- **Styles:**
-  - Headers: Bold, uppercase, tight tracking.
-  - UI Labels: Bold, uppercase, tracking-wider.
-
-### Shadows & Borders
-
-- **Shadow Brutal:** `4px 4px 0 0 #2a2520`
-- **Shadow Brutal SM:** `3px 3px 0 0 #2a2520`
-- **Radius:** `6px` (`radius-brutal`)
-- **Borders:** `2px` or `3px` solid warm near-black (`#2a2520`).
+Use the system sans-serif stack for labels and prose. Reserve monospace for
+code, identifiers and aligned technical data. Chat uses 14px for prose and session titles. Use sentence case and medium weight for controls. Use the
+shared status tokens for errors, warnings, information and success. Violet and
+magenta distinguish trace categories.
 
 ## Layout Structure
 
 ### 1. Authentication Layer
 
-- **Login Screen:** Centered "brutal" box containing brand identity and token input.
+- **Login Screen:** Centered rounded panel containing brand identity and token input.
 
 ### 2. Main Dashboard
 
-- **Global icon rail (`components/IconRail.tsx`):** A narrow (48px) solid-amber, icon-only vertical bar mounted on every route (replaces the old 180px text sidebar). Chat is the primary destination (a chat-bubble mark, `RiChat3Line`); admin surfaces (Log/Trace/Cron/Jobs/Analytics/Agents/LLM) sit below; logout is pinned to the bottom, with the PWA install button directly above it when the browser offers one. Labels surface as hover tooltips.
+- **Global icon rail (`components/IconRail.tsx`):** A 48px neutral icon strip appears on every authenticated route. Chat is the primary destination (a chat-bubble mark, `RiChat3Line`); admin surfaces (Projects/Log/Trace/Cron/Analytics/LLM) sit below; logout is pinned to the bottom, with the PWA install button directly above it when the browser offers one. Labels surface as hover tooltips.
 - **Content Area:** Scrollable main view with `bg-canvas`.
 
-### 3. Chat (three-zone, app/mac-style)
+### 3. Chat
 
 The `/chat` route renders inside the shell as three zones. (This section covers the **layout**; for the full chat feature set — folders, pin, the interjection queue, slash completion, input history, turn rendering — see [`../../docs/web-chat.md`](../../docs/web-chat.md).)
 
 1. **Icon rail** (zone 1, the global rail above).
-2. **Session sidebar** (`pages/chat/SessionSidebar.tsx`): a conversation list of compact single-line rows, most-recent user message first, organised into a **two-level folder tree** (`@dnd-kit` drag-to-file, with create / rename / delete-dissolve — deleting a folder never deletes its chats), a lifted **Pinned** block on top, and a trailing **Uncategorized** bucket — plus the New-chat button and a coral-highlighted active row. Right-clicking a conversation row opens a context menu (move to folder / **rename** / pin / hide); rename swaps the row for an inline title input, so no third hover button is added to the slot below. Each row's right slot shows a mono relative timestamp that on row hover **swaps to a pin/unpin + hide (delete) button pair** (no space is reserved for it); badges that persist *without* hover share that slot too — an unread count (background sessions), a parked-interjection-queue count, and an approval-pending dot. Row titles are regular weight; the **active row's title is bold**.
-3. **Thread + floating composer:** the transcript renders in a **centered, symmetric `max-w-4xl` reading band** (`mx-auto`), centered on the **thread column** — the space beside the sidebar — with equal gutters either side at every width. Within the band, **all agent-side content (reply bubbles, work/reasoning blocks, working indicator, notices) is left-aligned** to the band's left edge — so a short reply starts at the left rather than floating in the middle, and a notice's left edge lines up with the reply bubbles. **User messages are right-aligned** to the band's right edge. Bubbles shrink to fit their content (agent content capped at the band width, user bubbles at a narrower `max-w-2xl`) and each bubble's timestamp sits at the bottom corner on the side its message is aligned to — **agent replies bottom-left, user messages bottom-right** (a notice keeps its bottom-left). **User messages carry a 2px border**; **agent replies are borderless prose** on the canvas (no horizontal padding, so the prose sits flush at the band's left edge). A **collapsed** work/reasoning block is followed by a faint, thin (1px) full-width divider tight under its `Worked …` summary — it disappears when the block is expanded. The agent reply text, its timestamp, and the `Worked …` summary all share the band's left edge. An agent reply's timestamp row carries a **hover-revealed copy icon** to the right of the time. **Message attachments render inline**: images as **thumbnails** (the blob is fetched with the admin bearer and shown via an object URL, since `<img>` can't send the auth header), other files as **named download chips** using the same authenticated fetch path. A thumbnail is height-capped, so clicking it opens a full-screen **image viewer** (`pages/chat/ImageLightbox.tsx`) over that same object URL — wheel/pinch zoom about the cursor, drag to pan (clamped to the image's edges), double-click for 1:1, download, `Esc` to close. Its chrome is a **real row**, not an overlay: a `shrink-0` bar (filename + dimensions left, controls right) over a `flex-1` clipped stage, so no zoom level can put the picture behind the toolbar. This needs the live attachment details (optimistic sends + WS frames); rows reloaded from REST history carry only `has_attachments`, so they fall back to an `[attachment]` placeholder.
+2. **Session sidebar** (`pages/chat/SessionSidebar.tsx`): a conversation list of compact single-line rows, most-recent user message first, organised into a **two-level folder tree** (`@dnd-kit` drag-to-file, with create / rename / delete-dissolve — deleting a folder never deletes its chats), a lifted **Pinned** block on top, and a trailing **Uncategorized** bucket — plus the New-chat button and a neutral highlighted active row. Right-clicking a conversation row opens a context menu (move to folder / **rename** / pin / hide); rename swaps the row for an inline title input, so no third hover button is added to the slot below. The sidebar scales from 232 to 272 px. The row shows the relative age when no unread count, queue count or pending approval dot needs the space. Hover and keyboard focus reveal pin and hide controls alongside the link. Pinned rows use a pin in place of the chat icon. Row titles are regular weight; the active row uses `bg-row-active`.
+3. **Thread + floating composer:** the transcript renders in a **centered, symmetric `max-w-thread` reading band** (`mx-auto`), centered on the **thread column** — the space beside the sidebar — with equal gutters either side at every width. Within the band, **all agent-side content (reply bubbles, work/reasoning blocks, working indicator, notices) is left-aligned** to the band's left edge — so a short reply starts at the left rather than floating in the middle, and a notice's left edge lines up with the reply bubbles. **User messages are right-aligned** to the band's right edge. Assistant replies span the band and user bubbles shrink to fit their content up to `min(525px, 82%)` and each bubble's timestamp sits at the bottom corner on the side its message is aligned to — **agent replies bottom-left, user messages bottom-right** (a notice keeps its bottom-left). **User messages use a light fill and 20px corners**; **agent replies are borderless prose** on the canvas (no horizontal padding, so the prose sits flush at the band's left edge). A **collapsed** work/reasoning block is followed by a faint, thin (1px) full-width divider tight under its `Worked …` summary — it disappears when the block is expanded. The agent reply text, its timestamp, and the `Worked …` summary all share the band's left edge. Finished messages from either role show a copy icon beside the timestamp. **Message attachments render inline**: images as **thumbnails** (the blob is fetched with the admin bearer and shown via an object URL, since `<img>` can't send the auth header), other files as **named download chips** using the same authenticated fetch path. A thumbnail is height-capped, so clicking it opens a full-screen **image viewer** (`pages/chat/ImageLightbox.tsx`) over that same object URL — wheel/pinch zoom about the cursor, drag to pan (clamped to the image's edges), double-click for 1:1, download, `Esc` to close. Its chrome is a **real row**, not an overlay: a `shrink-0` bar (filename + dimensions left, controls right) over a `flex-1` clipped stage, so no zoom level can put the picture behind the toolbar. This needs the live attachment details (optimistic sends + WS frames); rows reloaded from REST history carry only `has_attachments`, so they fall back to an `[attachment]` placeholder.
 
-In the chat view the **thread sits on `surface`** (`#fffdf7`) while all **side panels and the header bar use the cream `canvas`** (`#faf6ec`) — the session sidebar and the header. (The icon rail keeps its brand amber.) The composer's fade backdrop fades to `surface` to match the thread. Below it sits a **floating rounded composer pill** at the same `max-w-4xl` width as the band, on the same center axis, so its left/right edges line up with the agent and user message bubbles. The pill's footer carries (left) an **attach button** that uploads images/files to `POST /v1/blobs` (with the web's admin bearer) and shows each as a removable chip — image attachments preview as thumbnails; and (right) the **model badge** — a model picker shown only when more than one model is configured — sitting just left of the **send button**. The send button turns into a **red stop button** (issuing `/stop`) only while a turn is in flight **and the composer is empty**; with a draft typed mid-turn it stays a send button that **parks** the message into the per-session interjection queue (type `/stop` to stop instead). `Shift+Enter` inserts a newline; `/`-slash autocomplete pops above (`Tab` accepts, `↑`/`↓` pick; an empty composer recalls input history). Directly above the pill, an **interjection-queue panel** (`pages/chat/QueuePanel.tsx`) surfaces parked messages (reorder / edit / fire / remove) and, after a `/stop` or error, a **pause/resume banner**; "deferred" (send-after-reply) messages render as dimmed pending bubbles below the agent's output. A **gradient backdrop** (transparent at the top → opaque `surface`, matching the thread) sits behind the pill, **scoped to the conversation band** (it's a child of the composer form, so it spans the band width rather than the full thread, tinting only the column the bubbles occupy): the thread scrolls *behind* the composer and bubbles **fade out gradually** as they slide into it (fully gone by roughly the pill's middle), while the area below the input box stays clear — the floating look is preserved, no hard mask.
+The sidebar uses `canvas`. The thread header toggles its visibility. Keep it mounted so the search query and scroll position survive a toggle. The thread, header and composer use `surface`. A ResizeObserver reserves space for the composer and queue as their height changes. Center the composer for the local New chat draft. Restore it on return and create a session only on the first send. Keep it at the bottom when opening an existing chat, including while history loads. The reading band grows from 680px to 800px on wide desktops. The composer tracks it with a 16px overhang on each side. The pill's footer carries (left) an **attach button** that uploads images/files to `POST /v1/blobs` (with the web's admin bearer) and shows each as a removable chip — image attachments preview as thumbnails; and (right) the **model badge** — a model picker shown only when more than one model is configured — sitting just left of the **send button**. The send button turns into a **red stop button** (issuing `/stop`) only while a turn is in flight **and the composer is empty**; with a draft typed mid-turn it stays a send button that **parks** the message into the per-session interjection queue (type `/stop` to stop instead). `Shift+Enter` inserts a newline; `/`-slash autocomplete pops above (`Tab` accepts, `↑`/`↓` pick; an empty composer recalls input history). Directly above the pill, an **interjection-queue panel** (`pages/chat/QueuePanel.tsx`) surfaces parked messages (reorder / edit / fire / remove) and, after a `/stop` or error, a **pause/resume banner**; "deferred" (send-after-reply) messages render as dimmed pending bubbles below the agent's output. A **gradient backdrop** (transparent at the top → opaque `surface`, matching the thread) sits behind the pill, **scoped to the conversation band** (it's a child of the composer form, so it spans the band width rather than the full thread, tinting only the column the bubbles occupy): the thread scrolls *behind* the composer and bubbles **fade out gradually** as they slide into it (fully gone by roughly the pill's middle), while the area below the input box stays clear — the floating look is preserved, no hard mask.
+
+Align message actions with the text edge, before the timestamp on replies and after it on user messages. Put the session usage control in the reserved space below the composer. Its breakdown opens above the composer without changing the height of the form.
+
+### 4. Trace viewer
+
+The trace viewer uses the light palette above with a Langfuse-inspired layout.
+Keep the tree and inspector side by side, the turn outline optional and the
+overview compact. Use the same kind icons and colours in the tree, inspector
+and timeline. Reserve monospace for identifiers, durations and code. See the
+[trace viewer layout](../../docs/webui.md#trace-viewer-layout) for interaction details.
 
 ## Components
 
+### Dialogs and query errors
+
+Use `ModalDialog` for dashboard editors and confirmations. Keep the header and
+footer outside the scrollable body. The native dialog restores focus on close,
+and Tab and Shift+Tab cycle through the active dialog. Give Cancel initial
+focus for destructive actions. A busy dialog blocks dismissal. A failed save
+keeps the draft open and shows an inline error.
+
+Use `AdminLoadError` with a retry action when a query fails. Only show the
+empty state after the current query has succeeded.
+
 ### Buttons
 
-- **Standard Button:** Large, bold uppercase text, black border, brand background for primary.
-- **Icon Button:** Square or circular, 2px border, used for compact actions.
-- **Interaction:** Buttons often "push down" (translate 2px/2px) on active state, removing the shadow to simulate a physical press. Every button also needs a **hover** state — on a flat cream surface with no gradients or elevation, hover is the only thing that separates a live control from a printed label.
+- Use `Button` for text actions. Its variants cover default, primary, success and danger.
+- Use `IconButton` for compact actions. Provide accessible names, visible keyboard focus and hover feedback.
 - **The pointer cursor is global, not per-button.** Tailwind v3's preflight gave `button` `cursor: pointer`; v4 dropped it, so a `<button>` shows an arrow unless it asks. Half this codebase's buttons carry a hand-written `cursor-pointer` and half were written after the upgrade and silently lost it. `index.css` answers it once in `@layer base` for `button`/`[role=button]` that are not `:disabled` — new buttons should not repeat it, and a `cursor-*` utility still overrides it from the utilities layer.
 
 ### Inputs
 
-- **SearchBox:** Minimalist, with search icon and 2px border.
-- **SelectBox:** Custom styled to match the brutalist aesthetic.
+- `SearchBox` and `SelectBox` use a light border, rounded corners and visible focus.
 - **Picker** (`pages/projects/Picker.tsx`): a value you can press. The current
   value *is* the trigger — a status pill, a priority word, a face — wearing a
-  caret, and the panel under it is a brutalist popover, not the OS dropdown.
+  caret, and the panel under it is a custom popover.
   It replaced a transparent native `<select>` laid over the value, which drew
   an operating-system menu in the middle of a hand-drawn rail and gave the
   value no sign it could be pressed at all. Options may carry a `node`, so the
@@ -103,14 +98,22 @@ In the chat view the **thread sits on `surface`** (`#fffdf7`) while all **side p
 
 ### Popovers
 
-A popover is a `relative` wrapper, a trigger, and an absolutely-positioned
-`border-2 border-black rounded-md bg-surface shadow-brutal` panel offset
-`calc(100%+6px)` from the trigger — never an OS menu and never a modal. It
-closes through `components/useDismiss.ts`, which owns two rules the panels kept
+Anchor popovers to their triggers. Inside a dialog, `Picker` positions the
+menu relative to the viewport so the scrollable form cannot clip the choices.
+Keep the menu inside the dialog DOM so its buttons participate in the focus
+cycle. Popovers close through `components/useDismiss.ts`, which owns two rules the panels kept
 getting wrong on their own: Escape is **stopped** (these open inside surfaces
 that close on Escape themselves, so one press would otherwise collapse the
 whole stack), and the focus goes back to the trigger instead of onto the body.
-The chat sidebar's own menus predate the hook and still hand-roll it.
+The model picker and sidebar context menus share this hook. Sidebar menus use a portal to escape clipping.
+
+## Project navigation
+
+The board and stage pages scope their state to the project ID. Issue details
+scope their state to the full issue path. A new identity starts with a loading
+indicator and offers Retry on failure. Cards and actions only appear once the
+requested data arrives. Keep the component mounted for filter changes and live
+refreshes of the same object so unsaved edits survive.
 
 ## Board header
 
@@ -120,7 +123,7 @@ itself starts directly under it. There is no second toolbar row: a strip that
 existed to hold four filter controls cost every board 30px of column height to
 show controls that are set once and then looked past.
 
-`BoardFilterMenu` is that collapse. The trigger goes gold and carries a count
+`BoardFilterMenu` is that collapse. The trigger uses the brand fill and carries a count
 of active narrowings, so a board holding cards back always says so from the
 header — a hidden filter that silently empties a column is the one failure
 mode collapsing the strip could introduce, and the badge is what rules it out.
@@ -128,6 +131,9 @@ mode collapsing the strip could introduce, and the badge is what rules it out.
 badge and the Clear button must never disagree about what counts as filtered.
 
 ## Project settings
+
+The settings dialog uses a two-column scrollable form with a persistent footer.
+Open the archive confirmation over the form so cancelling preserves the draft.
 
 ⚙ holds the board's **own knobs** — name, description, the two ceilings, the
 run cap, archive — and no roster. The team is managed from the strip a few
@@ -169,7 +175,7 @@ page carries no `touch-action: none` and a finger scrolls it.
 
 **The page says what it is before it says what is in it.** A masthead carries
 the project and the stage's place in the pipeline as an eyebrow, the stage's
-name as the page's `<h1>`, a gold count block holding the stage's live count,
+name as the page's `<h1>`, a tinted count block holding the stage's live count,
 and `StageStats` — *working / new / run failed*. Those print only when they are
 not zero, and a stage with nothing on it says "Nothing waiting on you": a line
 that always reads `0 · 0 · 0` is furniture, and furniture stops being looked
@@ -179,7 +185,7 @@ view — a heading that shrank with the filter would report a stage as calm
 because its noisy cards were hidden.
 
 The five stages are **one segmented control**: equal widths, 2px dividers, the
-open stage's segment filled gold, each carrying the board's `matched/whole`
+open stage's segment filled blue, each carrying the board's `matched/whole`
 live count. A stage holding something new wears a **red dot, not a number** —
 pressing a tab cannot discharge what it shows, opening cards does — while the
 open stage's segment stays bare, because its cards carry the counts
@@ -577,8 +583,7 @@ It reads as markdown, because **every** bubble now does, the user's included
 description straight out of the card's markdown editor. The rule it replaces
 (user text verbatim) was protecting one real thing: markdown folds single
 newlines, which would reflow a pasted log into a wall. A user row therefore
-renders with `breaks`, where a newline stays a line. A user bubble keeps its
-mono face; only the agent's prose is Inter.
+renders with `breaks`, where a newline stays a line. Both roles use the system sans-serif stack.
 
 ## Activity drawer
 
@@ -815,7 +820,7 @@ strip's status dot, the profile header's) already sits at 1px, so this is the
 existing idiom for things this size, not an exception to the language.
 
 The **team strip** in the board header is faces and nothing else — 26px, a live
-status dot on every one (green working, grey idle), a gold halo on the lead, a
+status dot on every one (green working, grey idle), a blue halo on the lead, a
 dashed `＋` at the end. A teammate with nothing going but something waiting is
 dimmed rather than plainly idle, and `teamModel.agentRunStates` is the one
 place that decides which: **working** outranks the waits, because an agent on
@@ -870,10 +875,10 @@ already did.
 
 ## App icon (PWA)
 
-The installed app's icon is `assets/baybo.svg` — the bright blue robot with a dark visor and mint eyes, **not** restyled onto a brutalist gold tile. It is the same artwork the iOS app ships as its AppIcon, and one product should not wear two faces in a task switcher. The dashboard's neo-brutalism is the *interface's* language, not the brand's.
+The dashboard and iOS AppIcon share the bright blue robot from `assets/baybo.svg`.
 
 Every file in `public/` (`pwa-192`, `pwa-512`, `pwa-maskable-512`, `apple-touch-icon`, `favicon.ico`) is derived from that one source; the commands and the three non-obvious numbers in them are in [`../../docs/webui.md`](../../docs/webui.md).
 
 ## Update prompt
 
-`src/pwa/PwaUpdateBanner.tsx` is the one piece of floating chrome outside a page: a gold pill (`bg-brand` + `text-ink`, the usual dark-on-warm pairing) fixed **bottom-right**, offering RELOAD when a newer bundle is installed and waiting. Bottom-right and not centre — the chat composer owns the bottom of the reading band at every width.
+`src/pwa/PwaUpdateBanner.tsx` offers Reload in a floating white panel at the bottom right. This keeps the center of the reading band clear for the composer.

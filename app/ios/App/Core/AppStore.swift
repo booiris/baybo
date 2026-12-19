@@ -397,7 +397,11 @@ final class AppStore: ObservableObject {
         // merge, which needs no fixture at all.
         SessionIndex.shared.onSessionsRemoved = { [weak self] sessionIds in
             for sessionId in sessionIds {
-                self?.chatStores[sessionId]?.discardDraft()
+                if let store = self?.chatStores[sessionId] {
+                    store.sessionWasHidden()
+                } else {
+                    InterjectionQueue(outbox: OutboxStore(sessionId: sessionId)).sessionWasHidden()
+                }
             }
         }
         // The chat list's live unread/recency source: connection-global
@@ -725,7 +729,7 @@ final class AppStore: ObservableObject {
     /// listed for redelivery. Idempotent and cheap on the common path; only the
     /// active server namespace is inspected.
     private func resumeStrandedSends() {
-        for sessionId in OutboxStore.pendingSessionIds(in: SessionIndex.supportDirectory()) {
+        for sessionId in OutboxStore.recoverableSessionIds(in: SessionIndex.supportDirectory()) {
             chatStore(for: sessionId).resumePersistedSends()
         }
     }
@@ -1898,7 +1902,8 @@ final class AppStore: ObservableObject {
         // Least→most recently used: evict from the front (Array iterates a value
         // snapshot, so removing inside the loop is safe).
         for sessionId in chatStoreLRU where overflow > 0 {
-            guard let store = chatStores[sessionId], isEvictable(sessionId, store) else { continue }
+            guard let store = chatStores[sessionId], !store.needsLiveQueue,
+                  isEvictable(sessionId, store) else { continue }
             await evictStore(sessionId, store)
             overflow -= 1
         }

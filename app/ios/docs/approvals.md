@@ -27,8 +27,8 @@ or tool completion retires the prompt. The transcript receives the pending
 call ID to hide the duplicate tool step. Completed steps expand in place to
 show the original questions, options, selections, and written answers.
 
-Messages typed while answering are parked in the session's persisted outbox.
-The first idle turn state with no pending question releases them in send order.
+Messages typed while answering join the session's [interjection queue](sync-and-outbox.md#interjection-queue).
+The user can edit or cancel them while a question is pending. Sending resumes after a normal reply.
 A typed `/stop` still goes to the live turn.
 
 ## Why the approval card is native

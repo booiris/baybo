@@ -20,7 +20,7 @@ import {
 const TURN_START = '2026-08-02T04:00:00Z';
 
 const frame = (
-  steps: Array<{ kind: string; text?: string; call_id?: string; label?: string; status?: string }>,
+  steps: Array<{ kind: string; text?: string; call_id?: string; message_ordinal?: number; label?: string; status?: string }>,
   active = true,
 ) =>
   ({
@@ -341,4 +341,15 @@ describe('applySubscribeState — pendingAsks union (approvals + questions)', ()
     expect(next.questionTabByAskId).toEqual({ q1: 1 });
     expect(next.awaitingReply).toBe(false);
   });
+});
+
+it('keeps the declaring message ordinal when reconnecting mid-call', () => {
+  const next = applySubscribeState(view([openBlock()]), frame([{ kind: 'tool', call_id: 'c1', message_ordinal: 42 }]), false);
+  expect(next.transcript[0].steps?.[0]).toMatchObject({ toolCallId: 'c1', messageOrdinal: 42 });
+});
+
+it('retains a known ordinal when a resumed tool has none in the snapshot', () => {
+  const before = view([openBlock([{ key: 't', kind: 'tool', toolCallId: 'c1', messageOrdinal: 0 }])]);
+  const next = applySubscribeState(before, frame([{ kind: 'tool', call_id: 'c1' }]), false);
+  expect(next.transcript[0].steps?.[0].messageOrdinal).toBe(0);
 });
