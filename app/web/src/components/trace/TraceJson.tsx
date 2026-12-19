@@ -3,7 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { RiArrowDownSLine, RiArrowRightSLine, RiFileCopyLine, RiLink } from 'react-icons/ri';
 import { CodeBlock, copyText } from '../MarkdownCodeBlock';
 import { SearchBox } from '../SearchBox';
-import { jsonRows, type FoldState } from './traceJson';
+import { jsonRows, type FoldState } from './traceJsonRows';
 
 const action = 'shrink-0 px-2 h-7 rounded-md text-xs text-ink-soft hover:text-ink hover:bg-hover';
 

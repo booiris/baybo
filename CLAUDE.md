@@ -178,6 +178,7 @@ Prefer generic/extensible architectures over hardcoding specific integrations. W
 - **Reliable**: Built-in error recovery, retry, and degradation strategies
 - **Actor model**: Message events decoupled from execution via Actor-based concurrency
 - **Long-running**: Supports cron scheduling, workspace identity files, and daemon-style operation
+- **Derive history before adding tables.** Keep current state and enforce invariants in the owning domain. Before adding a history, attempt or outbox table, check whether existing records or the [planned business Event Log](docs/architecture.md#business-events-and-current-state) can answer the question. Explain any independent constraint, retry state or measured query cost that justifies a separate table. Commit each business event with its state change. Keep consumer progress separate and replay free of side effects.
 
 All I/O is async with tokio. Use `Arc<T>` for shared state, `RwLock` for concurrent access.
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { jsonRows } from './traceJson';
+import { jsonRows } from './traceJsonRows';
 
 const collapsed = { depth: 1, exceptions: new Set<string>() };
 const span = { id: 's', args: { 'foo.bar': [false, null, 'Mixed Case'], retries: 0 } };

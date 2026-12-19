@@ -11,6 +11,14 @@ recorded.
 
 ## Agent core
 
+- **Work across turns** — *design*. Personal Agent will track commitments
+  across waits and restarts. Project, Cron and Chat retain their own state
+  and execution rules. See the [design](todo/work.md) and the
+  [implementation plan](todo/work.md#implementation-plan).
+- **Personal Agent** — *design*. A gateway service accepts requests while
+  independent workers run, follows subscribed events and schedules, and brings
+  results and decisions back to one owner conversation. See the
+  [design proposal](todo/personal-agent.md).
 - **Multi-agent chat entry point** — *in progress*. Sessions already bind to an agent
   profile (persona, skills, memory partition, LLM pin all land per-agent); what's
   missing is the chat-side surface itself: the web new-chat agent picker, a session
@@ -105,11 +113,13 @@ Beyond those recorded gaps, planned work — all *todo*:
 
 ## Platform & infrastructure
 
-- **Crate-boundary enforcement** — *design*. Fix the one live violation of the
-  "hand over verbs, not stores" rule (the agent crate writes the cron delivery
-  ledger straight past its port) and add a baseline-frozen CI check that flags any
-  `dyn XxxStore` escaping its owning crate. Spec:
-  [`todo/crate-boundary-gate.md`](todo/crate-boundary-gate.md).
+- **Shared business Event Log** — *design*. Commit business events with the
+  domain changes they describe. Support read-only replay and independent
+  consumers, starting with Personal Agent. See the [proposal](todo/event-log.md).
+- **Crate-boundary enforcement** — *design*. The agent now uses
+  `CronDeliveryLedger`. The remaining [CI check](todo/crate-boundary-gate.md)
+  will flag new direct access to another domain's stores against a checked-in
+  baseline.
 - **Cross-crate contract dedup** — *design*. A classified backlog of rules
   duplicated across the main workspace, the iOS FFI, and remote-host (push-token
   validation, device-id constants, frontmatter parsers) — goal: one owner per rule,

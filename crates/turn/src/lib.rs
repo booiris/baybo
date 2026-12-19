@@ -23,10 +23,10 @@ use serde::{Deserialize, Serialize};
 
 pub use baybo_store::{TurnRow, TurnStore};
 pub use cancel::CancelReason;
-pub use cancellation_registry::{TurnCancellationGuard, TurnCancellationRegistry};
+pub use cancellation_registry::{TurnCancellationGuard, TurnIdle};
 pub use error::TurnError;
 pub use kind::{TurnInput, TurnInputKind, TurnOutput};
-pub use lifecycle::{TurnLifecycle, TurnLifecycleEvent, TurnPhase};
+pub use lifecycle::{TurnLifecycle, TurnLifecycleEvent, TurnPhase, TurnStart};
 
 pub type Result<T> = std::result::Result<T, TurnError>;
 
@@ -66,7 +66,8 @@ pub enum TurnStatus {
 
 /// Pure discriminator for `TurnStatus`. Used to express the state
 /// machine without having to construct concrete variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TurnStatusKind {
     Pending,
     InProgress,
@@ -97,7 +98,45 @@ impl TurnStatus {
     }
 }
 
+struct TransitionTimes {
+    started_at: Option<DateTime<Utc>>,
+    ended_at: Option<DateTime<Utc>>,
+}
+
 impl TurnStatusKind {
+    fn require(self, expected: Self, id: TurnId) -> Result<()> {
+        if self != expected {
+            return Err(TurnError::InvalidTransition(format!(
+                "expected {expected}, got {self} (turn {id})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn transition_times(
+        self,
+        id: TurnId,
+        target: Self,
+        has_output: bool,
+        started: Option<DateTime<Utc>>,
+        at: DateTime<Utc>,
+    ) -> Result<TransitionTimes> {
+        if !self.can_transition_to(target) {
+            return Err(TurnError::InvalidTransition(format!(
+                "{self} -> {target} (turn {id})"
+            )));
+        }
+        if (target == Self::Completed) != has_output {
+            return Err(TurnError::InvalidTransition(format!(
+                "exactly Completed requires a final_result (turn {id})"
+            )));
+        }
+        Ok(TransitionTimes {
+            started_at: started.or((target == Self::InProgress).then_some(at)),
+            ended_at: target.is_terminal().then_some(at),
+        })
+    }
+
     /// Set of statuses reachable from `self` via `Turn::transition`.
     pub fn allowed_transitions(self) -> &'static [TurnStatusKind] {
         use TurnStatusKind::*;
@@ -121,10 +160,7 @@ impl TurnStatusKind {
     }
 
     pub fn needs_recovery(self) -> bool {
-        matches!(
-            self,
-            TurnStatusKind::Pending | TurnStatusKind::InProgress | TurnStatusKind::Stuck
-        )
+        !self.is_terminal()
     }
 
     /// Snake-case wire tag, matching the serde `rename_all` on
@@ -151,11 +187,6 @@ impl std::fmt::Display for TurnStatusKind {
 
 // ── Turn ─────────────────────────────────────────────────────────────
 
-/// Fallback `origin` for a turn row persisted before the field existed.
-fn default_origin() -> TriggerKind {
-    TriggerKind::User
-}
-
 /// One externally-triggered unit of work. Lives within a `Session` and
 /// owns a chain of `Step`s (in `baybo-trace`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,13 +198,6 @@ pub struct Turn {
     /// The owning session's root trigger, recorded as-is at creation.
     /// Not asserted against `input` — a `/compact` turn runs inside a
     /// `User`-trigger session and records `origin = User` honestly.
-    ///
-    /// `serde(default)`: rows persisted before `origin` existed carry no
-    /// field (they had a single `kind`). The default lets those rows still
-    /// deserialize — `from_row` reads from the `data` blob, so a missing
-    /// field would otherwise fail the load (and poison `list_*`, recovery,
-    /// and `/stop`).
-    #[serde(default = "default_origin")]
     pub origin: TriggerKind,
     pub input: TurnInput,
     pub status: TurnStatus,
@@ -192,6 +216,15 @@ pub struct Turn {
     pub ended_at: Option<DateTime<Utc>>,
 }
 
+/// Immutable input used to identify a delivery across retries.
+#[derive(Debug, Clone)]
+pub struct TurnSpec {
+    pub session_id: SessionId,
+    pub origin: TriggerKind,
+    pub input: TurnInput,
+    pub parent_turn_id: Option<TurnId>,
+}
+
 impl Turn {
     /// Construct a fresh turn in `Pending` status. `origin` is the owning
     /// session's root trigger.
@@ -201,12 +234,24 @@ impl Turn {
         input: TurnInput,
         parent_turn_id: Option<TurnId>,
     ) -> Self {
+        Self::with_id(
+            TurnId::new(),
+            TurnSpec {
+                session_id,
+                origin,
+                input,
+                parent_turn_id,
+            },
+        )
+    }
+
+    fn with_id(id: TurnId, spec: TurnSpec) -> Self {
         Self {
-            id: TurnId::new(),
-            session_id,
-            parent_turn_id,
-            origin,
-            input,
+            id,
+            session_id: spec.session_id,
+            parent_turn_id: spec.parent_turn_id,
+            origin: spec.origin,
+            input: spec.input,
             status: TurnStatus::Pending,
             final_result: None,
             emitted_span_ids: Vec::new(),
@@ -268,38 +313,16 @@ impl Turn {
         at: DateTime<Utc>,
     ) -> Result<TurnTransition> {
         let from = self.status.clone();
-        if !from.kind().can_transition_to(target.kind()) {
-            return Err(TurnError::InvalidTransition(format!(
-                "{} -> {} (turn {})",
-                from.kind(),
-                target.kind(),
-                self.id
-            )));
-        }
-
-        if matches!(target, TurnStatus::InProgress) && self.started_at.is_none() {
-            self.started_at = Some(at);
-        }
-        if target.kind().is_terminal() {
-            self.ended_at = Some(at);
-        }
-        // `final_result` is the contractual output of a successful run.
-        // Reject Failed/Cancelled/Stuck targets that try to write one —
-        // those carry their reason on the status variant itself; mixing
-        // a `final_result` with a non-Completed terminal would corrupt
-        // the audit invariant ("`final_result.is_some()` ⇔ `Completed`").
-        if let Some(out) = final_result {
-            if !matches!(target, TurnStatus::Completed) {
-                return Err(TurnError::InvalidTransition(format!(
-                    "{} -> {} carries a final_result but only Completed accepts one (turn {})",
-                    from.kind(),
-                    target.kind(),
-                    self.id
-                )));
-            }
-            self.final_result = Some(out);
-        }
-
+        let times = from.kind().transition_times(
+            self.id,
+            target.kind(),
+            final_result.is_some(),
+            self.started_at,
+            at,
+        )?;
+        self.started_at = times.started_at;
+        self.ended_at = times.ended_at;
+        self.final_result = final_result;
         let to = target.clone();
         self.status = target;
 
@@ -315,6 +338,9 @@ impl Turn {
     // -- Convenience transition methods --
 
     pub fn start(&mut self) -> Result<TurnTransition> {
+        self.status
+            .kind()
+            .require(TurnStatusKind::Pending, self.id)?;
         self.transition(TurnStatus::InProgress, None, None)
     }
 
@@ -385,13 +411,7 @@ impl Turn {
     /// reason; conflating the two would let `recover()` masquerade as a
     /// regular start and corrupt the recovery audit trail.
     pub fn recover(&mut self, reason: impl Into<String>) -> Result<TurnTransition> {
-        if !matches!(self.status, TurnStatus::Stuck { .. }) {
-            return Err(TurnError::InvalidTransition(format!(
-                "{} -> InProgress (turn {}): recover() requires Stuck",
-                self.status.kind(),
-                self.id
-            )));
-        }
+        self.status.kind().require(TurnStatusKind::Stuck, self.id)?;
         self.transition(TurnStatus::InProgress, None, Some(reason.into()))
     }
 }
@@ -400,8 +420,8 @@ impl Turn {
 /// only produce one when the move was valid, so an illegal edge errors
 /// before any state changes. The receipt itself is no longer persisted
 /// (the `turn_transitions` audit table was retired in the 2026-07
-/// unused-column audit — its read API had no reachable surface); the
-/// `TurnLifecycle` methods consume and drop it after the edge applies.
+/// unused-column audit — its read API had no reachable surface). Stored
+/// transitions use the same validation and timestamps through `TurnStatusKind`.
 #[must_use = "a TurnTransition proves the edge was legal; route state changes through TurnLifecycle rather than discarding the receipt ad hoc"]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnTransition {
@@ -554,6 +574,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_output_leaves_status_and_timestamps_unchanged() {
+        let mut turn = fresh_turn();
+        assert!(
+            turn.transition(TurnStatus::InProgress, Some(dummy_output()), None)
+                .is_err()
+        );
+        assert!(turn.started_at.is_none());
+        turn.start().unwrap();
+        assert!(turn.transition(TurnStatus::Completed, None, None).is_err());
+        assert!(turn.ended_at.is_none());
+        assert!(matches!(turn.status, TurnStatus::InProgress));
+    }
+
+    #[test]
     fn fail_from_in_progress() {
         let mut j = fresh_turn();
         j.start().unwrap();
@@ -595,6 +629,7 @@ mod tests {
         j.start().unwrap();
         j.stuck("hung").unwrap();
         assert!(matches!(j.status, TurnStatus::Stuck { .. }));
+        assert!(j.start().is_err());
         let t = j.recover("watchdog").unwrap();
         assert!(matches!(t.to, TurnStatus::InProgress));
         assert_eq!(t.reason.as_deref(), Some("watchdog"));
@@ -658,22 +693,71 @@ mod tests {
     }
 
     #[test]
-    fn row_without_origin_deserializes_with_default() {
-        // A row persisted before `origin` existed carries no field. It must
-        // still load — `from_row` reads the whole `Turn` from the `data` blob,
-        // so a missing required field would otherwise fail the load and
-        // poison `list_*` / recovery / `/stop`.
-        let j = fresh_turn();
-        let mut v = serde_json::to_value(&j).unwrap();
-        let obj = v.as_object_mut().expect("turn serializes to an object");
-        obj.remove("origin");
-        // The dropped legacy field is now an unknown key — serde ignores it.
-        obj.insert("kind".into(), serde_json::json!("user_chat"));
+    fn turn_json_requires_origin() {
+        let mut json = serde_json::to_value(fresh_turn()).unwrap();
+        json.as_object_mut().unwrap().remove("origin");
+        assert!(serde_json::from_value::<Turn>(json).is_err());
+    }
 
-        let back: Turn = serde_json::from_value(v).expect("legacy row must deserialize");
-        assert_eq!(back.id, j.id);
-        assert_eq!(back.origin, TriggerKind::User, "default_origin");
-        assert!(back.is_chat_turn());
+    #[test]
+    fn row_stores_only_payload_fields_and_round_trips_all_statuses() {
+        let mut turn = fresh_turn();
+        turn.parent_turn_id = Some(TurnId::new());
+        turn.emitted_span_ids.push(SpanId::new());
+        let check = |turn: &Turn| {
+            let row = turn.to_row().unwrap();
+            assert_eq!(row.header.status_kind, turn.status.kind().as_snake_case());
+            let data: serde_json::Value = serde_json::from_str(&row.input).unwrap();
+            for key in [
+                "id",
+                "session_id",
+                "parent_turn_id",
+                "kind",
+                "status_kind",
+                "created_at",
+                "started_at",
+                "ended_at",
+            ] {
+                assert!(data.get(key).is_none(), "{key} duplicated in data");
+            }
+            assert!(data.get("content").is_some());
+            if let Some(detail) = &row.status_detail {
+                assert!(
+                    serde_json::from_str::<serde_json::Value>(detail)
+                        .unwrap()
+                        .get("status")
+                        .is_none()
+                );
+            }
+            let loaded = Turn::from_row(row).unwrap();
+            assert_eq!(
+                serde_json::to_value(loaded).unwrap(),
+                serde_json::to_value(turn).unwrap()
+            );
+        };
+        check(&turn);
+        turn.start().unwrap();
+        check(&turn);
+        let mut cancelled = turn.clone();
+        cancelled
+            .cancel(CancelReason::UserStopped, vec![SpanId::new()])
+            .unwrap();
+        check(&cancelled);
+        let mut failed = turn.clone();
+        failed.stuck("hung").unwrap();
+        check(&failed);
+        failed.fail("timeout").unwrap();
+        check(&failed);
+        turn.complete(dummy_output()).unwrap();
+        check(&turn);
+    }
+
+    #[test]
+    fn row_rejects_conflicting_tags() {
+        let turn = fresh_turn();
+        let mut row = turn.to_row().unwrap();
+        row.input = serde_json::json!({"kind":"compact","content":[]}).to_string();
+        assert!(Turn::from_row(row).is_err());
     }
 
     #[test]

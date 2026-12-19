@@ -18,13 +18,15 @@ const LEGACY_PAYLOAD_PREFIX: &str = "sha256:";
 const LEGACY_PAYLOAD_TEXT_LEN: usize = LEGACY_PAYLOAD_PREFIX.len() + PAYLOAD_HASH_LEN * 2;
 const LEGACY_HEX_OFFSET_1BASED: usize = LEGACY_PAYLOAD_PREFIX.len() + 1;
 
-const OWNER_REFERENCES: &[(&str, &str)] = &[
-    ("session_messages", "content_payload_hash"),
-    ("turns", "data_payload_hash"),
-    ("steps", "data_payload_hash"),
-    ("spans", "data_payload_hash"),
-    ("span_events", "data_payload_hash"),
-    ("llm_tool_sets", "data_payload_hash"),
+// Trigger suffixes keep existing names stable when a table gains another payload.
+const OWNER_REFERENCES: &[(&str, &str, &str)] = &[
+    ("session_messages", "content_payload_hash", ""),
+    ("turns", "data_payload_hash", ""),
+    ("turns", "result_payload_hash", "_result"),
+    ("steps", "data_payload_hash", ""),
+    ("spans", "data_payload_hash", ""),
+    ("span_events", "data_payload_hash", ""),
+    ("llm_tool_sets", "data_payload_hash", ""),
 ];
 
 const READ_VIEWS: &[&str] = &[
@@ -144,7 +146,7 @@ pub(super) fn read_text(row: &rusqlite::Row<'_>, column: &str) -> rusqlite::Resu
 }
 
 /// Migrate pre-binary `content_payloads` (`sha256:<hex>` TEXT keys + `codec`
-/// column) and all six owner foreign columns to raw 32-byte SHA-256 BLOBs.
+/// column) and all owner foreign columns to raw 32-byte SHA-256 BLOBs.
 ///
 /// Self-disarms once `content_payloads` carries its 32-byte BLOB primary key
 /// without `codec`. Refcount triggers and `*_read` views are dropped inside the
@@ -161,7 +163,7 @@ pub(super) fn migrate_text_hashes_to_blob(conn: &mut rusqlite::Connection) -> an
     }
 
     validate_legacy_hash_column(&tx, "content_payloads", "hash", false)?;
-    for &(table, column) in OWNER_REFERENCES {
+    for &(table, column, _) in OWNER_REFERENCES {
         validate_legacy_hash_column(&tx, table, column, true)?;
     }
 
@@ -193,7 +195,7 @@ pub(super) fn migrate_text_hashes_to_blob(conn: &mut rusqlite::Connection) -> an
            ALTER TABLE content_payloads_blob_migration RENAME TO content_payloads;"#
     ))?;
 
-    for &(table, column) in OWNER_REFERENCES {
+    for &(table, column, _) in OWNER_REFERENCES {
         tx.execute(
             &format!(
                 "UPDATE {table} \
@@ -261,11 +263,11 @@ fn validate_legacy_hash_column(
 }
 
 fn drop_refcount_triggers(conn: &rusqlite::Connection) -> anyhow::Result<()> {
-    for &(table, _) in OWNER_REFERENCES {
+    for &(table, _, suffix) in OWNER_REFERENCES {
         conn.execute_batch(&format!(
-            "DROP TRIGGER IF EXISTS payload_ref_{table}_insert; \
-             DROP TRIGGER IF EXISTS payload_ref_{table}_update; \
-             DROP TRIGGER IF EXISTS payload_ref_{table}_delete;"
+            "DROP TRIGGER IF EXISTS payload_ref_{table}{suffix}_insert; \
+             DROP TRIGGER IF EXISTS payload_ref_{table}{suffix}_update; \
+             DROP TRIGGER IF EXISTS payload_ref_{table}{suffix}_delete;"
         ))?;
     }
     Ok(())
@@ -275,16 +277,16 @@ fn drop_refcount_triggers(conn: &rusqlite::Connection) -> anyhow::Result<()> {
 /// count update run in the same SQLite transaction; a mutable span/turn can
 /// therefore release its previous body without scanning every owner table.
 pub(super) fn install_refcount_triggers(conn: &rusqlite::Connection) -> anyhow::Result<()> {
-    for (table, column) in OWNER_REFERENCES {
+    for &(table, column, suffix) in OWNER_REFERENCES {
         conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS payload_ref_{table}_insert \
+            "CREATE TRIGGER IF NOT EXISTS payload_ref_{table}{suffix}_insert \
                  AFTER INSERT ON {table} \
                  WHEN NEW.{column} IS NOT NULL \
              BEGIN \
                  UPDATE content_payloads SET ref_count = ref_count + 1 \
                   WHERE hash = NEW.{column}; \
              END; \
-             CREATE TRIGGER IF NOT EXISTS payload_ref_{table}_update \
+             CREATE TRIGGER IF NOT EXISTS payload_ref_{table}{suffix}_update \
                  AFTER UPDATE OF {column} ON {table} \
                  WHEN OLD.{column} IS NOT NEW.{column} \
              BEGIN \
@@ -295,7 +297,7 @@ pub(super) fn install_refcount_triggers(conn: &rusqlite::Connection) -> anyhow::
                  DELETE FROM content_payloads \
                   WHERE hash = OLD.{column} AND ref_count = 0; \
              END; \
-             CREATE TRIGGER IF NOT EXISTS payload_ref_{table}_delete \
+             CREATE TRIGGER IF NOT EXISTS payload_ref_{table}{suffix}_delete \
                  AFTER DELETE ON {table} \
                  WHEN OLD.{column} IS NOT NULL \
              BEGIN \
