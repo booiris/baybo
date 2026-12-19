@@ -12,11 +12,9 @@ pub enum CostGroupKey {
     Day,
     /// Model id string.
     Model,
-    /// `CallReason` wire token (`chat`, `tool:<name>`, …). Rows written
-    /// before the reason column existed group under the empty string.
+    /// Call purpose as a wire token.
     Reason,
-    /// Request reasoning-effort token. Requests without one and rows written
-    /// before the column existed group under the empty string.
+    /// Requests without a reasoning effort group under the empty string.
     ReasoningEffort,
 }
 

@@ -67,15 +67,6 @@ pub enum CronStatus {
     Executed,
 }
 
-/// Storage backwards-compat default for the `timezone` field on
-/// `CronJob`. Rows persisted before this field existed deserialize
-/// with `"UTC"`, preserving their original behavior. Inputs no longer
-/// fall back to this — every entry point requires an explicit
-/// `timezone`.
-fn default_timezone() -> String {
-    "UTC".to_string()
-}
-
 impl CronStatus {
     /// Stable wire string. Mirrors `serde(rename_all = "snake_case")` so
     /// the storage row, CLI labels, and tool output stay in lockstep
@@ -142,10 +133,7 @@ pub struct CronJob {
     /// Short human name for the job, written by the model at creation
     /// (`CronCreate` requires it). Names the fire's conversation
     /// (`{title} · {M/d}`), heads a one-shot's notification, and labels the
-    /// job in `baybo cron list` / the admin cron page. Rows persisted before
-    /// this field existed deserialize empty; display sites fall back to a
-    /// prompt truncation.
-    #[serde(default)]
+    /// job in the CLI and admin cron page.
     pub title: String,
     /// When this job fires. See [`CronSchedule`] for the two variants.
     pub schedule: CronSchedule,
@@ -155,9 +143,7 @@ pub struct CronJob {
     pub preflight: Option<CronPreflight>,
     /// IANA timezone (e.g. `"Asia/Shanghai"`, `"UTC"`) the cron expression
     /// is evaluated in. Has no effect for `At` schedules — those carry an
-    /// absolute UTC instant. Old rows without this field deserialize as
-    /// `"UTC"` to preserve their existing fire semantics.
-    #[serde(default = "default_timezone")]
+    /// absolute UTC instant.
     pub timezone: String,
     pub status: CronStatus,
     pub last_triggered_at: Option<DateTime<Utc>>,
@@ -282,8 +268,7 @@ impl CronJob {
         dt.map(|t| self.format_time(t))
     }
 
-    /// Display name for this job: its [`Self::title`], falling back to a
-    /// truncated prompt for rows created before the field existed.
+    /// Use the prompt preview when the title is blank.
     pub fn display_title(&self) -> String {
         display_title(&self.title, &self.prompt)
     }
@@ -713,25 +698,6 @@ mod tests {
             CronSchedule::At { time } => assert_eq!(time, fire_at),
             other => panic!("expected At, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn legacy_row_without_timezone_defaults_to_utc() {
-        // Older rows persisted before the field existed must round-trip
-        // with `UTC` so their fire semantics don't silently change.
-        let json = r#"{
-            "id":"cj-old","user_id":"u-1","channel":"tui",
-            "schedule":{"kind":"cron","expr":"0 9 * * *"},
-            "prompt":"x",
-            "status":"enabled","next_trigger_at":null,
-            "created_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-01T00:00:00Z"
-        }"#;
-        let restored: CronJob = serde_json::from_str(json).unwrap();
-        assert_eq!(restored.timezone, "UTC");
-        assert!(
-            !restored.is_deleted(),
-            "a stored row is live unless stamped"
-        );
     }
 
     #[test]

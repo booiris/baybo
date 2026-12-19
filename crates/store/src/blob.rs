@@ -80,7 +80,7 @@ pub struct BlobMeta {
     pub created_at: i64,
     /// Unguessable token required to read the blob via the gateway's
     /// side-channel. Prevents ID prediction across tenant boundaries.
-    pub read_token: Option<String>,
+    pub read_token: String,
 }
 
 #[async_trait]

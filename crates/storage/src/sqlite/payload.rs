@@ -1,6 +1,5 @@
 use std::io::Cursor;
 
-use rusqlite::OptionalExtension;
 use rusqlite::types::{FromSqlError, ValueRef};
 use sha2::{Digest, Sha256};
 
@@ -14,10 +13,6 @@ const ZSTD_LEVEL: i32 = 3;
 pub(super) const PAYLOAD_HASH_LEN: usize = 32;
 pub(super) type PayloadHash = [u8; PAYLOAD_HASH_LEN];
 
-const LEGACY_PAYLOAD_PREFIX: &str = "sha256:";
-const LEGACY_PAYLOAD_TEXT_LEN: usize = LEGACY_PAYLOAD_PREFIX.len() + PAYLOAD_HASH_LEN * 2;
-const LEGACY_HEX_OFFSET_1BASED: usize = LEGACY_PAYLOAD_PREFIX.len() + 1;
-
 // Trigger suffixes keep existing names stable when a table gains another payload.
 const OWNER_REFERENCES: &[(&str, &str, &str)] = &[
     ("session_messages", "content_payload_hash", ""),
@@ -27,15 +22,6 @@ const OWNER_REFERENCES: &[(&str, &str, &str)] = &[
     ("spans", "data_payload_hash", ""),
     ("span_events", "data_payload_hash", ""),
     ("llm_tool_sets", "data_payload_hash", ""),
-];
-
-const READ_VIEWS: &[&str] = &[
-    "session_messages_read",
-    "turns_read",
-    "steps_read",
-    "spans_read",
-    "span_events_read",
-    "llm_tool_sets_read",
 ];
 
 /// A text value prepared for an owning row plus the shared payload table.
@@ -143,134 +129,6 @@ pub(super) fn read_text(row: &rusqlite::Row<'_>, column: &str) -> rusqlite::Resu
             Box::new(FromSqlError::InvalidType),
         )),
     }
-}
-
-/// Migrate pre-binary `content_payloads` (`sha256:<hex>` TEXT keys + `codec`
-/// column) and all owner foreign columns to raw 32-byte SHA-256 BLOBs.
-///
-/// Self-disarms once `content_payloads` carries its 32-byte BLOB primary key
-/// without `codec`. Refcount triggers and `*_read` views are dropped inside the
-/// transaction so bulk-converting owner columns does not fire per-row refcount
-/// mutations; `init_db` reinstalls both immediately afterwards.
-pub(super) fn migrate_text_hashes_to_blob(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
-    if !needs_blob_hash_migration(conn)? {
-        return Ok(());
-    }
-
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if !needs_blob_hash_migration(&tx)? {
-        return Ok(());
-    }
-
-    validate_legacy_hash_column(&tx, "content_payloads", "hash", false)?;
-    for &(table, column, _) in OWNER_REFERENCES {
-        validate_legacy_hash_column(&tx, table, column, true)?;
-    }
-
-    for view in READ_VIEWS {
-        tx.execute(&format!("DROP VIEW IF EXISTS {view}"), [])?;
-    }
-    drop_refcount_triggers(&tx)?;
-
-    tx.execute_batch(&format!(
-        r#"DROP TABLE IF EXISTS content_payloads_blob_migration;
-           CREATE TABLE content_payloads_blob_migration (
-               hash          BLOB PRIMARY KEY
-                             CHECK (typeof(hash) = 'blob' AND length(hash) = {PAYLOAD_HASH_LEN}),
-               original_size INTEGER NOT NULL,
-               data          BLOB NOT NULL,
-               ref_count     INTEGER NOT NULL DEFAULT 0 CHECK (ref_count >= 0)
-           );
-           INSERT INTO content_payloads_blob_migration (hash, original_size, data, ref_count)
-           SELECT CASE
-                      WHEN typeof(hash) = 'blob' THEN hash
-                      ELSE unhex(substr(hash, {LEGACY_HEX_OFFSET_1BASED}))
-                  END,
-                  original_size,
-                  data,
-                  ref_count
-             FROM content_payloads
-            WHERE ref_count > 0;
-           DROP TABLE content_payloads;
-           ALTER TABLE content_payloads_blob_migration RENAME TO content_payloads;"#
-    ))?;
-
-    for &(table, column, _) in OWNER_REFERENCES {
-        tx.execute(
-            &format!(
-                "UPDATE {table} \
-                    SET {column} = unhex(substr({column}, {LEGACY_HEX_OFFSET_1BASED})) \
-                  WHERE typeof({column}) = 'text'"
-            ),
-            [],
-        )?;
-    }
-
-    tx.commit()?;
-    Ok(())
-}
-
-fn needs_blob_hash_migration(conn: &rusqlite::Connection) -> anyhow::Result<bool> {
-    if super::has_column(conn, "content_payloads", "codec")? {
-        return Ok(true);
-    }
-    conn.query_row(
-        "SELECT EXISTS( \
-             SELECT 1 FROM pragma_table_xinfo('content_payloads') \
-              WHERE name = 'hash' AND UPPER(type) = 'TEXT' \
-         )",
-        [],
-        |row| row.get(0),
-    )
-    .map_err(|e| anyhow::anyhow!("failed to inspect content_payloads.hash affinity: {e}"))
-}
-
-fn validate_legacy_hash_column(
-    conn: &rusqlite::Connection,
-    table: &str,
-    column: &str,
-    nullable: bool,
-) -> anyhow::Result<()> {
-    let null_guard = if nullable {
-        format!("{column} IS NOT NULL AND ")
-    } else {
-        String::new()
-    };
-    let sql = format!(
-        "SELECT quote({column}) \
-           FROM {table} \
-          WHERE {null_guard}NOT ( \
-              (typeof({column}) = 'blob' AND length({column}) = {PAYLOAD_HASH_LEN}) \
-              OR ( \
-                  typeof({column}) = 'text' \
-                  AND substr({column}, 1, {prefix_len}) = '{LEGACY_PAYLOAD_PREFIX}' \
-                  AND length({column}) = {LEGACY_PAYLOAD_TEXT_LEN} \
-                  AND length(unhex(substr({column}, {LEGACY_HEX_OFFSET_1BASED}))) = {PAYLOAD_HASH_LEN} \
-              ) \
-          ) \
-          LIMIT 1",
-        prefix_len = LEGACY_PAYLOAD_PREFIX.len(),
-    );
-    if let Some(malformed) = conn
-        .query_row(&sql, [], |row| row.get::<_, String>(0))
-        .optional()?
-    {
-        anyhow::bail!(
-            "cannot migrate {table}.{column} to binary SHA-256: malformed payload hash {malformed}"
-        );
-    }
-    Ok(())
-}
-
-fn drop_refcount_triggers(conn: &rusqlite::Connection) -> anyhow::Result<()> {
-    for &(table, _, suffix) in OWNER_REFERENCES {
-        conn.execute_batch(&format!(
-            "DROP TRIGGER IF EXISTS payload_ref_{table}{suffix}_insert; \
-             DROP TRIGGER IF EXISTS payload_ref_{table}{suffix}_update; \
-             DROP TRIGGER IF EXISTS payload_ref_{table}{suffix}_delete;"
-        ))?;
-    }
-    Ok(())
 }
 
 /// Install the one source of truth for payload ownership. Owner writes and the

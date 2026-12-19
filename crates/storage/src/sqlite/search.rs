@@ -253,10 +253,7 @@ pub(crate) fn index_title(
 /// The cron predicate mirrors the gateway's `is_private_cron_session`: a fire
 /// that is not a conversation of its own is unlistable and unattachable, so a
 /// hit there names something no client can open. `trigger_kind` is flat and is
-/// tested FIRST so the `json_extract` is reached only by the cron rows —
-/// `conversation` lives inside the `data` blob's trigger and is absent on every
-/// historical fire (serde default), which is what `COALESCE(..., 0)` reads as
-/// "not a conversation".
+/// tested first so only cron rows need to inspect the trigger JSON.
 ///
 /// `COALESCE(s.trigger_kind, '')` is load-bearing, not defensive: the message
 /// query's join is LEFT, so a row whose session is missing yields NULL here, and
@@ -266,7 +263,7 @@ const SESSION_FLAGS_PREDICATE: &str = r#"
     AND (?4 OR COALESCE(s.hidden, 0) = 0)
     AND (?5 OR COALESCE(s.archived, 0) = 0)
     AND (?6 OR NOT (COALESCE(s.trigger_kind, '') = 'cron'
-         AND COALESCE(json_extract(s.data, '$.trigger.conversation'), 0) = 0))
+         AND json_extract(s.data, '$.trigger.conversation') = 0))
 "#;
 
 /// Drop, recreate and refill the index whenever the pipeline that built it is
@@ -293,7 +290,9 @@ const SESSION_FLAGS_PREDICATE: &str = r#"
 pub(crate) fn rebuild_if_stale(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
     let current: Option<String> = conn
         .query_row(
-            "SELECT value FROM search_meta WHERE key = ?1",
+            "SELECT value FROM search_meta WHERE key = ?1
+             AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'message_fts')
+             AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session_title_fts')",
             [FINGERPRINT_KEY],
             |row| row.get(0),
         )
@@ -1040,11 +1039,6 @@ mod tests {
         );
     }
 
-    /// A cron fire that is not a conversation of its own — a one-shot's private
-    /// workspace, or any fire from before recurring fires became conversations
-    /// (no `conversation` key at all, serde default) — is unlistable and
-    /// unattachable, so a hit there names something no client can open. A
-    /// RECURRING fire is a real conversation and must stay findable.
     #[tokio::test]
     async fn cron_workspaces_drop_out_but_recurring_fires_stay() {
         use baybo_model::{ChannelType, CronTrigger, Session, SessionState, TriggerSource, User};
@@ -1119,7 +1113,7 @@ mod tests {
         assert_eq!(
             ids(&SearchScope::default()).await,
             vec!["ordinary".to_string(), "recurring".to_string()],
-            "a one-shot / historical fire is not a conversation and must not surface"
+            "a private cron fire is not a conversation and must not surface"
         );
         assert_eq!(
             ids(&SearchScope {
@@ -1849,21 +1843,15 @@ mod tests {
         );
     }
 
-    /// Titles written before the title index existed must become findable on
-    /// the first open of a build that has it.
     #[tokio::test]
-    async fn a_stale_fingerprint_indexes_pre_existing_titles() {
+    async fn a_missing_title_index_is_rebuilt_even_with_a_matching_fingerprint() {
         let (_dir, pool, sessions) = title_fixture().await;
         let s = titled_session("t", "owner", baybo_model::TriggerSource::User);
         sessions.save(&s).await.unwrap();
         sessions.set_title(&s.id, Some("老的标题")).await.unwrap();
 
-        pool.interact_write("test.simulate_previous_build", |conn| {
+        pool.interact_write("test.drop_title_index", |conn| {
             conn.execute("DROP TABLE session_title_fts", [])?;
-            conn.execute(
-                "UPDATE search_meta SET value = 'unigram-u61-v2' WHERE key = ?1",
-                [FINGERPRINT_KEY],
-            )?;
             Ok(())
         })
         .await
@@ -1876,13 +1864,6 @@ mod tests {
             title_ids(&store_of(&pool), "标题", &SearchScope::default()).await,
             vec!["t".to_string()]
         );
-    }
-
-    /// The title table is an index-side change: a database stamped by the
-    /// previous build must rebuild, or it never gets a `session_title_fts`.
-    #[test]
-    fn fingerprint_was_bumped_for_the_title_index() {
-        assert_ne!(SEGMENTER_FINGERPRINT, "unigram-u61-v2");
     }
 
     #[test]

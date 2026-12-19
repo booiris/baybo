@@ -167,7 +167,7 @@ const IDEMPOTENT_EVENT: RowDecoder<IdempotentIssueEvent> = RowDecoder {
 
 const PROJECT_COLUMNS: &str = "id, name, description, workdir, daily_budget_micros, \
      daily_budget_tokens, max_parallel_issue_runs, archived_at, created_at, updated_at, \
-     agents_may_merge, COALESCE(rules_changed_at, created_at) AS rules_changed_at";
+     agents_may_merge, rules_changed_at";
 
 /// Which of a project's editable fields are **rules the board schedules
 /// by**: the ones whose change makes every question the lead has already
@@ -175,13 +175,11 @@ const PROJECT_COLUMNS: &str = "id, name, description, workdir, daily_budget_micr
 /// description are deliberately absent — renaming a board changes no answer.
 ///
 /// Read against the pre-update row with the incoming values bound, which is
-/// what makes it a comparison rather than a flag. The `COALESCE` pair is why
-/// a legacy `NULL` that resolves to the same effective value is not a
-/// change; `IS NOT` is SQLite's null-safe inequality.
+/// what makes it a comparison rather than a flag.
 const A_BOARD_RULE_CHANGED: &str = "daily_budget_micros IS NOT ?4 \
      OR daily_budget_tokens IS NOT ?5 \
-     OR COALESCE(max_parallel_issue_runs, ?9) IS NOT ?6 \
-     OR COALESCE(agents_may_merge, ?10) IS NOT ?7";
+     OR max_parallel_issue_runs IS NOT ?6 \
+     OR agents_may_merge IS NOT ?7";
 
 /// Whether a patch would actually change the card, expression for
 /// expression against the `SET` list in `update_issue`.
@@ -462,11 +460,9 @@ const PROJECT: RowDecoder<ProjectRow> = RowDecoder {
         let id: String = row.get("id")?;
         let name: String = row.get("name")?;
         let daily_budget_micros: Option<i64> = row.get("daily_budget_micros")?;
-        let max_parallel_issue_runs: Option<i64> = row.get("max_parallel_issue_runs")?;
         let archived_at: Option<i64> = row.get("archived_at")?;
         let created_at: i64 = row.get("created_at")?;
         let updated_at: i64 = row.get("updated_at")?;
-        let agents_may_merge: Option<i64> = row.get("agents_may_merge")?;
         let rules_changed_at: i64 = row.get("rules_changed_at")?;
         Ok(ProjectRow {
             // A stored id runs the grammar again on the way out: the row is the
@@ -477,21 +473,8 @@ const PROJECT: RowDecoder<ProjectRow> = RowDecoder {
             workdir: row.get("workdir")?,
             daily_budget: daily_budget_micros.map(baybo_model::MicroUsd::from_micros),
             daily_budget_tokens: row.get("daily_budget_tokens")?,
-            // NULL is a row written before the column existed, not a board that
-            // chose "no ceiling": the driver has to have a number, and the one
-            // it gets is the same one a board opened today starts with.
-            max_parallel_issue_runs: max_parallel_issue_runs
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(baybo_store::project::DEFAULT_MAX_PARALLEL_ISSUE_RUNS),
-            // NULL is the same "written before the column existed" as above, and
-            // the same answer a board opened today starts with.
-            agents_may_merge: agents_may_merge
-                .map(|n| n != 0)
-                .unwrap_or(baybo_store::project::DEFAULT_AGENTS_MAY_MERGE),
-            // The projection coalesces this to the board's own `created_at`, so
-            // a row written before the column existed reads as "no rule has
-            // changed since this board opened" rather than as a rule change at
-            // the epoch.
+            max_parallel_issue_runs: row.get::<_, i64>("max_parallel_issue_runs")?.try_into()?,
+            agents_may_merge: row.get("agents_may_merge")?,
             rules_changed_at: ts("projects.rules_changed_at", rules_changed_at)?,
             archived_at: ts_opt("projects.archived_at", archived_at)?,
             created_at: ts("projects.created_at", created_at)?,
@@ -632,9 +615,6 @@ impl ProjectStore for SqliteProjectStore {
         let max_parallel_issue_runs =
             i64::try_from(update.max_parallel_issue_runs).unwrap_or(i64::MAX);
         let agents_may_merge = i64::from(update.agents_may_merge);
-        let default_parallel = i64::try_from(baybo_store::project::DEFAULT_MAX_PARALLEL_ISSUE_RUNS)
-            .unwrap_or(i64::MAX);
-        let default_may_merge = i64::from(baybo_store::project::DEFAULT_AGENTS_MAY_MERGE);
         let now = super::time::now_us();
         let affected = self
             .pool
@@ -662,8 +642,6 @@ impl ProjectStore for SqliteProjectStore {
                         max_parallel_issue_runs,
                         agents_may_merge,
                         now,
-                        default_parallel,
-                        default_may_merge
                     ],
                 )?)
             })
@@ -1890,9 +1868,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_row_written_before_the_token_ceiling_existed_has_no_ceiling() {
+    async fn a_null_token_budget_is_unlimited() {
         let (_dir, store) = store().await;
-        let row = project("01JLEGACY", "grandfathered");
+        let row = project("01JNOCEILING", "unlimited");
         store.create_project(&row).await.unwrap();
 
         store
@@ -1908,10 +1886,6 @@ mod tests {
         assert_eq!(
             read.daily_budget_tokens, None,
             "an absent ceiling is no ceiling; Some(0) would pause the board"
-        );
-        assert_eq!(
-            read.max_parallel_issue_runs, DEFAULT_MAX_PARALLEL_ISSUE_RUNS,
-            "and the column beside it still resolves its own NULL, for its own reason"
         );
     }
 
@@ -2208,28 +2182,6 @@ mod tests {
                 .rules_changed_at
                 > opened.rules_changed_at,
             "coming back is the operator turning the board on again"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_row_written_before_rules_changed_at_existed_has_never_changed_a_rule() {
-        let (_dir, store) = store().await;
-        let row = project("01JOLDRULES", "grandfathered");
-        store.create_project(&row).await.unwrap();
-
-        store
-            .pool
-            .interact_write("test.blank_the_column", |conn| {
-                conn.execute("UPDATE projects SET rules_changed_at = NULL", [])?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        let read = store.get_project(&row.id).await.unwrap().expect("row");
-        assert_eq!(
-            read.rules_changed_at, read.created_at,
-            "every card on a board is younger than the board, so resolving to              its own opening re-opens nothing"
         );
     }
 

@@ -39,9 +39,8 @@ const CARD: RowDecoder<DeckCardRow> = RowDecoder {
         let created_us: i64 = row.get("created_at")?;
         let size = DeckSize::parse(&size)
             .ok_or_else(|| anyhow::anyhow!("deck_cards.size unknown: {size}"))?;
-        // A blank column (legacy row) means the card declared no set — it is a
-        // single-size, never-adapted card, so [size] is the honest fallback.
-        let sizes = DeckSize::parse_list(&sizes).unwrap_or_else(|| vec![size]);
+        let sizes = DeckSize::parse_list(&sizes)
+            .ok_or_else(|| anyhow::anyhow!("invalid deck_cards.sizes"))?;
         let ts = |us: i64, col: &str| {
             super::time::from_us(us)
                 .ok_or_else(|| anyhow::anyhow!("deck_cards.{col} out of range: {us}"))
@@ -405,35 +404,6 @@ mod tests {
         assert!(!a.maximize);
         assert!(a.enabled);
         assert!(store.get("ghost").await.unwrap().is_none());
-    }
-
-    /// A row written before the `sizes` column existed carries the ALTER
-    /// default (empty string); the reader must fall back to `[size]` — a
-    /// single-size, never-adapted legacy card — not error or empty-list.
-    #[tokio::test]
-    async fn legacy_row_without_sizes_falls_back_to_single_size() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let pool = SqlitePool::open(tmpdir.path().join("test.db"))
-            .await
-            .unwrap();
-        let store = SqliteDeckCardStore::new(pool.clone());
-        // Insert bypassing `create` to leave `sizes` at the column default.
-        let now_us = super::super::time::to_us(chrono::Utc::now());
-        pool.interact_write("test.legacy_insert", move |conn| {
-            conn.execute(
-                "INSERT INTO deck_cards (id, title, position, size, spec_hash, created_at) \
-                 VALUES ('legacy', 't', 0, 'large', 'h', ?1)",
-                rusqlite::params![now_us],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-
-        let row = store.get("legacy").await.unwrap().unwrap();
-        assert_eq!(row.size, DeckSize::Large);
-        assert_eq!(row.sizes, vec![DeckSize::Large], "empty column → [size]");
-        assert!(!row.maximize, "maximize defaults false");
     }
 
     #[tokio::test]
