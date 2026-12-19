@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   RiEditLine,
@@ -6,39 +6,29 @@ import {
   RiFolder3Line,
   RiFolderAddLine,
   RiDeleteBin6Line,
+  RiEyeOffLine,
   RiPushpin2Line,
   RiPushpin2Fill,
   RiArrowRightSLine,
 } from 'react-icons/ri';
+import { useDismiss } from '../../components/useDismiss';
 import type { Folder } from './types';
 
 // Right-click menus for folders and chats, built from scratch via a body
 // portal so they escape the sidebar's overflow-auto clip and position at the
-// raw cursor point. Both share dismissal (outside click + Escape) and the
-// brutalist panel styling.
+// raw cursor point. Both share dismissal (outside click + Escape).
 
-const PANEL =
-  'fixed z-[55] min-w-[180px] bg-surface border-2 border-black rounded-md shadow-brutal py-1';
-const ROW =
-  'w-full text-left px-3 py-1.5 flex items-center gap-2 font-mono text-xs hover:bg-canvas cursor-pointer';
-const ROW_DANGER =
-  'w-full text-left px-3 py-1.5 flex items-center gap-2 font-mono text-xs text-err hover:bg-err/10 cursor-pointer';
+const MENU_WIDTH = 190;
+const EDGE_GAP = 8;
+const PANEL = 'fixed z-[55] overflow-auto bg-surface rounded-xl shadow-panel py-1';
+const ROW_BASE = 'w-full text-left px-3 py-1.5 flex items-center gap-2 text-[13px]';
+const ROW = `${ROW_BASE} hover:bg-canvas`;
+const ROW_DANGER = `${ROW_BASE} text-err hover:bg-err/10`;
 
-function useDismiss(ref: React.RefObject<HTMLElement | null>, onClose: () => void) {
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
-    };
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [ref, onClose]);
+function menuPosition(x: number, y: number) {
+  const left = Math.max(EDGE_GAP, Math.min(x, window.innerWidth - MENU_WIDTH - EDGE_GAP));
+  const top = Math.max(EDGE_GAP, Math.min(y, window.innerHeight - 160));
+  return { left, top, width: MENU_WIDTH, maxHeight: window.innerHeight - top - EDGE_GAP };
 }
 
 function MenuRow({
@@ -86,14 +76,11 @@ export function FolderContextMenu({
   onClose,
 }: FolderMenuProps) {
   const ref = useRef<HTMLDivElement | null>(null);
-  useDismiss(ref, onClose);
+  useDismiss({ open: true, root: ref, onDismiss: onClose });
   const [confirming, setConfirming] = useState(false);
 
-  const left = Math.min(x, window.innerWidth - 200);
-  const top = Math.min(y, window.innerHeight - 220);
-
   return createPortal(
-    <div ref={ref} style={{ left, top }} className={PANEL} role="menu">
+    <div ref={ref} style={menuPosition(x, y)} className={PANEL} role="menu">
       <MenuRow
         icon={<RiEditLine />}
         label="Rename"
@@ -120,9 +107,9 @@ export function FolderContextMenu({
           }}
         />
       ) : null}
-      <div className="my-1 border-t-2 border-black/10" />
+      <div className="my-1 border-t border-line" />
       {confirming ? (
-        <div className="px-3 py-1.5 flex items-center justify-between gap-2 font-mono text-xs">
+        <div className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs">
           <span className="text-err">Delete?</span>
           <span className="flex items-center gap-1.5">
             <button
@@ -131,14 +118,14 @@ export function FolderContextMenu({
                 onClose();
                 onDelete();
               }}
-              className="px-2 py-0.5 bg-err text-white border-2 border-black rounded font-bold uppercase tracking-wider text-[0.6rem] cursor-pointer"
+              className="px-2 py-0.5 bg-err text-white border border-line rounded font-medium text-[11px] cursor-pointer"
             >
               Yes
             </button>
             <button
               type="button"
               onClick={() => setConfirming(false)}
-              className="px-2 py-0.5 bg-surface border-2 border-black rounded font-bold uppercase tracking-wider text-[0.6rem] cursor-pointer"
+              className="px-2 py-0.5 bg-surface border border-line rounded font-medium text-[11px] cursor-pointer"
             >
               No
             </button>
@@ -185,17 +172,15 @@ export function ChatContextMenu({
   onClose,
 }: ChatMenuProps) {
   const ref = useRef<HTMLDivElement | null>(null);
-  useDismiss(ref, onClose);
+  useDismiss({ open: true, root: ref, onDismiss: onClose });
   const [submenu, setSubmenu] = useState(false);
 
-  const left = Math.min(x, window.innerWidth - 200);
-  const top = Math.min(y, window.innerHeight - 160);
-  // Anchor the move submenu to the parent panel; flip left if it would clip.
-  const subFlip = left + 180 + 180 > window.innerWidth;
-  const subLeft = subFlip ? left - 178 : left + 178;
+  const position = menuPosition(x, y);
+  const subFlip = position.left + 2 * MENU_WIDTH + EDGE_GAP > window.innerWidth;
+  const subLeft = position.left + (subFlip ? -MENU_WIDTH : MENU_WIDTH);
 
   return createPortal(
-    <div ref={ref} style={{ left, top }} className={PANEL} role="menu">
+    <div ref={ref} style={position} className={PANEL} role="menu">
       {canMoveToFolder ? (
         <>
           <div
@@ -203,13 +188,13 @@ export function ChatContextMenu({
             onMouseEnter={() => setSubmenu(true)}
             onMouseLeave={() => setSubmenu(false)}
           >
-            <MenuRow icon={<RiArrowRightSLine />} label="Move to folder">
+            <MenuRow icon={<RiFolder3Line />} label="Move to folder">
               <RiArrowRightSLine className="text-sm text-ink-soft" />
             </MenuRow>
             {submenu ? (
               <div
-                style={{ position: 'fixed', left: subLeft, top }}
-                className="min-w-[178px] max-h-[50vh] overflow-auto bg-surface border-2 border-black rounded-md shadow-brutal py-1 z-[56]"
+                style={menuPosition(subLeft, y)}
+                className={PANEL}
               >
                 <button
                   type="button"
@@ -219,7 +204,7 @@ export function ChatContextMenu({
                   }}
                   className={ROW}
                 >
-                  <span className="h-3 w-3 shrink-0 rounded-sm border-2 border-black bg-canvas" />
+                  <span className="h-3 w-3 shrink-0 rounded-sm border border-line bg-canvas" />
                   <span className="flex-1 truncate text-ink-soft">Uncategorized</span>
                 </button>
                 {folders.map((f) => (
@@ -239,7 +224,7 @@ export function ChatContextMenu({
               </div>
             ) : null}
           </div>
-          <div className="my-1 border-t-2 border-black/10" />
+          <div className="my-1 border-t border-line" />
         </>
       ) : null}
       <MenuRow
@@ -259,9 +244,8 @@ export function ChatContextMenu({
         }}
       />
       <MenuRow
-        icon={<RiDeleteBin6Line />}
+        icon={<RiEyeOffLine />}
         label="Hide"
-        danger
         onClick={() => {
           onClose();
           onHide();

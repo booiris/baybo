@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { formatTokens } from '../formatTokens';
+import { useCallback, useMemo, useState } from 'react';
 import {
   RiBarChartBoxLine,
   RiUploadLine,
@@ -27,9 +27,12 @@ import {
   ResponsiveContainer,
   Legend,
 } from 'recharts';
+import { MockToggle } from '../components/AdminTable';
+import { AdminLoadError } from '../components/AdminLoadError';
 import { Button } from '../components/Button';
 import { SelectBox } from '../components/SelectBox';
-import { useAdminClient, useAuth } from '../api/auth';
+import { useAdminClient } from '../api/auth';
+import { queryResult, useAdminQuery, type QueryResult } from '../api/useAdminQuery';
 import type { components } from '../api/schema';
 import { useMockMode } from '../api/mock';
 
@@ -41,16 +44,12 @@ const RANGE_OPTIONS = [
   { value: 90, label: 'Last 90 days' },
 ] as const;
 
-const thCell =
-  'px-6 py-3 text-left font-bold text-[0.75rem] uppercase tracking-wider border-b-2 border-black bg-gray-50';
-const tdCell = 'px-6 py-3 align-middle border-b border-black font-mono text-[0.85rem]';
-
 function MetricCard({
   title,
   value,
   icon: Icon,
   subtitle,
-  colorClass = 'bg-white',
+  colorClass = 'bg-surface',
 }: {
   title: string;
   value: string | number;
@@ -59,16 +58,16 @@ function MetricCard({
   colorClass?: string;
 }) {
   return (
-    <div className={`${colorClass} border-[3px] border-black rounded-md shadow-brutal p-5 flex flex-col justify-between`}>
+    <div className={`${colorClass} border border-line rounded-2xl p-5 flex flex-col justify-between`}>
       <div className="flex items-center justify-between mb-4">
-        <span className="font-bold uppercase tracking-wider text-[0.8rem] text-ink-soft">{title}</span>
-        <div className="w-10 h-10 rounded-md border-2 border-black flex items-center justify-center bg-white shadow-brutal-xs">
+        <span className="font-medium text-[13px] text-ink-soft">{title}</span>
+        <div className="w-8 h-8 rounded-lg flex items-center justify-center bg-bubble text-accent">
           <Icon className="text-xl" />
         </div>
       </div>
       <div>
-        <div className="text-2xl font-bold font-mono tracking-tight">{value}</div>
-        {subtitle && <div className="text-[0.75rem] text-ink-soft font-mono mt-1">{subtitle}</div>}
+        <div className="text-2xl font-medium tabular-nums">{value}</div>
+        {subtitle !== undefined && subtitle !== '' && <div className="text-xs text-ink-soft mt-1">{subtitle}</div>}
       </div>
     </div>
   );
@@ -76,17 +75,24 @@ function MetricCard({
 
 function SectionTitle({ icon: Icon, title }: { icon: IconType; title: string }) {
   return (
-    <h3 className="font-bold uppercase tracking-wider text-[1rem] mb-4 flex items-center gap-2">
+    <h3 className="font-medium text-[1rem] mb-4 flex items-center gap-2">
       <Icon /> {title}
     </h3>
   );
 }
 
-function formatTokens(val: number): string {
-  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}M`;
-  if (val >= 1_000) return `${(val / 1_000).toFixed(1)}k`;
-  return Math.floor(val).toString();
-}
+const chartAxis = {
+  axisLine: { stroke: 'var(--color-line)' },
+  tickLine: false,
+  tick: { fill: 'var(--color-ink-soft)', fontSize: 11 },
+};
+
+const chartTooltip = {
+  backgroundColor: 'var(--color-surface)',
+  border: 'none',
+  borderRadius: 12,
+  boxShadow: 'var(--shadow-panel)',
+};
 
 // `input_tokens` is ALREADY the whole prompt — the LLM layer normalises every
 // provider so the prompt-cache buckets are a breakdown of it, not extra volume
@@ -254,59 +260,18 @@ function generateMockAnalytics(days: number): AnalyticsResponse {
 
 export function AnalyticsPage() {
   const isMock = useMockMode();
-  const [searchParams, setSearchParams] = useSearchParams();
   const client = useAdminClient();
-  const { logout } = useAuth();
-
   const [days, setDays] = useState<number>(30);
-  const [data, setData] = useState<AnalyticsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
-
-  useEffect(() => {
-    let canceled = false;
-    async function fetchData() {
-      if (isMock) {
-        setData(generateMockAnalytics(days));
-        setError(null);
-        setLoading(false);
-        return;
-      }
-      setLoading(true);
-      setError(null);
-      const until = new Date();
-      const since = new Date(until.getTime() - days * 24 * 60 * 60 * 1000);
-      try {
-        const { data: payload, error: apiError, response } = await client.GET('/v1/analytics', {
-          params: {
-            query: { since: since.toISOString(), until: until.toISOString() },
-          },
-        });
-        if (canceled) return;
-        if (response.status === 401) {
-          logout();
-          return;
-        }
-        if (apiError || !response.ok) {
-          setError(apiError?.error || `HTTP Error ${response.status}`);
-          return;
-        }
-        setData(payload ?? null);
-      } catch (e) {
-        if (canceled) return;
-        setError(
-          e instanceof Error ? `Network error: ${e.message}` : 'Network error contacting gateway',
-        );
-      } finally {
-        if (!canceled) setLoading(false);
-      }
-    }
-    void fetchData();
-    return () => {
-      canceled = true;
-    };
-  }, [client, days, logout, refreshKey, isMock]);
+  const load = useCallback(async (signal: AbortSignal): Promise<QueryResult<AnalyticsResponse>> => {
+    if (isMock) return { kind: 'ok', data: generateMockAnalytics(days) };
+    const until = new Date();
+    const since = new Date(until.getTime() - days * 24 * 60 * 60 * 1000);
+    return queryResult(await client.GET('/v1/analytics', {
+      params: { query: { since: since.toISOString(), until: until.toISOString() } },
+      signal,
+    }));
+  }, [client, days, isMock]);
+  const { data, loading, error, refresh } = useAdminQuery(load);
 
   const chartData = useMemo(
     () =>
@@ -326,33 +291,16 @@ export function AnalyticsPage() {
     [chartData],
   );
 
-  const toggleMock = () => {
-    const next = new URLSearchParams(searchParams);
-    if (isMock) next.delete('mock');
-    else next.set('mock', 'true');
-    setSearchParams(next);
-  };
-
-  if (loading && !data) {
-    return (
-      <div className="p-8 flex flex-col items-center justify-center h-full">
-        <RiLoader4Line className="animate-spin text-4xl text-ink-soft mb-3" />
-        <p className="text-ink-soft font-bold uppercase tracking-wider">Loading analytics…</p>
-      </div>
-    );
-  }
-
   return (
     <div className="p-5 h-full flex flex-col overflow-y-auto bg-canvas">
-      <div className="mb-6 flex justify-between items-start gap-3 flex-wrap">
-        <div>
-          <h2 className="text-[1.7rem] font-bold uppercase -tracking-[0.05em] mb-1">ANALYTICS</h2>
-        </div>
+      <div className="admin-header">
+        <h2>Analytics</h2>
         <div className="flex items-center gap-3">
           <SelectBox
+            aria-label="Date range"
             value={days}
             onChange={(e) => setDays(Number(e.target.value))}
-            className="h-10 px-3"
+            className="h-9"
           >
             {RANGE_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
@@ -360,39 +308,31 @@ export function AnalyticsPage() {
               </option>
             ))}
           </SelectBox>
-          {import.meta.env.DEV && (
-            <Button
-              variant={isMock ? 'primary' : 'default'}
-              onClick={toggleMock}
-              className="!py-2 !px-4 !text-[0.9rem] h-10 w-[140px] justify-center gap-1.5"
-            >
-              {isMock ? 'Mock: ON' : 'Mock: OFF'}
-            </Button>
-          )}
+          {import.meta.env.DEV && <MockToggle />}
           <Button
-            onClick={() => setRefreshKey((k) => k + 1)}
+            onClick={refresh}
             disabled={loading || isMock}
-            className="!py-2 !px-4 !text-[0.9rem] h-10 w-[120px] justify-center gap-1.5"
+            className="h-9"
           >
             <RiRefreshLine className="text-lg shrink-0" /> Refresh
           </Button>
         </div>
       </div>
 
-      {error && (
-        <div className="mb-6 bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
-          {error}
+      {error !== null ? (
+        <AdminLoadError title="Couldn't load analytics" message={error} onRetry={refresh} />
+      ) : loading ? (
+        <div role="status" className="flex flex-1 items-center justify-center gap-2 text-ink-soft text-sm">
+          <RiLoader4Line className="animate-spin text-lg" /> Loading analytics…
         </div>
-      )}
-
-      {!data ? (
+      ) : !data || (data.total_record_count === 0 && totalSessions === 0) ? (
         <div className="p-8 flex flex-col items-center justify-center h-full">
           <RiBarChartBoxLine className="text-6xl text-ink-soft mb-4" />
-          <p className="text-ink-soft font-bold uppercase">No analytics data available</p>
+          <p className="text-ink-soft font-medium">No activity in this date range</p>
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5 mb-8">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-5">
             <MetricCard
               title="Total Input Tokens"
               value={formatTokens(data.total_input_tokens)}
@@ -423,92 +363,68 @@ export function AnalyticsPage() {
             />
           </div>
 
-          <div className="bg-white border-[3px] border-black rounded-md shadow-brutal p-6 flex flex-col mb-8 min-h-[400px]">
+          <div className="bg-surface border border-line rounded-2xl p-5 flex flex-col mb-5 min-h-[400px]">
             <SectionTitle icon={RiBarChartBoxLine} title="Token Consumption Trend" />
             <div className="flex-1 w-full h-full min-h-[300px]">
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={chartData} margin={{ top: 5, right: 30, left: 20, bottom: 5 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e0e0e0" vertical={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--color-line)" vertical={false} />
                   <XAxis
                     dataKey="date"
-                    axisLine={{ stroke: '#000', strokeWidth: 2 }}
-                    tickLine={{ stroke: '#000' }}
-                    tick={{ fill: '#555', fontSize: 11, fontFamily: 'Space Mono' }}
+                    {...chartAxis}
                     dy={10}
                   />
                   <YAxis
                     yAxisId="tokens"
-                    axisLine={{ stroke: '#000', strokeWidth: 2 }}
-                    tickLine={{ stroke: '#000' }}
-                    tick={{ fill: '#555', fontSize: 11, fontFamily: 'Space Mono' }}
+                    {...chartAxis}
                     tickFormatter={(v: number) => formatTokens(v)}
                     dx={-10}
                   />
                   <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#fff',
-                      border: '3px solid #000',
-                      borderRadius: '6px',
-                      boxShadow: '4px 4px 0 0 #000',
-                      fontFamily: 'Space Mono',
-                    }}
-                    itemStyle={{ fontWeight: 'bold' }}
+                    contentStyle={chartTooltip}
                     formatter={(value: number) => value.toLocaleString()}
                   />
                   <Legend
                     wrapperStyle={{
                       paddingTop: '20px',
-                      fontFamily: 'Space Mono',
-                      fontWeight: 'bold',
-                      textTransform: 'uppercase',
+                      fontWeight: 500,
                       fontSize: '11px',
                     }}
                   />
-                  <Line yAxisId="tokens" type="monotone" dataKey="total_input_tokens" name="Input (total)" stroke="#3b60e4" strokeWidth={3} dot={{ r: 3 }} activeDot={{ r: 5 }} />
-                  <Line yAxisId="tokens" type="monotone" dataKey="cached_input_tokens" name="Input (cached)" stroke="#2f855a" strokeWidth={2} strokeDasharray="4 3" dot={{ r: 2 }} activeDot={{ r: 4 }} />
-                  <Line yAxisId="tokens" type="monotone" dataKey="uncached_input_tokens" name="Input (uncached)" stroke="#dd6b20" strokeWidth={2} strokeDasharray="4 3" dot={{ r: 2 }} activeDot={{ r: 4 }} />
-                  <Line yAxisId="tokens" type="monotone" dataKey="output_tokens" name="Output" stroke="#e53e3e" strokeWidth={3} dot={{ r: 3 }} activeDot={{ r: 5 }} />
+                  <Line yAxisId="tokens" type="monotone" dataKey="total_input_tokens" name="Input (total)" stroke="var(--color-accent)" strokeWidth={3} dot={{ r: 3 }} activeDot={{ r: 5 }} />
+                  <Line yAxisId="tokens" type="monotone" dataKey="cached_input_tokens" name="Input (cached)" stroke="var(--color-ok)" strokeWidth={2} strokeDasharray="4 3" dot={{ r: 2 }} activeDot={{ r: 4 }} />
+                  <Line yAxisId="tokens" type="monotone" dataKey="uncached_input_tokens" name="Input (uncached)" stroke="var(--color-warn)" strokeWidth={2} strokeDasharray="4 3" dot={{ r: 2 }} activeDot={{ r: 4 }} />
+                  <Line yAxisId="tokens" type="monotone" dataKey="output_tokens" name="Output" stroke="var(--color-err)" strokeWidth={3} dot={{ r: 3 }} activeDot={{ r: 5 }} />
                 </LineChart>
               </ResponsiveContainer>
             </div>
           </div>
 
-          <div className="bg-white border-[3px] border-black rounded-md shadow-brutal p-6 flex flex-col mb-8 min-h-[280px]">
+          <div className="bg-surface border border-line rounded-2xl p-5 flex flex-col mb-5 min-h-[280px]">
             <div className="flex items-baseline justify-between mb-4">
               <SectionTitle icon={RiTeamLine} title="Sessions Created" />
-              <span className="text-[0.75rem] text-ink-soft font-mono">
+              <span className="text-xs text-ink-soft">
                 {totalSessions.toLocaleString()} total over {chartData.length} days
               </span>
             </div>
             <div className="flex-1 w-full min-h-[220px]">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={chartData} margin={{ top: 5, right: 30, left: 20, bottom: 45 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e0e0e0" vertical={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--color-line)" vertical={false} />
                   <XAxis
                     dataKey="date"
-                    axisLine={{ stroke: '#000', strokeWidth: 2 }}
-                    tickLine={{ stroke: '#000' }}
-                    tick={{ fill: '#555', fontSize: 11, fontFamily: 'Space Mono' }}
+                    {...chartAxis}
                     dy={10}
                   />
                   <YAxis
                     allowDecimals={false}
-                    axisLine={{ stroke: '#000', strokeWidth: 2 }}
-                    tickLine={{ stroke: '#000' }}
-                    tick={{ fill: '#555', fontSize: 11, fontFamily: 'Space Mono' }}
+                    {...chartAxis}
                     dx={-10}
                   />
                   <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#fff',
-                      border: '3px solid #000',
-                      borderRadius: '6px',
-                      boxShadow: '4px 4px 0 0 #000',
-                      fontFamily: 'Space Mono',
-                    }}
-                    itemStyle={{ fontWeight: 'bold' }}
+                    contentStyle={chartTooltip}
                   />
-                  <Bar dataKey="sessions_created" name="Sessions" fill="#2f855a" stroke="#000" strokeWidth={1.5} />
+                  <Bar dataKey="sessions_created" name="Sessions" fill="var(--color-ok)" />
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -516,32 +432,32 @@ export function AnalyticsPage() {
 
           <div className="mb-8">
             <SectionTitle icon={RiHistoryLine} title="Last 7 Days Detail" />
-            <div className="bg-white border-[3px] border-black rounded-md shadow-brutal overflow-x-auto">
-              <table className="w-full border-separate border-spacing-0">
+            <div className="bg-surface border border-line rounded-2xl overflow-x-auto">
+              <table className="data-table">
                 <thead>
                   <tr>
-                    <th className={thCell}>Date</th>
-                    <th className={`${thCell} text-right`}>Input</th>
-                    <th className={`${thCell} text-right`}>Output</th>
-                    <th className={`${thCell} text-right`}>Cached</th>
-                    <th className={`${thCell} text-right`}>Cost</th>
-                    <th className={`${thCell} text-right`}>Sessions</th>
+                    <th>Date</th>
+                    <th className="text-right">Input</th>
+                    <th className="text-right">Output</th>
+                    <th className="text-right">Cached</th>
+                    <th className="text-right">Cost</th>
+                    <th className="text-right">Sessions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {last7Days.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="px-6 py-8 text-center text-ink-soft text-[0.85rem]">
+                      <td colSpan={6} className="px-6 py-8 text-center text-ink-soft text-[13px]">
                         No activity recorded.
                       </td>
                     </tr>
                   )}
                   {last7Days.map((day) => (
-                    <tr key={day.date} className="hover:bg-gray-50">
-                      <td className={tdCell}>{day.date}</td>
-                      <td className={`${tdCell} text-right`}>{day.input_tokens.toLocaleString()}</td>
-                      <td className={`${tdCell} text-right`}>{day.output_tokens.toLocaleString()}</td>
-                      <td className={`${tdCell} text-right`}>
+                    <tr key={day.date}>
+                      <td>{day.date}</td>
+                      <td className="text-right">{day.input_tokens.toLocaleString()}</td>
+                      <td className="text-right">{day.output_tokens.toLocaleString()}</td>
+                      <td className="text-right">
                         {day.cached_input_tokens.toLocaleString()}
                         {day.cache_creation_input_tokens > 0 && (
                           <span className="text-ink-soft">
@@ -550,8 +466,8 @@ export function AnalyticsPage() {
                           </span>
                         )}
                       </td>
-                      <td className={`${tdCell} text-right`}>{formatMicroUsd(day.cost_micro_usd)}</td>
-                      <td className={`${tdCell} text-right`}>{day.sessions_created}</td>
+                      <td className="text-right">{formatMicroUsd(day.cost_micro_usd)}</td>
+                      <td className="text-right">{day.sessions_created}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -561,35 +477,35 @@ export function AnalyticsPage() {
 
           <div className="mb-10">
             <SectionTitle icon={RiCpuLine} title="Per-Model Breakdown" />
-            <div className="bg-white border-[3px] border-black rounded-md shadow-brutal overflow-x-auto">
-              <table className="w-full border-separate border-spacing-0">
+            <div className="bg-surface border border-line rounded-2xl overflow-x-auto">
+              <table className="data-table">
                 <thead>
                   <tr>
-                    <th className={thCell}>Model</th>
-                    <th className={`${thCell} text-right`}>Calls</th>
-                    <th className={`${thCell} text-right`}>Input</th>
-                    <th className={`${thCell} text-right`}>Output</th>
-                    <th className={`${thCell} text-right`}>Cached</th>
-                    <th className={`${thCell} text-right`}>Cost</th>
+                    <th>Model</th>
+                    <th className="text-right">Calls</th>
+                    <th className="text-right">Input</th>
+                    <th className="text-right">Output</th>
+                    <th className="text-right">Cached</th>
+                    <th className="text-right">Cost</th>
                   </tr>
                 </thead>
                 <tbody>
                   {data.by_model.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="px-6 py-8 text-center text-ink-soft text-[0.85rem]">
+                      <td colSpan={6} className="px-6 py-8 text-center text-ink-soft text-[13px]">
                         No LLM calls recorded in this window.
                       </td>
                     </tr>
                   )}
                   {data.by_model.map((m) => (
-                    <tr key={m.model} className="hover:bg-gray-50">
-                      <td className={tdCell}>
-                        <span className="font-bold break-all">{m.model}</span>
+                    <tr key={m.model}>
+                      <td>
+                        <span className="font-medium break-all">{m.model}</span>
                       </td>
-                      <td className={`${tdCell} text-right`}>{m.call_count.toLocaleString()}</td>
-                      <td className={`${tdCell} text-right`}>{formatTokens(m.input_tokens)}</td>
-                      <td className={`${tdCell} text-right`}>{formatTokens(m.output_tokens)}</td>
-                      <td className={`${tdCell} text-right`}>
+                      <td className="text-right">{m.call_count.toLocaleString()}</td>
+                      <td className="text-right">{formatTokens(m.input_tokens)}</td>
+                      <td className="text-right">{formatTokens(m.output_tokens)}</td>
+                      <td className="text-right">
                         {formatTokens(m.cached_input_tokens)}
                         {m.cache_creation_input_tokens > 0 && (
                           <span className="text-ink-soft">
@@ -598,7 +514,7 @@ export function AnalyticsPage() {
                           </span>
                         )}
                       </td>
-                      <td className={`${tdCell} text-right`}>{formatMicroUsd(m.cost_micro_usd)}</td>
+                      <td className="text-right">{formatMicroUsd(m.cost_micro_usd)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -608,37 +524,37 @@ export function AnalyticsPage() {
 
           <div className="mb-10">
             <SectionTitle icon={RiBrainLine} title="Per-Thinking-Effort Breakdown" />
-            <div className="bg-white border-[3px] border-black rounded-md shadow-brutal overflow-x-auto">
-              <table className="w-full border-separate border-spacing-0">
+            <div className="bg-surface border border-line rounded-2xl overflow-x-auto">
+              <table className="data-table">
                 <thead>
                   <tr>
-                    <th className={thCell}>Thinking Effort</th>
-                    <th className={`${thCell} text-right`}>Calls</th>
-                    <th className={`${thCell} text-right`}>Input</th>
-                    <th className={`${thCell} text-right`}>Output</th>
-                    <th className={`${thCell} text-right`}>Cached</th>
-                    <th className={`${thCell} text-right`}>Cost</th>
+                    <th>Thinking Effort</th>
+                    <th className="text-right">Calls</th>
+                    <th className="text-right">Input</th>
+                    <th className="text-right">Output</th>
+                    <th className="text-right">Cached</th>
+                    <th className="text-right">Cost</th>
                   </tr>
                 </thead>
                 <tbody>
                   {data.by_reasoning_effort.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="px-6 py-8 text-center text-ink-soft text-[0.85rem]">
+                      <td colSpan={6} className="px-6 py-8 text-center text-ink-soft text-[13px]">
                         No LLM calls recorded in this window.
                       </td>
                     </tr>
                   )}
                   {data.by_reasoning_effort.map((r) => (
-                    <tr key={r.reasoning_effort ?? 'not-specified'} className="hover:bg-gray-50">
-                      <td className={tdCell}>
-                        <span className="font-bold">
+                    <tr key={r.reasoning_effort ?? 'not-specified'}>
+                      <td>
+                        <span className="font-medium">
                           {r.reasoning_effort ?? 'Not specified'}
                         </span>
                       </td>
-                      <td className={`${tdCell} text-right`}>{r.call_count.toLocaleString()}</td>
-                      <td className={`${tdCell} text-right`}>{formatTokens(r.input_tokens)}</td>
-                      <td className={`${tdCell} text-right`}>{formatTokens(r.output_tokens)}</td>
-                      <td className={`${tdCell} text-right`}>
+                      <td className="text-right">{r.call_count.toLocaleString()}</td>
+                      <td className="text-right">{formatTokens(r.input_tokens)}</td>
+                      <td className="text-right">{formatTokens(r.output_tokens)}</td>
+                      <td className="text-right">
                         {formatTokens(r.cached_input_tokens)}
                         {r.cache_creation_input_tokens > 0 && (
                           <span className="text-ink-soft">
@@ -647,7 +563,7 @@ export function AnalyticsPage() {
                           </span>
                         )}
                       </td>
-                      <td className={`${tdCell} text-right`}>{formatMicroUsd(r.cost_micro_usd)}</td>
+                      <td className="text-right">{formatMicroUsd(r.cost_micro_usd)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -657,35 +573,35 @@ export function AnalyticsPage() {
 
           <div className="mb-10">
             <SectionTitle icon={RiPriceTag3Line} title="Per-Reason Breakdown" />
-            <div className="bg-white border-[3px] border-black rounded-md shadow-brutal overflow-x-auto">
-              <table className="w-full border-separate border-spacing-0">
+            <div className="bg-surface border border-line rounded-2xl overflow-x-auto">
+              <table className="data-table">
                 <thead>
                   <tr>
-                    <th className={thCell}>Reason</th>
-                    <th className={`${thCell} text-right`}>Calls</th>
-                    <th className={`${thCell} text-right`}>Input</th>
-                    <th className={`${thCell} text-right`}>Output</th>
-                    <th className={`${thCell} text-right`}>Cached</th>
-                    <th className={`${thCell} text-right`}>Cost</th>
+                    <th>Reason</th>
+                    <th className="text-right">Calls</th>
+                    <th className="text-right">Input</th>
+                    <th className="text-right">Output</th>
+                    <th className="text-right">Cached</th>
+                    <th className="text-right">Cost</th>
                   </tr>
                 </thead>
                 <tbody>
                   {data.by_reason.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="px-6 py-8 text-center text-ink-soft text-[0.85rem]">
+                      <td colSpan={6} className="px-6 py-8 text-center text-ink-soft text-[13px]">
                         No LLM calls recorded in this window.
                       </td>
                     </tr>
                   )}
                   {data.by_reason.map((r) => (
-                    <tr key={r.reason} className="hover:bg-gray-50">
-                      <td className={tdCell}>
-                        <span className="font-bold">{r.reason}</span>
+                    <tr key={r.reason}>
+                      <td>
+                        <span className="font-medium">{r.reason}</span>
                       </td>
-                      <td className={`${tdCell} text-right`}>{r.call_count.toLocaleString()}</td>
-                      <td className={`${tdCell} text-right`}>{formatTokens(r.input_tokens)}</td>
-                      <td className={`${tdCell} text-right`}>{formatTokens(r.output_tokens)}</td>
-                      <td className={`${tdCell} text-right`}>
+                      <td className="text-right">{r.call_count.toLocaleString()}</td>
+                      <td className="text-right">{formatTokens(r.input_tokens)}</td>
+                      <td className="text-right">{formatTokens(r.output_tokens)}</td>
+                      <td className="text-right">
                         {formatTokens(r.cached_input_tokens)}
                         {r.cache_creation_input_tokens > 0 && (
                           <span className="text-ink-soft">
@@ -694,7 +610,7 @@ export function AnalyticsPage() {
                           </span>
                         )}
                       </td>
-                      <td className={`${tdCell} text-right`}>{formatMicroUsd(r.cost_micro_usd)}</td>
+                      <td className="text-right">{formatMicroUsd(r.cost_micro_usd)}</td>
                     </tr>
                   ))}
                 </tbody>

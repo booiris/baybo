@@ -1,3 +1,4 @@
+import { Button } from '../../components/Button';
 import { useEffect, useRef, useState } from 'react';
 import { RiCheckLine, RiCloseLine, RiQuestionLine } from 'react-icons/ri';
 
@@ -162,14 +163,14 @@ export function QuestionCard({
   const submitDisabled = submitting || !connected || !allAnswered;
 
   return (
-    <div ref={cardRef} className="border-2 border-black bg-white rounded-md shadow-brutal-sm p-3 flex flex-col gap-2.5">
+    <div ref={cardRef} className="border border-line bg-surface rounded-2xl shadow-card p-4 flex flex-col gap-2.5">
       <div className="flex items-baseline justify-between gap-2">
-        <span className="font-bold uppercase tracking-wider text-sm flex items-center gap-1.5">
+        <span className="font-medium text-sm flex items-center gap-1.5">
           <RiQuestionLine className="text-base shrink-0" />
           Question
         </span>
         {queuedCount > 0 ? (
-          <span className="shrink-0 px-1.5 py-0.5 rounded border border-black bg-canvas font-mono text-[11px] font-bold">
+          <span className="shrink-0 px-1.5 py-0.5 rounded border border-line bg-canvas text-[11px] font-medium">
             +{queuedCount} waiting
           </span>
         ) : null}
@@ -187,10 +188,10 @@ export function QuestionCard({
               aria-selected={active}
               onFocus={() => onTabChange(idx)}
               onClick={() => onTabChange(idx)}
-              className={`px-2 py-0.5 border-2 rounded font-mono text-xs flex items-center gap-1 cursor-pointer transition-colors ${
+              className={`px-2 py-0.5 border rounded text-xs flex items-center gap-1 cursor-pointer transition-colors ${
                 active
-                  ? 'border-black bg-brand text-ink font-bold'
-                  : 'border-black/30 bg-canvas text-ink-soft hover:border-black hover:text-ink'
+                  ? 'border-accent bg-selected text-accent font-medium'
+                  : 'border-line bg-canvas text-ink-soft hover:border-accent/50 hover:text-ink'
               }`}
             >
               {answered ? <RiCheckLine className="text-xs shrink-0" aria-label="answered" /> : null}
@@ -210,10 +211,10 @@ export function QuestionCard({
           return (
             <label
               key={`${opt.label}-${optIdx}`}
-              className={`flex items-start gap-2 px-2.5 py-2 border-2 rounded-md cursor-pointer transition-colors ${
+              className={`flex items-start gap-2 px-2.5 py-2 border rounded-md cursor-pointer transition-colors ${
                 checked
-                  ? 'border-black bg-brand/20'
-                  : 'border-black/25 bg-canvas/50 hover:border-black'
+                  ? 'border-accent bg-selected'
+                  : 'border-line bg-canvas/50 hover:border-accent/50'
               }`}
             >
               <input
@@ -231,7 +232,7 @@ export function QuestionCard({
               />
               <span className="flex flex-col min-w-0 flex-1">
                 <span className="text-sm font-semibold text-ink break-words [overflow-wrap:anywhere]">
-                  <span className="font-mono text-[11px] text-ink-soft mr-1.5">
+                  <span className="text-[11px] text-ink-soft mr-1.5">
                     {optIdx + 1}.
                   </span>
                   {opt.label}
@@ -254,32 +255,32 @@ export function QuestionCard({
         onChange={(e) => setOtherText(safeTab, e.target.value, current.multi_select)}
         placeholder="Other…"
         aria-label={`Other answer for ${current.header}`}
-        className="w-full resize-y px-2.5 py-1.5 border-2 border-black/40 focus:border-black rounded-md bg-white text-sm font-sans focus:outline-none placeholder:text-ink-soft/70"
+        className="w-full resize-y px-2.5 py-1.5 border border-line focus:border-accent rounded-md bg-white text-sm font-sans focus:outline-none placeholder:text-ink-soft/70"
       />
 
       {!connected ? (
-        <div className="text-[0.7rem] font-mono uppercase tracking-wider text-warn">
+        <div className="text-[0.7rem] text-warn">
           Waiting for connection — buttons disabled until the WS is back.
         </div>
       ) : null}
 
       <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
         <div className="flex gap-2 flex-wrap">
-          <button
+          <Button
             type="button"
             onClick={submitAnswers}
             disabled={submitDisabled}
-            className="px-3 py-1.5 bg-brand text-ink border-2 border-black rounded-md shadow-brutal-sm font-bold uppercase tracking-wider text-[0.75rem] hover:bg-brand-hover active:translate-x-[2px] active:translate-y-[2px] active:shadow-none cursor-pointer flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed disabled:active:translate-x-0 disabled:active:translate-y-0 disabled:active:shadow-brutal-sm"
+            variant="primary"
           >
             <RiCheckLine /> Submit
-          </button>
+          </Button>
           <div
             role="group"
             aria-label="Cancel ask"
             className={`flex w-24 overflow-hidden rounded-md ${
               confirmingCancel
                 ? 'border border-ink/25 bg-canvas/60'
-                : 'border-2 border-black bg-white text-ink shadow-brutal-sm'
+                : 'border border-line bg-surface text-ink'
             }`}
             onBlur={(event) => {
               if (!event.currentTarget.contains(event.relatedTarget)) setConfirmingCancel(false);
@@ -304,8 +305,8 @@ export function QuestionCard({
               disabled={submitting || !connected}
               className={`flex flex-1 items-center justify-center focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink disabled:opacity-50 disabled:cursor-not-allowed ${
                 confirmingCancel
-                  ? 'text-ink hover:bg-err/10 hover:text-red-800'
-                  : 'py-1.5 text-xs font-bold uppercase tracking-wider hover:bg-gray-100'
+                  ? 'text-ink hover:bg-err/10 hover:text-err'
+                  : 'py-1.5 text-xs font-medium hover:bg-hover'
               }`}
             >
               {confirmingCancel ? <RiCheckLine aria-hidden="true" size={18} /> : 'Cancel ask'}
@@ -327,7 +328,7 @@ export function QuestionCard({
             )}
           </div>
         </div>
-        {questions.length > 1 ? <span className="text-[11px] font-mono text-ink-soft">←/→ tabs</span> : null}
+        {questions.length > 1 ? <span className="text-[11px] text-ink-soft">←/→ tabs</span> : null}
       </div>
     </div>
   );

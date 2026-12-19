@@ -1993,6 +1993,54 @@ async fn authed_device_request(
     serde_json::from_slice(&bytes).expect("response is json")
 }
 
+#[tokio::test]
+async fn session_usage_only_counts_calls_for_the_requested_chat() {
+    use baybo_cost::CostRecord;
+    use baybo_model::{CallReason, MicroUsd, SpanId, TurnId};
+
+    let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
+    let router = build_router(build_admin_state(&tg));
+    let created = post(&router, "/v1/chat/sessions", Body::empty(), StatusCode::OK).await;
+    let id = created["session_id"].as_str().unwrap();
+    let uri = format!("/v1/chat/sessions/{id}/usage");
+    assert_eq!(get(&router, &uri, StatusCode::OK).await["calls"], 0);
+    for sid in [id, "another-session", id] {
+        tg.deps
+            .stores
+            .cost
+            .record(&CostRecord {
+                user_id: "test".into(),
+                session_id: SessionId::from(sid),
+                turn_id: TurnId::new(),
+                span_id: SpanId::new(),
+                reason: CallReason::Chat,
+                model: "model".into(),
+                reasoning_effort: None,
+                input_tokens: 100,
+                output_tokens: 50,
+                cached_input_tokens: 20,
+                cache_creation_input_tokens: 10,
+                cost_usd: MicroUsd::ZERO,
+                timestamp: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        get(&router, &uri, StatusCode::OK).await,
+        json!({
+            "calls": 2, "input_tokens": 200, "output_tokens": 100,
+            "cached_input_tokens": 40, "cache_creation_input_tokens": 20
+        })
+    );
+    get(
+        &router,
+        "/v1/chat/sessions/another-session/usage",
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+}
+
 // Per-session model switch: `PUT /v1/chat/sessions/{id}/model` rejects
 // an unknown entry name, persists a valid pin (no live actor in this
 // harness, so it takes the persist-directly branch), surfaces it on the

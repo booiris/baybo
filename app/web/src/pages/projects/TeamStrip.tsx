@@ -24,9 +24,9 @@ const MAX_AGENTS = 16;
 /// "@handle · from the name, and never changes" — rather than in a paragraph
 /// under the input, so a field and everything true about it are one thing to
 /// read instead of two.
-const fieldLabel = 'font-mono text-[0.6rem] font-bold uppercase tracking-[0.12em] text-ink-soft';
+const fieldLabel = 'text-[11px] font-medium text-ink-soft';
 const fieldBox =
-  'border-2 border-black rounded-md bg-canvas px-2.5 py-[7px] font-mono text-[0.74rem]';
+  'border border-line rounded-md bg-canvas px-2.5 py-[7px] text-xs';
 
 /// A field whose value is chosen rather than typed. Same box as the rest of
 /// the form, opened by a press — not a native `<select>`, which draws an
@@ -98,7 +98,7 @@ export function TeamStrip({
           }}
           // A seat's own size. At 24px in a row of 26px faces it sat a pixel
           // proud at both ends of the row.
-          className={`${AVATAR_BOX.lg} rounded-full border-2 border-dashed border-ink-soft text-ink-soft flex items-center justify-center hover:border-black hover:text-ink shrink-0`}
+          className={`${AVATAR_BOX.lg} rounded-full border border-dashed border-ink-soft text-ink-soft flex items-center justify-center hover:border-accent/50 hover:text-ink shrink-0`}
         >
           <RiAddLine className="text-xs" />
         </button>
@@ -126,7 +126,7 @@ export function TeamStrip({
 /// A face and nothing else. The handle rides in the tooltip, because a roster
 /// of up to 16 named pills is wider than the header it sits in, and because
 /// the avatar is what the operator already recognises everywhere else on the
-/// board. The lead wears a gold halo rather than a gold chip — with a real
+/// board. The lead wears a blue halo — with a real
 /// portrait drawn over it, a tinted background is invisible.
 function TeamMemberChip({
   agent,
@@ -227,11 +227,11 @@ function HireAgentForm({
 
   return (
     <div
-      className="fixed inset-0 z-40 bg-black/40 flex items-start justify-center p-6 overflow-y-auto"
+      className="fixed inset-0 z-40 bg-ink/25 flex items-start justify-center p-6 overflow-y-auto"
       onClick={onCancel}
     >
       <form
-        className="bg-surface border-[3px] border-black rounded-md shadow-brutal w-full max-w-md my-auto"
+        className="bg-surface border border-line rounded-2xl shadow-panel w-full max-w-md my-auto"
         onClick={(event) => {
           event.stopPropagation();
         }}
@@ -254,8 +254,8 @@ function HireAgentForm({
           });
         }}
       >
-        <div className="flex items-center gap-2 px-4 pt-3 pb-1 font-mono text-[0.66rem] text-ink-soft">
-          <span className="font-bold text-ink">New agent</span>
+        <div className="flex items-center gap-2 px-4 pt-3 pb-1 text-xs text-ink-soft">
+          <span className="font-medium text-ink">New agent</span>
           <button
             type="button"
             className="ml-auto cursor-pointer px-1"
@@ -285,7 +285,7 @@ function HireAgentForm({
               className={`${fieldBox} ${problem === null ? '' : 'border-err'}`}
             />
             {problem === null ? null : (
-              <span className="font-mono text-[0.6rem] text-err">{problem}</span>
+              <span className="text-[11px] text-err">{problem}</span>
             )}
           </label>
           <label className="flex flex-col gap-1">
@@ -326,23 +326,21 @@ function HireAgentForm({
             />
           </div>
           {error !== null ? (
-            <p className="border-2 border-err text-err rounded-md px-2 py-1 font-mono text-[0.68rem] break-words">
+            <p className="border border-err text-err rounded-md px-2 py-1 text-xs break-words">
               {error}
             </p>
           ) : null}
         </div>
 
-        <div className="flex items-center gap-3 px-4 py-3 border-t-2 border-black bg-canvas">
-          <p className="font-mono text-[0.58rem] text-ink-soft leading-snug">
+        <div className="flex items-center gap-3 px-4 py-3 border-t border-line bg-canvas">
+          <p className="text-[11px] text-ink-soft leading-snug">
             team {teamSize}/{maxAgents} · the lead hires against the same cap, and cannot choose
             either of these two.
           </p>
           <button
             type="submit"
             disabled={busy || name.trim() === '' || role.trim() === '' || problem !== null}
-            // Dark on gold. White on this brand fails contrast, which is why
-            // the design system says to pair it with ink.
-            className="ml-auto shrink-0 border-2 border-black rounded-md px-3 py-1 font-mono text-[0.68rem] font-bold bg-brand text-ink disabled:opacity-50"
+            className="ml-auto shrink-0 border border-line rounded-md px-3 py-1 text-xs font-medium bg-brand text-ink disabled:opacity-50"
           >
             {busy ? 'Creating…' : 'Create agent'}
           </button>

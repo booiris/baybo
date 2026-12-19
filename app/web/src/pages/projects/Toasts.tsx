@@ -15,7 +15,7 @@ const TOAST_MS = 4000;
 const ACTIONABLE_MS = 10_000;
 
 const TONE_STYLE: Record<ToastTone, string> = {
-  ok: 'border-black bg-ink text-canvas',
+  ok: 'border-line bg-ink text-canvas',
   warn: 'border-warn bg-warn text-white',
   err: 'border-err bg-err text-white',
 };
@@ -70,7 +70,7 @@ export function ToastStack({
         <div
           key={toast.id}
           role="status"
-          className={`pointer-events-auto flex items-center gap-3 border-2 rounded-md shadow-brutal-sm px-4 py-2 font-mono text-[0.78rem] font-bold ${TONE_STYLE[toast.tone]}`}
+          className={`pointer-events-auto flex items-center gap-3 border rounded-md shadow-card px-4 py-2 text-[13px] font-medium ${TONE_STYLE[toast.tone]}`}
         >
           <span aria-hidden="true">{TONE_GLYPH[toast.tone]}</span>
           <span>{toast.text}</span>

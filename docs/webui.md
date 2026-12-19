@@ -2,7 +2,7 @@
 
 > This file covers the **embedded-dashboard infrastructure** (build, embed, codegen, asset serving, design tokens) and the **trace viewer's polling model** (last section). For the **chat UI's features** — conversations, folders, the composer, slash-command completion, the input-history ring, the interjection queue, thread/turn rendering, and the WebSocket data flow — see [`web-chat.md`](web-chat.md).
 
-The admin TCP listener serves an embedded React dashboard baked into the gateway binary. Sources live in `app/web/` — the pnpm workspace package `baybo-web` (React 19 + TypeScript + Vite + Tailwind v4 + react-router + react-icons, plus recharts, react-markdown/remark-gfm/remark-math/rehype-katex, and @dnd-kit; neo-brutalist visual style). `crates/gateway/build.rs` walks `app/web/dist/` at compile time, zstd-compresses every asset, and emits `$OUT_DIR/webui_assets.rs` with one `WebAsset { …, content_zst: include_bytes!(…) }` arm per asset — no runtime embedding crate (no `rust-embed`, no `mime_guess`). `api::webui::serve` lazily decompresses each asset on first request via a `DECOMPRESSED_ASSETS: OnceLock<…>` cache. It is mounted as the admin router fallback so `/`, `/assets/...`, and any unmatched path resolve there while `/healthz`, `/readyz`, and `/v1/*` keep their explicit handlers.
+The admin TCP listener serves an embedded React dashboard baked into the gateway binary. Sources live in `app/web/` — the pnpm workspace package `baybo-web` (React 19 + TypeScript + Vite + Tailwind v4 + react-router + react-icons, plus recharts, react-markdown/remark-gfm/remark-math/rehype-katex, and @dnd-kit). `crates/gateway/build.rs` walks `app/web/dist/` at compile time, zstd-compresses every asset, and emits `$OUT_DIR/webui_assets.rs` with one `WebAsset { …, content_zst: include_bytes!(…) }` arm per asset — no runtime embedding crate (no `rust-embed`, no `mime_guess`). `api::webui::serve` lazily decompresses each asset on first request via a `DECOMPRESSED_ASSETS: OnceLock<…>` cache. It is mounted as the admin router fallback so `/`, `/assets/...`, and any unmatched path resolve there while `/healthz`, `/readyz`, and `/v1/*` keep their explicit handlers.
 
 - TS tooling is **pnpm** repo-wide (the root workspace's lockfile is `pnpm-lock.yaml`, with members declared in `pnpm-workspace.yaml`: `app/web`, `sidecars/*/*`, `bench/bench-web/web`; the iOS transcript webview `app/ios/web` is a standalone pnpm project with its own lockfile — not a stray). Never invoke `npm` — `npm ci`, `npm install`, `npm run …` all route through `pnpm` equivalents below.
 - Ship a real dashboard: `pnpm install && pnpm --filter baybo-web build && cargo build --release -p baybo-gateway`. The Vite output lands in `app/web/dist/` (gitignored) and gets embedded on the next cargo build.
@@ -11,10 +11,24 @@ The admin TCP listener serves an embedded React dashboard baked into the gateway
 - Wire the escape hatch into your editor's rust-analyzer config (`rust-analyzer.cargo.extraEnv`) so an in-progress `app/web` edit doesn't redden the Rust tree — editor config dirs (`.vscode/`, `.zed/`, `.idea/`) are gitignored, so each user sets it locally. Don't export it shell-wide: a terminal `cargo build` is the only thing that tells you the dashboard is broken.
 - UI iteration (HMR): run `cargo run -- gateway start` (debug gateway on 127.0.0.1:8888) and `pnpm --filter baybo-web dev` (Vite on :5173) in parallel. `app/web/vite.config.ts` proxies `/v1`, `/healthz`, and `/readyz` to 8888, so the browser only hits the Vite origin and no CORS config is needed. For cross-origin setups, add the Vite origin to `gateway.cors_allowed_origins` in `baybo.json` and override base URL via LoginScreen → Advanced.
 - Asset caching: `index.html` is served with `Cache-Control: no-cache` so bundle-hash rotations take effect on next load; hashed `/assets/*` are `immutable`. `/assets/<missing>` returns 404 (not an SPA fallback) so a stale script tag can't be served as HTML and break module loading.
-- **Fonts.** Inter / Space Mono come from the Google Fonts CDN (`app/web/index.html`), but KaTeX's math faces are **self-hosted**: `main.tsx` imports `katex/dist/katex.min.css`, so Vite emits the font files it references into `dist/assets` (59 files, 1.03 MB — the 60th, a 3.6 KB woff2, falls under Vite's 4 KB `assetsInlineLimit` and becomes a data URI in the CSS), and `build.rs` embeds each one, so math renders on a box with no internet. Measured cost in the binary: **~855 KB** after `zstd -19` (the woff/woff2 containers barely compress; the ~500 KB of TTFs do). The woff and ttf fallbacks are dead weight for any browser that can run this React 19 bundle — every one of them has supported woff2 for years — but pruning them means shipping and maintaining a patched copy of KaTeX's stylesheet, which is the worse trade at this size. `mime_for` in `crates/gateway/build.rs` already maps `woff`/`woff2`/`ttf`, so no serving change was needed.
+- **Fonts.** UI and code use system fonts. KaTeX's math faces are **self-hosted**. `main.tsx` imports `katex/dist/katex.min.css`, so Vite emits the font files it references into `dist/assets` (59 files, 1.03 MB — the 60th, a 3.6 KB woff2, falls under Vite's 4 KB `assetsInlineLimit` and becomes a data URI in the CSS), and `build.rs` embeds each one, so math renders on a box with no internet. Measured cost in the binary: **~855 KB** after `zstd -19` (the woff/woff2 containers barely compress; the ~500 KB of TTFs do). The woff and ttf fallbacks are dead weight for any browser that can run this React 19 bundle — every one of them has supported woff2 for years — but pruning them means shipping and maintaining a patched copy of KaTeX's stylesheet, which is the worse trade at this size. `mime_for` in `crates/gateway/build.rs` already maps `woff`/`woff2`/`ttf`, so no serving change was needed.
 - The webui is unauthenticated on purpose. The bundle is inert HTML/JS; every privileged data path still goes through `/v1/*` and its bearer-token gate.
 - Admin API types are generated: `docs/openapi.json` is produced by `baybo-gateway` (utoipa) and kept in sync by `crates/gateway/tests/openapi_spec_sync.rs` (regen with `UPDATE_OPENAPI=1 cargo test -p baybo-gateway --test all openapi_json_is_in_sync`). The web build runs `openapi-typescript` over that file (`pnpm --filter baybo-web gen:api`, wired into `pnpm --filter baybo-web build`) to emit `app/web/src/api/schema.d.ts`; the runtime client lives in `app/web/src/api/client.ts` (`openapi-fetch` with Bearer auth pre-applied). The gateway derives OpenAPI schemas from its DTOs and from the shared `baybo-model` types used for `AskUser` step summaries.
-- Design tokens (`--color-brand`, `--shadow-brutal*`, `--font-mono`, …) live in `app/web/src/index.css` under Tailwind v4's `@theme` block. Keep the heavy-border + offset-shadow aesthetic consistent when adding new components.
+- Tailwind v4 theme tokens live in `app/web/src/index.css`. Follow the [dashboard design guide](../app/web/web-design.md) when adding components.
+
+## Dashboard routes and data
+
+`App.tsx` loads dashboard pages with React lazy imports and Suspense. Keep
+page-specific dependencies such as charts and the project editor behind those
+imports. The service worker precaches the generated route scripts and styles
+so an installed dashboard can open a previously unvisited page offline.
+API calls still require the gateway.
+
+Logs, analytics, models and cron jobs use `api/useAdminQuery.ts`. Pass a loader
+memoized with the current filters. Changing the loader or retrying immediately
+hides the previous result and aborts the superseded request. Live log events
+belong to the same request as their snapshot. This keeps rows, totals and
+available actions consistent when switching filters or opening the recycle bin.
 
 ## PWA
 
@@ -22,7 +36,7 @@ The dashboard is an installable, offline-capable app: a web app manifest, an ico
 
 **Theme colour lives in two files and must match.** `<meta name="theme-color">` in `index.html` tints the browser tab; `theme_color` in the manifest tints the installed window's chrome, and is captured at install time (an already-installed app needs a reinstall to pick up a change). Neither can reference the other, nor the `index.css` token they copy — so the build compares them and fails on a mismatch rather than shipping an app whose title bar disagrees with its own tab.
 
-It is `--color-canvas` (`#faf6ec`), **not** the brand gold. Gold was the first choice and read as too much: the rail is the only gold surface and it is 48 px down the *left* edge, so a gold top bar sat above a page that is cream everywhere it touches. Canvas makes the chrome continuous with the header strip under it, which is what a theme colour is for. `background_color` is a third, separate thing — the splash behind the icon stays white so the blue tile remains distinct.
+The theme uses `--color-canvas` (`#f8f9fa`). The splash background stays white so the blue icon remains distinct.
 
 **The static half** lives in `app/web/public/`, which Vite copies to the output root verbatim (and which `crates/gateway/build.rs` already watches, so an icon edit rebuilds the bundle). `manifest.webmanifest` is hand-written — one file, reviewable in a diff, no plugin config to read it through. `index.html` carries the `theme-color`, the icon links, and the `apple-mobile-web-app-*` pair Safari still reads instead of `display: standalone`.
 
@@ -54,13 +68,13 @@ One of those numbers is not arbitrary:
 
 **The service worker** is hand-rolled: `app/web/pwa/service-worker.js` (the source, with two placeholders) plus `app/web/pwa/plugin.ts` (a ~120-line Vite plugin that fills them in). `vite-plugin-pwa` was tried and reverted — it pulls workbox and, transitively, 249 packages into a workspace whose whole point is a dependency-light dashboard. Doing it here also lets the precache list be chosen against this gateway's real asset semantics instead of a glob.
 
-The plugin runs in `closeBundle` — the one hook that fires after Vite has copied `public/` — and scans the actual `dist/` tree, so `public/` assets are in the list. It precaches `.html`, `.js`, `.css`, `.woff2`, `.svg`, and `.webmanifest` (26 files today) and deliberately skips KaTeX's `.woff`/`.ttf` fallbacks: they are ~876 KB of the 1.03 MB font payload and no browser that can run this React 19 bundle will ever ask for them. The cache name carries a **content hash** of everything precached, never a timestamp — a rebuild that changed nothing must produce a byte-identical `sw.js`, or every `cargo build` would hand users a "new version" prompt for an identical bundle. Two build-time invariants guard the silent-failure modes: a placeholder that has nothing to substitute, and a precache list missing the shell / a script / a stylesheet, both fail the build.
+The plugin runs in `closeBundle` — the one hook that fires after Vite has copied `public/` — and scans the actual `dist/` tree, so `public/` assets are in the list. It precaches `.html`, `.js`, `.css`, `.woff2`, `.svg`, and `.webmanifest` and deliberately skips KaTeX's `.woff`/`.ttf` fallbacks: they are ~876 KB of the 1.03 MB font payload and no browser that can run this React 19 bundle will ever ask for them. The cache name carries a **content hash** of everything precached, never a timestamp — a rebuild that changed nothing must produce a byte-identical `sw.js`, or every `cargo build` would hand users a "new version" prompt for an identical bundle. Two build-time invariants guard the silent-failure modes: a placeholder that has nothing to substitute, and a precache list missing the shell / a script / a stylesheet, both fail the build.
 
 Runtime strategy:
 
 - **Documents** are network-first with a 4 s timeout, falling back to the precached `/index.html`. The gateway is usually a local process and the bundle it serves is the source of truth; the cache is the offline floor, not the fast path. The timeout bounds the offline-but-not-refused case (captive portal, dropped VPN) that would otherwise hang.
 - **Sub-resources** are cache-first. `/assets/*` is content-hashed so a hit can never be stale, and everything else rotates with the cache name on the next activation.
-- **Google Fonts** get their own cache that is *not* build-scoped — the same bytes across deploys, and re-downloading ~300 KB on every gateway upgrade is waste. The stylesheet `<link>` carries `crossorigin="anonymous"` for this: without it the response is opaque, and an opaque error would pin itself in the font cache forever with no way to tell it from a success. (Self-hosting Inter / Space Mono the way KaTeX's faces already are would remove the third party entirely; not done yet.)
+- The worker only caches same-origin resources. Activation retires the legacy Google Fonts cache.
 - `/v1/*`, `/healthz`, `/readyz` are never touched. A cached, bearer-scoped answer would be a stale lie.
 
 **Updates** never happen under a live page. The worker does not `skipWaiting()` on install, because a dashboard tab is usually mid-something — a streaming turn, a half-typed message. Instead `src/pwa/registerSW.ts` notices the waiting worker and `PwaUpdateBanner` offers a reload (bottom-**right**: the chat composer owns the bottom of the reading band). Two rules in `src/pwa/updates.ts` are the ones that break silently, and they carry the unit tests: a worker reaching `installed` is only an *update* if the page already had a controller (otherwise every first-time visitor is told the app is out of date), and `controllerchange` may only reload when the user asked for it (it also fires when a first worker `clients.claim()`s the page — reloading there is a flash on first visit, and a loop if anything re-registers). A long-lived tab re-checks hourly, and on tab focus at most every 5 minutes.
@@ -78,9 +92,75 @@ Runtime strategy:
 - **On `screenshots` specifically:** Chrome therefore uses its plain install dialog instead of the richer one, and DevTools → Application → Manifest says so with two warnings ("won't be available on desktop / on mobile"). They are expected; the images were built and then dropped. Anything that fills that field has to be captured against **mock data only** (`src/api/mock.ts`, reachable in dev via `?mock=true` with `/v1` proxied to a closed port) — these ship in the repo, ride into the gateway binary, and the browser shows them at install time, so a shot of a live instance would publish the owner's session titles and chat content.
 - The dashboard is laid out desktop-first (`md:` appears five times in the whole app), so an installed phone window opens and works but is not responsive.
 
+## Trace viewer layout
+
+The desktop trace page opens with a call tree and an inspector. The header
+toggles the turn outline for multi-turn sessions and the inspector on any
+session. Drag a separator or focus it and use the arrow keys, Home or End.
+Widths and visibility are saved in `baybo.trace.layout` in local storage.
+Reset layout restores the two-pane view.
+
+Click a trace row or its preview button to inspect it in a drawer. Up and Down
+step through the filtered list across page boundaries. Escape returns focus to
+the current row. List polling pauses while the drawer is open. The session name
+opens the full page directly. Expanding a preview carries the selected node
+and inspector tab to the full page. Going back restores the filters, sort,
+page, page size and scroll position in memory. A failed list query offers
+Retry and clears stale results. A failed page change inside the drawer
+keeps the current preview open so navigation can be retried.
+
+The list searches IDs and stored titles. A name derived from the first input
+is available for display only. The gateway applies the minimum turn count,
+status, session kind and time filters before pagination. Click Session ID,
+Created, Last active, Status or Turns to sort across pages. Columns stores
+hidden fields in `baybo.trace.hiddenColumns`. Name stays visible as the
+entry point for every row.
+
+Tree, Timeline and Graph share selection, expansion and filtering. Graph links
+tools to the model identified by `triggered_by.llm_span_id` in the same step.
+Unmatched tools stay under the step. Filtering keeps the parent of a matching
+tool visible. Child sessions open on their own trace pages.
+
+Timeline displays operations and durations beside a waterfall chart. Thin bars
+represent steps and thicker bars show individual spans. Hover over an operation
+for its position and summary. The ruler and grid follow the visible time window.
+Timeline defaults to a separate scale for each turn. Session aligns all turns
+on one axis. Fold idle gaps initially removes pauses of at least one second
+between turns. Hover over a // mark to see the omitted duration. Ticks, tooltips
+and durations use the original timestamps. The scale includes every timed
+node in loaded traces and all turn summaries, even when filtered.
+
+Drag across the bars to zoom into an interval. A vertical guide follows
+the pointer across rows. When zoomed, drag the ruler to pan or Shift-drag
+to zoom further. Double-click the chart or click the zoom factor to reset.
+Fit selection centers the active node. Switching to Session focuses a turn
+that occupies less than 10% of the full axis. The overview jumps to the
+slowest completed call or cycles through failures. Heat compares siblings by duration. Overview and turn rows
+both use `turnTokens` to include live span usage and fall back to the summary
+for unloaded or stepless turns.
+
+The inspector's Preview tab keeps the existing `?tab=io` link. Preview
+resolves content references and renders sanitization markers as chips.
+The Fields toggle opens the same JSON explorer for structured tool arguments
+and resolved outputs. The JSON tab keeps the stored references. Search matches fields, values and exact
+paths even inside folded objects. Copy path and Copy value act on one row.
+Raw and Copy JSON expose the complete span independent of search and folding.
+
+The navigator uses TanStack Virtual beyond 12 rows. Turn outlines and
+message lists use it beyond 60 rows. The current selection stays mounted for jumps from the overview,
+context breakdown or search. Graph measures a whole step as one row to keep
+its branches together. JSON fields use their own virtual scroll area.
+Turn requests share six slots per viewer, with priority for the selected
+turn. The viewer loads expanded turns in and near the viewport, plus the
+selection. Queued work follows the viewport when scrolling. Search, Failures
+and Load all request the whole session. Counts and the slowest call reflect
+loaded details, with coverage shown until complete. A failed turn has its
+own retry action. Completed requests update the display together on the next frame.
+Leaving the session aborts outstanding turn requests and drops queued work.
+
 ## Trace viewer polling
 
-The per-session trace page (`app/web/src/pages/TraceSessionPage.tsx`) refreshes on a **two-tier, visibility-gated cadence** that stops entirely once nothing is live. There is **one** interval, not two: a tick bumps `refreshKey`, which refetches the overview and cascades into the step trees of every live turn. Its period is `POLL_ACTIVE_MS` (2s) when the selected turn is non-terminal or its tree holds a pending span, and `POLL_TERMINAL_MS` (10s) when the only live thing is another turn in the session or a subagent represented by a jump row. Both are skipped while the tab is hidden (`document.visibilityState !== 'visible'`), and when nothing is live no interval runs at all.
+The per-session trace page (`app/web/src/pages/TraceSessionPage.tsx`) refreshes on a **two-tier, visibility-gated cadence** that stops entirely once nothing is live. There is **one** interval, not two: a tick bumps `refreshKey`, which refetches the overview and cascades into the step trees of loaded and visible live turns. Its period is `POLL_ACTIVE_MS` (2s) when the selected turn is non-terminal or its tree holds a pending span, and `POLL_TERMINAL_MS` (10s) when the only live thing is another turn in the session or a subagent represented by a jump row. Both are skipped while the tab is hidden (`document.visibilityState !== 'visible'`), and when nothing is live no interval runs at all.
 
 The live-subagent clause keeps the page on the **slow** tier after the parent turn settles, so a subagent jump row can eventually move from running to completed. It does not select the fast tier: child trace data is never rendered or fetched on the parent page. `liveSessions` (`components/trace/traceForest.ts`) counts only `pending`/`in_progress`, deliberately **not** `stuck`: a stuck subagent is not producing anything new and must not keep polling forever.
 
@@ -169,7 +249,7 @@ cells, and the free legend row deliberately prints no percentage at all.
 Repeated labels carry their position (`#12 read_file result`): five `read_file`
 calls produce five identically-named segments, and without the index there is no
 way to tell which one is the 40k one. **That position is also the way in** —
-clicking it opens the piece it names: a message scrolls into view in the I/O
+clicking it opens the piece it names: a message scrolls into view in the Preview
 tab (unfolding the "earlier messages" block and expanding the card if the target
 is inside them, or the jump lands on something not mounted), and the tool set,
 which is not a message and has no position of its own, opens the Tools tab

@@ -72,7 +72,7 @@ export function FloatingPanel({
     <div
       ref={root}
       style={{ transitionDuration: `${PANEL_SLIDE_MS}ms` }}
-      className={`absolute inset-y-0 right-0 z-30 flex shadow-brutal transition-transform ease-out motion-reduce:transition-none ${
+      className={`absolute inset-y-0 right-0 z-30 flex shadow-panel transition-transform ease-out motion-reduce:transition-none ${
         shown && !leaving ? 'translate-x-0' : 'translate-x-full'
       }`}
     >

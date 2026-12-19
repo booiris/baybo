@@ -88,6 +88,7 @@ pub fn routes() -> OpenApiRouter<AdminState> {
         .routes(routes!(sync_subagent))
         .routes(routes!(lookup_session_message))
         .routes(routes!(get_tool_call))
+        .routes(routes!(session_usage))
         .routes(routes!(set_session_model))
         .routes(routes!(set_session_pin))
         .routes(routes!(set_session_archive))
@@ -1398,9 +1399,8 @@ async fn build_history_page(
     } else {
         None
     };
-    // The in-flight turn's reasoning / tool steps are still streaming and not
-    // yet persisted, so a tab loading mid-turn would miss everything thought
-    // before it joined. Fold the live channel's per-session buffer of that
+    // Some live steps have already persisted by the time the buffer is
+    // read. The reconstruction pairs calls before adding the remaining
     // progress into the trailing work block. Newest page only (where the
     // in-flight turn lives) and only while a turn is active.
     let in_flight_steps = if active_turn_started.is_some() {
@@ -2061,6 +2061,48 @@ pub struct SetSessionModelResponse {
     /// updated because no actor is currently running (the next user
     /// message spawns one that reads the pin).
     pub applied_to_live_actor: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ChatSessionUsage {
+    calls: usize,
+    /// Includes cache reads and writes.
+    input_tokens: usize,
+    output_tokens: usize,
+    cached_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+}
+
+#[utoipa::path(
+    get,
+    path = "/chat/sessions/{session_id}/usage",
+    tag = "chat",
+    params(("session_id" = String, Path)),
+    responses(
+        (status = 200, description = "Recorded model calls and tokens across the session", body = ChatSessionUsage),
+        (status = 401, description = "Unauthorized", body = ErrorBody),
+        (status = 404, description = "Session not found", body = ErrorBody),
+    )
+)]
+async fn session_usage(
+    State(state): State<AdminState>,
+    Path(session_id): Path<String>,
+    authed: Option<Extension<AuthedClient>>,
+) -> Result<Json<ChatSessionUsage>> {
+    let (sid, _) =
+        load_scoped_chat_session(&state, &session_id, authed.as_ref().map(|ext| &ext.0)).await?;
+    let summary = state
+        .query_api
+        .cost_summary(baybo_query::CostScope::Session(sid))
+        .await
+        .map_err(|e| GatewayError::Internal(format!("load session usage: {e}")))?;
+    Ok(Json(ChatSessionUsage {
+        calls: summary.record_count,
+        input_tokens: summary.total_input_tokens,
+        output_tokens: summary.total_output_tokens,
+        cached_input_tokens: summary.total_cached_input_tokens,
+        cache_creation_input_tokens: summary.total_cache_creation_input_tokens,
+    }))
 }
 
 const CARD_RUN_FOLLOWS_ITS_AGENT: &str =
@@ -3443,6 +3485,92 @@ struct WorkAccumulator {
 }
 
 impl WorkAccumulator {
+    /// An intermediate assistant row persists before its tools finish. The live
+    /// buffer still holds the narration and the same calls until turn end.
+    fn merge_in_flight(&mut self, buffered: Vec<ChatWorkStep>) {
+        let statuses: std::collections::HashSet<_> = self
+            .steps
+            .iter()
+            .filter(|s| s.kind == WorkStepKind::Status)
+            .map(|s| s.text.clone())
+            .collect();
+        let mut insertions = std::collections::BTreeMap::<usize, Vec<ChatWorkStep>>::new();
+        let mut pending = Vec::new();
+        for live in buffered {
+            if live.kind == WorkStepKind::Status && statuses.contains(&live.text) {
+                continue;
+            }
+            if live.kind != WorkStepKind::Tool {
+                pending.push(live);
+                continue;
+            }
+
+            let Some(index) = self.matching_call(&live) else {
+                self.steps.append(&mut pending);
+                self.steps.push(live);
+                continue;
+            };
+            let (before, calls) = self.steps.split_at_mut(index);
+            let stored = &mut calls[0];
+            stored.at = live.at.or(stored.at);
+            if live.tool_label.is_some() {
+                stored.tool_label = live.tool_label;
+            }
+            if stored.result_ordinal.is_none() && live.result_ordinal.is_some() {
+                stored.result_ordinal = live.result_ordinal;
+                stored.tool_status = live.tool_status;
+                stored.tool_summary = live.tool_summary;
+                stored.approval = live.approval;
+                stored.ask = live.ask;
+            }
+
+            // The text belongs to the assistant row that declared the call.
+            // Parallel calls can start in a different order from that row.
+            let start = before
+                .iter()
+                .rposition(|s| {
+                    s.kind == WorkStepKind::Tool && s.message_ordinal != stored.message_ordinal
+                })
+                .map_or(0, |i| i + 1);
+            let first_call = before[start..]
+                .iter()
+                .position(|s| s.kind == WorkStepKind::Tool)
+                .map_or(index, |offset| start + offset);
+            let mut cursor = start;
+            for step in pending.drain(..) {
+                let found = before[cursor..first_call]
+                    .iter()
+                    .position(|s| s.kind == step.kind && s.text.trim() == step.text.trim());
+                if let Some(offset) = found {
+                    cursor += offset;
+                    before[cursor].at = step.at.or(before[cursor].at);
+                    cursor += 1;
+                } else {
+                    insertions.entry(cursor).or_default().push(step);
+                }
+            }
+        }
+        // Defer insertions until the stored call indices are no longer needed.
+        for (index, steps) in insertions.into_iter().rev() {
+            self.steps.splice(index..index, steps);
+        }
+        self.steps.append(&mut pending);
+    }
+
+    fn matching_call(&self, live: &ChatWorkStep) -> Option<usize> {
+        let id = live.call_id.as_ref().filter(|id| !id.is_empty())?;
+        let index = *self.pending_tools.get(id)?;
+        if live.message_ordinal.is_none()
+            || self.steps[index].message_ordinal == live.message_ordinal
+        {
+            return Some(index);
+        }
+        // A provider may reuse a call id in another iteration.
+        self.steps[..index].iter().position(|s| {
+            s.call_id.as_ref() == Some(id) && s.message_ordinal == live.message_ordinal
+        })
+    }
+
     /// `complete` is `true` when a real turn boundary (final answer, next user
     /// turn, `/stop`) closes the block, `false` when the page window's trailing
     /// edge cut it off mid-turn — the client fuses only a cut-off block with the
@@ -3869,11 +3997,8 @@ fn reconstruct_transcript_with_attachments(
     // the message-only catch-up filter. A turn straddling the page
     // boundary likewise reconstructs partially until an older page loads.
     //
-    // Fold the in-flight turn's still-streaming progress (reasoning / tool
-    // steps the live channel buffered but hasn't persisted) onto the end of the
-    // trailing block — so a tab loading mid-turn shows what was thought before
-    // it joined. For a turn still in its first iteration there's no persisted
-    // intermediate row, so seed the block's ordinal from the newest message.
+    // The live buffer overlaps persisted tool iterations. Merge it into the
+    // trailing block, using the newest ordinal if no intermediate row exists.
     //
     // Only the steps that are still THIS turn's, though. The buffer is cleared by
     // the turn's own `Message` / `TurnState{inactive}` fan-out, which runs after
@@ -3903,23 +4028,7 @@ fn reconstruct_transcript_with_attachments(
         active_turn_started.filter(|start| last_answer_at.is_none_or(|answered| *start > answered));
     let has_in_flight = !in_flight_steps.is_empty();
     if has_in_flight {
-        // A `status` step reaches the trailing block from TWO sources at once for
-        // the in-flight turn: the persisted `progress` control events (folded
-        // above, at their anchor positions) AND the live channel's in-flight
-        // buffer. Drop the buffered duplicates so the same narration line isn't
-        // rendered twice — the positioned control-event copy wins; any status
-        // line the buffer holds that hasn't persisted yet still appends.
-        let folded_status: std::collections::HashSet<String> = work
-            .steps
-            .iter()
-            .filter(|s| s.kind == WorkStepKind::Status)
-            .map(|s| s.text.clone())
-            .collect();
-        work.steps.extend(
-            in_flight_steps
-                .into_iter()
-                .filter(|s| s.kind != WorkStepKind::Status || !folded_status.contains(&s.text)),
-        );
+        work.merge_in_flight(in_flight_steps);
         if work.ordinal.is_none() {
             work.ordinal = Some(last_ordinal);
         }
@@ -4840,6 +4949,105 @@ mod tests {
             .expect("work block");
         let ids: Vec<_> = work.steps.iter().map(|s| s.call_id.as_deref()).collect();
         assert_eq!(ids, vec![Some("call_a"), Some("call_b")], "{work:?}");
+    }
+
+    #[test]
+    fn reconstruct_revisit_does_not_replay_a_persisted_tool_iteration() {
+        let input = serde_json::json!({"task": "draw"});
+        let tail = vec![
+            (1, ts(1), ChatMessage::user(vec![text("go")])),
+            (
+                2,
+                ts(5),
+                ChatMessage::assistant(vec![
+                    thinking("plan"),
+                    text("Drawing now."),
+                    tool_use("c1", "spawn_subagent", input.clone()),
+                ]),
+            ),
+        ];
+        let mut running = ChatWorkStep::tool(2, "c1".into(), "spawn_subagent".into(), &input);
+        running.tool_label = Some("illustrator".into());
+        let live = vec![
+            ChatWorkStep::reasoning("plan".into()).stamped(ts(2)),
+            ChatWorkStep::prose("Drawing now.".into()).stamped(ts(3)),
+            running.stamped(ts(6)),
+        ];
+        let items = reconstruct_transcript(tail, Vec::new(), Some(ts(1)), live);
+        let steps = &items[1].steps;
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        assert_eq!(steps[0].kind, WorkStepKind::Reasoning);
+        assert_eq!(steps[1].text, "Drawing now.");
+        assert_eq!(steps[1].at, Some(ts(3)));
+        assert_eq!(steps[2].call_id.as_deref(), Some("c1"));
+        assert_eq!(steps[2].tool_label.as_deref(), Some("illustrator"));
+        assert_eq!(steps[2].message_ordinal, Some(2));
+        assert_eq!(items[1].turn_complete, Some(false));
+    }
+
+    #[test]
+    fn reconstruct_revisit_keeps_live_only_steps_before_parallel_calls() {
+        let input = serde_json::json!({});
+        let tail = vec![(
+            2,
+            ts(3),
+            ChatMessage::assistant(vec![
+                text("Checking"),
+                tool_use("a", "read", input.clone()),
+                tool_use("b", "read", input.clone()),
+            ]),
+        )];
+        let live = vec![
+            ChatWorkStep::reasoning("plan".into()),
+            ChatWorkStep::prose("Checking".into()),
+            ChatWorkStep::status("Looking up two files".into()),
+            ChatWorkStep::tool(2, "b".into(), "read".into(), &input),
+            ChatWorkStep::tool(2, "a".into(), "read".into(), &input),
+        ];
+        let items = reconstruct_transcript(tail, Vec::new(), Some(ts(1)), live);
+        let steps = &items[0].steps;
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0].text, "plan");
+        assert_eq!(steps[1].text, "Checking");
+        assert_eq!(steps[2].text, "Looking up two files");
+        assert_eq!(steps[3].call_id.as_deref(), Some("a"));
+        assert_eq!(steps[4].call_id.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn reconstruct_revisit_keeps_new_calls_and_the_streaming_answer() {
+        let input = serde_json::json!({});
+        let tail = vec![(
+            2,
+            ts(3),
+            ChatMessage::assistant(vec![
+                text("Again"),
+                tool_use("a", "read", input.clone()),
+                tool_use("b", "read", input.clone()),
+            ]),
+        )];
+        let tool =
+            |ordinal, id: &str| ChatWorkStep::tool(ordinal, id.into(), "read".into(), &input);
+        let mut completed = tool(2, "a");
+        completed.result_ordinal = Some(3);
+        completed.tool_status = Some("ok".into());
+        let live = vec![
+            ChatWorkStep::prose("Again".into()),
+            completed,
+            tool(2, "b"),
+            ChatWorkStep::prose("Again".into()),
+            tool(5, "a"),
+            ChatWorkStep::prose("Again".into()),
+        ];
+        let items = reconstruct_transcript(tail, Vec::new(), Some(ts(1)), live);
+        let steps = &items[0].steps;
+        assert_eq!(steps.len(), 6, "{steps:?}");
+        assert_eq!(steps[1].result_ordinal, Some(3));
+        assert_eq!(steps[1].tool_status.as_deref(), Some("ok"));
+        assert_eq!(steps[2].call_id.as_deref(), Some("b"));
+        assert_eq!(steps[3].text, "Again");
+        assert_eq!(steps[4].message_ordinal, Some(5));
+        assert_eq!(steps[5].text, "Again");
     }
 
     #[test]

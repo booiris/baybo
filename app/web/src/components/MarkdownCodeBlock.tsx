@@ -1,5 +1,5 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { RiCheckLine, RiFileCopyLine } from 'react-icons/ri';
+import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { RiCheckLine, RiErrorWarningLine, RiFileCopyLine } from 'react-icons/ri';
 import type { LanguageFn } from 'highlight.js';
 import hljs from 'highlight.js/lib/core';
 import bash from 'highlight.js/lib/languages/bash';
@@ -118,11 +118,40 @@ export async function copyText(text: string): Promise<boolean> {
     textarea.style.position = 'fixed';
     textarea.style.opacity = '0';
     document.body.append(textarea);
-    textarea.select();
-    const copied = typeof document.execCommand === 'function' && document.execCommand('copy');
-    textarea.remove();
-    return copied;
+    const previous = document.activeElement;
+    try {
+      textarea.select();
+      return typeof document.execCommand === 'function' && document.execCommand('copy');
+    } catch {
+      return false;
+    } finally {
+      textarea.remove();
+      if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+    }
   }
+}
+
+export function CopyTextButton({ text, label, className }: { text: string; label: string; className: string }) {
+  const [feedback, setFeedback] = useState<{ text: string; ok: boolean }>();
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = window.setTimeout(() => setFeedback(undefined), CODE_COPY_FEEDBACK_MS);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
+  const result = feedback?.text === text ? feedback.ok : undefined;
+  const title = result === undefined ? label : result ? 'Copied' : 'Copy failed';
+  const Icon = result === undefined ? RiFileCopyLine : result ? RiCheckLine : RiErrorWarningLine;
+  return (
+    <button
+      type="button"
+      className={className}
+      onClick={() => void copyText(text).then((ok) => setFeedback({ text, ok }))}
+      title={title}
+      aria-label={title}
+    >
+      <Icon aria-hidden className={result === false ? 'text-err' : undefined} />
+    </button>
+  );
 }
 
 export function MarkdownCodeBlock({ code, language }: { code: string; language?: string | null }) {
@@ -136,39 +165,11 @@ export function CodeBlock({ code: shown, language, caption }: { caption?: string
     () => (streamingText ? null : highlightCode(shown, language)),
     [shown, language, streamingText],
   );
-  const [copiedCode, setCopiedCode] = useState<string | null>(null);
-  const resetTimer = useRef<number | null>(null);
-  const copied = copiedCode === shown;
-
-  useEffect(
-    () => () => {
-      if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
-    },
-    [],
-  );
-
-  const handleCopy = useCallback(() => {
-    void copyText(shown).then((didCopy) => {
-      if (!didCopy) return;
-      setCopiedCode(shown);
-      if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
-      resetTimer.current = window.setTimeout(() => setCopiedCode(null), CODE_COPY_FEEDBACK_MS);
-    });
-  }, [shown]);
-
   const label = caption ?? language?.trim() ?? '';
   return (
     <div className="md-code-block group/code">
       {label === '' ? null : <span className="md-code-language">{label}</span>}
-      <button
-        type="button"
-        className="md-code-copy"
-        onClick={handleCopy}
-        title={copied ? 'Copied' : 'Copy code'}
-        aria-label={copied ? 'Copied' : 'Copy code'}
-      >
-        {copied ? <RiCheckLine aria-hidden /> : <RiFileCopyLine aria-hidden />}
-      </button>
+      <CopyTextButton text={shown} label="Copy code" className="md-code-copy" />
       <pre>
         {highlighted === null ? (
           <code>{shown}</code>

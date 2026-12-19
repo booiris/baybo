@@ -797,7 +797,7 @@ POST   /v1/cron/:id/resume              status → enabled, next trigger recompu
 POST   /v1/cron/:id/restore             out of the recycle bin, with the status it was deleted with
 PUT    /v1/cron/:id/pin                 { pinned } — lift this job's cron group to the chat list's Pinned block; 204
 
-GET    /v1/traces                       ?status=&since=&until=&limit=&cursor=  filtered session-summary list
+GET    /v1/traces                       ?q=&status=&kind=&since=&until=&min_turns=&sort=&ascending=&limit=&offset=  filtered session summaries
 GET    /v1/traces/:session_id           session overview (message log + turn summaries)
 GET    /v1/traces/:session_id/lineage   every subagent session descended from this one, flattened, each with its attach point and turn summaries
 GET    /v1/traces/:session_id/turns/:turn_id  per-turn step/span tree
@@ -837,6 +837,7 @@ GET    /v1/chat/sessions/:id/messages   ?platform_msg_id=  per-send durability p
 GET    /v1/chat/sessions/:id/subagents  this session's direct subagent children, ascending
 GET    /v1/chat/subagents/:id           a child's detail + transcript slice
 GET    /v1/chat/subagents/:id/sync      forward-recovery pull for a child transcript
+GET    /v1/chat/sessions/:id/usage      recorded model calls and tokens for this chat, including cached input
 PUT    /v1/chat/sessions/:id/model      pin this session's LLM (re-pins live actor; null ⇒ default-llm)
 PUT    /v1/chat/sessions/:id/pin        pin/unpin (lifts to the sidebar's Pinned block)
 PUT    /v1/chat/sessions/:id/title      rename the conversation; 204
@@ -1351,7 +1352,7 @@ crates/gateway/
     ├── cron_api.rs              # /v1/cron pause/resume, the recycle bin, and the in-place edit
     ├── device_channel_ws.rs     # device-token auth on /v1/channel-ws against the real ChannelServer
     ├── projects_api.rs          # /v1/projects/* boards, cards, moves, ceilings, team, runs
-    ├── traces_api.rs            # /v1/traces tool-set + span-context resolution (a routing test as much as a payload one)
+    ├── traces_api.rs            # /v1/traces list filtering and ordering, tool sets and span context
     ├── turns_pagination.rs      # /v1/turns cursor pagination + filters
     ├── llm_endpoint.rs          # /v1/llm* models/default/usage surface
     ├── logs_endpoint.rs         # /v1/logs + /v1/logs/stream SSE

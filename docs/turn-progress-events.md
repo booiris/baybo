@@ -73,16 +73,16 @@ its own row — it folds it INTO the turn's work block as a `status` step
 live `notice { transient: true }` frame. So a reload / reopened conversation
 shows the same narration lines the live view did.
 
-For a tab that loads **mid-turn**, reconstruction has a second source: when the
-session has an active turn, `get_session` also folds the channel's live,
-**not-yet-persisted** in-flight progress buffer (reasoning / answer-delta / tool
-/ progress-narration steps that streamed before this tab joined) into the
-trailing work block via `in_flight_work_steps()`, aligning its start with the
-live `TurnState` — so the late joiner sees the steps it missed rather than an
-empty in-progress block. A progress line reaches the active turn's block from
-both sources at once (its persisted control event AND the live buffer), so the
-fold drops the buffered `status` duplicates by text — the positioned
-control-event copy wins.
+For a tab that loads **mid-turn**, the newest history page and baseline or
+rebased sync also include the channel's in-flight buffer. The gateway aligns
+the trailing work block's start with the live `TurnState`. An assistant row
+can already be durable while its tools are running and its events are still
+buffered. `WorkAccumulator::merge_in_flight` pairs each tool by call ID and,
+when available, the declaring message ordinal. It reconciles preceding prose
+and reasoning within that row, keeping the live timestamps and tool label.
+This preserves identical remarks before different calls, live-only steps and
+the streaming answer. Progress lines still deduplicate by text against their
+positioned control events. A difference sync reads only durable steps.
 
 Two consequences worth knowing:
 
