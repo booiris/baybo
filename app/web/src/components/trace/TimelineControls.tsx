@@ -1,7 +1,6 @@
 import { useRef } from 'react';
 import { RiAddLine, RiSubtractLine } from 'react-icons/ri';
-import { formatDuration } from './traceFormat';
-import { FULL_VIEW, MAX_ZOOM, pan, zoomAtCenter } from './traceTimeline';
+import { FULL_VIEW, MAX_ZOOM, pan, timelineTicks, zoomAtCenter } from './traceTimeline';
 import type { Viewport } from './traceTimeline';
 
 interface ViewControls {
@@ -26,6 +25,7 @@ export function TimelineControls({
       {(['Turn', 'Session'] as const).map((scope) => (
         <button
           key={scope}
+          title={scope === 'Turn' ? 'Measure each turn separately' : 'Show all turns on one timeline'}
           type="button"
           className={button}
           aria-pressed={session === (scope === 'Session')}
@@ -66,36 +66,35 @@ export function TimelineControls({
       >
         <RiAddLine />
       </button>
-      <input
-        type="range"
-        aria-label="Pan timeline"
-        min={0}
-        max={limit}
-        step={1 / (view.zoom * 32)}
-        className="flex-1 min-w-0 h-1 ml-1 accent-accent disabled:opacity-40"
-        value={view.start}
-        disabled={limit === 0}
-        onChange={(event) => onChange(pan(view.zoom, event.target.valueAsNumber))}
-      />
+      {limit > 0 && (
+        <input
+          type="range"
+          aria-label="Pan timeline"
+          min={0}
+          max={limit}
+          step={1 / (view.zoom * 32)}
+          className="w-20 h-1 ml-1 accent-accent"
+          value={view.start}
+          onChange={(event) => onChange(pan(view.zoom, event.target.valueAsNumber))}
+        />
+      )}
     </div>
   );
 }
 
 export function TimelineRuler({ duration, view, onChange }: ViewControls & { duration: number }) {
   const drag = useRef<{ x: number; start: number } | null>(null);
-  const label = (n: number) => {
-    const ms = duration * n;
-    if (view.zoom === 1 || duration / view.zoom >= 1000) return formatDuration(Math.round(ms));
-    return ms < 1000 ? ms.toFixed(1) + ' ms' : (ms / 1000).toFixed(3) + ' s';
-  };
+  const ticks = timelineTicks(duration, view);
   return (
-    <div className="flex justify-end pr-2 text-[10px] font-mono text-ink-soft">
-      <div className="trace-timing pr-[60px]">
+    <div className="flex items-center justify-between pl-8 pr-2 h-7 text-[11px] text-ink-soft bg-canvas border-y border-line">
+      <span>Operation</span>
+      <div className="trace-timing">
         <div
           className={
-            'flex justify-between items-center h-6 select-none border-b border-line ' +
+            'trace-time-ruler relative h-6 select-none tabular-nums ' +
             (view.zoom > 1 ? 'cursor-grab active:cursor-grabbing touch-none' : '')
           }
+          data-long={ticks.some((tick) => tick.length > 6) || undefined}
           title={view.zoom > 1 ? 'Drag to pan' : 'Zoom in to pan'}
           onPointerDown={(event) => {
             if (view.zoom === 1 || event.button !== 0) return;
@@ -111,9 +110,11 @@ export function TimelineRuler({ duration, view, onChange }: ViewControls & { dur
             drag.current = null;
           }}
         >
-          <span>{view.start === 0 ? '0' : label(view.start)}</span>
-          <span>{label(view.start + 1 / view.zoom)}</span>
+          {ticks.map((tick, i) => (
+            <span key={i} style={{ left: `${(i / (ticks.length - 1)) * 100}%` }}>{tick}</span>
+          ))}
         </div>
+        <span className="text-right">Duration</span>
       </div>
     </div>
   );

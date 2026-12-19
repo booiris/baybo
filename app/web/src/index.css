@@ -2,7 +2,84 @@
 
 @layer components {
   .trace-timing {
-    width: 40cqw;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 60px;
+    align-items: center;
+    flex-shrink: 0;
+    width: calc(100cqw - clamp(158px, 37cqw, 320px) - 24px);
+    container-type: inline-size;
+  }
+
+  .trace-time-ruler span {
+    position: absolute;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    white-space: nowrap;
+  }
+
+  .trace-time-ruler span:first-child { transform: translateY(-50%); }
+  .trace-time-ruler span:last-child { transform: translate(-100%, -50%); }
+
+  @container (width < 300px) {
+    .trace-time-ruler span:nth-child(even) { display: none; }
+  }
+
+  @container (width < 480px) {
+    .trace-time-ruler[data-long] span:nth-child(even) { display: none; }
+  }
+
+  @container (width < 280px) {
+    .trace-time-ruler[data-long] span:nth-child(3) { display: none; }
+  }
+
+  @container (width < 200px) {
+    .trace-time-ruler span:nth-child(3) { display: none; }
+  }
+
+  .trace-time-grid {
+    position: relative;
+    height: 32px;
+    background: linear-gradient(to right, var(--color-line) 1px, transparent 1px) 0 0 / 25% 100%;
+    box-shadow: inset -1px 0 var(--color-line);
+  }
+
+  .trace-time-bar {
+    position: absolute;
+    top: 9px;
+    height: 14px;
+    min-width: 3px;
+    border-radius: 3px;
+    opacity: 0.82;
+  }
+
+  .trace-time-row [data-step-id] .trace-time-bar {
+    height: 8px;
+    top: 12px;
+    opacity: 0.48;
+  }
+
+  .trace-time-row [data-span-id] {
+    position: relative;
+  }
+
+  .trace-time-row [data-span-id]::before {
+    content: "";
+    position: absolute;
+    left: 26px;
+    width: 11px;
+    height: 16px;
+    border-left: 1px solid var(--color-line);
+    border-bottom: 1px solid var(--color-line);
+    border-bottom-left-radius: 4px;
+    pointer-events: none;
+  }
+
+  .trace-time-row .bg-selected .trace-time-bar {
+    opacity: 1;
+  }
+
+  .trace-time-turn {
+    padding-top: 4px;
   }
 
   .trace-turn [data-step-id], .trace-turn [data-span-id] {

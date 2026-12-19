@@ -199,31 +199,31 @@ function Timing({ node, color }: { node: Step | Span; color: string }) {
   const bar = position && visibleBar(position, axis.view);
   const outcome = node.outcome.outcome;
   const failed = outcome === 'failed' || outcome === 'cancelled';
-  const duration = (
-    <span className="font-mono text-[11px] text-ink-soft text-right w-14 shrink-0">{formatDuration(ms)}</span>
-  );
-  if (!position) {
+  const duration = formatDuration(ms);
+  if (!axis) {
     return (
       <div className="shrink-0 flex items-center gap-1">
         {outcome !== 'ok' && <OutcomeBadge compact state={node.outcome} />}
-        {duration}
+        <span className="font-mono text-[11px] text-ink-soft text-right w-14 shrink-0">{duration}</span>
       </div>
     );
   }
 
-  const label = `+${formatDuration(position.offset)} · ${formatDuration(ms)} · ${outcome}`;
+  const start = position ? `+${formatDuration(position.offset)}` : 'Start time unavailable';
+  const label = `${start} · ${duration} · ${outcome}`;
   return (
-    <div className="trace-timing flex items-center gap-1 shrink-0" title={label} aria-label={label} role="img">
-      <div className="relative flex-1 h-5 border-x border-line bg-canvas">
-        <span className="absolute inset-y-0 left-1/2 border-l border-line" />
+    <div className="trace-timing" title={label} aria-label={label} role="img">
+      <div className="trace-time-grid">
         {bar && (
           <span
-            className={`absolute inset-y-1 rounded-sm min-w-[3px] ${failed ? 'bg-err' : color} ${outcome === 'pending' ? 'animate-pulse' : ''}`}
+            className={`trace-time-bar ${failed ? 'bg-err' : color} ${outcome === 'pending' ? 'animate-pulse' : ''}`}
             style={{ left: `min(${bar.left * 100}%, 100% - 3px)`, width: `${bar.width * 100}%` }}
           />
         )}
       </div>
-      {duration}
+      <span className={`text-right tabular-nums text-[11px] ${failed ? 'text-err' : 'text-ink-soft'}`}>
+        {duration}
+      </span>
     </div>
   );
 }
@@ -242,9 +242,9 @@ function heatTint(ms: number | null, maxMs: number, siblings: number): string {
   return '';
 }
 
-function rowShell(selected: boolean, tint: string, dim = false): string {
+function rowShell(selected: boolean, tint: string, dim = false, timeline = false): string {
   const bg = selected ? 'bg-selected text-ink' : `${tint || 'bg-transparent'} hover:bg-hover`;
-  return `group w-full text-left flex items-center gap-1.5 pr-2 py-1.5 rounded-md cursor-pointer transition-colors tabular-nums ${bg} ${
+  return `group w-full text-left flex items-center gap-1.5 pr-2 ${timeline ? 'rounded-sm' : 'py-1.5 rounded-md'} cursor-pointer transition-colors tabular-nums ${bg} ${
     dim ? 'opacity-25' : ''
   }`;
 }
@@ -294,6 +294,7 @@ function SpanRow({
   heat: boolean;
   onSelect: () => void;
 }) {
+  const timeline = useContext(TimeAxis) !== null;
   const visual = spanVisualOf(span);
   const ms = durationMs(span);
   const tokens = sumLlmTokens([span]);
@@ -323,12 +324,17 @@ function SpanRow({
   const tint = heat && !selected ? heatTint(ms, maxMs, siblings) : '';
 
   return (
-    <div {...rowInteractive(onSelect)} className={rowShell(selected, tint, dim)} style={{ paddingLeft: INDENT_SPAN }}>
-      <OrderMark label={order} />
+    <div
+      {...rowInteractive(onSelect)}
+      className={rowShell(selected, tint, dim, timeline)}
+      style={{ paddingLeft: timeline ? 44 : INDENT_SPAN }}
+      title={timeline ? `${order} · ${title} · ${subtitle}` : undefined}
+    >
+      {!timeline && <OrderMark label={order} />}
       <visual.icon aria-label={visual.label} className={`shrink-0 text-base ${visual.accent}`} />
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-medium text-[13px] truncate" title={title}>
+          <span className="font-medium text-[13px] truncate" title={timeline ? undefined : title}>
             {title}
           </span>
           {interjected && (
@@ -343,7 +349,7 @@ function SpanRow({
             <span className="shrink-0 text-[11px] font-medium text-warn bg-warn/10 rounded px-1">‖</span>
           )}
         </div>
-        <div className="text-[11px] text-ink-soft truncate" title={subtitle}>
+        <div className={timeline ? 'sr-only' : 'text-[11px] text-ink-soft truncate'} title={subtitle}>
           {subtitle}
         </div>
       </div>
@@ -380,19 +386,25 @@ function StepRow({
   onToggle: () => void;
   onSelect: () => void;
 }) {
+  const timeline = useContext(TimeAxis) !== null;
   const visual = stepVisual(rs.step.kind.kind);
   const summary = stepSummaryText(rs.step, rs.spans);
   const ms = durationMs(rs.step);
   const tint = heat && !selected ? heatTint(ms, maxMs, siblings) : '';
 
   return (
-    <div {...rowInteractive(onSelect)} className={rowShell(selected, tint, dim)} style={{ paddingLeft: INDENT_STEP }}>
+    <div
+      {...rowInteractive(onSelect)}
+      className={rowShell(selected, tint, dim, timeline)}
+      style={{ paddingLeft: timeline ? 4 : INDENT_STEP }}
+      title={timeline ? `${order} · ${summary}` : undefined}
+    >
       {hasSpans ? <Chevron open={open} onClick={onToggle} /> : <span className="shrink-0 w-5" />}
-      <OrderMark label={order} />
+      {!timeline && <OrderMark label={order} />}
       <visual.icon aria-label={visual.label} className={`shrink-0 text-base ${visual.accent}`} />
       <div className="flex-1 min-w-0">
         <div className="font-medium text-[13px] truncate">{visual.label}</div>
-        <div className="text-[11px] text-ink-soft truncate" title={summary}>
+        <div className={timeline ? 'sr-only' : 'text-[11px] text-ink-soft truncate'} title={summary}>
           {summary}
         </div>
       </div>
@@ -742,9 +754,9 @@ function appendTurn(
   rows.push({
     key: turn.turn_id,
     selected: turnSelected,
-    height: axis && turnOpen ? 72 : 48,
+    height: axis && turnOpen ? 80 : 48,
     render: () => (
-      <div data-turn-id={turn.turn_id} className={ctx.graph ? 'trace-graph-turn' : 'trace-turn'}>
+      <div data-turn-id={turn.turn_id} className={ctx.graph ? 'trace-graph-turn' : axis ? 'trace-time-turn' : 'trace-turn'}>
         <TurnRow
           turn={turn}
           label={label}
@@ -932,10 +944,10 @@ function appendTurn(
     rows.push({
       key: rs.step.id,
       selected: stepSelected,
-      height: 48,
+      height: time ? 32 : 48,
       render: () => (
         <TimeAxis.Provider value={time}>
-          <div className="trace-turn">
+          <div className={time ? 'trace-time-row' : 'trace-turn'}>
             <div data-step-id={rs.step.id}>{stepRow()}</div>
           </div>
         </TimeAxis.Provider>
@@ -947,10 +959,10 @@ function appendTurn(
       rows.push({
         key: span.id,
         selected: span.id === ctx.selectedSpanId,
-        height: ctx.preview ? 70 : 48,
+        height: (time ? 32 : 48) + (ctx.preview ? 22 : 0),
         render: () => (
           <TimeAxis.Provider value={time}>
-            <div className="trace-turn">{renderSpan(span, index)}</div>
+            <div className={time ? 'trace-time-row' : 'trace-turn'}>{renderSpan(span, index)}</div>
           </TimeAxis.Provider>
         ),
       });
@@ -1119,11 +1131,7 @@ export function TraceTree(props: TraceTreeProps) {
           </Toggle>
           <div className="ml-auto text-[11px] text-ink-soft">
             {timeline ? (
-              session ? (
-                'Time from session start'
-              ) : (
-                'Time from turn start'
-              )
+              <TimelineControls view={view} onChange={setView} session={session} onScope={setSession} />
             ) : (
               <>
                 {turnCount} {turnCount === 1 ? 'turn' : 'turns'}
@@ -1133,7 +1141,6 @@ export function TraceTree(props: TraceTreeProps) {
             )}
           </div>
         </div>
-        {timeline && <TimelineControls view={view} onChange={setView} session={session} onScope={setSession} />}
       </div>
 
       <div ref={viewport} className="flex-1 overflow-y-auto p-1.5">

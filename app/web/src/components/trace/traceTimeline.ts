@@ -74,3 +74,14 @@ export function visibleBar(position: { left: number; width: number }, view: View
   if (right < 0 || left > 1) return null;
   return { left: Math.max(0, left), width: Math.min(1, right) - Math.max(0, left) };
 }
+
+export function timelineTicks(duration: number, view: Viewport) {
+  const seconds = duration >= 1000;
+  const units = seconds ? duration / 1000 : duration;
+  const step = units / (4 * view.zoom);
+  const digits = step > 0 ? Math.max(0, Math.ceil(-Math.log10(step)) + 1) : 0;
+  return Array.from({ length: 5 }, (_, i) => {
+    const value = Number((units * view.start + step * i).toFixed(digits));
+    return value === 0 ? '0' : value + (seconds ? 's' : 'ms');
+  });
+}

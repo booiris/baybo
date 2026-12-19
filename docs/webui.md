@@ -118,6 +118,9 @@ tools to the model identified by `triggered_by.llm_span_id` in the same step.
 Unmatched tools stay under the step. Filtering keeps the parent of a matching
 tool visible. Child sessions open on their own trace pages.
 
+Timeline displays operations and durations beside a waterfall chart. Thin bars
+represent steps and thicker bars show individual spans. Hover over an operation
+for its position and summary. The ruler and grid follow the visible time window.
 Timeline defaults to a separate scale for each turn. Session aligns all turns
 on one axis including the time between messages. The scale includes every
 timed node in the loaded traces and all turn summaries, even when filtered.

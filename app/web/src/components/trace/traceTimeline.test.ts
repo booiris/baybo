@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Step, TraceTurnSummary, TurnTrace } from '../../types/trace';
-import { FULL_VIEW, MAX_ZOOM, pan, sessionWindow, timelinePosition, turnWindow, visibleBar, zoomAtCenter } from './traceTimeline';
+import { FULL_VIEW, MAX_ZOOM, pan, sessionWindow, timelinePosition, timelineTicks, turnWindow, visibleBar, zoomAtCenter } from './traceTimeline';
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const turn: TraceTurnSummary = {
@@ -45,6 +45,12 @@ describe('trace timeline', () => {
 });
 
 describe('timeline viewport', () => {
+  it('aligns ruler ticks to quarters of the visible time window', () => {
+    expect(timelineTicks(2400, FULL_VIEW)).toEqual(['0', '0.6s', '1.2s', '1.8s', '2.4s']);
+    expect(timelineTicks(800, pan(2, 0.25))).toEqual(['200ms', '300ms', '400ms', '500ms', '600ms']);
+    expect(new Set(timelineTicks(10, pan(MAX_ZOOM, 0.5))).size).toBe(5);
+  });
+
   it('retains gaps between turns and includes live turns without loaded steps', () => {
     const live = { ...turn, turn_id: 't2', started_at: iso(800), ended_at: null };
     const axis = sessionWindow([live, turn], new Map(), 1100)!;
