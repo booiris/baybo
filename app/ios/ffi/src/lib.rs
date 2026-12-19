@@ -37,14 +37,14 @@ pub use api::{
     BlobServeOutcome, CarrierLabel, CarrierSink, CarrierStatus, ChatSearchGroup, ChatSearchHit,
     ChatSearchResults, ChatSendItem, ChatSessionSummary, ChatSubagentList, ChatSubagentStatus,
     ChatSubagentSummary, ClientConfig, ConnectionLogEntry, ConnectionLogStage, CronJobStatus,
-    CronJobSummary, DeckCardInfo, DeckLayoutEntryInput, DeckSink, DeckSnapshotInfo, DeckView,
-    FrameSink, HiredBy, IssueApprovalDecision, IssueAttachmentInfo, IssueAttachmentInput,
-    IssueInfo, IssuePatch, IssuePriority, IssueRunInfo, IssueRunLog, IssueStatus, LlmModelCatalog,
-    LlmModelInfo, MessageLookup, NetworkInterfaceKind, NetworkPath, NewIssue, NewProject,
-    PairAbortListener, PairChallenge, PairTarget, PairedSummary, ProbeReport, ProjectActivity,
-    ProjectAttention, ProjectInfo, ProjectSettings, ProjectSink, PushToken, RunStatus, RunTrigger,
-    SessionListSink, SessionModelPin, StringPatch, SubIssueProgress, SubagentCursor,
-    TeamMemberInfo, TierOutcome, TierReport, ToolCallSource,
+    CronJobSummary, CronPreflight, CronPreflightPreview, DeckCardInfo, DeckLayoutEntryInput,
+    DeckSink, DeckSnapshotInfo, DeckView, FrameSink, HiredBy, IssueApprovalDecision,
+    IssueAttachmentInfo, IssueAttachmentInput, IssueInfo, IssuePatch, IssuePriority, IssueRunInfo,
+    IssueRunLog, IssueStatus, LlmModelCatalog, LlmModelInfo, MessageLookup, NetworkInterfaceKind,
+    NetworkPath, NewIssue, NewProject, PairAbortListener, PairChallenge, PairTarget, PairedSummary,
+    ProbeReport, ProjectActivity, ProjectAttention, ProjectInfo, ProjectSettings, ProjectSink,
+    PushToken, RunStatus, RunTrigger, SessionListSink, SessionModelPin, StringPatch,
+    SubIssueProgress, SubagentCursor, TeamMemberInfo, TierOutcome, TierReport, ToolCallSource,
 };
 use binding::{ActiveLeg, active_leg};
 use gateway_client::ActiveGatewayClient;
@@ -453,6 +453,29 @@ impl BayboClient {
         runtime::run(async move {
             let client = self.gateway_client()?;
             gateway_api::list_cron_jobs(&client).await
+        })
+        .await
+    }
+
+    pub async fn chat_set_cron_preflight(
+        self: Arc<Self>,
+        job_id: String,
+        preflight: Option<CronPreflight>,
+    ) -> Result<(), BayboError> {
+        runtime::run(async move {
+            let client = self.gateway_client()?;
+            gateway_api::set_cron_preflight(&client, job_id, preflight).await
+        })
+        .await
+    }
+
+    pub async fn chat_test_cron_preflight(
+        self: Arc<Self>,
+        preflight: CronPreflight,
+    ) -> Result<CronPreflightPreview, BayboError> {
+        runtime::run(async move {
+            let client = self.gateway_client()?;
+            gateway_api::test_cron_preflight(&client, preflight).await
         })
         .await
     }

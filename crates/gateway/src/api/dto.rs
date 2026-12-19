@@ -451,6 +451,7 @@ pub struct SendMessageResponse {
 /// string accepted by [`baybo_cron`].
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateCronRequest {
+    pub preflight: Option<baybo_model::CronPreflight>,
     pub schedule: String,
     pub user_id: String,
     #[serde(default)]
@@ -490,6 +491,13 @@ pub struct CreateCronRequest {
 /// or moved by `POST /v1/cron/{id}/{pause,resume}`.
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct UpdateCronRequest {
+    /// Omit to preserve, send null to clear, or send the complete replacement.
+    #[serde(
+        default,
+        deserialize_with = "baybo_model::CronPreflight::deserialize_patch"
+    )]
+    #[schema(value_type = Option<baybo_model::CronPreflight>, nullable)]
+    pub preflight: Option<Option<baybo_model::CronPreflight>>,
     pub title: Option<String>,
     pub prompt: Option<String>,
     /// The new schedule, in the same tagged shape [`CronJob`] reports:
@@ -742,6 +750,8 @@ impl From<CronSchedule> for baybo_cron::CronSchedule {
 /// Mirror of [`baybo_cron::CronJob`].
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CronJob {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<baybo_model::CronPreflight>,
     pub id: String,
     pub user_id: String,
     pub channel: ChannelType,
@@ -782,6 +792,7 @@ pub struct CronJob {
 impl From<baybo_cron::CronJob> for CronJob {
     fn from(v: baybo_cron::CronJob) -> Self {
         Self {
+            preflight: v.preflight,
             id: v.id,
             user_id: v.user_id,
             channel: v.channel.into(),

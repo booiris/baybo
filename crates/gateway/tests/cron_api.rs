@@ -585,3 +585,71 @@ async fn patch_expect(
 async fn delete_expect(router: &axum::Router, uri: &str, expected: StatusCode) -> Value {
     request(router, "DELETE", uri, None, expected).await
 }
+
+#[tokio::test]
+async fn cron_preflight_create_preserve_replace_clear_and_preview() {
+    let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
+    let router = build_router(build_admin_state(&tg));
+    let created = post_expect(&router, "/v1/cron", json!({
+        "schedule":"0 9 * * *","user_id":"owner","title":"check","text":"Review","timezone":"UTC",
+        "preflight":{"command":"bash check.sh","workdir":"queue"}
+    }),StatusCode::CREATED).await;
+    assert_eq!(created["preflight"]["timeout_seconds"], 15);
+    let uri = format!("/v1/cron/{}", created["id"].as_str().unwrap());
+    let edit = patch_expect(
+        &router,
+        &uri,
+        json!({"prompt":"Check again"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(edit["preflight"], created["preflight"]);
+    let replaced = patch_expect(
+        &router,
+        &uri,
+        json!({"preflight":{"command":"exit 10"}}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(replaced["preflight"]["command"], "exit 10");
+    assert!(replaced["preflight"].get("workdir").is_none());
+    assert_eq!(replaced["next_trigger_at"], created["next_trigger_at"]);
+    let preview = post_expect(
+        &router,
+        "/v1/cron/preflight/test",
+        json!({"command":"printf ready > marker && cat marker"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(preview["decision"], "run");
+    assert_eq!(preview["output"], "ready");
+    assert_eq!(
+        tokio::fs::read_to_string(tg.deps.workspace_paths.work_dir().join("marker"))
+            .await
+            .unwrap(),
+        "ready"
+    );
+    patch_expect(
+        &router,
+        &uri,
+        json!({"preflight":{"command":"true","timeout_seconds":0}}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let at = json!({"kind":"at","time":Utc::now()+chrono::Duration::hours(1)});
+    patch_expect(
+        &router,
+        &uri,
+        json!({"schedule":at}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let cleared = patch_expect(
+        &router,
+        &uri,
+        json!({"preflight":null,"schedule":at}),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(cleared.get("preflight").is_none());
+}

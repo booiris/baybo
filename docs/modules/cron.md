@@ -6,9 +6,84 @@ The `cron` crate owns scheduled recurring work end-to-end: the `CronScheduler` (
 
 CronJobs are bound to `user_id + channel` (not `session_id`) so they survive session expiration. Each fire mints a brand-new session in the agent layer — one trigger = one session — so the run sees a clean transcript and fresh `SessionState`. A `CronJob` also records its `origin_session_id`: the conversation it was created from, which for a one-shot is where the fire's result is reported back.
 
+## Bash preflight for recurring jobs
+
+A recurring job can decide whether a slot needs an agent before the router
+creates a session. For example, send this patch to `PATCH /v1/cron/{id}`.
+
+```json
+{
+  "preflight": {
+    "command": "bash check.sh",
+    "workdir": "queue",
+    "timeout_seconds": 15
+  }
+}
+```
+
+Put the script under `<workspace>/work/queue/check.sh`. An inline Bash
+command also works. This example checks a local queue file and sends its
+size to the agent only when data is available.
+
+```bash
+set -eu
+bytes=$(wc -c < pending.jsonl)
+if (( bytes == 0 )); then exit 10; fi
+printf 'Pending queue size in bytes = %s\n' "$bytes"
+```
+
+- Exit **10** consumes this slot as `Skipped`. No session, LLM request or
+  notification is created. The job advances even on a skip, so
+  `last_triggered_at` includes checks.
+- Exit **0** dispatches the ordinary task with stdout appended as untrusted
+  tool output. A check that finds work should leave the work for the agent.
+- Any other code, timeout, bad working directory or denied execution
+  dispatches the agent with the failure. On nonzero errors
+  stderr takes precedence over stdout. Both streams are drained with bounded
+  memory. Sensitive output is withheld and text passed on is capped at 8 KiB.
+  The stored job prompt stays unchanged.
+
+The check is an optional part of `cron_jobs.data`. Old rows need no migration.
+`CronCreate` and `POST /v1/cron` accept the object. On `PATCH`, omission
+preserves it, an object replaces it and null clears it. Strict tool schemas
+can fill unused fields with null, so `CronUpdate` treats null as unchanged
+and uses `clear_preflight: true` to remove a check explicitly.
+Clear the check when switching to a one-shot. Built-ins cannot have checks.
+Manual `trigger_now` bypasses the check. The web edit dialog and iOS job
+list (swipe right) can preview a check via `POST /v1/cron/preflight/test`.
+The body is the preflight object itself. A preview only runs the check.
+
+### Execution and authority
+
+Model requests to set or replace a check require a fresh, uncached
+`ExecCommand` approval. Cron tools keep vault placeholders unresolved.
+A referenced script is loaded each time and may change after approval.
+Both previews and scheduled checks run directly on the gateway host via
+`/bin/bash --noprofile --norc -c`. They have the gateway user's file and
+network access, including access outside the workspace. They inherit the
+gateway environment with `BASH_ENV` removed and `PWD` set to the working
+directory. The runner does not inject vault secrets. Only configure
+trusted commands and scripts. Previews can have real side effects.
+
+The optional starting directory must resolve inside `work/` and defaults
+to its root. Commands can use absolute paths. The timeout defaults to
+15 seconds and accepts 1–60. The shared process manager owns the process
+group and cleans it up on timeout or cancellation. Manual permission
+mode denies checks, so scheduled jobs fall back to the ordinary agent path.
+
+Up to eight scheduled checks run concurrently, with one in flight per job
+per scheduler. Excess jobs remain due, oldest first. A separate pool limits
+operator previews. Checks must tolerate repetition after a crash or when
+two schedulers see the same slot. After checking, the conditional execution
+insert checks the original job version and deduplicates the slot. An edit
+that raced the check discards the stale result. The execution snapshots
+the check and its result, including duration and exit code when available.
+A skip is terminal on insertion. Restart recovery only dispatches pending
+rows and reuses their saved results without rerunning the check.
+
 ## Where a fire's result goes
 
-The two schedule shapes have genuinely different notification stories, and the design leans into that rather than papering over it. Both are **deterministic**: no LLM inference sits in the delivery path, so the model can never digest a scheduled reminder into silence, and each fire costs exactly one inference.
+The two schedule shapes have genuinely different notification stories, and the design leans into that rather than papering over it. Both are **deterministic**: no LLM inference sits in the delivery path, so the model can never digest a scheduled reminder into silence, and delivery itself costs no additional inference.
 
 ### Recurring (`CronSchedule::Cron`) — the fire opens a conversation
 
@@ -20,7 +95,7 @@ A fire that produces no reply — it failed, or it ran and said nothing — woul
 
 A `*/30 * * * *` job opens 48 conversations a day, so the fires are collapsed into one chat-list row — a **cron group** — rather than landing flat next to real conversations. The grouping is *derived*, not stored: every fire already carries `TriggerSource::Cron { cron_job_id }`, so clients group on it and the gateway supplies the label. No folder row is created; `sessions.folder_id` and the folder tree are **not** used. See [`docs/cron-groups.md`](../cron-groups.md), which also records why the obvious folder-row design was rejected — it stores the same fact twice and every mechanism that keeps the copies in sync has a way to leave behind a cron folder that no API can delete.
 
-Grouping is not a mute: a noisy job still fires, still costs an inference, and still pushes. The group's badge can be cleared in bulk (`POST /v1/chat/sessions/read`), but a user who is tired of a job still deletes it.
+Grouping is not a mute: each dispatched job still runs its agent and may push. The group's badge can be cleared in bulk (`POST /v1/chat/sessions/read`), but a user who is tired of a job still deletes it.
 
 ### One-shot (`CronSchedule::At`) — the fire reports back to the conversation that scheduled it
 
@@ -320,7 +395,7 @@ Rejected: matching the blob text itself as the CAS. A stored blob that lacks a f
 ## Constraints
 
 - No dependency on `agent` or `storage`. Depends on `baybo-tools` (for the `Tool` trait the cron tools implement) and `baybo-store` (the `CronStore` contract), so `baybo-cron` is no longer a leaf — it mirrors `baybo-skills`, which also carries its own `tools` module. No cycle: nothing in `baybo-tools`'s dependency graph reaches back to `baybo-cron`.
-- Depends on: `baybo-model`, `baybo-store`, `baybo-tools`, `chrono`, `chrono-tz`, `cron`, `tokio`, `parking_lot`, `serde`, `serde_json`, `uuid`, `async-trait`, `thiserror`, `anyhow`, `tracing`
+- Depends on: `baybo-process`, `baybo-security`, `futures`, `iana-time-zone`, `baybo-model`, `baybo-store`, `baybo-tools`, `chrono`, `chrono-tz`, `cron`, `tokio`, `parking_lot`, `serde`, `serde_json`, `uuid`, `async-trait`, `thiserror`, `anyhow`, `tracing`
 - `test_support::InMemoryCronStore` (behind the `test-support` feature) backs the scheduler's own tests and the agent layer's delivery tests.
 
 ## Collaboration
