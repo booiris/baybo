@@ -5,7 +5,7 @@ use rusqlite::types::Value;
 use super::payload::EncodedText;
 use super::{SqlitePool, row::RowDecoder};
 use baybo_model::{SessionId, TurnId};
-use baybo_store::turn::{Result, TurnHeader, TurnUpdate, TurnUpgrade};
+use baybo_store::turn::{Result, TurnHeader, TurnUpdate};
 use baybo_store::{SessionTurnBounds, SessionTurnStats, StorageError, TurnRow, TurnStore};
 
 pub struct SqliteTurnStore {
@@ -21,7 +21,7 @@ impl SqliteTurnStore {
 const HEADER_COLS: &str = "id, session_id, parent_turn_id, origin, kind, status_kind,
      created_at, started_at, ended_at, created_subus_ns, started_subus_ns, ended_subus_ns";
 
-fn encode_body(body: String) -> Result<EncodedText> {
+pub(super) fn encode_body(body: String) -> Result<EncodedText> {
     EncodedText::prepare(body, "{}".into()).map_err(StorageError::Internal)
 }
 
@@ -29,7 +29,7 @@ fn encode_body(body: String) -> Result<EncodedText> {
 // putting per-turn timestamps in the content-addressed payload.
 const NS_PER_US: u32 = 1_000;
 
-fn subus_ns(at: DateTime<Utc>) -> u32 {
+pub(super) fn subus_ns(at: DateTime<Utc>) -> u32 {
     at.timestamp_subsec_nanos() % NS_PER_US
 }
 
@@ -204,12 +204,9 @@ impl TurnStore for SqliteTurnStore {
             .await
     }
 
-    async fn transition(&self, update: TurnUpdate, upgrade: Option<TurnUpgrade>) -> Result<bool> {
+    async fn transition(&self, update: TurnUpdate) -> Result<bool> {
         let id = update.id.to_string();
         let output = update.final_result.map(encode_body).transpose()?;
-        let upgrade = upgrade
-            .map(|mut old| encode_body(std::mem::take(&mut old.input)).map(|input| (old, input)))
-            .transpose()?;
         self.pool
             .interact_write("turns.transition", move |conn| {
                 let tx = conn.transaction()?;
@@ -221,7 +218,7 @@ impl TurnStore for SqliteTurnStore {
                                         started_at = ?3, ended_at = ?4,
                                         started_subus_ns = ?5, ended_subus_ns = ?6,
                                         final_result = ?7, result_payload_hash = ?8
-                       WHERE id = ?9 AND status_kind = ?10 AND (origin IS NULL) = ?11"#,
+                       WHERE id = ?9 AND status_kind = ?10"#,
                     rusqlite::params![
                         update.status_kind,
                         update.status_detail,
@@ -233,7 +230,6 @@ impl TurnStore for SqliteTurnStore {
                         output.as_ref().and_then(|o| o.hash),
                         id,
                         update.expected_status,
-                        upgrade.is_some(),
                     ],
                 )?;
                 if changed == 0 {
@@ -244,23 +240,6 @@ impl TurnStore for SqliteTurnStore {
                         return Err(StorageError::NotFound(id.clone()).into());
                     }
                     return Ok(false);
-                }
-                if let Some((old, input)) = &upgrade {
-                    input.persist(&tx)?;
-                    tx.execute(
-                        r#"UPDATE turns SET origin = ?1, kind = ?2, created_subus_ns = ?3,
-                                            emitted_span_ids = ?4, data = ?5, data_payload_hash = ?6
-                           WHERE id = ?7"#,
-                        rusqlite::params![
-                            old.origin,
-                            old.kind,
-                            subus_ns(old.created_at),
-                            old.emitted_span_ids,
-                            input.inline,
-                            input.hash,
-                            id,
-                        ],
-                    )?;
                 }
                 tx.commit()?;
                 Ok(true)
@@ -777,85 +756,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_turn_upgrades_only_on_successful_save() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let path = tmpdir.path().join("legacy.db");
-        let mut turn = test_turn();
-        turn.created_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
-        turn.emitted_span_ids.push(baybo_model::SpanId::new());
-        let snapshot = serde_json::to_string(&turn).unwrap();
-        {
-            let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute_batch(
-                r#"CREATE TABLE turns (
-                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, parent_turn_id TEXT,
-                    kind TEXT NOT NULL, status_kind TEXT NOT NULL, created_at INTEGER NOT NULL,
-                    started_at INTEGER, ended_at INTEGER, data TEXT NOT NULL, data_payload_hash BLOB
-                );
-                CREATE VIEW turns_read AS
-                SELECT id, session_id, parent_turn_id, kind, status_kind, created_at,
-                       started_at, ended_at, data, data_payload_hash FROM turns;"#,
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO turns (id, session_id, kind, status_kind, created_at, data) \
-                 VALUES (?1, ?2, 'user', 'pending', ?3, ?4)",
-                rusqlite::params![
-                    turn.id.to_string(),
-                    turn.session_id.as_str(),
-                    turn.created_at.timestamp_micros(),
-                    snapshot
-                ],
-            )
-            .unwrap();
-        }
-        let store = SqliteTurnStore::new(SqlitePool::open(&path).await.unwrap());
-        let lc = baybo_turn::TurnLifecycle::new(std::sync::Arc::new(SqliteTurnStore::new(
-            store.pool.clone(),
-        )));
-        assert_eq!(
-            lc.active_turn_started_at(&turn.session_id).await.unwrap(),
-            Some(turn.created_at)
-        );
-        let mut started = turn.clone();
-        started.start().unwrap();
-        assert!(
-            !store
-                .transition(update(&started, "pending"), None)
-                .await
-                .unwrap()
-        );
-        let fields = turn.to_row().unwrap();
-        let upgrade = TurnUpgrade {
-            origin: fields.header.origin.unwrap(),
-            kind: fields.header.kind,
-            input: fields.input,
-            created_at: turn.created_at,
-            emitted_span_ids: fields.emitted_span_ids,
-        };
-        assert!(
-            !store
-                .transition(update(&started, "stuck"), Some(upgrade))
-                .await
-                .unwrap()
-        );
-        assert_eq!(store.get(&turn.id).await.unwrap().unwrap().input, snapshot);
-        lc.start(&turn.id).await.unwrap();
-        let started_at = lc.active_turn_started_at(&turn.session_id).await.unwrap();
-        drop(lc);
-        drop(store);
-        let store = SqliteTurnStore::new(SqlitePool::open(&path).await.unwrap());
-        let saved = store.get(&turn.id).await.unwrap().unwrap();
-        assert_eq!(saved.input, turn.to_row().unwrap().input);
-        assert_eq!(saved.header.origin.as_deref(), Some("user"));
-        let back = Turn::from_row(saved).unwrap();
-        assert_eq!(back.created_at, turn.created_at);
-        assert_eq!(back.started_at, started_at);
-        assert_eq!(back.emitted_span_ids, turn.emitted_span_ids);
-        assert_eq!(back.input, turn.input);
-    }
-
-    #[tokio::test]
     async fn lifecycle_and_activity_leave_compressed_inputs_untouched() {
         use baybo_turn::{CancelReason, TurnIdle, TurnLifecycle, TurnOutput};
         let dir = tempfile::tempdir().unwrap();
@@ -966,7 +866,7 @@ mod tests {
         loaded.fail("failed").unwrap();
         assert!(
             store
-                .transition(update(&loaded, "in_progress"), None)
+                .transition(update(&loaded, "in_progress"))
                 .await
                 .unwrap()
         );
@@ -989,29 +889,21 @@ mod tests {
         turn.input = TurnInput::UserChat {
             content: vec![ContentBlock::Text("first body ".repeat(2_000))],
         };
-        let mut legacy = turn.to_row().unwrap();
-        legacy.input = serde_json::to_string(&turn).unwrap();
-        legacy.header.origin = None;
-        store.create(&legacy).await.unwrap();
+        create(&store, &turn).await;
         let lc =
             baybo_turn::TurnLifecycle::new(std::sync::Arc::new(SqliteTurnStore::new(pool.clone())));
         lc.start(&turn.id).await.unwrap();
-        let mut upgraded = lc.get(&turn.id).await.unwrap().unwrap();
-        assert_eq!(upgraded.input, turn.input);
-        upgraded
+        let mut started = lc.get(&turn.id).await.unwrap().unwrap();
+        assert_eq!(started.input, turn.input);
+        started
             .complete(baybo_turn::TurnOutput::Message {
                 content: vec![ContentBlock::Text("reply ".repeat(2000))],
                 ordinal: Some(9),
             })
             .unwrap();
-        assert!(
-            !store
-                .transition(update(&upgraded, "pending"), None)
-                .await
-                .unwrap()
-        );
+        assert!(!store.transition(update(&started, "pending")).await.unwrap());
         assert!(matches!(
-            store.create(&upgraded.to_row().unwrap()).await,
+            store.create(&started.to_row().unwrap()).await,
             Err(StorageError::Conflict(_))
         ));
         let loaded = store.get(&turn.id).await.unwrap().unwrap();
@@ -1035,7 +927,7 @@ mod tests {
             .unwrap();
         assert!(backed);
         assert_eq!((payloads, references), (1, 1));
-        lc.complete(&turn.id, upgraded.final_result.unwrap())
+        lc.complete(&turn.id, started.final_result.unwrap())
             .await
             .unwrap();
         let back = lc.get(&turn.id).await.unwrap().unwrap();
@@ -1071,7 +963,7 @@ mod tests {
         let mut j = test_turn();
         create(&store, &j).await;
         j.start().unwrap();
-        assert!(store.transition(update(&j, "pending"), None).await.unwrap());
+        assert!(store.transition(update(&j, "pending")).await.unwrap());
         let loaded = load(&store, &j.id).await.unwrap();
         assert!(matches!(loaded.status, TurnStatus::InProgress));
         assert!(loaded.started_at.is_some());
@@ -1085,10 +977,7 @@ mod tests {
             .unwrap();
         let store = SqliteTurnStore::new(pool);
         let j = test_turn();
-        let err = store
-            .transition(update(&j, "pending"), None)
-            .await
-            .unwrap_err();
+        let err = store.transition(update(&j, "pending")).await.unwrap_err();
         assert!(matches!(err, StorageError::NotFound(_)));
     }
 

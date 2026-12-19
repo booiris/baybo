@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use baybo_model::{SessionId, TurnId};
-use baybo_store::turn::{Result, TurnHeader, TurnUpdate, TurnUpgrade};
+use baybo_store::turn::{Result, TurnHeader, TurnUpdate};
 use baybo_store::{SessionTurnStats, StorageError, TurnRow, TurnStore};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -77,22 +77,13 @@ impl TurnStore for MemoryTurnStore {
             .collect())
     }
 
-    async fn transition(&self, update: TurnUpdate, upgrade: Option<TurnUpgrade>) -> Result<bool> {
+    async fn transition(&self, update: TurnUpdate) -> Result<bool> {
         let mut turns = self.turns.lock();
         let row = turns
             .get_mut(&update.id)
             .ok_or_else(|| StorageError::NotFound(update.id.to_string()))?;
-        if row.header.status_kind != update.expected_status
-            || row.header.origin.is_none() != upgrade.is_some()
-        {
+        if row.header.status_kind != update.expected_status {
             return Ok(false);
-        }
-        if let Some(old) = upgrade {
-            row.header.origin = Some(old.origin);
-            row.header.kind = old.kind;
-            row.header.created_at = old.created_at;
-            row.input = old.input;
-            row.emitted_span_ids = old.emitted_span_ids;
         }
         row.header.status_kind = update.status_kind;
         row.header.started_at = update.started_at;

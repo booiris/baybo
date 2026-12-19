@@ -40,12 +40,9 @@ Changing status or completing a turn leaves its input untouched.
 `wait_until_idle` combines the header with the local execution registry.
 Duplicate delivery still loads the full row to check the original input.
 
-A NULL `origin` column identifies a legacy full Turn snapshot in `data`.
-The reader verifies identity and status against the columns, takes the input
-kind and timestamps from the snapshot and defaults a missing origin to
-`User`. The next successful transition upgrades the row in the same
-transaction. Reads leave history untouched. Older binaries cannot read the
-split format.
+SQLite [converts existing full snapshots](storage.md#turn-snapshots) once,
+including terminal Turns, before the pool opens. All runtime reads use the
+split format and require `origin`. Older binaries cannot read these rows.
 
 ### A Turn is the row; a chat turn is the subset the user sees
 
@@ -212,9 +209,8 @@ settles orphan rows and never hands their IDs to a new owner.
 ### Conditional writes and notifications
 
 `TurnLifecycle` starts a newly inserted turn from its known pending state.
-Other transitions read the header. `TurnStore::transition` checks the ID,
-expected status and legacy format before applying a `TurnUpdate`.
-Only a legacy row accepts a `TurnUpgrade` with the original input.
+Other transitions read the header. `TurnStore::transition` checks the ID and
+expected status before applying a `TurnUpdate`.
 Only the successful writer publishes.
 A loser rereads the winner. A competing cancellation retries against a
 new non-terminal state and succeeds without writing against a terminal

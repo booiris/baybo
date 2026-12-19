@@ -1,7 +1,7 @@
-//! The Turn domain owns the wire tags and the legacy Turn snapshot format.
+//! Conversions between Turn domain types and persistence rows.
 use crate::{Result, Turn, TurnError, TurnInputKind, TurnOutput, TurnStatus, TurnStatusKind};
 use baybo_model::{SessionId, TurnId};
-use baybo_store::turn::{TurnHeader, TurnRow, TurnUpdate, TurnUpgrade};
+use baybo_store::turn::{TurnHeader, TurnRow, TurnUpdate};
 use chrono::{DateTime, Utc};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -59,63 +59,37 @@ fn status_fields(status: &TurnStatus) -> Result<(String, Option<String>)> {
 }
 
 impl Turn {
-    fn input_fields(&self) -> Result<TurnUpgrade> {
-        let (kind, fields) = split_tag(&self.input, INPUT_TAG)?;
-        Ok(TurnUpgrade {
-            origin: wire_name(&self.origin)?,
-            kind,
-            input: encode(&fields)?,
-            created_at: self.created_at,
-            emitted_span_ids: (!self.emitted_span_ids.is_empty())
-                .then(|| encode(&self.emitted_span_ids))
-                .transpose()?,
-        })
-    }
-
-    /// Serialize the complete row for insertion only.
     pub fn to_row(&self) -> Result<TurnRow> {
-        let fields = self.input_fields()?;
+        let (kind, input) = split_tag(&self.input, INPUT_TAG)?;
         let (status_kind, status_detail) = status_fields(&self.status)?;
         Ok(TurnRow {
             header: TurnHeader {
                 id: self.id,
                 session_id: self.session_id.clone(),
                 parent_turn_id: self.parent_turn_id,
-                origin: Some(fields.origin),
-                kind: fields.kind,
+                origin: wire_name(&self.origin)?,
+                kind,
                 status_kind,
                 created_at: self.created_at,
                 started_at: self.started_at,
                 ended_at: self.ended_at,
             },
-            input: fields.input,
+            input: encode(&input)?,
             status_detail,
             final_result: self.final_result.as_ref().map(encode).transpose()?,
-            emitted_span_ids: fields.emitted_span_ids,
+            emitted_span_ids: (!self.emitted_span_ids.is_empty())
+                .then(|| encode(&self.emitted_span_ids))
+                .transpose()?,
         })
     }
 
     pub fn from_row(row: TurnRow) -> Result<Turn> {
         let h = row.header;
-        let Some(origin) = h.origin else {
-            let turn: Turn = serde_json::from_str(&row.input).map_err(decode_error)?;
-            if turn.id != h.id
-                || turn.session_id != h.session_id
-                || turn.parent_turn_id != h.parent_turn_id
-                || turn.status.kind().as_snake_case() != h.status_kind
-            {
-                return Err(TurnError::Storage(format!(
-                    "inconsistent turn row {}",
-                    h.id
-                )));
-            }
-            return Ok(turn);
-        };
         Ok(Self {
             id: h.id,
             session_id: h.session_id,
             parent_turn_id: h.parent_turn_id,
-            origin: tag(origin)?,
+            origin: tag(h.origin)?,
             input: with_tag(&row.input, INPUT_TAG, h.kind)?,
             status: with_tag(
                 row.status_detail.as_deref().unwrap_or("{}"),
@@ -137,8 +111,7 @@ impl Turn {
     }
 }
 
-/// State required to validate, persist and announce an edge. Only a legacy
-/// row needs its input decoded to recover the original kind and precision.
+/// State required to validate, persist and announce an edge.
 pub(crate) struct TurnState {
     pub id: TurnId,
     pub session_id: SessionId,
@@ -147,7 +120,6 @@ pub(crate) struct TurnState {
     pub status: TurnStatusKind,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
-    legacy: Option<Box<Turn>>,
 }
 
 impl TurnState {
@@ -160,7 +132,6 @@ impl TurnState {
             status: tag(h.status_kind)?,
             created_at: h.created_at,
             started_at: h.started_at,
-            legacy: None,
         })
     }
 
@@ -173,14 +144,7 @@ impl TurnState {
             status: turn.status.kind(),
             created_at: turn.created_at,
             started_at: turn.started_at,
-            legacy: None,
         }
-    }
-
-    pub fn legacy(turn: Turn) -> Self {
-        let mut state = Self::from_turn(&turn);
-        state.legacy = Some(Box::new(turn));
-        state
     }
 
     pub fn update(
@@ -188,7 +152,7 @@ impl TurnState {
         target: &TurnStatus,
         output: Option<&TurnOutput>,
         at: DateTime<Utc>,
-    ) -> Result<(TurnUpdate, Option<TurnUpgrade>)> {
+    ) -> Result<TurnUpdate> {
         let times = self.status.transition_times(
             self.id,
             target.kind(),
@@ -197,18 +161,15 @@ impl TurnState {
             at,
         )?;
         let (status_kind, status_detail) = status_fields(target)?;
-        Ok((
-            TurnUpdate {
-                id: self.id,
-                expected_status: self.status.to_string(),
-                status_kind,
-                status_detail,
-                started_at: times.started_at,
-                ended_at: times.ended_at,
-                final_result: output.map(encode).transpose()?,
-            },
-            self.legacy.as_deref().map(Turn::input_fields).transpose()?,
-        ))
+        Ok(TurnUpdate {
+            id: self.id,
+            expected_status: self.status.to_string(),
+            status_kind,
+            status_detail,
+            started_at: times.started_at,
+            ended_at: times.ended_at,
+            final_result: output.map(encode).transpose()?,
+        })
     }
 }
 

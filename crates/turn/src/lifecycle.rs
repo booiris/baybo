@@ -9,7 +9,7 @@ use crate::{
 };
 use crate::{TurnStatus, store::TurnState};
 use baybo_model::{SessionId, SpanId, TurnId};
-use baybo_store::{StorageError, TurnStore, turn::TurnHeader};
+use baybo_store::{StorageError, TurnStore};
 use chrono::Utc;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -544,7 +544,7 @@ impl TurnLifecycle {
     async fn active_chat_states(&self, session: &SessionId) -> Result<Vec<TurnState>> {
         let mut active = Vec::new();
         for header in self.store.active_headers(session).await? {
-            let state = self.decode_state(header).await?;
+            let state = TurnState::from_header(header)?;
             if !state.status.is_terminal() && state.kind.is_chat_turn() {
                 active.push(state);
             }
@@ -565,27 +565,12 @@ impl TurnLifecycle {
             .collect()
     }
 
-    async fn decode_state(&self, h: TurnHeader) -> Result<TurnState> {
-        if h.origin.is_some() {
-            return TurnState::from_header(h);
-        }
-        // A concurrent transition may have upgraded this row since the header read.
-        let row = self
-            .store
-            .get(&h.id)
-            .await?
-            .ok_or_else(|| TurnError::NotFound(h.id.to_string()))?;
-        if row.header.origin.is_some() {
-            return TurnState::from_header(row.header);
-        }
-        Ok(TurnState::legacy(Turn::from_row(row)?))
-    }
-
     async fn state(&self, id: &TurnId) -> Result<Option<TurnState>> {
-        match self.store.header(id).await? {
-            Some(h) => Ok(Some(self.decode_state(h).await?)),
-            None => Ok(None),
-        }
+        self.store
+            .header(id)
+            .await?
+            .map(TurnState::from_header)
+            .transpose()
     }
 
     async fn load_state(&self, id: &TurnId) -> Result<TurnState> {
@@ -624,8 +609,8 @@ impl TurnLifecycle {
         at: chrono::DateTime<Utc>,
         phase: Option<TurnPhase>,
     ) -> Result<bool> {
-        let (update, upgrade) = state.update(target, output, at)?;
-        let changed = self.store.transition(update, upgrade).await?;
+        let update = state.update(target, output, at)?;
+        let changed = self.store.transition(update).await?;
         if changed && let Some(phase) = phase {
             self.publish(state, phase);
         }

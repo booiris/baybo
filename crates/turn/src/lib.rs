@@ -187,7 +187,7 @@ impl std::fmt::Display for TurnStatusKind {
 
 // ── Turn ─────────────────────────────────────────────────────────────
 
-/// Fallback `origin` for a turn row persisted before the field existed.
+/// Default for older public Turn JSON without a trigger.
 fn default_origin() -> TriggerKind {
     TriggerKind::User
 }
@@ -204,9 +204,7 @@ pub struct Turn {
     /// Not asserted against `input` — a `/compact` turn runs inside a
     /// `User`-trigger session and records `origin = User` honestly.
     ///
-    /// `serde(default)`: rows persisted before `origin` existed carry no
-    /// field (they had a single `kind`). The default lets those rows still
-    /// deserialize during recovery and listing.
+    /// The public JSON decoder accepts a missing trigger. Stored rows require one.
     #[serde(default = "default_origin")]
     pub origin: TriggerKind,
     pub input: TurnInput,
@@ -756,38 +754,11 @@ mod tests {
     }
 
     #[test]
-    fn row_rejects_conflicting_tags_and_legacy_identity() {
+    fn row_rejects_conflicting_tags() {
         let turn = fresh_turn();
         let mut row = turn.to_row().unwrap();
         row.input = serde_json::json!({"kind":"compact","content":[]}).to_string();
-        assert!(Turn::from_row(row.clone()).is_err());
-        row.header.origin = None;
-        row.input = r#"{"origin":"user","input":{"content":[]}}"#.into();
-        assert!(Turn::from_row(row.clone()).is_err());
-        row.input = serde_json::to_string(&turn).unwrap();
-        let mut stale = row.clone();
-        stale.header.status_kind = "in_progress".into();
-        assert!(Turn::from_row(stale).is_err());
-        row.header.id = TurnId::new();
         assert!(Turn::from_row(row).is_err());
-    }
-
-    #[test]
-    fn row_without_origin_deserializes_with_default() {
-        let j = fresh_turn();
-        let mut v = serde_json::to_value(&j).unwrap();
-        let obj = v.as_object_mut().expect("turn serializes to an object");
-        obj.remove("origin");
-        // The dropped legacy field is now an unknown key — serde ignores it.
-        obj.insert("kind".into(), serde_json::json!("user_chat"));
-
-        let mut row = j.to_row().unwrap();
-        row.header.origin = None;
-        row.input = v.to_string();
-        let back = Turn::from_row(row).expect("legacy row must deserialize");
-        assert_eq!(back.id, j.id);
-        assert_eq!(back.origin, TriggerKind::User, "default_origin");
-        assert!(back.is_chat_turn());
     }
 
     #[test]

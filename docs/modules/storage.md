@@ -326,11 +326,8 @@ columns. Header reads query `turns` directly without joining payloads.
 The indexed time columns retain their Unix microsecond units.
 `created_subus_ns`, `started_subus_ns` and `ended_subus_ns` store only the
 remaining 0–999 nanoseconds so that a recovered turn can end at the exact
-instant recorded by its last trace. Existing databases gain these columns
-with zero defaults and an updated `turns_read` view. Rows with NULL `origin`
-retain their full Turn snapshot until the next successful transition.
-The upgrade then preserves the original input tag and timestamp precision.
-No history scan is needed at startup.
+instant recorded by its last trace. The [one-time migration](#schema-baseline-and-migrations)
+upgrades existing snapshots before the pool opens.
 
 Fields difficult to fully structure (`SessionState.extra`, `Turn.input` / `Turn.final_result`) are stored as JSON. The trace stack stores the entire entity as a JSON `data` blob; queryable fields (`turn_id`, `step_id`, `started_at`, `ended_at`) surface as `GENERATED ALWAYS AS (json_extract(...)) VIRTUAL` columns SQLite keeps in lockstep with `data` automatically — no two-side write contract for the storage layer to enforce. The security requirement still applies: values must already be sanitized before persistence.
 
@@ -393,12 +390,34 @@ The current `CREATE TABLE` batch is the schema baseline for fresh databases, and
   pre-baseline tables/indexes (`DROP INDEX/TABLE IF EXISTS`) so compacted
   deployments reclaim their pages.
 
-Views, post-migration indexes, and triggers are installed after the migration
-passes so they always see the converged schema. If a future change cannot be
-expressed as an additive column, add an explicit, transactional, self-disarming
-pass to `init_db` and test it against the exact pre-change schema. Serde field
-names and enum tags inside `data` blobs are schema too; changing one requires
+After column and hash changes, `init_db` installs views, indexes and triggers
+so the Turn conversion can use them. If a future change cannot be expressed as
+an additive column, add an explicit, transactional, self-disarming pass to
+`init_db` and test it against the exact pre-change schema. Serde field names
+and enum tags inside `data` blobs are part of the schema. Changing one requires
 migrating the blob in the same transaction.
+
+#### Turn snapshots
+
+After hash conversion and installation of the payload triggers and read
+views, `turn_migration::migrate` checks whether `turns.origin` is nullable.
+New databases declare it `NOT NULL` and skip conversion. For an existing
+database the migration takes an immediate write transaction and rechecks
+the constraint. It reads one full snapshot at a time by primary key through
+`turns_read`, including terminal Turns. It leaves already split rows alone.
+
+The migration checks identity, session, parent and status against the row.
+It takes the input tag and precise timestamps from the snapshot, defaults
+a missing origin to `user` and preserves status details, results and span
+references. Existing triggers transfer references to the new input and
+result payloads. The same transaction sets `origin NOT NULL`. This constraint
+prevents inserts from older writers and lets later opens skip the data scan.
+A failure rolls back the Turn conversion and its payload changes. Earlier
+schema and hash migrations may already have committed.
+
+Stop older writers and back up the database before upgrading. Allow room
+for the write-ahead log during conversion. Older binaries cannot read the
+new rows. A downgrade requires the matching pre-upgrade backup.
 
 ### Transaction boundaries
 
@@ -410,7 +429,7 @@ idle cleanup only reaps the in-memory actor.
 
 The primary key on `turns.id` arbitrates first delivery. `TurnStore::create`
 reports `StorageError::Conflict` for duplicates. `TurnStore::transition`
-updates by ID, prior `status_kind` and whether `origin` is NULL. It returns
+updates by ID and expected `status_kind`. It returns
 `false` for a lost race or `NotFound` for a missing row. A rejected insert
 or stale update rolls back the associated payload write. The Turn domain
 validates immutable inputs, interprets the winning row and publishes

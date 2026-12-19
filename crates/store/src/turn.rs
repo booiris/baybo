@@ -12,8 +12,7 @@ pub struct TurnHeader {
     pub id: TurnId,
     pub session_id: SessionId,
     pub parent_turn_id: Option<TurnId>,
-    /// NULL identifies rows whose original snapshot must be decoded by baybo-turn.
-    pub origin: Option<String>,
+    pub origin: String,
     pub kind: String,
     pub status_kind: String,
     pub created_at: DateTime<Utc>,
@@ -24,7 +23,7 @@ pub struct TurnHeader {
 #[derive(Debug, Clone)]
 pub struct TurnRow {
     pub header: TurnHeader,
-    /// Untagged input fields, or a legacy snapshot when the origin column is NULL.
+    /// Input fields without the variant tag stored in the header.
     pub input: String,
     pub status_detail: Option<String>,
     pub final_result: Option<String>,
@@ -41,16 +40,6 @@ pub struct TurnUpdate {
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
     pub final_result: Option<String>,
-}
-
-/// Immutable fields extracted once, only for a row with no origin column value.
-#[derive(Debug)]
-pub struct TurnUpgrade {
-    pub origin: String,
-    pub kind: String,
-    pub input: String,
-    pub created_at: DateTime<Utc>,
-    pub emitted_span_ids: Option<String>,
 }
 
 /// Per-session turn aggregates for list surfaces: how many turns a
@@ -137,8 +126,7 @@ pub trait TurnStore: Send + Sync {
     async fn active_child_ids(&self, parent: &TurnId) -> Result<Vec<TurnId>>;
     /// Atomically replace mutable state if the stored status still matches.
     /// A lost race returns false, a missing row returns [`StorageError::NotFound`].
-    /// Only an unconverted row can accept an upgrade, in the same transaction.
-    async fn transition(&self, update: TurnUpdate, upgrade: Option<TurnUpgrade>) -> Result<bool>;
+    async fn transition(&self, update: TurnUpdate) -> Result<bool>;
     async fn list_by_session(&self, session_id: &SessionId) -> Result<Vec<TurnRow>>;
     /// Full non-terminal rows for one session. Interruption and activity
     /// queries use [`Self::active_headers`] to avoid reading payloads.

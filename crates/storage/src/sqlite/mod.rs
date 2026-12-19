@@ -20,6 +20,7 @@ mod task;
 mod time;
 mod trace;
 mod turn;
+mod turn_migration;
 
 pub use agent_profile::SqliteAgentProfileStore;
 pub use blob::SqliteBlobStore;
@@ -1112,9 +1113,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     created_subus_ns         INTEGER NOT NULL DEFAULT 0,
                     started_subus_ns         INTEGER NOT NULL DEFAULT 0,
                     ended_subus_ns           INTEGER NOT NULL DEFAULT 0,
-                    -- NULL origin marks a legacy snapshot. Once converted,
-                    -- data and its hash belong exclusively to the input.
-                    origin                   TEXT,
+                    origin                   TEXT NOT NULL,
                     status_detail            TEXT,
                     final_result             TEXT,
                     result_payload_hash      BLOB,
@@ -1785,6 +1784,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("failed to create schema indexes and triggers: {e}"))?;
 
+    turn_migration::migrate(conn)?;
     search::rebuild_if_stale(conn)
         .map_err(|e| anyhow::anyhow!("search index rebuild failed: {e}"))?;
 
@@ -2521,9 +2521,17 @@ mod tests {
         let msg_json = serde_json::to_string(&msg.content).expect("serialize message");
 
         let turn_id = TurnId::new();
+        let turn_content = vec![ContentBlock::Text("turn body ".repeat(300))];
         let turn_json = serde_json::json!({
             "id": turn_id.to_string(),
-            "detail": "turn body ".repeat(300),
+            "session_id": "s-legacy",
+            "origin": "user",
+            "input": {"kind": "user_chat", "content": turn_content},
+            "status": {"status": "completed"},
+            "created_at": "2026-08-01T00:00:00Z",
+            "started_at": "2026-08-01T00:00:00Z",
+            "ended_at": "2026-08-01T00:00:01Z",
+            "final_result": {"kind":"message", "content":[]}
         })
         .to_string();
 
@@ -2583,6 +2591,7 @@ mod tests {
             conn.execute_batch(
                 r#"DROP VIEW IF EXISTS session_messages_read;
                    DROP VIEW IF EXISTS turns_read;
+                   ALTER TABLE turns ALTER COLUMN origin DROP NOT NULL;
                    DROP VIEW IF EXISTS steps_read;
                    DROP VIEW IF EXISTS spans_read;
                    DROP VIEW IF EXISTS span_events_read;
@@ -2753,14 +2762,12 @@ mod tests {
         );
 
         let turns = SqliteTurnStore::new(pool.clone());
+        let row = turns.get(&turn_id).await.unwrap().unwrap();
+        let restored = baybo_turn::Turn::from_row(row).unwrap();
         assert_eq!(
-            turns
-                .get(&turn_id)
-                .await
-                .expect("load turn")
-                .expect("turn exists")
-                .input,
-            turn_json
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(serde_json::from_str::<baybo_turn::Turn>(&turn_json).unwrap())
+                .unwrap()
         );
 
         let traces = SqliteTraceStore::new(pool.clone());
@@ -2902,8 +2909,8 @@ mod tests {
                    ref_count     INTEGER NOT NULL DEFAULT 1
                );
                INSERT INTO turns
-                   (id, session_id, kind, status_kind, created_at, data, data_payload_hash)
-               VALUES ('t-bad', 's-1', 'user_chat', 'completed', 1, '{}', 'sha256:not-hex');"#,
+                   (id, session_id, origin, kind, status_kind, created_at, data, data_payload_hash)
+               VALUES ('t-bad', 's-1', 'user', 'user_chat', 'completed', 1, '{}', 'sha256:not-hex');"#,
         )
         .expect("seed malformed legacy hash");
 
