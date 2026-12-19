@@ -112,6 +112,12 @@ Without bun the sidecar bundles are embedded empty (Telegram/WeChat won't start)
 dashboard build fails hard; `BAYBO_SKIP_WEBUI=1` skips it. Put the binary on your
 `PATH`: `cargo install --path crates/baybo`.
 
+On macOS, run `scripts/deploy-macos.sh` after each local release build to
+update a running launchd gateway at `~/.local/bin/baybo`. It signs the binary
+with your Apple Development certificate and checks workspace access before
+restarting. The first signed upgrade may prompt for volume access.
+[Local signing and certificate selection](docs/modules/gateway.md#signed-local-upgrades-on-macos)
+
 ## Quick start
 
 ```bash

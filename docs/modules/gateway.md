@@ -693,6 +693,32 @@ Any TCC grant is attributed to the binary's code signature. Release
 binaries are currently ad-hoc signed, so an upgrade is a new identity and
 the grant may need repeating; a Developer ID signature would carry it.
 
+### Signed local upgrades on macOS
+
+For a running per-user gateway at `~/.local/bin/baybo`, build from a trusted
+checkout and run the deployment script after each build.
+
+```sh
+pnpm install --frozen-lockfile
+BAYBO_REQUIRE_SIDECARS=1 cargo build --release --locked -p baybo
+scripts/deploy-macos.sh
+```
+
+The script signs a copy with the identifier `com.baybo.gateway`. If the login
+keychain has several Apple Development certificates, use
+`security find-identity -v -p codesigning` and set `BAYBO_MACOS_SIGN_IDENTITY`
+to the chosen certificate's 40-character fingerprint. Keep using the same
+identity. The first switch from ad hoc signing may require a new grant.
+Later deployments check that both signatures satisfy each other's
+[designated requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
+
+The previous process keeps serving during a one-shot launchd check of the
+signed executable with the installed agent's environment. Allow volume
+access if prompted. If the check fails or times out, the script restores the
+previous executable. The installed LaunchAgent plist stays unchanged.
+Running the public installer or copying a Cargo build directly over the
+signed binary replaces its signing identity.
+
 ### Service unit hardening — no restart-loop footgun
 
 Both unit files include a small restart delay (`RestartSec=2s` on
