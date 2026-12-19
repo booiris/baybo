@@ -249,6 +249,12 @@ mod tests {
             assert_eq!(back, input);
             let turn = Turn::new(SessionId::from("s"), TriggerKind::User, input, None);
             let row = turn.to_row().unwrap();
+            let mut expected = serde_json::to_value(&turn.input).unwrap();
+            assert_eq!(
+                expected.as_object_mut().unwrap().remove("kind").unwrap(),
+                row.header.kind
+            );
+            assert_eq!(serde_json::from_str::<Value>(&row.input).unwrap(), expected);
             assert_eq!(
                 serde_json::to_value(turn.input_kind()).unwrap(),
                 row.header.kind

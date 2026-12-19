@@ -324,8 +324,11 @@ trigger tag, timestamps, chat settings and agent binding live in SQL columns.
 `sessions.data` holds the user, the trigger's variant fields and the remaining
 actor state. The user’s channel and the session’s routing channel are distinct.
 The `trigger.project_id`, `trigger.conversation` and `state.cron_report_awaited`
-paths serve board queries, search visibility and cron recovery. The trigger
-tag is reattached from `trigger_kind` using the same tagged-enum codec as turns.
+paths serve board queries, search visibility and cron recovery. The writer
+borrows the trigger fields while serializing the session. On read,
+`trigger_kind` selects the typed fields to decode directly inside the session
+JSON. A user trigger has an empty object. Spawned sessions inherit the root
+trigger, so `spawned` is valid only as a turn origin.
 
 `created_at` and `last_active` keep their indexed microsecond values.
 `created_subus_ns` and `last_active_subus_ns` retain the remaining nanoseconds.

@@ -1,24 +1,24 @@
+mod trigger;
+
 use std::collections::HashMap;
 
 use baybo_model::{
     ApprovedResource, BackgroundNotificationState, ChannelType, FolderId, Lineage, LlmEntryName,
-    Session, SessionId, SessionState, SubagentBackendTag, User,
+    Session, SessionId, SessionState, SubagentBackendTag, TriggerSource, User,
 };
-use baybo_store::tagged;
+use baybo_store::tagged::Object;
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::{OnCorruptBinding, decode_agent_framework, decode_agent_id, lineage_kind};
 use crate::sqlite::time::from_parts;
 
-const TRIGGER_TAG: &str = "kind";
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SessionData<U, S> {
+struct SessionData<U = User, T = TriggerSource, S = SessionState> {
     user: U,
-    trigger: Map<String, Value>,
+    trigger: T,
     state: S,
 }
 
@@ -40,22 +40,43 @@ struct StateRef<'a> {
     extra: &'a HashMap<String, Value>,
 }
 
-pub(super) fn encode(session: &Session) -> serde_json::Result<(String, String)> {
-    let (kind, trigger) = tagged::split(&session.trigger, TRIGGER_TAG)?;
-    let state = &session.state;
-    let data = SessionData {
-        user: &session.user,
-        trigger,
-        state: StateRef {
-            approved_resources: &state.approved_resources,
-            background_notifications: &state.background_notifications,
-            subagent_backend: state.subagent_backend.as_ref(),
-            subagent_type: state.subagent_type.as_deref(),
-            tool_allowlist: state.tool_allowlist.as_deref(),
-            extra: &state.extra,
-        },
-    };
-    Ok((kind, serde_json::to_string(&data)?))
+pub(super) fn encode(session: &Session) -> serde_json::Result<(&'static str, String)> {
+    Ok((session.trigger.kind().as_str(), trigger::encode(session)?))
+}
+
+impl SessionData {
+    fn encode_with(session: &Session, trigger: impl Serialize) -> serde_json::Result<String> {
+        let state = &session.state;
+        let data = SessionData {
+            user: &session.user,
+            trigger,
+            state: StateRef {
+                approved_resources: &state.approved_resources,
+                background_notifications: &state.background_notifications,
+                subagent_backend: state.subagent_backend.as_ref(),
+                subagent_type: state.subagent_type.as_deref(),
+                tool_allowlist: state.tool_allowlist.as_deref(),
+                extra: &state.extra,
+            },
+        };
+        serde_json::to_string(&data)
+    }
+
+    fn decode_with<T: serde::de::DeserializeOwned>(
+        json: &str,
+        build: impl FnOnce(T) -> TriggerSource,
+    ) -> serde_json::Result<Self> {
+        let SessionData {
+            user,
+            trigger: Object(trigger),
+            state,
+        } = serde_json::from_str(json)?;
+        Ok(Self {
+            user,
+            trigger: build(trigger),
+            state,
+        })
+    }
 }
 
 fn decode_lineage(row: &Row<'_>) -> anyhow::Result<Option<Lineage>> {
@@ -77,8 +98,10 @@ fn decode_lineage(row: &Row<'_>) -> anyhow::Result<Option<Lineage>> {
 
 pub(super) fn decode(row: &Row<'_>, on_corrupt: OnCorruptBinding) -> anyhow::Result<Session> {
     let id = SessionId::from(row.get::<_, String>("id")?);
-    let data: SessionData<User, SessionState> =
-        serde_json::from_str(row.get_ref("data")?.as_str()?)?;
+    let data = trigger::decode(
+        row.get_ref("trigger_kind")?.as_str()?,
+        row.get_ref("data")?.as_str()?,
+    )?;
     let state = SessionState {
         last_llm: row
             .get::<_, Option<String>>("last_llm")?
@@ -97,7 +120,7 @@ pub(super) fn decode(row: &Row<'_>, on_corrupt: OnCorruptBinding) -> anyhow::Res
         created_at: from_parts(row.get("created_at")?, row.get("created_subus_ns")?)?,
         last_active: from_parts(row.get("last_active")?, row.get("last_active_subus_ns")?)?,
         state,
-        trigger: tagged::join(data.trigger, TRIGGER_TAG, row.get("trigger_kind")?)?,
+        trigger: data.trigger,
         lineage: decode_lineage(row)?,
         hidden: row.get("hidden")?,
         pinned: row.get("pinned")?,

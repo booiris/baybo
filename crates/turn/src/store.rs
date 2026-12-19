@@ -1,19 +1,17 @@
 //! Conversions between Turn domain types and persistence rows.
-use crate::{Result, Turn, TurnError, TurnInputKind, TurnOutput, TurnStatus, TurnStatusKind};
+mod fields;
+
+use crate::{
+    Result, Turn, TurnError, TurnInput, TurnInputKind, TurnOutput, TurnStatus, TurnStatusKind,
+};
 use baybo_model::{SessionId, TurnId};
-use baybo_store::tagged;
 use baybo_store::turn::{TurnHeader, TurnRow, TurnUpdate};
 use chrono::{DateTime, Utc};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{
+    Serialize,
+    de::{DeserializeOwned, IntoDeserializer},
+};
 use serde_json::Value;
-
-const INPUT_TAG: &str = "kind";
-const STATUS_TAG: &str = "status";
-
-fn with_tag<T: DeserializeOwned>(json: &str, tag: &str, kind: String) -> Result<T> {
-    let fields = serde_json::from_str(json).map_err(decode_error)?;
-    tagged::join(fields, tag, kind).map_err(decode_error)
-}
 
 fn encode_error(e: serde_json::Error) -> TurnError {
     TurnError::Storage(format!("failed to serialize turn: {e}"))
@@ -27,43 +25,36 @@ fn encode<T: Serialize + ?Sized>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(encode_error)
 }
 
-fn wire_name(value: &impl Serialize) -> Result<String> {
-    match serde_json::to_value(value).map_err(encode_error)? {
+fn input_tag(kind: TurnInputKind) -> Result<String> {
+    match serde_json::to_value(kind).map_err(encode_error)? {
         Value::String(s) => Ok(s),
         _ => Err(TurnError::Storage("expected a turn enum tag".into())),
     }
 }
 
 fn tag<T: DeserializeOwned>(value: String) -> Result<T> {
-    serde_json::from_value(Value::String(value)).map_err(decode_error)
-}
-
-fn status_fields(status: &TurnStatus) -> Result<(String, Option<String>)> {
-    let (kind, fields) = tagged::split(status, STATUS_TAG).map_err(encode_error)?;
-    Ok((
-        kind,
-        (!fields.is_empty()).then(|| encode(&fields)).transpose()?,
-    ))
+    T::deserialize(value.into_deserializer()).map_err(decode_error)
 }
 
 impl Turn {
     pub fn to_row(&self) -> Result<TurnRow> {
-        let (kind, input) = tagged::split(&self.input, INPUT_TAG).map_err(encode_error)?;
-        let (status_kind, status_detail) = status_fields(&self.status)?;
         Ok(TurnRow {
             header: TurnHeader {
                 id: self.id,
                 session_id: self.session_id.clone(),
                 parent_turn_id: self.parent_turn_id,
-                origin: wire_name(&self.origin)?,
-                kind,
-                status_kind,
+                origin: self.origin.as_str().to_owned(),
+                kind: input_tag(self.input_kind())?,
+                status_kind: self.status.kind().to_string(),
                 created_at: self.created_at,
                 started_at: self.started_at,
                 ended_at: self.ended_at,
             },
-            input: encode(&input)?,
-            status_detail,
+            input: self
+                .input
+                .encode_fields()?
+                .unwrap_or_else(|| fields::EMPTY.into()),
+            status_detail: self.status.encode_fields()?,
             final_result: self.final_result.as_ref().map(encode).transpose()?,
             emitted_span_ids: (!self.emitted_span_ids.is_empty())
                 .then(|| encode(&self.emitted_span_ids))
@@ -78,11 +69,10 @@ impl Turn {
             session_id: h.session_id,
             parent_turn_id: h.parent_turn_id,
             origin: tag(h.origin)?,
-            input: with_tag(&row.input, INPUT_TAG, h.kind)?,
-            status: with_tag(
-                row.status_detail.as_deref().unwrap_or("{}"),
-                STATUS_TAG,
-                h.status_kind,
+            input: TurnInput::decode_fields(tag(h.kind)?, &row.input)?,
+            status: TurnStatus::decode_fields(
+                tag(h.status_kind)?,
+                row.status_detail.as_deref().unwrap_or(fields::EMPTY),
             )?,
             final_result: row
                 .final_result
@@ -148,12 +138,11 @@ impl TurnState {
             self.started_at,
             at,
         )?;
-        let (status_kind, status_detail) = status_fields(target)?;
         Ok(TurnUpdate {
             id: self.id,
             expected_status: self.status.to_string(),
-            status_kind,
-            status_detail,
+            status_kind: target.kind().to_string(),
+            status_detail: target.encode_fields()?,
             started_at: times.started_at,
             ended_at: times.ended_at,
             final_result: output.map(encode).transpose()?,

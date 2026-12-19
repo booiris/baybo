@@ -7,7 +7,7 @@ use rusqlite::OptionalExtension;
 use super::{SqlitePool, row::RowDecoder};
 use baybo_model::{
     AgentFramework, AgentProfileId, ChatMessage, ControlEvent, ControlEventKind, FolderId,
-    LineageKind, LlmEntryName, Session, SessionId,
+    LineageKind, LlmEntryName, Session, SessionId, TriggerKind,
 };
 use baybo_store::StorageError;
 use baybo_store::session::{
@@ -581,7 +581,6 @@ impl SessionStore for SqliteSessionStore {
         // a cron fire's session is ever owed a report, and with no index
         // behind this the kind check is what keeps every other session's
         // blob from being parsed at each gateway start.
-        const CRON: &str = "cron";
         let rows = self
             .pool
             .interact("sessions.list_awaiting_cron_reports", move |conn| {
@@ -590,7 +589,7 @@ impl SessionStore for SqliteSessionStore {
                      WHERE trigger_kind = ?1 \
                        AND CASE WHEN json_valid(data) THEN json_array_length(data, '$.state.cron_report_awaited') > 0 ELSE 1 END"
                 ))?;
-                LISTED_SESSION.list(stmt.query(rusqlite::params![CRON])?)
+                LISTED_SESSION.list(stmt.query(rusqlite::params![TriggerKind::Cron.as_str()])?)
             })
             .await?;
 
@@ -1790,6 +1789,44 @@ mod tests {
             archived: false,
             folder_id: None,
             title: None,
+        }
+    }
+
+    #[test]
+    fn stored_trigger_matches_wire_fields_without_the_tag() {
+        let project_id = baybo_model::ProjectId::parse("01JCONTRACT").unwrap();
+        let mut session = make_root_session("trigger");
+        for trigger in [
+            TriggerSource::User,
+            TriggerSource::Cron {
+                cron_job_id: "job".into(),
+                origin_session_id: None,
+                conversation: false,
+                job_title: None,
+                project_id: None,
+            },
+            TriggerSource::Cron {
+                cron_job_id: "job".into(),
+                origin_session_id: Some(SessionId::from("origin")),
+                conversation: true,
+                job_title: Some("title".into()),
+                project_id: Some(project_id.clone()),
+            },
+            TriggerSource::Issue {
+                project_id,
+                issue_id: baybo_model::IssueId::generate(),
+                number: 42,
+            },
+        ] {
+            session.trigger = trigger;
+            let (kind, json) = data::encode(&session).unwrap();
+            let mut expected = serde_json::to_value(&session.trigger).unwrap();
+            assert_eq!(
+                expected.as_object_mut().unwrap().remove("kind").unwrap(),
+                kind
+            );
+            let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(data["trigger"], expected);
         }
     }
 

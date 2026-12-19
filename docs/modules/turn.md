@@ -32,6 +32,12 @@ public JSON representation require an explicit `origin`.
 | `final_result`, `result_payload_hash` | Output on completion, including any reply ordinal |
 | `emitted_span_ids` | Optional progress index preserved across transitions |
 
+The row codec in `store/fields.rs` lists the payload fields for each input
+and status. It borrows those fields on write and uses the header tag to
+decode the corresponding struct on read. Adding a variant requires updating
+that list. Round-trip tests compare the stored fields with the public Serde
+representation after removing its tag. Nested tags in cron payloads survive.
+
 Input and output use [independent compression and deduplication](storage.md#large-json-payloads-use-online-zstd-storage).
 Changing status or completing a turn leaves its input untouched.
 `TurnHeader` reads skip both payloads. The active-time projection and

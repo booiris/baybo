@@ -721,12 +721,14 @@ mod tests {
                 assert!(data.get(key).is_none(), "{key} duplicated in data");
             }
             assert!(data.get("content").is_some());
+            let mut expected = serde_json::to_value(&turn.status).unwrap();
+            let fields = expected.as_object_mut().unwrap();
+            assert_eq!(fields.remove("status").unwrap(), row.header.status_kind);
+            assert_eq!(row.status_detail.is_none(), fields.is_empty());
             if let Some(detail) = &row.status_detail {
-                assert!(
-                    serde_json::from_str::<serde_json::Value>(detail)
-                        .unwrap()
-                        .get("status")
-                        .is_none()
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(detail).unwrap(),
+                    expected
                 );
             }
             let loaded = Turn::from_row(row).unwrap();
@@ -753,11 +755,22 @@ mod tests {
     }
 
     #[test]
-    fn row_rejects_conflicting_tags() {
+    fn row_rejects_conflicting_tags_and_positional_fields() {
         let turn = fresh_turn();
-        let mut row = turn.to_row().unwrap();
-        row.input = serde_json::json!({"kind":"compact","content":[]}).to_string();
-        assert!(Turn::from_row(row).is_err());
+        for bad in [
+            r#"{"kind":"compact","content":[]}"#,
+            "[[]]",
+            r#"{"content":[],"content":[]}"#,
+        ] {
+            let mut row = turn.to_row().unwrap();
+            row.input = bad.into();
+            assert!(Turn::from_row(row).is_err());
+        }
+        for bad in [r#"{"status":"pending"}"#, "[]"] {
+            let mut row = turn.to_row().unwrap();
+            row.status_detail = Some(bad.into());
+            assert!(Turn::from_row(row).is_err());
+        }
     }
 
     #[test]

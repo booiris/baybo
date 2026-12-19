@@ -284,6 +284,18 @@ pub enum TriggerKind {
     /// Work on a project board. See docs/todo/kanban.md.
     Issue,
 }
+
+impl TriggerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Cron => "cron",
+            Self::Spawned => "spawned",
+            Self::Issue => "issue",
+        }
+    }
+}
+
 /// Direct parent relationship for sessions spawned from another session.
 ///
 /// `parent_session_id` + `parent_turn_id` together pin the **exact moment**
