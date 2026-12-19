@@ -78,8 +78,8 @@ pub struct SessionSearchHit {
 #[derive(Debug, Clone)]
 pub struct SessionSearchGroup {
     pub session_id: SessionId,
-    /// From the first message hit's `SearchHit::channel` (an index-time
-    /// snapshot); for a title-only group, from `TitleHit::channel`.
+    /// From the first message hit's `SearchHit::channel` or, for a title-only
+    /// group, from `TitleHit::channel`.
     pub channel: ChannelType,
     pub title: Option<String>,
     /// The session's title matched the query. `title` is then the matched

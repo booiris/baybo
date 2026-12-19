@@ -349,7 +349,7 @@ pub struct Session {
     /// channel-token all stay live. The chat list endpoint filters
     /// `hidden = true` out; `baybo_store::SessionStore::list_all`
     /// does not, so admin / trace browsers continue to see hidden
-    /// sessions. Default `false` so legacy JSON blobs deserialize.
+    /// sessions.
     #[serde(default)]
     pub hidden: bool,
 
@@ -357,10 +357,7 @@ pub struct Session {
     /// chat admin `PUT /v1/chat/sessions/:id/pin` endpoint. The chat
     /// list surfaces pinned sessions in their own block above the rest;
     /// it changes presentation only — the row is otherwise an ordinary
-    /// session. Like [`Self::hidden`] it is a flat column owned by a
-    /// targeted UPDATE (`set_pinned`), not the JSON blob, so a
-    /// concurrent `touch` can't clobber it. Default `false` so legacy
-    /// JSON blobs deserialize.
+    /// session.
     #[serde(default)]
     pub pinned: bool,
 
@@ -368,26 +365,18 @@ pub struct Session {
     /// admin `PUT /v1/chat/sessions/:id/archive` endpoint. Presentation
     /// only — clients group archived rows into their own view; the list
     /// endpoint does NOT filter on it and new activity does not clear
-    /// it. Like [`Self::pinned`] it is a flat column owned by a targeted
-    /// UPDATE (`set_archived`), not the JSON blob, so a concurrent
-    /// `touch` can't clobber it. Default `false` so legacy JSON blobs
-    /// deserialize.
+    /// it.
     #[serde(default)]
     pub archived: bool,
 
     /// Which user-created folder this session is filed under in the chat
     /// list (`None` = uncategorized). Set via the chat admin
-    /// `PUT /v1/chat/sessions/:id/folder` endpoint. Like [`Self::pinned`]
-    /// it is a flat column owned by a targeted UPDATE (`set_folder`), not
-    /// the JSON blob, so a concurrent `touch` can't clobber it; `get`
-    /// patches it from the column on read. Default `None` so legacy JSON
-    /// blobs deserialize.
+    /// `PUT /v1/chat/sessions/:id/folder` endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<crate::FolderId>,
 
     /// Conversation title — generated on the first user turn, and editable by
-    /// the user from a chat client thereafter. Stored as a flat column; `get`
-    /// patches it from the column on read.
+    /// the user from a chat client thereafter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
@@ -440,9 +429,7 @@ pub struct SessionState {
     /// collecting terminal turn results, waiting on grouped barriers, and
     /// actively delivering one transcript-backed notification turn.
     ///
-    /// Flattening deliberately preserves the existing session JSON keys so
-    /// stored rows remain readable in both directions while callers get one
-    /// cohesive state object.
+    /// The cron recovery query reads `state.cron_report_awaited` directly.
     #[serde(default, flatten)]
     pub background_notifications: BackgroundNotificationState,
 

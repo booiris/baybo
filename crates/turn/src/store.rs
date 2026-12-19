@@ -1,30 +1,18 @@
 //! Conversions between Turn domain types and persistence rows.
 use crate::{Result, Turn, TurnError, TurnInputKind, TurnOutput, TurnStatus, TurnStatusKind};
 use baybo_model::{SessionId, TurnId};
+use baybo_store::tagged;
 use baybo_store::turn::{TurnHeader, TurnRow, TurnUpdate};
 use chrono::{DateTime, Utc};
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 const INPUT_TAG: &str = "kind";
 const STATUS_TAG: &str = "status";
 
-// Reuse the wire enums' tags, including for variants with no payload.
-fn split_tag(value: &impl Serialize, tag: &str) -> Result<(String, Map<String, Value>)> {
-    if let Value::Object(mut fields) = serde_json::to_value(value).map_err(encode_error)?
-        && let Some(Value::String(kind)) = fields.remove(tag)
-    {
-        return Ok((kind, fields));
-    }
-    Err(TurnError::Storage(format!("missing turn {tag} tag")))
-}
-
 fn with_tag<T: DeserializeOwned>(json: &str, tag: &str, kind: String) -> Result<T> {
-    let mut fields: Map<String, Value> = serde_json::from_str(json).map_err(decode_error)?;
-    if fields.insert(tag.into(), Value::String(kind)).is_some() {
-        return Err(TurnError::Storage(format!("duplicate turn {tag} tag")));
-    }
-    serde_json::from_value(Value::Object(fields)).map_err(decode_error)
+    let fields = serde_json::from_str(json).map_err(decode_error)?;
+    tagged::join(fields, tag, kind).map_err(decode_error)
 }
 
 fn encode_error(e: serde_json::Error) -> TurnError {
@@ -51,7 +39,7 @@ fn tag<T: DeserializeOwned>(value: String) -> Result<T> {
 }
 
 fn status_fields(status: &TurnStatus) -> Result<(String, Option<String>)> {
-    let (kind, fields) = split_tag(status, STATUS_TAG)?;
+    let (kind, fields) = tagged::split(status, STATUS_TAG).map_err(encode_error)?;
     Ok((
         kind,
         (!fields.is_empty()).then(|| encode(&fields)).transpose()?,
@@ -60,7 +48,7 @@ fn status_fields(status: &TurnStatus) -> Result<(String, Option<String>)> {
 
 impl Turn {
     pub fn to_row(&self) -> Result<TurnRow> {
-        let (kind, input) = split_tag(&self.input, INPUT_TAG)?;
+        let (kind, input) = tagged::split(&self.input, INPUT_TAG).map_err(encode_error)?;
         let (status_kind, status_detail) = status_fields(&self.status)?;
         Ok(TurnRow {
             header: TurnHeader {

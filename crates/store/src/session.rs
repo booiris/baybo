@@ -141,31 +141,19 @@ impl SessionMessageAppendOutcome {
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn get(&self, session_id: &SessionId) -> Result<Option<Session>>;
+    /// On an existing row, preserve the agent binding and all fields
+    /// owned by dedicated chat setters, even when the actor snapshot is stale.
     async fn save(&self, session: &Session) -> Result<()>;
     /// Flip the `hidden` flag on the session row. Used by the
     /// chat-list "delete" UI — the row is **not** removed, just
     /// hidden from the list. Returns `Ok(true)` when the row existed
     /// and was updated, `Ok(false)` if no row matched.
-    ///
-    /// Implementations write only the flat `hidden` column and leave
-    /// the JSON `data` blob's `hidden` field untouched: a concurrent
-    /// `save` (which rewrites the full blob from a stale in-memory
-    /// `Session`) would otherwise clobber the update. `get` patches
-    /// `Session.hidden` from the column at read time, so observers
-    /// always see the authoritative value regardless of blob
-    /// staleness.
     async fn set_hidden(&self, session_id: &SessionId, hidden: bool) -> Result<bool>;
 
     /// Set (or clear, with `None`) the session's per-session LLM pin —
     /// the chat model switch (`PUT /v1/chat/sessions/:id/model`). Returns
     /// `Ok(true)` when the row existed and was updated, `Ok(false)` if no
     /// row matched.
-    ///
-    /// Same flat-column discipline as [`Self::set_hidden`]: implementations
-    /// write only the `last_llm` column and leave the JSON `data` blob
-    /// alone, so a concurrent `save`/`touch` (full-blob rewrite from a
-    /// stale in-memory `Session`) can't clobber the pin. `get` patches
-    /// `Session.state.last_llm` from the column at read time.
     async fn set_last_llm(
         &self,
         session_id: &SessionId,
@@ -174,29 +162,17 @@ pub trait SessionStore: Send + Sync {
 
     /// Set (or clear, with `None`) the session's per-session MODEL pick
     /// within [`Self::set_last_llm`]'s entry — a `model_list` id.
-    /// Same flat-column discipline as [`Self::set_last_llm`]: writes only
-    /// the `last_model` column, leaving the JSON `data` blob alone. `get`
-    /// patches `Session.state.last_model` from the column at read time.
     /// `None` clears the pick back to the entry's default model.
     async fn set_last_model(&self, session_id: &SessionId, model: Option<&str>) -> Result<bool>;
 
     /// Set (or clear, with `None`) the session's per-session reasoning-effort
-    /// pin. Same flat-column discipline as [`Self::set_last_model`]: writes
-    /// only the `last_effort` column. `get` patches
-    /// `Session.state.last_effort` at read time; `None` clears it to the
-    /// entry's default effort.
+    /// pin. `None` clears it to the entry's default effort.
     async fn set_last_effort(&self, session_id: &SessionId, effort: Option<&str>) -> Result<bool>;
 
     /// Set (or clear, with `false`) the session's chat-list pin flag —
     /// the sidebar "pin to top" affordance (`PUT /v1/chat/sessions/:id/pin`).
     /// Returns `Ok(true)` when the row existed and was updated, `Ok(false)`
     /// if no row matched.
-    ///
-    /// Same flat-column discipline as [`Self::set_hidden`]: implementations
-    /// write only the `pinned` column and leave the JSON `data` blob alone,
-    /// so a concurrent `save`/`touch` (full-blob rewrite from a stale
-    /// in-memory `Session`) can't clobber the flag. `get` patches
-    /// `Session.pinned` from the column at read time.
     async fn set_pinned(&self, session_id: &SessionId, pinned: bool) -> Result<bool>;
 
     /// Set (or clear, with `false`) the session's chat-list archive flag
@@ -204,12 +180,6 @@ pub trait SessionStore: Send + Sync {
     /// list surfaces keep returning archived rows and clients group them;
     /// new activity never clears the flag. Returns `Ok(true)` when the
     /// row existed and was updated, `Ok(false)` if no row matched.
-    ///
-    /// Same flat-column discipline as [`Self::set_hidden`]: implementations
-    /// write only the `archived` column and leave the JSON `data` blob
-    /// alone, so a concurrent `save`/`touch` (full-blob rewrite from a
-    /// stale in-memory `Session`) can't clobber the flag. `get` patches
-    /// `Session.archived` from the column at read time.
     async fn set_archived(&self, session_id: &SessionId, archived: bool) -> Result<bool>;
 
     /// Set (or clear, with `None`) the session's chat-list folder
@@ -217,12 +187,6 @@ pub trait SessionStore: Send + Sync {
     /// (`PUT /v1/chat/sessions/:id/folder`). `None` clears it back to
     /// uncategorized. Returns `Ok(true)` when the row existed and was
     /// updated, `Ok(false)` if no row matched.
-    ///
-    /// Same flat-column discipline as [`Self::set_hidden`]: implementations
-    /// write only the `folder_id` column and leave the JSON `data` blob
-    /// alone, so a concurrent `save`/`touch` (full-blob rewrite from a stale
-    /// in-memory `Session`) can't clobber the assignment. `get` patches
-    /// `Session.folder_id` from the column at read time.
     async fn set_folder(
         &self,
         session_id: &SessionId,
@@ -595,9 +559,7 @@ pub trait SessionStore: Send + Sync {
     async fn session_channels(&self, session_ids: &[SessionId])
     -> Result<Vec<(SessionId, String)>>;
 
-    /// Bump `last_active` to `now` in one targeted write (column +
-    /// embedded blob field together, atomically) — the per-message
-    /// hot-path alternative to a full `get` + `save` round-trip pair.
+    /// Bump `last_active` in one targeted write without loading the session.
     /// Returns `false` when the session id is unknown.
     async fn touch_last_active(&self, session_id: &SessionId, now: DateTime<Utc>) -> Result<bool>;
 

@@ -9,8 +9,8 @@
 //!   ±292,000 years, well outside any plausible `DateTime`)
 //! - finer than ms, so sub-millisecond span ordering survives
 //!   round-trip — useful for fast local tool calls
-//! - coarser than chrono's native ns, so we don't carry a
-//!   pseudo-precision through the DB that nobody consumes
+//! - session and turn timestamps additionally keep the sub-microsecond
+//!   remainder in a separate column for lossless recovery.
 //!
 //! API surfaces (gateway HTTP / OpenAPI / web UI) are not expected
 //! to expose µs directly — they serialize `DateTime<Utc>` as RFC3339
@@ -36,4 +36,17 @@ pub(crate) fn from_us(us: i64) -> Option<DateTime<Utc>> {
 /// `Utc::now()` as Unix µs.
 pub(crate) fn now_us() -> i64 {
     to_us(Utc::now())
+}
+
+const NS_PER_US: u32 = 1_000;
+
+pub(super) fn subus_ns(at: DateTime<Utc>) -> u32 {
+    at.timestamp_subsec_nanos() % NS_PER_US
+}
+
+pub(super) fn from_parts(us: i64, ns: u32) -> anyhow::Result<DateTime<Utc>> {
+    anyhow::ensure!(ns < NS_PER_US, "invalid timestamp remainder");
+    from_us(us)
+        .and_then(|at| at.checked_add_signed(chrono::TimeDelta::nanoseconds(ns.into())))
+        .ok_or_else(|| anyhow::anyhow!("timestamp out of range"))
 }

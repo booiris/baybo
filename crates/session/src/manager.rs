@@ -1131,10 +1131,6 @@ impl SessionManager {
     }
 
     pub async fn touch(&self, session_id: &SessionId) -> Result<()> {
-        // Targeted write (column + embedded blob field in one
-        // statement) — the per-message hot path never pays a full
-        // `get` + decode + re-serialize + `save` pair just to bump a
-        // timestamp.
         let updated = self.store.touch_last_active(session_id, Utc::now()).await?;
         if !updated {
             warn!(session_id = %session_id, "attempted to touch non-existent session");

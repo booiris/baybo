@@ -671,9 +671,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     id                    TEXT PRIMARY KEY,
                     root_session_id       TEXT NOT NULL,
                     trigger_kind          TEXT NOT NULL,
-                    -- Flat projection used to scope chat-list reads without
-                    -- deserializing every session blob.
-                    channel               TEXT,
+                    channel               TEXT NOT NULL,
                     parent_session_id     TEXT,
                     parent_turn_id        TEXT,
                     -- `ToolCall(spawn_subagent)` span on the parent
@@ -686,81 +684,20 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     lineage_kind          TEXT,
                     created_at            INTEGER NOT NULL,
                     last_active           INTEGER NOT NULL,
-                    -- User-facing chat-list hide flag, set by
-                    -- DELETE /v1/chat/sessions/:id. Filtered at the
-                    -- chat API layer only; SessionStore::list_all
-                    -- does NOT exclude hidden rows, so admin / trace
-                    -- surfaces still see them.
+                    created_subus_ns      INTEGER NOT NULL DEFAULT 0,
+                    last_active_subus_ns  INTEGER NOT NULL DEFAULT 0,
+                    -- Only dedicated setters update these columns after creation.
                     hidden                INTEGER NOT NULL DEFAULT 0,
-                    -- Per-session LLM pin (chat model switch). Flat column,
-                    -- NULL ⇒ follow `default-llm`. Like `hidden`, it is owned
-                    -- by a targeted UPDATE (`set_last_llm`) and the DO UPDATE
-                    -- in `save` omits it, so a concurrent `touch` (load + full
-                    -- save) can't clobber a just-set pin; `get` patches
-                    -- `Session.state.last_llm` from this column on read.
                     last_llm              TEXT,
-                    -- Per-session MODEL pin WITHIN `last_llm`'s entry (a
-                    -- `model_list` id). Flat column with the same
-                    -- targeted-UPDATE discipline as `last_llm` (owned by
-                    -- `set_last_model`, omitted from `save`'s DO UPDATE),
-                    -- NULL ⇒ the entry's default model; `get` patches
-                    -- `Session.state.last_model` from it on read.
                     last_model            TEXT,
-                    -- Per-session reasoning-effort pin, sibling of
-                    -- `last_model` with the same targeted-UPDATE discipline
-                    -- (`set_last_effort`, omitted from `save`); NULL ⇒ the
-                    -- entry's default effort; `get` patches
-                    -- `Session.state.last_effort` from it.
                     last_effort           TEXT,
-                    -- User-facing chat-list pin flag, set by
-                    -- PUT /v1/chat/sessions/:id/pin. Like `hidden` /
-                    -- `last_llm` it is a flat column owned by a targeted
-                    -- UPDATE (`set_pinned`) and omitted from the DO UPDATE
-                    -- in `save`, so a concurrent `touch` (load + full save)
-                    -- can't clobber a just-set pin; `get` patches
-                    -- `Session.pinned` from this column on read.
                     pinned                INTEGER NOT NULL DEFAULT 0,
-                    -- User-facing chat-list archive flag, set by
-                    -- PUT /v1/chat/sessions/:id/archive. Presentation
-                    -- only — the chat list endpoint returns it on every
-                    -- row and never filters on it; clients group
-                    -- archived rows themselves. Like `pinned` it is a
-                    -- flat column owned by a targeted UPDATE
-                    -- (`set_archived`) and omitted from the DO UPDATE
-                    -- in `save`; `get` patches `Session.archived` from
-                    -- this column on read.
                     archived              INTEGER NOT NULL DEFAULT 0,
-                    -- User-facing chat-list folder assignment, set by
-                    -- PUT /v1/chat/sessions/:id/folder. NULL ⇒ uncategorized.
-                    -- Like `pinned` / `last_llm` it is a flat column owned by
-                    -- a targeted UPDATE (`set_folder`) and omitted from the DO
-                    -- UPDATE in `save`, so a concurrent `touch` can't clobber a
-                    -- just-set assignment; `get` patches `Session.folder_id`
-                    -- from this column on read. No FK to session_folders —
-                    -- SQLite FKs are off (see set_wal_mode), so folder delete
-                    -- nulls this column manually.
                     folder_id             TEXT,
-                    -- Per-session read cursor for the chat-list unread badge:
-                    -- the highest `session_messages.ordinal` a viewer has read.
-                    -- Set (max-wins) by PUT /v1/chat/sessions/:id/read; the
-                    -- list endpoint derives `unread_count` = visible replies
-                    -- with ordinal > read_cursor. Like the other chat-list flat
-                    -- columns it is owned by a targeted UPDATE (`set_read_cursor`)
-                    -- and omitted from the DO UPDATE in `save`, so a concurrent
-                    -- `touch` can't clobber it. NULL ⇒ nothing read yet.
+                    -- Highest message ordinal read, advanced max-wins.
                     read_cursor           INTEGER,
-                    -- Conversation title: generated on the first user turn
-                    -- (set_title_if_absent) or renamed by the user
-                    -- (set_title). Never written by a blob `save`.
                     title                 TEXT,
-                    -- The agent profile this session's work belongs to: its
-                    -- soul, skill overlay and memory partition. NULL ⇒ the
-                    -- built-in `baybo` profile, which is what every
-                    -- unbound channel/TUI session reads as.
-                    -- Unlike the other flat columns these two have NO setter
-                    -- at all: `save`'s INSERT seeds them and its DO UPDATE
-                    -- omits them, which is what makes the binding write-once
-                    -- structurally rather than by convention.
+                    -- Insert-only binding. NULL selects the built-in profile.
                     agent_id              TEXT,
                     -- The bound profile's framework as it stood at creation
                     -- (AgentFramework::as_str()). A snapshot on purpose: a
@@ -1585,6 +1522,11 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
     for migration in ADD_COLUMNS {
         migration.apply(conn)?;
     }
+    conn.prepare(&format!(
+        "SELECT {} FROM sessions LIMIT 0",
+        session::SESSION_COLUMNS
+    ))
+    .map_err(|e| anyhow::anyhow!("invalid session schema, expected split session rows: {e}"))?;
     payload::migrate_text_hashes_to_blob(conn)?;
     drop_retired_schema_objects(conn)?;
     payload::install_refcount_triggers(conn)?;

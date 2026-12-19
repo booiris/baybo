@@ -319,6 +319,22 @@ Table schemas are created centrally in `SqlitePool::init_db()`, but each Store s
 
 ### JSON field strategy
 
+Each session is assembled from one row. Its identity, channel, lineage,
+trigger tag, timestamps, chat settings and agent binding live in SQL columns.
+`sessions.data` holds the user, the trigger's variant fields and the remaining
+actor state. The user’s channel and the session’s routing channel are distinct.
+The `trigger.project_id`, `trigger.conversation` and `state.cron_report_awaited`
+paths serve board queries, search visibility and cron recovery. The trigger
+tag is reattached from `trigger_kind` using the same tagged-enum codec as turns.
+
+`created_at` and `last_active` keep their indexed microsecond values.
+`created_subus_ns` and `last_active_subus_ns` retain the remaining nanoseconds.
+Touch updates only the two activity columns. Saving an existing actor leaves
+the binding, chat settings, read and dream cursors and token anchor untouched.
+The split layout is the schema baseline. Convert databases with full session
+snapshots offline before starting this version. Keep the old executable and
+database together for rollback.
+
 The [Turn row format](turn.md#row-format) keeps identity, origin, input and
 status tags, and timestamps in columns. `turns.data` holds just the input
 fields. Status details, final output and emitted span IDs have separate
