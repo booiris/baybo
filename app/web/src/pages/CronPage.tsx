@@ -178,6 +178,7 @@ export async function updateCronJob(
 /** The edit modal's boxes. The patch is the diff between this and the job. */
 export interface CronEditForm {
   command: string;
+  secretEnv: string;
   workdir: string;
   timeout: string;
   title: string;
@@ -210,6 +211,7 @@ function isoFromLocalInput(value: string): string | null {
 export function jobToEditForm(job: CronJob): CronEditForm {
   return {
     command: job.preflight?.command ?? '',
+    secretEnv: job.preflight?.secret_env?.join(', ') ?? '',
     workdir: job.preflight?.workdir ?? '',
     timeout: String(job.preflight?.timeout_seconds ?? DEFAULT_CHECK_TIMEOUT),
     title: job.title,
@@ -236,8 +238,10 @@ function validTimeout(timeout: string): boolean {
 }
 
 function preflightFromForm(form: CronEditForm): CronPreflight {
+  const names = form.secretEnv.split(/[,\s]+/).filter(Boolean);
   return {
     command: form.command,
+    secret_env: names.length > 0 ? names : undefined,
     workdir: form.workdir || undefined,
     timeout_seconds: Number(form.timeout),
   };
@@ -274,7 +278,7 @@ export function cronEditPatch(job: CronJob, form: CronEditForm): UpdateCronReque
   if (form.scheduleKind === 'at' || !form.command.trim()) {
     if (job.preflight) patch.preflight = null;
   } else if (form.command !== initial.command || form.workdir !== initial.workdir
-    || form.timeout !== initial.timeout) {
+    || form.timeout !== initial.timeout || form.secretEnv !== initial.secretEnv) {
     patch.preflight = preflightFromForm(form);
   }
   return patch;
@@ -863,6 +867,11 @@ function CronDetailModal({
             <p className="mt-1 text-xs text-ink-soft">
               work/{job.preflight.workdir} · {job.preflight.timeout_seconds ?? DEFAULT_CHECK_TIMEOUT}s
             </p>
+            {job.preflight.secret_env && (
+              <p className="mt-1 break-all text-xs text-ink-soft">
+                Vault secrets · {job.preflight.secret_env.join(', ')}
+              </p>
+            )}
           </div>
         )}
 
@@ -1121,6 +1130,14 @@ function CronEditModal({
                       value={form.timeout} onChange={e => set('timeout', e.target.value)} />
                   </label>
                 </div>
+                <label className={fieldLabel}>Vault secret names (optional)
+                  <input className="admin-field mt-1 font-mono" autoComplete="off" spellCheck={false}
+                    placeholder="MEMO_SERVER_URL, MEMO_ACCESS_TOKEN" value={form.secretEnv}
+                    onChange={e => set('secretEnv', e.target.value)} />
+                </label>
+                <p className="text-xs text-ink-soft">
+                  Enter names only, separated by commas. Tests and scheduled checks receive their current values as environment variables.
+                </p>
                 <TestPreflight form={form} disabled={submitting} />
               </>
             )}

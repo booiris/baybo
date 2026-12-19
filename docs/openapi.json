@@ -9676,6 +9676,13 @@
             "type": "string",
             "description": "Bash command or script invocation. Exit 10 skips this scheduled slot."
           },
+          "secret_env": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "User Vault names to inject as environment variables for this check only."
+          },
           "timeout_seconds": {
             "type": "integer",
             "format": "int64",

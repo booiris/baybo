@@ -592,9 +592,10 @@ async fn cron_preflight_create_preserve_replace_clear_and_preview() {
     let router = build_router(build_admin_state(&tg));
     let created = post_expect(&router, "/v1/cron", json!({
         "schedule":"0 9 * * *","user_id":"owner","title":"check","text":"Review","timezone":"UTC",
-        "preflight":{"command":"bash check.sh","workdir":"queue"}
+        "preflight":{"command":"bash check.sh","workdir":"queue","secret_env":["WATCH_TOKEN"]}
     }),StatusCode::CREATED).await;
     assert_eq!(created["preflight"]["timeout_seconds"], 15);
+    assert_eq!(created["preflight"]["secret_env"], json!(["WATCH_TOKEN"]));
     let uri = format!("/v1/cron/{}", created["id"].as_str().unwrap());
     let edit = patch_expect(
         &router,
@@ -613,6 +614,7 @@ async fn cron_preflight_create_preserve_replace_clear_and_preview() {
     .await;
     assert_eq!(replaced["preflight"]["command"], "exit 10");
     assert!(replaced["preflight"].get("workdir").is_none());
+    assert!(replaced["preflight"].get("secret_env").is_none());
     assert_eq!(replaced["next_trigger_at"], created["next_trigger_at"]);
     let preview = post_expect(
         &router,
@@ -652,4 +654,66 @@ async fn cron_preflight_create_preserve_replace_clear_and_preview() {
     )
     .await;
     assert!(cleared.get("preflight").is_none());
+}
+
+#[tokio::test]
+async fn cron_preflight_resolves_user_secrets_per_preview_and_withholds_echoes() {
+    let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
+    let router = build_router(build_admin_state(&tg));
+    let secrets = baybo_security::UserSecretManager::new(tg.deps.secret_vault.clone());
+    let preview = "/v1/cron/preflight/test";
+    let check = json!({
+        "command": r#"printf '%s' "${#MEMO_ACCESS_TOKEN}" > marker && cat marker"#,
+        "secret_env": ["MEMO_ACCESS_TOKEN", "MEMO_SERVER_URL"],
+    });
+    secrets
+        .add("MEMO_ACCESS_TOKEN", b"ab", false)
+        .await
+        .unwrap();
+    let missing = post_expect(&router, preview, check.clone(), StatusCode::OK).await;
+    assert_eq!(missing["decision"], "unavailable");
+    assert!(missing["exit_code"].is_null());
+    assert!(!tg.deps.workspace_paths.work_dir().join("marker").exists());
+
+    secrets
+        .add("MEMO_SERVER_URL", b"https://example.invalid", false)
+        .await
+        .unwrap();
+    let run = post_expect(&router, preview, check.clone(), StatusCode::OK).await;
+    assert_eq!(run["output"], "2");
+    secrets
+        .add("MEMO_ACCESS_TOKEN", b"test-token", true)
+        .await
+        .unwrap();
+    let rotated = post_expect(&router, preview, check, StatusCode::OK).await;
+    assert_eq!(rotated["output"], "10");
+
+    for (command, decision) in [
+        (r#"echo "$MEMO_ACCESS_TOKEN""#, "run"),
+        (r#"echo "$MEMO_SERVER_URL" >&2; exit 1"#, "error"),
+        (r#"echo "$MEMO_ACCESS_TOKEN"; exit 2"#, "error"),
+    ] {
+        let result = post_expect(
+            &router,
+            preview,
+            json!({
+                "command": command,
+                "secret_env": ["MEMO_ACCESS_TOKEN", "MEMO_SERVER_URL"],
+            }),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(result["decision"], decision);
+        assert_eq!(result["output"], "[sensitive output withheld]");
+    }
+    let isolated = post_expect(
+        &router,
+        preview,
+        json!({
+            "command": r#"test -z "$MEMO_ACCESS_TOKEN" && exit 10"#,
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(isolated["decision"], "skip");
 }

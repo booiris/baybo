@@ -62,8 +62,46 @@ Both previews and scheduled checks run directly on the gateway host via
 `/bin/bash --noprofile --norc -c`. They have the gateway user's file and
 network access, including access outside the workspace. They inherit the
 gateway environment with `BASH_ENV` removed and `PWD` set to the working
-directory. The runner does not inject vault secrets. Only configure
-trusted commands and scripts. Previews can have real side effects.
+directory. Only configure trusted commands and scripts. Previews can
+have real side effects.
+
+### Moving a credentialed check to preflight
+
+Reuse the user Vault names from the Bash tool's `secret_env`. For example,
+if the script reads `MEMO_SERVER_URL` and `MEMO_ACCESS_TOKEN` from its
+environment, preview this object at `POST /v1/cron/preflight/test`.
+
+```json
+{
+  "command": "bash check.sh",
+  "workdir": "memo-archive",
+  "timeout_seconds": 30,
+  "secret_env": ["MEMO_SERVER_URL", "MEMO_ACCESS_TOKEN"]
+}
+```
+
+Once verified, use that object as the `preflight` field in a job patch.
+The web and iOS editors accept comma-separated names. Replacing a check
+replaces the entire list. Omit the list or use `[]` to remove all injections.
+Use `baybo secret add` to store a new user secret. MCP credential bags and
+redaction placeholders are outside this namespace.
+
+The approval lists the requested names. Each preview and scheduled check
+resolves them through the same `SecretAccess::resolve_env` as Bash, inside
+the timeout and after permission and directory checks. Rotation takes
+effect on the next invocation. Only the child process and its descendants
+receive the values. A missing or unusable secret returns `unavailable`
+without launching Bash and wakes the agent on a scheduled run.
+
+Names must be distinct, case-sensitive environment identifiers. The runner
+reserves `PWD`, `BAYBO_PROCESS_TOKEN`, `BASH_ENV`, `ENV`, `SHELLOPTS`,
+`BASHOPTS`, `LD_*` and `DYLD_*`. Jobs, execution snapshots and audit logs
+carry names only. The runner withholds output containing an injected value
+before truncation, including short values the leak detector would miss.
+Scripts must avoid printing transformed or partial secrets or writing
+credentials to files.
+
+### Scheduling and limits
 
 The optional starting directory must resolve inside `work/` and defaults
 to its root. Commands can use absolute paths. The timeout defaults to

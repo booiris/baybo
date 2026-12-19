@@ -158,6 +158,10 @@ pub async fn build_test_deps(admin_bind: SocketAddr) -> TestGateway {
     let shutdown = ShutdownSignal::new();
     let process_manager = baybo_process::ProcessManager::transient();
     let leak_detector = Arc::new(baybo_security::LeakDetector::with_default_rules());
+    let security_gateway = Arc::new(baybo_agent::SecurityGateway::new(
+        Arc::clone(&leak_detector),
+        Arc::clone(&secret_vault),
+    ));
     let workspace_paths = Arc::new(baybo_workspace::WorkspacePaths::new(
         tempdir.path().to_path_buf(),
     ));
@@ -176,7 +180,8 @@ pub async fn build_test_deps(admin_bind: SocketAddr) -> TestGateway {
             Arc::new(baybo_tools::builtin::LivePermissionMode::new(
                 baybo_tools::builtin::PermissionMode::Auto,
             )),
-            Arc::clone(&leak_detector),
+            leak_detector,
+            security_gateway.clone(),
         )),
     );
 
@@ -314,10 +319,7 @@ pub async fn build_test_deps(admin_bind: SocketAddr) -> TestGateway {
         log_buffer: LogBuffer::new(256),
         incoming_tx,
         channel_tokens: channel_tokens.clone(),
-        security_gateway: Arc::new(baybo_agent::SecurityGateway::new(
-            leak_detector,
-            Arc::clone(&secret_vault),
-        )),
+        security_gateway,
         secret_vault,
         stores,
         channel_control,

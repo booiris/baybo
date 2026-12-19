@@ -556,6 +556,11 @@ pub async fn build_managers(
     });
     debug!(path = %work_root.display(), "workspace work directory");
 
+    let security_gateway = Arc::new(SecurityGateway::new(
+        Arc::clone(&leak_detector),
+        Arc::clone(&secret_vault),
+    ));
+
     // --- cron scheduler (built before ToolExecutor so its tools register
     // while `tool_registry` still has a single Arc owner)
     let (cron_trigger_tx, cron_trigger_rx) = mpsc::channel(64);
@@ -570,6 +575,7 @@ pub async fn build_managers(
             work_root.clone(),
             Arc::clone(&bash_permission),
             Arc::clone(&leak_detector),
+            security_gateway.clone(),
         )),
     );
     // Late-set slot for the actor-backed subagent spawner. The
@@ -715,13 +721,7 @@ pub async fn build_managers(
         stores.session.clone(),
     );
 
-    // --- security gateway + tool executor
-    // Tool-output spill now lives in `baybo-context` (resolved from the
-    // session's workspace handle); the gateway only does scan + sanitize.
-    let security_gateway = Arc::new(SecurityGateway::new(
-        Arc::clone(&leak_detector),
-        Arc::clone(&secret_vault),
-    ));
+    // --- tool executor
     let gates = channels_registry.gates();
 
     let sandbox_boot = crate::sandbox_boot::resolve_sandbox_runner(

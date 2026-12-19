@@ -26,6 +26,9 @@ Surfaces:
 - **Bash tool**: a new `secret_env: string[]` parameter — the named secrets are
   resolved from the vault and injected into the child process env for that one
   command, then scrubbed back out of stdout/stderr.
+- **Cron preflight** uses the same `secret_env` names and resolver for
+  [previews and scheduled checks](modules/cron.md#moving-a-credentialed-check-to-preflight).
+  The runner withholds output containing a resolved value before saving the result.
 
 ## Two constraints that shaped the design
 

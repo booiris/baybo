@@ -13,6 +13,9 @@ pub struct CronPreflight {
     pub workdir: Option<String>,
     #[serde(default = "CronPreflight::default_timeout")]
     pub timeout_seconds: u64,
+    /// User Vault names to inject as environment variables for this check only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env: Vec<String>,
 }
 
 impl CronPreflight {

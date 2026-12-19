@@ -1592,20 +1592,53 @@ mod tests {
         assert!(matches!(err, CronError::InvalidSchedule(_)));
     }
 
-    #[tokio::test]
-    async fn skipped_slot_advances_without_trigger_or_recovery() {
+    fn preflight_scheduler(
+        work: &tempfile::TempDir,
+    ) -> (CronScheduler, mpsc::Receiver<CronTriggerEvent>) {
         use baybo_tools::builtin::{LivePermissionMode, PermissionMode};
-        let work = tempfile::tempdir().unwrap();
-        let (scheduler, mut rx) = make_scheduler(InMemoryCronStore::new());
+        let (scheduler, rx) = make_scheduler(InMemoryCronStore::new());
         let scheduler = scheduler.with_preflight(PreflightRunner::new(
             baybo_process::ProcessManager::transient(),
             work.path().canonicalize().unwrap(),
             Arc::new(LivePermissionMode::new(PermissionMode::Auto)),
             Arc::new(baybo_security::LeakDetector::with_default_rules()),
+            Arc::new(baybo_tools::test_support::StubSecrets),
         ));
+        (scheduler, rx)
+    }
+
+    #[tokio::test]
+    async fn scheduled_preflight_withholds_vault_values_before_record_and_dispatch() {
+        let work = tempfile::tempdir().unwrap();
+        let (scheduler, mut rx) = preflight_scheduler(&work);
         let mut spec = spec("u1", CronSchedule::cron("* * * * *"), "work");
         spec.preflight = Some(
-            serde_json::from_str(r#"{"command":"printf checked >> marker && exit 10"}"#).unwrap(),
+            serde_json::from_str(r#"{"command":"echo $WATCH_TOKEN","secret_env":["WATCH_TOKEN"]}"#)
+                .unwrap(),
+        );
+        let job = scheduler.create_job(spec).await.unwrap();
+        backdate_next_trigger(&scheduler, &job.id).await;
+        scheduler.tick().await;
+
+        let rows = scheduler.list_executions(&job.id).await.unwrap();
+        assert_eq!(rows[0].preflight, job.preflight);
+        assert!(
+            !serde_json::to_string(&rows)
+                .unwrap()
+                .contains("VAL_WATCH_TOKEN")
+        );
+        let event = rx.try_recv().unwrap();
+        assert!(event.prompt.contains("[sensitive output withheld]"));
+        assert!(!event.prompt.contains("VAL_WATCH_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn skipped_slot_advances_without_trigger_or_recovery() {
+        let work = tempfile::tempdir().unwrap();
+        let (scheduler, mut rx) = preflight_scheduler(&work);
+        let mut spec = spec("u1", CronSchedule::cron("* * * * *"), "work");
+        spec.preflight = Some(
+            serde_json::from_str(r#"{"command":"test -n \"$WATCH_TOKEN\" && printf checked >> marker && exit 10","secret_env":["WATCH_TOKEN"]}"#).unwrap(),
         );
         let job = scheduler.create_job(spec).await.unwrap();
         backdate_next_trigger(&scheduler, &job.id).await;
