@@ -14,7 +14,7 @@ Core responsibilities:
 - **Cost management**: `CostManager` (in `baybo-cost`) records LLM-call cost and gates spend; agent constructs it and threads it through the loop
 - **Runtime logic**: error recovery, timeout control
 
-It does not own low-level storage or backend implementation — it consumes every `*Store` trait from the `baybo-store` ports crate through dependency injection, and the sqlite impls (`baybo-storage`) are wired in at assembly time. Domain managers and rich types come from their respective crates (`session`, `model`, `trace`, `security`, `turn`, `cron`); the `TurnStore` / `TraceStore` it calls trade in row DTOs that `baybo-turn` / `baybo-trace` convert to and from. Each manager defines its own error type for business-level failures (e.g. `TurnLifecycle` defines errors for invalid state transitions).
+It does not own low-level storage or backend implementation — it consumes every `*Store` trait from the `baybo-store` ports crate through dependency injection, and the sqlite impls (`baybo-storage`) are wired in at assembly time. Domain managers and rich types come from their respective crates (`session`, `model`, `trace`, `security`, `turn`, `cron`); the agent calls `TurnLifecycle` for Turn operations. Activity projection and interruption use lightweight Turn queries. Only `baybo-turn` interprets Turn storage payloads. Each manager defines its own error type for business-level failures (e.g. `TurnLifecycle` defines errors for invalid state transitions).
 
 ## Source Layout
 
@@ -36,7 +36,7 @@ agent/src/
 │   ├── error_recovery.rs     # retry / degrade policy
 │   ├── progress_ledger.rs    # per-turn progress monitor; file churn + repeated tool failures
 │   ├── sandbox.rs            # SandboxAdapter glue for tool exec
-│   ├── scope.rs              # with_turn / with_step / with_span / LLM span guards
+│   ├── scope.rs              # with_turn / with_turn_id / with_step / with_span / LLM span guards
 │   ├── llm_pool.rs           # per-provider LlmClient pool
 │   ├── background_jobs.rs    # backgrounded-Bash sink + detached escort
 │   ├── progress_observer.rs  # out-of-band status emitter for long turns
@@ -72,6 +72,38 @@ One Actor per session: natural serialization within a session (no context races)
 3. Skill selection (`ContextManager::invocable_skill_summaries()`): `SkillRegistry::summaries_for(skill_scope())` — the compiled-in builtins that scope may see (all of them for the built-in and for an unbound session, only `UNIVERSAL_SKILLS` for any other agent) layered with the bound agent's own `personas/<id>/skills/`, so per-agent scoping is the *first* filter — then `agent_invocable && trust_level != Untrusted && allows_channel(session.channel)`. This set backs the seed-time skill reminder and the post-compaction trailer; the per-turn `/command` candidate list is deliberately a *different* set (`slash_skill_summaries`: `command.is_some() && !Untrusted && channel-admitted`, independent of `agent_invocable`) so slash-only skills stay user-invocable without being advertised to the model. Skills may appear in both sets: the builtin `deck` is model-invocable for ordinary-language card requests and retains `/deck` as an explicit shortcut. Risk assessment fires later, inside `SkillTool` at invocation time (see `crates/skills/src/tools.rs`), not during selection — except an explicit user `/command`, which `ContextManager::expand_slash_command` treats as authorized and injects directly. The skill reminder is seeded once by `ensure_seeded` (and re-inserted after each compaction), not rebroadcast per turn.
 4. Loop: `reconcile_system_prompt()` → `maybe_compress()` → build `ChatRequest` → call `LlmClient` → parse response → dispatch tool execution. The reconcile sits ahead of the compression gate for the same reason the task-checklist refresh does: whatever it appends rides this request, so the gate has to see its tokens.
 5. Emit `OutgoingMessage` and persist Turn, Trace, and Cost state
+
+### Turn execution and redelivery
+
+Ordinary chat, cron and native subagent turns use `runtime::scope::with_turn`
+or `with_turn_reporting_cancel`, which allocate fresh IDs. An external
+subagent uses the same `TurnLifecycle::begin_fresh` admission path and
+retains its own timeout and parent cancellation reasons.
+
+For a preallocated ID, call
+`baybo_agent::runtime::scope::with_turn_id(&lifecycle, id, token, spec, body)`.
+Supply a `baybo_turn::TurnSpec` and keep all execution side effects inside
+`body`. It receives the ID and returns `anyhow::Result<(TurnOutput, T)>`.
+The ordinary and explicit paths share cancellation checks and settlement.
+The guard stays live until the body and terminal write have unwound.
+
+- `TurnRun::Executed(value)` returns the local value only after the
+  completion write wins.
+- `TurnRun::Active(turn)` returns an existing `Pending`, `InProgress` or
+  `Stuck` row. The owner may already have crashed. Reconcile by ID.
+- `TurnRun::Terminal(turn)` returns an existing completion, failure or
+  cancellation. Only a completed turn carries a final output.
+- Identity conflicts, admission errors, cancelled executions and body
+  failures return errors. A caller can downcast to `TurnError` for an
+  identity conflict. Check the exact ID before deciding what happened
+  after a lost response.
+
+Both redelivery outcomes skip the closure, leave the owner's token intact
+and emit no lifecycle events. The dispatcher owns authorization and the
+durable stop decision.
+Use [cancellation and exit confirmation](turn.md#cancellation-and-exit-confirmation)
+before releasing an execution slot. Chat `/stop` logs an unconfirmed exit
+and retains its bounded best-effort control-event anchoring behavior.
 
 ### SpanRecorder lock strategy
 

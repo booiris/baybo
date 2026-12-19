@@ -1069,6 +1069,14 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     created_at               INTEGER NOT NULL,
                     started_at               INTEGER,
                     ended_at                 INTEGER,
+                    created_subus_ns         INTEGER NOT NULL DEFAULT 0,
+                    started_subus_ns         INTEGER NOT NULL DEFAULT 0,
+                    ended_subus_ns           INTEGER NOT NULL DEFAULT 0,
+                    origin                   TEXT NOT NULL,
+                    status_detail            TEXT,
+                    final_result             TEXT,
+                    result_payload_hash      BLOB,
+                    emitted_span_ids         TEXT,
                     data                     TEXT NOT NULL,
                     data_payload_hash        BLOB
                 );
@@ -1604,11 +1612,17 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
          CREATE VIEW IF NOT EXISTS turns_read AS
          SELECT t.id, t.session_id, t.parent_turn_id, t.kind, t.status_kind,
                 t.created_at, t.started_at, t.ended_at,
+                t.created_subus_ns, t.started_subus_ns, t.ended_subus_ns,
+                t.origin, t.status_detail, t.emitted_span_ids,
+                CASE WHEN t.result_payload_hash IS NULL
+                     THEN t.final_result ELSE result.data END AS final_result,
+                t.result_payload_hash,
                 CASE WHEN t.data_payload_hash IS NULL
                      THEN t.data ELSE cp.data END AS data,
                 t.data_payload_hash
            FROM turns t
-           LEFT JOIN content_payloads cp ON cp.hash = t.data_payload_hash;
+           LEFT JOIN content_payloads cp ON cp.hash = t.data_payload_hash
+           LEFT JOIN content_payloads result ON result.hash = t.result_payload_hash;
 
          CREATE VIEW IF NOT EXISTS steps_read AS
          SELECT s.id,
@@ -2462,9 +2476,8 @@ mod tests {
         let msg_json = serde_json::to_string(&msg.content).expect("serialize message");
 
         let turn_id = TurnId::new();
-        let turn_json = serde_json::json!({
-            "id": turn_id.to_string(),
-            "detail": "turn body ".repeat(300),
+        let input_json = serde_json::json!({
+            "content": [ContentBlock::Text("turn body ".repeat(300))]
         })
         .to_string();
 
@@ -2553,7 +2566,7 @@ mod tests {
             payload::install_refcount_triggers(&conn).expect("legacy triggers");
 
             let (msg_h, msg_sz, msg_z) = legacy_zstd_entry(&msg_json);
-            let (turn_h, turn_sz, turn_z) = legacy_zstd_entry(&turn_json);
+            let (turn_h, turn_sz, turn_z) = legacy_zstd_entry(&input_json);
             let (step_h, step_sz, step_z) = legacy_zstd_entry(&step_json);
             let (span_h, span_sz, span_z) = legacy_zstd_entry(&span_json);
             let (ev_h, ev_sz, ev_z) = legacy_zstd_entry(&event_json);
@@ -2590,11 +2603,11 @@ mod tests {
             .expect("insert legacy messages");
             conn.execute(
                 "INSERT INTO turns \
-                 (id, session_id, kind, status_kind, created_at, data, data_payload_hash) \
-                 VALUES (?1, 's-legacy', 'user_chat', 'completed', 1, '{}', ?2)",
+                 (id, session_id, origin, kind, status_kind, created_at, data, data_payload_hash) \
+                 VALUES (?1, 's-legacy', 'user', 'user_chat', 'pending', 1, '{}', ?2)",
                 rusqlite::params![turn_id.to_string(), turn_h],
             )
-            .expect("insert legacy turn");
+            .expect("insert turn with a text payload hash");
             conn.execute(
                 "INSERT INTO steps (id, data, data_payload_hash) VALUES (?1, ?2, ?3)",
                 rusqlite::params![step_id.to_string(), step_proj, step_h],
@@ -2694,15 +2707,8 @@ mod tests {
         );
 
         let turns = SqliteTurnStore::new(pool.clone());
-        assert_eq!(
-            turns
-                .get(&turn_id)
-                .await
-                .expect("load turn")
-                .expect("turn exists")
-                .data,
-            turn_json
-        );
+        let row = turns.get(&turn_id).await.unwrap().unwrap();
+        assert_eq!(row.input, input_json);
 
         let traces = SqliteTraceStore::new(pool.clone());
         assert_eq!(
@@ -2843,8 +2849,8 @@ mod tests {
                    ref_count     INTEGER NOT NULL DEFAULT 1
                );
                INSERT INTO turns
-                   (id, session_id, kind, status_kind, created_at, data, data_payload_hash)
-               VALUES ('t-bad', 's-1', 'user_chat', 'completed', 1, '{}', 'sha256:not-hex');"#,
+                   (id, session_id, origin, kind, status_kind, created_at, data, data_payload_hash)
+               VALUES ('t-bad', 's-1', 'user', 'user_chat', 'completed', 1, '{}', 'sha256:not-hex');"#,
         )
         .expect("seed malformed legacy hash");
 

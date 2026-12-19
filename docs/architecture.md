@@ -139,13 +139,67 @@ join the running turn rather than preempting it; `/stop` is the only hard interr
 `baybo-store` defines the port traits (`SessionStore`, `TurnStore`, `TraceStore`,
 `CostStore`, `CronStore`, …) and their row types; `baybo-storage` is the single SQLite
 adapter behind all of them (one pool, single-writer queue, `0600` database file).
-Domain logic never lives in the storage layer, and — per the crate-boundary rules in
-[`../CLAUDE.md`](../CLAUDE.md) — a domain's store handle does not leak outside the
-crate that owns the domain: consumers get narrow, task-shaped methods instead.
+The [crate-boundary rules](../CLAUDE.md) put policy in the owning domain.
+Give consumers narrow operations such as `finish_run`. The
+[boundary review](todo/crate-boundary-gate.md) tracks remaining direct store access.
 
 Binary payloads (attachments, avatars) are stored as **blobs and passed by
 reference** (`BlobRef`) — raw bytes never ride the transcript, the trace, or the
 channel WebSocket (sidecars use a dedicated HTTP blob side-channel).
+
+## Business events and current state
+
+**Keep one authority for each fact. Derive history before adding storage.**
+This is a design rule for changes across Baybo. The [shared Event Log](todo/event-log.md)
+is proposed infrastructure. Existing modules still use their own durable records
+and in-process notifications.
+
+Start a schema review with the question the caller needs answered.
+
+| Question | Where the answer belongs |
+| --- | --- |
+| Can this operation run now? | The owning domain checks current state, authorization, budgets and uniqueness in its write path. |
+| What happened, in what order? | Read existing authoritative records. When a transition must reach independent consumers or survive for replay, record a typed business event with the transition. |
+| Who still owes work? | Each consumer owns its progress. A cursor suffices for ordered handling. Independent deadlines, claims or retries can justify per-item state. |
+| How often did it happen? | Start with an indexed query. If measured cost warrants a projection, specify its source, freshness and how to rebuild it. |
+| What did the user say or the agent execute? | The transcript, Turn and Trace retain their own content, ordering and visibility rules. Business events refer to these records by ID. |
+
+For a proposed table, name the invariant or data it alone must preserve. If the
+same answer can be reconstructed from complete, retained, versioned facts at
+acceptable cost, keep the query in the domain. A durable transition and its
+event must commit together. An in-memory broadcast can wake a consumer after
+commit. Rebuilding a view must never start work, spend tokens or send a message.
+
+### Applying the rule across Baybo
+
+Use the same vocabulary when a feature crosses domains. An **event** records
+a fact. [**Work**](todo/work.md) tracks a commitment across turns. A **subscription** routes
+events to existing work. An **automation** decides whether a trigger warrants
+a new action. These roles describe behavior. Each domain keeps its own
+execution rules and can fulfill several roles with one record.
+
+Ask what still needs to happen after all turns and background jobs have ended.
+If an existing object such as a project issue already owns that obligation,
+keep it there. A separate follow-up needs its own work item only when the
+owner can stop it, change its scope or receive its result independently.
+Personal Agent is the first proposed implementation. A shared scheduler
+and a universal work table are outside the initial design.
+
+- [Chat](sync-protocol.md) keeps transcript ordinals and its own sync cursor.
+  [Session tasks](modules/task.md) remain a model-managed checklist. An event
+  sequence cannot replace either the conversation or its ordering.
+- [Projects](modules/project.md#the-run-ledger) keep `issue_runs` for claims,
+  recovery and the single unsettled run per issue. A subscriber can derive a
+  failure history from settlement events. User comments still belong to the board.
+- [Cron](modules/cron.md) owns clock calculations, schedule-slot deduplication
+  and outstanding deliveries. A recorded fire, completed execution and delivered
+  result are three distinct facts.
+- [Human asks](modules/human-ask.md) keep the original request, resolution and
+  application state. Replaying an answer cannot authorize another tool call.
+  [Cost](modules/cost.md) keeps the spend records and synchronous budget check.
+- [Personal Agent](todo/personal-agent.md), the first planned consumer,
+  keeps an active attempt on the work item, derives prior attempts from events
+  and Turns, and uses an independent reader for Home delivery.
 
 ## Observability
 

@@ -24,6 +24,7 @@ specs carry their detailed status and unresolved decisions.
 ## Runtime and conversation behavior
 
 - [Architecture](architecture.md) and [module index](modules/README.md).
+- [Business events and current state](architecture.md#business-events-and-current-state) — when to derive history and when to keep a dedicated table.
 - [Chat sync protocol](sync-protocol.md) and its [terminology](CONTEXT.md).
 - [Turn progress events](turn-progress-events.md).
 - [Background-job notifications](background-notifications.md).

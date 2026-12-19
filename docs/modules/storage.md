@@ -71,7 +71,7 @@ Independent records can be read with `RowDecoder::list`. It warns with the table
 
 ### All store traits live in the ports crate
 
-Every `*Store` trait contract lives in `baybo-store`; `baybo-storage` only *implements* them. Most traits trade in plain value types (`baybo-model` domain types, or row/DTO types defined alongside the trait in `baybo-store`). Two of them — `TurnStore` and `TraceStore` — trade in **row DTOs** (`TurnRow`, `StepRow` / `SpanRow` / `SpanEventRow`: a queryable key plus the serialized entity in a `data` column) so the trait can sit in the leaf ports crate while the rich `Turn` / `Step` / `Span` types — which carry the state-machine and recorder logic — stay in `baybo-turn` / `baybo-trace`. Those two crates own the `to_row` / `from_row` conversions and convert at the call boundary. `TraceStore::list_unfinished_steps` is the recovery-oriented indexed query: it returns steps that are themselves open or have an open child span, including detached steps under terminal turns. Both traits also expose aggregate queries that answer list-surface questions without shipping `data` blobs: `TraceStore::trace_counts_by_turn` (a turn's step/span counts) and `TurnStore::session_turn_stats` (per-session turn count + latest turn's `status_kind`, one grouped query).
+Every `*Store` trait contract lives in `baybo-store`; `baybo-storage` only *implements* them. Most traits trade in plain value types (`baybo-model` domain types, or row/DTO types defined alongside the trait in `baybo-store`). Two of them — `TurnStore` and `TraceStore` — trade in **row DTOs** (`TurnRow`, `StepRow` / `SpanRow` / `SpanEventRow`) with queryable columns and opaque JSON payloads so the trait can sit in the leaf ports crate while the rich `Turn` / `Step` / `Span` types — which carry the state-machine and recorder logic — stay in `baybo-turn` / `baybo-trace`. Those two crates own the `to_row` / `from_row` conversions and convert at the call boundary. `TraceStore::list_unfinished_steps` is the recovery-oriented indexed query: it returns steps that are themselves open or have an open child span, including detached steps under terminal turns. Both traits also expose aggregate queries that answer list-surface questions without shipping `data` blobs: `TraceStore::trace_counts_by_turn` (a turn's step/span counts) and `TurnStore::session_turn_stats` (per-session turn count + latest turn's `status_kind`, one grouped query).
 
 ```
 sqlite/session.rs         → impl SessionStore                         (trait + ActiveMessageRow / StoredMessage from baybo-store)
@@ -319,6 +319,17 @@ Table schemas are created centrally in `SqlitePool::init_db()`, but each Store s
 
 ### JSON field strategy
 
+The [Turn row format](turn.md#row-format) keeps identity, origin, input and
+status tags, and timestamps in columns. `turns.data` holds just the input
+fields. Status details, final output and emitted span IDs have separate
+columns. Header reads query `turns` directly without joining payloads.
+The indexed time columns retain their Unix microsecond units.
+`created_subus_ns`, `started_subus_ns` and `ended_subus_ns` store only the
+remaining 0–999 nanoseconds so that a recovered turn can end at the exact
+instant recorded by its last trace. The split layout with `origin NOT NULL`
+is the schema baseline. Databases containing full Turn snapshots must be
+converted before running this version.
+
 Fields difficult to fully structure (`SessionState.extra`, `Turn.input` / `Turn.final_result`) are stored as JSON. The trace stack stores the entire entity as a JSON `data` blob; queryable fields (`turn_id`, `step_id`, `started_at`, `ended_at`) surface as `GENERATED ALWAYS AS (json_extract(...)) VIRTUAL` columns SQLite keeps in lockstep with `data` automatically — no two-side write contract for the storage layer to enforce. The security requirement still applies: values must already be sanitized before persistence.
 
 For scheduled fires, `CronStore::record_execution_if_job_unchanged` checks the
@@ -338,20 +349,23 @@ deduplicate, while unique tool text still benefits from compression. The payload
 and owner writes share one SQLite transaction, so neither side can become
 durable without the other.
 
-This covers `session_messages.content`, `turns.data`, `steps.data`, `spans.data`,
+This covers `session_messages.content`, `turns.data`, `turns.final_result`, `steps.data`, `spans.data`,
 `span_events.data`, and `llm_tool_sets.data`. There is no age cutoff or tier
 transition: new large values use this representation from their first write.
 
 The projection is `[]`/`{}` unless SQLite needs fields for generated columns;
-step/span rows retain `turn_id`/`step_id` and lifecycle timestamps. Rust reads
-always use the corresponding `*_read` view: it returns inline TEXT or
+step/span rows retain `turn_id`/`step_id` and lifecycle timestamps. Payload
+reads use the corresponding `*_read` view. It returns inline TEXT or
 the referenced zstd BLOB, and `payload::read_text` restores the original bytes
 before serde sees them. Message search keeps indexing prose at append time and
 also reads result rows through `session_messages_read`, so payload backing does
 not change recall or returned content.
 
 Owner-table triggers maintain `content_payloads.ref_count` in the same
-transaction as every insert/update/delete. Updating a payload-backed mutable
+transaction as every insert/update/delete. Turn inputs retain the original
+trigger names. The `turns_result` triggers track `result_payload_hash`
+independently so completing a turn preserves the input reference.
+Updating a payload-backed mutable
 turn, step, span, or event atomically swaps its reference and releases the
 previous body immediately. The payload row is representation data, not
 user-facing history: deleting it at reference count zero does not delete a
@@ -370,18 +384,18 @@ The current `CREATE TABLE` batch is the schema baseline for fresh databases, and
   the guard (`pragma_table_info` would omit them).
 - `payload::migrate_text_hashes_to_blob` is a transactional, self-disarming pass
   that converts pre-binary `content_payloads` (`sha256:<hex>` TEXT keys +
-  `codec` column) and all six owner foreign columns to 32-byte SHA-256 `BLOB`s
+  `codec` column) and all owner foreign columns to 32-byte SHA-256 `BLOB`s
   once, dropping and reinstalling the `*_read` views and `ref_count` triggers so
   bulk conversion does not fire per-row refcount updates.
 - `drop_retired_schema_objects` removes redundant prefix indexes and retired
   pre-baseline tables/indexes (`DROP INDEX/TABLE IF EXISTS`) so compacted
   deployments reclaim their pages.
 
-Views, post-migration indexes, and triggers are installed after the migration
-passes so they always see the converged schema. If a future change cannot be
-expressed as an additive column, add an explicit, transactional, self-disarming
-pass to `init_db` and test it against the exact pre-change schema. Serde field
-names and enum tags inside `data` blobs are schema too; changing one requires
+After column and hash changes, `init_db` installs views, indexes and triggers.
+If a change requires more than an additive column, add an explicit,
+transactional, self-disarming pass to `init_db` and test it against the
+exact pre-change schema. Serde field names
+and enum tags inside `data` blobs are part of the schema. Changing one requires
 migrating the blob in the same transaction.
 
 ### Transaction boundaries
@@ -391,6 +405,14 @@ and transcripts are user-facing core data and are outside the deletable-table
 model entirely: there is no `SessionStore::delete` method and no production
 `DELETE FROM sessions`. The chat delete affordance writes `hidden = true`;
 idle cleanup only reaps the in-memory actor.
+
+The primary key on `turns.id` arbitrates first delivery. `TurnStore::create`
+reports `StorageError::Conflict` for duplicates. `TurnStore::transition`
+updates by ID and expected `status_kind`. It returns
+`false` for a lost race or `NotFound` for a missing row. A rejected insert
+or stale update rolls back the associated payload write. The Turn domain
+validates immutable inputs, interprets the winning row and publishes
+lifecycle notifications after commit.
 
 Operator comments may carry `issue_events.client_msg_id`, a canonical UUID and
 NULL on every non-client event. A partial unique index on
