@@ -1,5 +1,6 @@
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useModalDialog } from '../../components/useModalDialog';
 import { RiAddLine, RiCloseLine, RiDownloadLine, RiSubtractLine } from 'react-icons/ri';
 
 /** `scale` is a multiplier over the FIT size, so 1 always means "fully visible"
@@ -36,7 +37,7 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 const TOOL_BUTTON =
-  'h-9 w-9 inline-flex items-center justify-center border-2 border-black rounded-md bg-surface text-ink text-lg shadow-brutal-xs hover:bg-canvas active:translate-x-[1px] active:translate-y-[1px] active:shadow-none disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer';
+  'h-9 w-9 inline-flex items-center justify-center border border-line rounded-md bg-surface text-ink text-lg hover:bg-canvas disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer';
 
 /** Full-screen viewer for a single attachment image: wheel/pinch zoom about the
  * cursor, drag to pan, double-click to toggle 1:1, download, Esc to close.
@@ -55,7 +56,7 @@ export function ImageLightbox({
   alt: string;
   onClose: () => void;
 }) {
-  const frameRef = useRef<HTMLDivElement | null>(null);
+  const frameRef = useModalDialog();
   /** The image's own row, BELOW the chrome bar rather than under it — every
    * measurement (fit, zoom anchor, pan clamp) is against this box, so no zoom
    * level can slide the picture beneath the toolbar or the filename. */
@@ -128,6 +129,7 @@ export function ImageLightbox({
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         onClose();
         return;
       }
@@ -159,7 +161,7 @@ export function ImageLightbox({
     };
     frame.addEventListener('wheel', onWheel, { passive: false });
     return () => frame.removeEventListener('wheel', onWheel);
-  }, [zoomBy]);
+  }, [frameRef, zoomBy]);
 
   const toggleZoom = useCallback(
     (clientX: number, clientY: number) => {
@@ -233,13 +235,17 @@ export function ImageLightbox({
   const zoomed = view.scale > MIN_SCALE;
 
   return createPortal(
-    <div
+    <dialog
       ref={frameRef}
       // `flex flex-col` with a shrink-0 bar and a flex-1 stage: the chrome takes
       // its height OUT of the image's box instead of floating over it, so a
       // zoomed-in picture can never end up behind the filename or the buttons.
-      className="fixed inset-0 z-[60] flex flex-col overflow-hidden bg-black/85 touch-none select-none"
-      role="dialog"
+      className="fixed inset-0 m-0 h-dvh w-screen max-h-none max-w-none border-0 p-0 flex flex-col overflow-hidden bg-black/85 text-ink backdrop:bg-transparent touch-none select-none"
+      onCancel={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }}
       aria-modal="true"
       aria-label={alt}
       // Every press restarts the travel tally, so a click on the backdrop is
@@ -256,7 +262,7 @@ export function ImageLightbox({
         className="shrink-0 flex items-center justify-between gap-3 p-3 sm:px-4"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="min-w-0 flex items-center gap-2 px-3 py-1.5 border-2 border-black rounded-md bg-surface font-mono text-[0.7rem]">
+        <div className="min-w-0 flex items-center gap-2 px-3 py-1.5 border border-line rounded-md bg-surface text-[0.7rem]">
           <span className="truncate">{alt}</span>
           {natural ? (
             <span className="shrink-0 text-ink-soft tabular-nums">
@@ -278,7 +284,7 @@ export function ImageLightbox({
           </button>
           <button
             type="button"
-            className="h-9 min-w-[4.5rem] px-2 border-2 border-black rounded-md bg-surface font-mono text-[0.75rem] font-bold tabular-nums shadow-brutal-xs hover:bg-canvas active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer"
+            className="h-9 min-w-[4.5rem] px-2 border border-line rounded-md bg-surface text-[0.75rem] font-medium tabular-nums hover:bg-canvas cursor-pointer"
             title="Reset to fit (0)"
             aria-label="Reset zoom"
             onClick={() => setView(FIT)}
@@ -307,6 +313,7 @@ export function ImageLightbox({
           <button
             type="button"
             className={TOOL_BUTTON}
+            data-initial-focus
             title="Close (Esc)"
             aria-label="Close"
             onClick={onClose}
@@ -364,7 +371,7 @@ export function ImageLightbox({
           onPointerCancel={endPointer}
         />
       </div>
-    </div>,
+    </dialog>,
     document.body,
   );
 }

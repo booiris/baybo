@@ -34,7 +34,7 @@ export function AttachmentList({
             onClick={() => {
               void downloadBlob(baseUrl, attachment.blob_id, adminToken, name);
             }}
-            className="flex max-w-full items-center gap-1.5 rounded-md border-2 border-black bg-canvas px-2 py-1 font-mono text-[0.7rem] hover:bg-brand"
+            className="flex max-w-full items-center gap-1.5 rounded-md border border-line bg-canvas px-2 py-1 text-[0.7rem] hover:bg-brand"
           >
             <RiFileLine className="shrink-0 text-sm" />
             <span className="truncate">{name}</span>

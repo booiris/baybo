@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 
+import { ColumnPage } from './ColumnPage';
 import { ProjectBoardPage } from './ProjectBoardPage';
 import type { Issue, Project } from './boardModel';
 
@@ -78,7 +79,8 @@ let boardIsRead = false;
 
 function stubClient() {
   return {
-    GET: vi.fn(async (path: string) => {
+    GET: vi.fn(async (path: string, init?: { params?: { path?: { project_id?: string } } }) => {
+      if (init?.params?.path?.project_id === 'unavailable') throw new Error('Board offline');
       if (path === '/v1/projects') {
         return { data: { items: [PROJECT] }, error: undefined, response: ok };
       }
@@ -154,6 +156,27 @@ describe('ProjectBoardPage', () => {
     boardIsRead = false;
   });
 
+  it.each([
+    { suffix: '', route: '/projects/:pid', Page: ProjectBoardPage },
+    { suffix: '/board/backlog', route: '/projects/:pid/board/:status', Page: ColumnPage },
+  ])('hides cards and actions on a failed project switch at $route', async ({ suffix, route, Page }) => {
+    render(
+      <MemoryRouter initialEntries={['/projects/' + PROJECT.id + suffix]}>
+        <Link to={'/projects/unavailable' + suffix}>Switch project</Link>
+        <Routes>
+          <Route path={route} element={<Page />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await screen.findByText('Wire the board');
+    await userEvent.click(screen.getByText('Switch project'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Board offline');
+    expect(screen.queryByText('Wire the board')).not.toBeInTheDocument();
+    expect(screen.queryByTitle(/New issue in/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Pin this card/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+  });
+
   it('paints five columns and files each card under its own', async () => {
     renderBoard();
 
@@ -216,13 +239,15 @@ describe('ProjectBoardPage', () => {
     await waitFor(() => {
       expect(screen.getByPlaceholderText('Issue title')).toBeInTheDocument();
     });
-    const modal = screen.getByPlaceholderText('Issue title').closest('div')?.parentElement;
-    expect(modal?.textContent).toContain('Review');
+    expect(screen.getByRole('dialog', { name: 'New issue' })).toHaveTextContent('Review');
   });
 
   it('does not refetch when the filter changes', async () => {
-    const { rerender } = renderBoard();
+    client.GET.mockClear();
+    renderBoard();
     await screen.findByText('Wire the board');
+    // The switcher mounts with the cards and starts its own initial request in an effect.
+    await waitFor(() => expect(client.GET).toHaveBeenCalledWith('/v1/projects/attention', expect.anything()));
     const before = client.GET.mock.calls.length;
 
     await userEvent.click(screen.getByLabelText('Filter the board'));
@@ -230,7 +255,6 @@ describe('ProjectBoardPage', () => {
     await screen.findByText('Blocked one');
     expect(screen.queryByText('Wire the board')).not.toBeInTheDocument();
     expect(client.GET.mock.calls.length).toBe(before);
-    expect(rerender).toBeTypeOf('function');
   });
 
   it('says from the header how many ways the board is being narrowed', async () => {

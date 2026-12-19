@@ -23,7 +23,7 @@ import { ISSUE_REF_NUMBER, splitIssueRefs } from './issueRefs';
 /// The look of a live reference, and the one thing it has to teach: this box is
 /// an editor, so a plain click belongs to the caret.
 const ISSUE_REF_CLASS =
-  'font-bold text-info underline decoration-dotted underline-offset-2 hover:opacity-80';
+  'font-medium text-info underline decoration-dotted underline-offset-2 hover:opacity-80';
 const ISSUE_REF_HINT = '⌘/Ctrl-click to open';
 
 /// Where a reference in the editor points, and what happens when one is

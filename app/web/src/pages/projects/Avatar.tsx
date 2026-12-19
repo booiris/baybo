@@ -25,12 +25,10 @@ export const AVATAR_BOX = {
 } as const;
 
 const SIZE = {
-  sm: `${AVATAR_BOX.sm} text-[0.46rem]`,
-  md: `${AVATAR_BOX.md} text-[0.5rem]`,
-  lg: `${AVATAR_BOX.lg} text-[0.58rem]`,
+  sm: `${AVATAR_BOX.sm} text-[11px]`,
+  md: `${AVATAR_BOX.md} text-[11px]`,
+  lg: `${AVATAR_BOX.lg} text-[11px]`,
 } as const;
-
-const INK = '#2a2520';
 
 function initialsOf(handle: string): string {
   if (handle === 'you') return 'ME';
@@ -93,10 +91,9 @@ export function Avatar({
   return (
     <span
       title={title ?? titleOf(handle, run)}
-      style={src === null ? { background: INK, color: '#faf6ec' } : undefined}
-      className={`relative inline-flex shrink-0 items-center justify-center rounded-full border border-black font-mono font-bold ${
+      className={`relative inline-flex shrink-0 items-center justify-center rounded-full border border-line font-medium ${
         SIZE[size]
-      } ${run === 'queued' || run === 'held' ? 'opacity-45' : ''}`}
+      } ${src === null ? 'bg-ink text-canvas' : ''} ${run === 'queued' || run === 'held' ? 'opacity-45' : ''}`}
     >
       {src === null ? (
         initialsOf(handle)

@@ -47,22 +47,22 @@ export const COLUMN_PILL_LABEL: Record<IssueStatus, string> = {
 /// the rail's own picker, and that picker's panel. One table, so a column
 /// cannot read as "in progress" in one place and as nothing in another.
 export const STATUS_PILL: Record<IssueStatus, string> = {
-  backlog: 'border-black/35 bg-canvas text-ink-soft',
-  todo: 'border-black/35 bg-canvas text-ink',
-  in_progress: 'border-black bg-brand/30 text-ink font-bold',
+  backlog: 'border-line bg-canvas text-ink-soft',
+  todo: 'border-line bg-canvas text-ink',
+  in_progress: 'border-line bg-brand/30 text-ink font-medium',
   review: 'border-info/45 bg-info/12 text-info',
-  done: 'border-ok/50 bg-ok/15 text-ok font-bold',
+  done: 'border-ok/50 bg-ok/15 text-ok font-medium',
 };
 
 /// The board header's action group — filter, activity, settings.
 /// One skin, because four buttons sitting in a row are read as a set and a
 /// hand-copied class string is how a set stops being one.
 export const HEADER_ACTION =
-  'inline-flex items-center gap-1 border-2 border-black rounded-md px-2 py-0.5 font-mono text-[0.62rem] font-bold uppercase tracking-wider transition-colors';
-export const HEADER_ACTION_ON = 'bg-brand text-ink';
+  'inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[13px] font-medium transition-colors';
+export const HEADER_ACTION_ON = 'bg-brand/40 text-accent';
 /// The hover was missing entirely: these were the only buttons on the board
 /// that gave no sign of being live until they were pressed.
-export const HEADER_ACTION_OFF = 'bg-surface hover:bg-brand/25';
+export const HEADER_ACTION_OFF = 'text-ink-soft hover:bg-hover hover:text-ink';
 /// The same button with nothing left to do — Mark read on a board that
 /// already reads zero. It stays in the group rather than disappearing:
 /// pressing it is what empties it, and a control that vanishes under the
@@ -567,16 +567,16 @@ export function unsettledRun<T extends { status: RunStatus }>(runs: readonly T[]
 /// by both places the run panel names a run — three copies of one pill on one
 /// screen, and the two in the panel sit close enough to drift visibly.
 export const RUN_CHIP =
-  'shrink-0 rounded-full border px-2 font-bold uppercase tracking-wider';
+  'shrink-0 rounded-full border px-2 font-medium';
 
 /// The tone that chip wears, per status.
 export const RUN_TONE: Record<IssueRun['status'], string> = {
   held: 'border-warn/50 bg-warn/12 text-warn',
-  queued: 'border-black/35 bg-canvas text-ink-soft',
-  running: 'border-black bg-brand/40 text-ink',
+  queued: 'border-line bg-canvas text-ink-soft',
+  running: 'border-line bg-brand/40 text-ink',
   done: 'border-ok/50 bg-ok/15 text-ok',
   failed: 'border-err/45 bg-err/12 text-err',
-  cancelled: 'border-black/35 bg-canvas text-ink-soft',
+  cancelled: 'border-line bg-canvas text-ink-soft',
 };
 
 /// Why this run happened. The mockup writes the first one "drag", which is

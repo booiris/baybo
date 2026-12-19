@@ -1,20 +1,36 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState, type ComponentType } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { RiLoader4Line } from 'react-icons/ri';
 import { IconRail } from './components/IconRail';
 import { LoginScreen } from './components/LoginScreen';
-import { LogsPage } from './pages/LogsPage';
-import { TracesPage } from './pages/TracesPage';
-import { TraceSessionPage } from './pages/TraceSessionPage';
-import { CronPage } from './pages/CronPage';
-import { AnalyticsPage } from './pages/AnalyticsPage';
-import { LlmPage } from './pages/LlmPage';
-import { ChatPage } from './pages/ChatPage';
-import { ProjectsIndex } from './pages/projects/ProjectsIndex';
-import { ProjectBoardPage } from './pages/projects/ProjectBoardPage';
-import { ColumnPage } from './pages/projects/ColumnPage';
-import { IssueDetailPage } from './pages/projects/IssueDetailPage';
 import { useAuth } from './api/auth';
+
+function PageUnavailable() {
+  return (
+    <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm">
+      <p role="alert">This page couldn't load. Check your connection or reload to get the latest version.</p>
+      <button type="button" className="text-accent hover:underline" onClick={() => window.location.reload()}>
+        Reload page
+      </button>
+    </div>
+  );
+}
+
+function routePage(load: () => Promise<ComponentType>) {
+  return lazy(async () => ({ default: await load().catch(() => PageUnavailable) }));
+}
+
+const LogsPage = routePage(() => import('./pages/LogsPage').then(m => m.LogsPage));
+const TracesPage = routePage(() => import('./pages/TracesPage').then(m => m.TracesPage));
+const TraceSessionPage = routePage(() => import('./pages/TraceSessionPage').then(m => m.TraceSessionPage));
+const CronPage = routePage(() => import('./pages/CronPage').then(m => m.CronPage));
+const AnalyticsPage = routePage(() => import('./pages/AnalyticsPage').then(m => m.AnalyticsPage));
+const LlmPage = routePage(() => import('./pages/LlmPage').then(m => m.LlmPage));
+const ChatPage = routePage(() => import('./pages/ChatPage').then(m => m.ChatPage));
+const ProjectsIndex = routePage(() => import('./pages/projects/ProjectsIndex').then(m => m.ProjectsIndex));
+const ProjectBoardPage = routePage(() => import('./pages/projects/ProjectBoardPage').then(m => m.ProjectBoardPage));
+const ColumnPage = routePage(() => import('./pages/projects/ColumnPage').then(m => m.ColumnPage));
+const IssueDetailPage = routePage(() => import('./pages/projects/IssueDetailPage').then(m => m.IssueDetailPage));
 
 export default function App() {
   const { token, client, logout } = useAuth();
@@ -71,22 +87,28 @@ export default function App() {
     <div className="flex h-screen">
       <IconRail version={version} />
       <main className="flex-1 flex flex-col overflow-hidden bg-canvas min-w-0">
-        <Routes>
-          <Route path="/" element={<Navigate to="/chat" replace />} />
-          <Route path="/chat" element={<ChatPage />} />
-          <Route path="/chat/:sessionId" element={<ChatPage />} />
-          <Route path="/projects" element={<ProjectsIndex />} />
-          <Route path="/projects/:pid" element={<ProjectBoardPage />} />
-          <Route path="/projects/:pid/board/:status" element={<ColumnPage />} />
-          <Route path="/projects/:pid/issues/:num" element={<IssueDetailPage />} />
-          <Route path="/logs" element={<LogsPage />} />
-          <Route path="/traces" element={<TracesPage />} />
-          <Route path="/traces/:id" element={<TraceSessionPage />} />
-          <Route path="/cron" element={<CronPage />} />
-          <Route path="/analytics" element={<AnalyticsPage />} />
-          <Route path="/llm" element={<LlmPage />} />
-          <Route path="*" element={<Navigate to="/chat" replace />} />
-        </Routes>
+        <Suspense fallback={
+          <div role="status" className="flex flex-1 items-center justify-center gap-2 text-sm text-ink-soft">
+            <RiLoader4Line className="animate-spin text-lg" /> Loading page…
+          </div>
+        }>
+          <Routes>
+            <Route path="/" element={<Navigate to="/chat" replace />} />
+            <Route path="/chat" element={<ChatPage />} />
+            <Route path="/chat/:sessionId" element={<ChatPage />} />
+            <Route path="/projects" element={<ProjectsIndex />} />
+            <Route path="/projects/:pid" element={<ProjectBoardPage />} />
+            <Route path="/projects/:pid/board/:status" element={<ColumnPage />} />
+            <Route path="/projects/:pid/issues/:num" element={<IssueDetailPage />} />
+            <Route path="/logs" element={<LogsPage />} />
+            <Route path="/traces" element={<TracesPage />} />
+            <Route path="/traces/:id" element={<TraceSessionPage />} />
+            <Route path="/cron" element={<CronPage />} />
+            <Route path="/analytics" element={<AnalyticsPage />} />
+            <Route path="/llm" element={<LlmPage />} />
+            <Route path="*" element={<Navigate to="/chat" replace />} />
+          </Routes>
+        </Suspense>
       </main>
     </div>
   );

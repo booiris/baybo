@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -16,6 +17,10 @@ import {
 } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ToolCallHeader, ToolSourceContext, type ToolSource } from './chat/ToolCallDetail';
+import { useDismiss } from '../components/useDismiss';
+import { ModalDialog } from '../components/ModalDialog';
+import { Button } from '../components/Button';
+import { IconButton } from '../components/IconButton';
 import { uuid } from '../uuid';
 import ReactMarkdown, { type Components, type Options } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -29,21 +34,25 @@ import {
   RiArrowDownLine,
   RiArrowDownSLine,
   RiArrowRightSLine,
+  RiAddLine,
   RiAttachmentLine,
   RiCheckLine,
-  RiClipboardLine,
+  RiDoubleQuotesL,
   RiCloseLine,
-  RiDeleteBin6Line,
+  RiEyeOffLine,
   RiErrorWarningLine,
   RiHistoryLine,
   RiInformation2Line,
   RiLoader4Line,
-  RiSendPlane2Line,
+  RiArrowUpLine,
+  RiSideBarLine,
   RiStopFill,
 } from 'react-icons/ri';
 
 import { atBottom, useHoldBottomEdge } from '../components/scrollPin';
-import { MarkdownCodeBlock, MarkdownStreamingContext } from '../components/MarkdownCodeBlock';
+import { SessionUsage } from './chat/SessionUsage';
+import { CopyTextButton, MarkdownCodeBlock, MarkdownStreamingContext } from '../components/MarkdownCodeBlock';
+import { networkMessage } from '../api/useAdminQuery';
 import { useAdminClient, useAuth } from '../api/auth';
 import {
   ChatWs,
@@ -587,6 +596,7 @@ export function ChatPage() {
   // the server's full truth (see `withoutArchived`); an archived conversation
   // is still reachable by its `/chat/<id>` URL, it just has no row.
   const visibleSessions = useMemo(() => withoutArchived(sessions), [sessions]);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [slashCommands, setSlashCommands] = useState<{ command: string; description: string }[]>([]);
@@ -709,7 +719,8 @@ export function ChatPage() {
   const pendingCaret = useRef<{ key: string; caret: number } | null>(null);
 
   const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
-  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const threadRef = useRef<HTMLDivElement | null>(null);
+  const composerFormRef = useRef<HTMLFormElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   // True when the user is parked within `BOTTOM_SLACK_PX` of the latest message. When
   // false a new delta/message must *not* drag them back down — the user
@@ -2219,8 +2230,24 @@ export function ChatPage() {
   // iOS holds `.chat-log`'s for the same two causes.
   const observeTranscriptContent = useHoldBottomEdge(transcriptScrollRef, pinnedToBottomRef);
 
+  // The floating form includes the attachment previews and the parked queue.
+  // Neither changes the transcript's own content box when it grows.
+  useLayoutEffect(() => {
+    const thread = threadRef.current;
+    const form = composerFormRef.current;
+    const scroller = transcriptScrollRef.current;
+    if (!thread || !form || !scroller || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => {
+      thread.style.setProperty('--composer-height', `${entry.contentRect.height}px`);
+      if (pinnedToBottomRef.current) scroller.scrollTop = scroller.scrollHeight;
+    });
+    observer.observe(form);
+    return () => observer.disconnect();
+  }, []);
+
   const jumpToLatest = useCallback(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const scroller = transcriptScrollRef.current;
+    if (scroller) scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
     pinnedToBottomRef.current = true;
     setHasNewBelow(false);
   }, []);
@@ -2830,6 +2857,11 @@ export function ChatPage() {
     );
   }, [showSlashHints, composer, slashCommands]);
 
+  const activeSlashRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    activeSlashRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [selectedSlash, filteredSlash]);
+
   // Accept a slash candidate, replacing the command token up to the first
   // whitespace with `/name ` plus any trailing args — a port of the TUI's
   // `completion_accept`. The caret lands just after the inserted `/name `.
@@ -2969,6 +3001,12 @@ export function ChatPage() {
     },
     [refreshSlashHints, inputHistory, setComposer],
   );
+
+  const quoteMessage = useCallback((text: string) => {
+    const draft = quotedDraft(text, composerRef.current?.value ?? '');
+    pendingCaret.current = { key: draftKey, caret: draft.length };
+    handleComposerChange(draft);
+  }, [draftKey, handleComposerChange]);
 
   // ── Interjection queue: composer/panel callbacks ────────────────────
   // Per-item send-icon: fire this item now (jumps the queue); mid-turn it lands
@@ -3279,16 +3317,19 @@ export function ChatPage() {
     if (!id) return;
     setHideSubmitting(true);
     setHideError(null);
-    const { error, response } = await client.DELETE('/v1/chat/sessions/{session_id}', {
-      params: { path: { session_id: id } },
-    });
-    if (error || !response.ok) {
-      // Surface server-side failure (404, etc.) in the dialog without
-      // nuking the sidebar. The hide is server-authoritative; if the
-      // call fails the row stays visible and the dialog stays open.
-      setHideSubmitting(false);
-      setHideError(error?.error ?? `HTTP ${response.status}`);
+    try {
+      const { error, response } = await client.DELETE('/v1/chat/sessions/{session_id}', {
+        params: { path: { session_id: id } },
+      });
+      if (error || !response.ok) {
+        setHideError(error?.error ?? `HTTP ${response.status}`);
+        return;
+      }
+    } catch (e) {
+      setHideError(networkMessage(e));
       return;
+    } finally {
+      setHideSubmitting(false);
     }
     setSessions((prev) => prev.filter((s) => s.session_id !== id));
     releaseSessionView(id);
@@ -3305,7 +3346,6 @@ export function ChatPage() {
         navigateRef.current('/chat', { replace: true });
       }
     }
-    setHideSubmitting(false);
     setHidePrompt(null);
   }, [client, hidePrompt, releaseSessionView, draftApi, sessionId, visibleSessions]);
 
@@ -3408,10 +3448,15 @@ export function ChatPage() {
     return ids;
   }, [views, sessions]);
 
+  const lastRow = currentView.transcript.at(-1)?.key;
+  const empty = !currentView.historyLoading && currentView.transcript.length === 0 &&
+    currentView.pendingAsks.length === 0;
+
   return (
     <div className="flex flex-1 overflow-hidden bg-surface min-h-0">
       {/* Session list sidebar (zone 2; the global icon rail is zone 1) */}
       <SessionSidebar
+        hidden={!sidebarOpen}
         sessions={visibleSessions}
         activeSessionId={sessionId}
         pendingIds={pendingAskIds}
@@ -3433,13 +3478,24 @@ export function ChatPage() {
 
       {/* Main column */}
       <main className="flex-1 flex flex-col overflow-hidden relative">
-        <header className="h-12 px-4 border-b-2 border-black flex items-center justify-between gap-3 bg-canvas">
+        <header className="h-14 shrink-0 pl-3 pr-5 flex items-center justify-between gap-3 bg-surface border-b border-line">
           <div className="flex items-center gap-2 min-w-0 flex-1">
+            <IconButton
+              type="button"
+              aria-label="Conversation sidebar"
+              title={sidebarOpen ? 'Hide conversations' : 'Show conversations'}
+              aria-expanded={sidebarOpen}
+              aria-controls="conversation-sidebar"
+              onClick={() => setSidebarOpen((open) => !open)}
+              className="shrink-0 text-lg"
+            >
+              <RiSideBarLine />
+            </IconButton>
             {sessionId ? (
               <div className="flex flex-col min-w-0 leading-tight">
                 {activeTitle ? (
                   <span
-                    className="font-bold text-sm text-ink truncate"
+                    className="text-sm text-ink truncate"
                     title={activeTitle}
                   >
                     {activeTitle}
@@ -3456,7 +3512,7 @@ export function ChatPage() {
                 </span>
               </div>
             ) : (
-              <span className="font-bold text-sm text-ink-soft">No session</span>
+              <span className="font-medium text-sm text-ink-soft">Baybo</span>
             )}
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -3465,23 +3521,22 @@ export function ChatPage() {
         </header>
 
         {/* Positioning context for the floating composer, which is absolute. */}
-        <div className="flex-1 flex flex-col overflow-hidden relative">
+        <div ref={threadRef} className="flex-1 flex flex-col overflow-hidden relative">
         <div className="flex-1 flex justify-center min-h-0 relative">
         <div
           ref={transcriptScrollRef}
           onScroll={handleTranscriptScroll}
-          className="chat-scroll-centered relative w-full overflow-y-auto overflow-x-hidden px-6 pt-4 pb-40"
+          className="chat-scroll-centered relative w-full overflow-y-auto overflow-x-hidden px-6 pt-4"
         >
           {currentView.historyLoading ? (
             <div className="flex justify-center py-12 text-ink-soft">
               <RiLoader4Line className="text-3xl animate-spin" />
             </div>
-          ) : currentView.transcript.length === 0 && currentView.pendingAsks.length === 0 ? (
-            <WelcomeEmpty slashCommands={slashCommands} onPick={handleComposerChange} />
-          ) : (
+          ) : empty ? null : (
             <ThreadView
               toolSource={sessionId !== undefined ? { client, sessionId } : undefined}
               rows={currentView.transcript}
+              onQuote={quoteMessage}
               turn={currentView.turn}
               pendingAsks={currentView.pendingAsks}
               baseUrl={baseUrl}
@@ -3502,7 +3557,7 @@ export function ChatPage() {
                   <RiLoader4Line className="text-xl animate-spin" />
                 </div>
               ) : currentView.hasMore ? (
-                <div className="flex justify-center py-1 text-[0.7rem] font-mono text-ink-soft uppercase tracking-wider">
+                <div className="flex justify-center py-1 text-[0.7rem] text-ink-soft">
                   scroll up to load older messages
                 </div>
               ) : null
@@ -3549,7 +3604,6 @@ export function ChatPage() {
                 queuedCount={currentView.pendingAsks.length - 1}
               />
             ) : null}
-            <div ref={transcriptEndRef} />
             </ThreadView>
           )}
         </div>
@@ -3559,7 +3613,7 @@ export function ChatPage() {
           <button
             type="button"
             onClick={jumpToLatest}
-            className="absolute bottom-32 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-3 py-1.5 bg-white border-2 border-black rounded-md shadow-brutal-sm font-bold uppercase tracking-wider text-[0.75rem] hover:bg-gray-100 cursor-pointer"
+            className="absolute bottom-[calc(var(--composer-height,6rem)+2rem)] left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-3 py-1.5 bg-surface rounded-full shadow-panel font-medium text-xs hover:bg-hover"
             title="Jump to latest"
           >
             <RiArrowDownLine className="text-base" />
@@ -3567,29 +3621,25 @@ export function ChatPage() {
           </button>
         ) : null}
 
-        {/* Floating composer pill (app/mac-style): hovers over the thread
-            bottom, centered on the reading column. */}
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center px-6 pb-6">
+        <div className={`pointer-events-none absolute inset-x-0 z-20 flex justify-center px-6 ${
+          empty ? 'top-1/2 -translate-y-1/2' : 'bottom-0 pb-7'
+        }`}>
           <form
+            ref={composerFormRef}
             onSubmit={handleSend}
-            className="pointer-events-auto relative w-full max-w-4xl"
+            className="pointer-events-auto relative w-full max-w-composer"
           >
-            {/* The thread scrolls *behind* the floating composer. A page-colour
-                gradient (transparent at the top → opaque canvas) makes bubbles
-                fade out as they slide into the composer — fully gone by roughly
-                the pill's middle — while keeping the area below the input clear.
-                Scoped to the form (the band width) rather than the full thread,
-                so it tints only the column the bubbles occupy; `-bottom-6`
-                reaches the viewport edge under the pill and `-top-20` lifts the
-                fade-in into the thread. `-inset-x-2` overhangs the band by 8px
-                because a user bubble is right-aligned to the band edge and its
-                `shadow-brutal-sm` (3px) and pending/failed badge (`-right-1.5`)
-                hang PAST that edge — flush at `inset-x-0` they escape the fade
-                and streak out beside the composer. */}
-            <div
-              aria-hidden
-              className="pointer-events-none absolute -inset-x-2 -bottom-6 -top-20 bg-linear-to-t from-surface from-40% to-transparent"
-            />
+            {empty ? (
+              <h1 className="absolute bottom-full mb-10 w-full flex items-center justify-center gap-3 text-[26px] tracking-tight">
+                <img src="/pwa-192.png" alt="" className="size-8 rounded-lg" />
+                How can I help?
+              </h1>
+            ) : (
+              <div
+                aria-hidden
+                className="pointer-events-none absolute -inset-x-2 -bottom-7 -top-9 bg-linear-to-t from-surface from-55% to-transparent"
+              />
+            )}
             {sessionId ? (
               <QueuePanel
                 sessionId={sessionId}
@@ -3600,13 +3650,13 @@ export function ChatPage() {
               />
             ) : null}
 
-            <div className="relative border-2 border-black rounded-2xl bg-white shadow-brutal focus-within:shadow-brutal transition-shadow">
+            <div className="relative rounded-panel bg-surface shadow-composer focus-within:ring-1 focus-within:ring-accent/40 transition-shadow">
               {/* Slash-command autocomplete floats directly over the input box.
                   Anchored to the pill (not the form) so the queue panel sitting
                   above the pill can't push it up. */}
               {filteredSlash.length > 0 ? (
-                <div className="absolute bottom-full left-0 right-0 mb-2 z-30 border-2 border-black bg-white rounded-2xl shadow-brutal px-2 py-2 flex flex-col gap-0.5">
-                  <div className="px-2 pb-1 text-[0.6rem] font-bold uppercase tracking-wider text-ink-soft">
+                <div className={`absolute bottom-full left-0 right-0 mb-2 z-30 overflow-auto bg-surface rounded-2xl shadow-panel p-2 flex flex-col gap-0.5 ${empty ? 'max-h-[32vh]' : 'max-h-[45vh]'}`}>
+                  <div className="px-2 pb-1 text-[11px] font-medium text-ink-soft">
                     Slash commands
                   </div>
                   {filteredSlash.map((s, i) => {
@@ -3614,18 +3664,17 @@ export function ChatPage() {
                     return (
                       <button
                         key={s.command}
+                        ref={active ? activeSlashRef : undefined}
                         type="button"
-                        onMouseEnter={() => setSelectedSlash(i)}
+                        onMouseMove={() => setSelectedSlash(i)}
                         // Keep focus in the textarea; the click handler completes.
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => completeSlash(i)}
-                        className={`text-left px-2 py-1.5 border-2 rounded font-mono text-sm flex items-center gap-2 cursor-pointer ${
-                          active
-                            ? 'border-black bg-canvas'
-                            : 'border-transparent hover:border-black hover:bg-canvas'
+                        className={`text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 cursor-pointer ${
+                          active ? 'bg-selected' : 'hover:bg-hover'
                         }`}
                       >
-                        <span className="font-bold shrink-0">/{s.command}</span>
+                        <span className="font-medium text-accent shrink-0">/{s.command}</span>
                         <span className="text-ink-soft truncate">{s.description}</span>
                       </button>
                     );
@@ -3641,7 +3690,7 @@ export function ChatPage() {
                           src={a.previewUrl}
                           alt={a.filename}
                           title={a.filename}
-                          className={`h-14 w-14 object-cover rounded-md border-2 border-black ${
+                          className={`h-14 w-14 object-cover rounded-md border border-line ${
                             a.status === 'error' ? 'opacity-40' : ''
                           }`}
                         />
@@ -3653,16 +3702,16 @@ export function ChatPage() {
                         <button
                           type="button"
                           onClick={() => removeAttachment(a.localId)}
-                          className="absolute -top-1.5 -right-1.5 h-4 w-4 flex items-center justify-center bg-white border-2 border-black rounded-full text-ink hover:bg-err hover:text-white cursor-pointer"
+                          className="absolute -top-1.5 -right-1.5 h-4 w-4 flex items-center justify-center bg-white border border-line rounded-full text-ink hover:bg-err hover:text-white cursor-pointer"
                           aria-label="Remove attachment"
                         >
-                          <RiCloseLine className="text-[0.6rem]" />
+                          <RiCloseLine className="text-[11px]" />
                         </button>
                       </span>
                     ) : (
                       <span
                         key={a.localId}
-                        className={`flex items-center gap-1 max-w-[200px] px-2 py-0.5 border-2 border-black rounded-md font-mono text-[0.7rem] ${
+                        className={`flex items-center gap-1 max-w-[200px] px-2 py-0.5 border border-line rounded-md text-[0.7rem] ${
                           a.status === 'error' ? 'bg-err/10 text-err' : 'bg-canvas text-ink'
                         }`}
                       >
@@ -3711,12 +3760,13 @@ export function ChatPage() {
                     ? 'Waiting for connection…'
                     : hasPendingQuestion
                       ? 'Queue a message until the question is resolved…'
-                      : 'Message Baybo…  (Shift+Enter for newline)'
+                      : 'Message Baybo, / for commands…'
                 }
                 rows={1}
-                className="w-full px-4 pt-3 pb-1.5 font-sans text-sm bg-transparent resize-none focus:outline-none leading-relaxed placeholder:text-ink-soft/70"
+                aria-label="Message Baybo"
+                className="block w-full px-3.5 pt-3 pb-2 text-sm bg-transparent resize-none focus:outline-none leading-6 placeholder:text-ink-soft"
               />
-              <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-0.5">
+              <div className={`flex items-center justify-between gap-2 px-2 pb-2 ${empty ? 'pt-8' : 'pt-4'}`}>
                 <div className="flex items-center gap-2 min-w-0 flex-1">
                   <input
                     ref={fileInputRef}
@@ -3729,12 +3779,24 @@ export function ChatPage() {
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
                     disabled={!canAttach}
-                    className="group shrink-0 h-7 w-7 flex items-center justify-center bg-surface text-ink-soft hover:text-ink border-2 border-black rounded-md shadow-brutal-xs hover:bg-canvas hover:-translate-y-px active:translate-x-[1px] active:translate-y-[1px] active:shadow-none disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-[transform,box-shadow,background-color,color] duration-150"
+                    className="shrink-0 size-8 flex items-center justify-center bg-ink/4 text-ink rounded-full hover:bg-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                     title="Attach image or file"
                     aria-label="Attach image or file"
                   >
-                    <RiAttachmentLine className="text-base transition-transform duration-200 group-hover:-rotate-[18deg] group-hover:scale-110" />
+                    <RiAddLine className="text-lg" />
                   </button>
+                  {empty && slashCommands.length > 0 && !composer && (
+                    <button
+                      type="button"
+                      className="text-[13px] text-ink-soft hover:text-ink rounded-lg px-2 py-1 hover:bg-hover"
+                      onClick={() => {
+                        handleComposerChange('/');
+                        composerRef.current?.focus();
+                      }}
+                    >
+                      / Commands
+                    </button>
+                  )}
                 </div>
                 {sessionId && models.length > 1 ? (
                   <ModelPicker
@@ -3750,7 +3812,7 @@ export function ChatPage() {
                     type="button"
                     onClick={handleStop}
                     disabled={status.state !== 'connected'}
-                    className="shrink-0 h-8 w-8 flex items-center justify-center bg-err text-white border-2 border-black rounded-full shadow-brutal-xs hover:opacity-90 active:translate-x-[1px] active:translate-y-[1px] active:shadow-none disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                    className="shrink-0 size-8 grid place-items-center rounded-full text-white transition-colors disabled:cursor-not-allowed bg-err hover:bg-err/90 disabled:opacity-50"
                     title="Stop the current turn (/stop). Type /stop to stop while drafting."
                     aria-label="Stop the current turn"
                   >
@@ -3766,17 +3828,20 @@ export function ChatPage() {
                       attachments.some((a) => a.status === 'uploading') ||
                       !hasContent
                     }
-                    className="shrink-0 h-8 w-8 flex items-center justify-center bg-brand text-ink border-2 border-black rounded-full shadow-brutal-xs hover:bg-brand-hover active:translate-x-[1px] active:translate-y-[1px] active:shadow-none disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                    className="shrink-0 size-8 grid place-items-center rounded-full text-white transition-colors disabled:cursor-not-allowed bg-accent enabled:hover:bg-accent-hover disabled:bg-accent/40"
                     title={
                       (hasPendingQuestion || busy || queue.pauseReason !== null) && !isStopCommand(composerTrimmed)
                         ? 'Queue message (Enter)'
                         : 'Send (Enter)'
                     }
                   >
-                    <RiSendPlane2Line className="text-base" />
+                    <RiArrowUpLine className="text-xl" />
                   </button>
                 )}
               </div>
+              {sessionId !== undefined && lastRow !== undefined ? (
+                <SessionUsage key={sessionId} client={client} sessionId={sessionId} busy={busy} lastRow={lastRow} />
+              ) : null}
             </div>
           </form>
         </div>
@@ -3795,11 +3860,6 @@ export function ChatPage() {
   );
 }
 
-/** In-app confirmation for hiding a conversation, replacing the browser's
- *  native `confirm`. Hiding only filters the row from the user's list —
- *  the session row, transcript, and binding stay live on the server — so
- *  the copy frames it as a recoverable "remove from list", not a delete.
- *  Backdrop click and the Escape key both cancel (while idle). */
 function HideSessionModal({
   submitting,
   error,
@@ -3811,63 +3871,29 @@ function HideSessionModal({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
-  useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onCancel]);
-
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-6"
-      role="dialog"
-      aria-modal="true"
-      onClick={onCancel}
-    >
-      <div
-        className="max-w-md w-full bg-surface border-[3px] border-black rounded-md shadow-brutal overflow-hidden max-h-full flex flex-col"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <header className="shrink-0 px-6 py-4 border-b-2 border-black">
-          <h3 className="font-bold uppercase tracking-wider">Remove conversation</h3>
-        </header>
-        <div className="px-6 py-4 space-y-3 overflow-y-auto min-h-0">
-          <p className="text-[0.95rem] leading-relaxed">
-            Remove this conversation from your list?
-          </p>
-          {error ? (
-            <div className="bg-surface border-2 border-err text-err rounded-md px-3 py-2 font-mono text-[0.85rem] break-words">
-              {error}
-            </div>
-          ) : null}
-        </div>
-        <footer className="shrink-0 flex justify-end gap-2 px-6 py-3 border-t-2 border-black bg-canvas">
-          <button
-            type="button"
-            onClick={onCancel}
-            disabled={submitting}
-            className="h-9 px-3 border-2 border-black rounded-md bg-surface font-bold uppercase tracking-wider text-[0.85rem] shadow-brutal-xs hover:bg-canvas active:translate-x-[1px] active:translate-y-[1px] active:shadow-none disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={onConfirm}
-            disabled={submitting}
-            className="h-9 px-3 inline-flex items-center gap-1.5 border-2 border-err rounded-md bg-err text-white font-bold uppercase tracking-wider text-[0.85rem] shadow-brutal-xs hover:bg-err/90 active:translate-x-[1px] active:translate-y-[1px] active:shadow-none disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-          >
-            {submitting ? (
-              <RiLoader4Line className="animate-spin text-base shrink-0" />
-            ) : (
-              <RiDeleteBin6Line className="text-base shrink-0" />
-            )}
-            Remove
-          </button>
-        </footer>
+    <ModalDialog label="Hide conversation" busy={submitting} compact onDismiss={onCancel}>
+      <header className="px-6 py-4 border-b border-line">
+        <h3 className="font-medium">Hide conversation?</h3>
+      </header>
+      <div className="px-6 py-4 space-y-3 overflow-y-auto min-h-0">
+        <p className="text-sm leading-relaxed">
+          This conversation will disappear from your list. Its messages will stay saved.
+        </p>
+        {error !== null ? (
+          <div role="alert" className="bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
+            {error}
+          </div>
+        ) : null}
       </div>
-    </div>
+      <footer className="flex justify-end gap-2 px-6 py-3 border-t border-line bg-canvas">
+        <Button type="button" onClick={onCancel} disabled={submitting}>Cancel</Button>
+        <Button type="button" onClick={onConfirm} disabled={submitting} variant="primary">
+          {submitting ? <RiLoader4Line className="animate-spin" /> : <RiEyeOffLine />}
+          Hide
+        </Button>
+      </footer>
+    </ModalDialog>
   );
 }
 
@@ -6314,7 +6340,7 @@ const MARKDOWN_COMPONENTS: Components = {
     <p className="my-2 first:mt-0 last:mb-0 leading-relaxed">{children}</p>
   ),
   h1: ({ children }) => (
-    <h1 className="my-2 first:mt-0 last:mb-0 text-base font-bold uppercase tracking-wider">
+    <h1 className="my-2 first:mt-0 last:mb-0 text-base font-bold">
       {children}
     </h1>
   ),
@@ -6338,14 +6364,14 @@ const MARKDOWN_COMPONENTS: Components = {
   // to the text, which left a numbered list hanging further left than a
   // bulleted one. Keep vertical rhythm here in utilities.
   ul: ({ children }) => (
-    <ul className="md-list my-2 first:mt-0 last:mb-0 space-y-1">{children}</ul>
+    <ul className="md-list my-3 first:mt-0 last:mb-0 space-y-1.5">{children}</ul>
   ),
   // `start` has to be forwarded: CommonMark opens a fresh `<ol start="3">`
   // whenever a paragraph interrupts a list, and the marker counter reads it off
   // the element (see `.md-list` in index.css). Dropping it renumbers the rest of
   // the answer from 1.
   ol: ({ children, start }) => (
-    <ol start={start} className="md-list my-2 first:mt-0 last:mb-0 space-y-1">
+    <ol start={start} className="md-list my-3 first:mt-0 last:mb-0 space-y-1.5">
       {children}
     </ol>
   ),
@@ -6366,11 +6392,11 @@ const MARKDOWN_COMPONENTS: Components = {
   strong: ({ children }) => <strong className="font-bold">{children}</strong>,
   em: ({ children }) => <em className="italic">{children}</em>,
   blockquote: ({ children }) => (
-    <blockquote className="my-2 first:mt-0 last:mb-0 border-l-4 border-black pl-3 italic text-ink-soft">
+    <blockquote className="my-2 first:mt-0 last:mb-0 border-l-4 border-line pl-3 italic text-ink-soft">
       {children}
     </blockquote>
   ),
-  hr: () => <hr className="my-3 first:mt-0 last:mb-0 border-t-2 border-black" />,
+  hr: () => <hr className="my-3 first:mt-0 last:mb-0 border-t border-line" />,
   // `inline` is false for fenced code blocks; ReactMarkdown wraps those
   // in `<pre><code>…</code></pre>`, so the inline branch handles the
   // `\`foo\`` case and the block branch is rendered via `pre`.
@@ -6381,7 +6407,7 @@ const MARKDOWN_COMPONENTS: Components = {
     if (isInline) {
       return (
         <code
-          className="font-mono bg-canvas border border-black/30 rounded px-1 py-[1px] text-[0.85em]"
+          className="font-mono bg-canvas border border-line rounded px-1 py-[1px] text-[0.85em]"
           {...rest}
         >
           {children}
@@ -6415,23 +6441,23 @@ const MARKDOWN_COMPONENTS: Components = {
       );
     }
     return (
-      <pre className="font-mono my-2 first:mt-0 last:mb-0 bg-canvas border-2 border-black rounded-md p-2 overflow-x-auto text-xs leading-snug">
+      <pre className="font-mono my-2 first:mt-0 last:mb-0 bg-canvas border border-line rounded-md p-2 overflow-x-auto text-xs leading-snug">
         {children}
       </pre>
     );
   },
   table: ({ children }) => (
     <div className="my-2 first:mt-0 last:mb-0 overflow-x-auto">
-      <table className="border-2 border-black border-collapse text-xs">{children}</table>
+      <table className="border border-line border-collapse text-xs">{children}</table>
     </div>
   ),
   thead: ({ children }) => <thead className="bg-canvas">{children}</thead>,
   th: ({ children }) => (
-    <th className="border border-black px-2 py-1 font-bold uppercase tracking-wider text-[0.65rem] text-left">
+    <th className="border border-line px-2 py-1 font-medium text-[11px] text-left">
       {children}
     </th>
   ),
-  td: ({ children }) => <td className="border border-black px-2 py-1">{children}</td>,
+  td: ({ children }) => <td className="border border-line px-2 py-1">{children}</td>,
 };
 
 // GFM (tables, strikethrough, autolinks) + math. `remark-math` tokenizes the
@@ -6480,7 +6506,7 @@ const REMARK_PLUGINS_BREAKS = [...REMARK_PLUGINS, remarkBreaks];
 // expression, renders the offending source in place rather than throwing — a
 // bad `$...$` must never blank the whole message. That source is colored by an
 // inline style, so the palette token has to be handed in here; the default is a
-// hard-coded red that lands off-palette on the warm canvas.
+// hard-coded red that lands off-palette on the canvas.
 const REHYPE_PLUGINS: Options['rehypePlugins'] = [
   [rehypeKatex, { errorColor: 'var(--color-err)' }],
 ];
@@ -6593,6 +6619,7 @@ export function ThreadView({
   compactionDividerBeforeKey = NO_COMPACTION_DIVIDERS,
   flashRowKey,
   onRetry,
+  onQuote,
   contentRef,
   head,
   children,
@@ -6614,13 +6641,14 @@ export function ThreadView({
   /// Fires the manual outbox retry for a failed send. Absent on a read-only
   /// thread, where the failed affordance has nothing to do.
   onRetry?: (clientMsgId: string) => void;
+  onQuote?: (text: string) => void;
   /// Observed for growth by the caller's bottom-edge hold.
   contentRef?: (node: Element | null) => void;
   head?: ReactNode;
   children?: ReactNode;
 }) {
   const thread = (
-    <div ref={contentRef} className="flex flex-col gap-3 w-full max-w-4xl mx-auto">
+    <div ref={contentRef} className="flex flex-col gap-4 w-full max-w-thread mx-auto">
       {head}
       {rows.flatMap((row, i, arr) => {
         const nodes: React.ReactNode[] = [];
@@ -6665,11 +6693,12 @@ export function ThreadView({
             id={row.key}
             data-ordinal={ordinal ?? undefined}
             className={`min-w-0 rounded-md transition-colors duration-700 ${
-              row.key === flashRowKey ? 'bg-brand/25' : 'bg-transparent'
+              row.key === flashRowKey ? 'bg-selected' : 'bg-transparent'
             }`}
           >
             <MessageBubble
               row={row}
+              onQuote={onQuote}
               pendingAsks={pendingAsks}
               adminToken={adminToken}
               baseUrl={baseUrl}
@@ -6702,8 +6731,10 @@ function MessageBubble({
   adminToken,
   baseUrl,
   onRetry,
+  onQuote,
 }: {
   row: TranscriptRow;
+  onQuote?: (text: string) => void;
   pendingAsks?: readonly PendingAsk[];
   adminToken: string | null;
   baseUrl: string;
@@ -6717,8 +6748,7 @@ function MessageBubble({
   if (row.notice) {
     // The icon + colored left rail + soft tint carry the severity, so the body
     // text stays readable `ink` rather than the whole line being tinted (which
-    // got garish on longer error messages). Rail mirrors the brutalist accent
-    // used elsewhere in the chat.
+    // got garish on longer error messages).
     const { Icon, accent, tint, ring, iconColor } =
       row.notice.level === 'error'
         ? {
@@ -6752,14 +6782,14 @@ function MessageBubble({
             <span className={`absolute left-0 top-0 bottom-0 w-1 ${accent}`} aria-hidden />
             <div className="flex items-start gap-2 pl-3.5 pr-3 py-2">
               <Icon className={`${iconColor} text-base shrink-0 mt-[0.15rem]`} aria-hidden />
-              <span className="font-mono text-sm text-ink/90 whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-snug">
+              <span className="text-sm text-ink/90 whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-snug">
                 {row.notice.text}
               </span>
             </div>
           </div>
-          {row.createdAt ? (
+          {row.createdAt !== undefined ? (
             <span
-              className="mt-1 px-1 self-start font-mono text-[0.65rem] text-ink-soft tabular-nums"
+              className="mt-1 px-1 self-start text-[11px] text-ink-soft tabular-nums"
               title={formatTimestampTooltip(row.createdAt)}
             >
               {formatTimestampShort(row.createdAt)}
@@ -6793,21 +6823,15 @@ function MessageBubble({
   // pinned to the bubble's tail would land below a block element when the last
   // token is a code fence or list, looking off.
   const showMarkdown = !row.notice && body.length > 0;
+  const showActions = row.streaming !== true && row.pending !== true && row.text.length > 0;
   return (
     <div className={`group flex flex-col min-w-0 ${isUser ? 'items-end' : 'items-start'}`}>
-      <div className={`flex flex-col w-fit min-w-0 ${isUser ? 'max-w-2xl' : 'max-w-4xl'}`}>
+      <div className={`flex flex-col min-w-0 ${isUser ? 'w-fit max-w-[min(525px,82%)]' : 'w-full'}`}>
         <div className="relative min-w-0">
           <div
-            className={`rounded-md py-2 text-sm text-ink transition-opacity break-words [overflow-wrap:anywhere] ${
-              // A user bubble keeps mono — it is the operator's own words in the
-              // dashboard's own voice — and only stops being `pre-wrap` once
-              // markdown is laying the lines out instead.
-              isUser
-                ? `font-mono ${showMarkdown ? '' : 'whitespace-pre-wrap'}`
-                : showMarkdown
-                  ? 'chat-prose'
-                  : 'font-mono whitespace-pre-wrap'
-            } ${isUser ? 'border-2 border-black px-3 bg-brand/60 shadow-brutal-sm' : ''} ${
+            className={`min-w-0 text-sm text-ink transition-opacity break-words [overflow-wrap:anywhere] ${
+              isUser ? 'rounded-[20px] bg-bubble px-4 py-2.5' : 'chat-prose'
+            } ${showMarkdown ? '' : 'whitespace-pre-wrap'} ${
               row.pending ? 'opacity-60' : ''
             }`}
           >
@@ -6836,7 +6860,7 @@ function MessageBubble({
               type="button"
               onClick={onRetry}
               disabled={!onRetry}
-              className="absolute -bottom-1.5 -right-1.5 flex items-center justify-center bg-white text-err rounded-full border-2 border-err cursor-pointer disabled:cursor-not-allowed"
+              className="absolute -bottom-1.5 -right-1.5 flex items-center justify-center bg-white text-err rounded-full border border-err cursor-pointer disabled:cursor-not-allowed"
               title="Send failed — click to retry"
               aria-label="Retry send"
             >
@@ -6844,29 +6868,37 @@ function MessageBubble({
             </button>
           ) : row.pending ? (
             <RiLoader4Line
-              className="absolute -bottom-1.5 -right-1.5 text-sm bg-white text-ink rounded-full border-2 border-black animate-spin"
+              className="absolute -bottom-1.5 -right-1.5 text-sm bg-white text-ink rounded-full border border-line animate-spin"
               title="Sending…"
             />
           ) : null}
         </div>
-        {row.createdAt || (!isUser && !row.streaming && body) ? (
-          // The agent's clock sits at its reply's bottom-left, the user's at its
-          // bubble's bottom-right — each on the side its message is aligned to.
-          // The user's is pulled in from the bubble's right edge rather than left
-          // hanging on the corner; the agent's reply is borderless prose already
-          // flush at the band's left, so it needs no inset.
-          <div
-            className={`mt-1 flex items-center gap-1.5 ${isUser ? 'self-end mr-2' : 'self-start'}`}
-          >
-            {row.createdAt ? (
+        {row.createdAt !== undefined || showActions ? (
+          <div className={`mt-1.5 flex items-center gap-2 text-ink-soft ${isUser ? 'self-end mr-1' : 'self-start -ml-1'}`}>
+            {showActions ? (
+              <div className={`flex items-center gap-0.5 ${isUser ? 'order-last' : ''}`}>
+                <CopyTextButton text={row.text} label="Copy message" className={MESSAGE_ACTION} />
+                {onQuote && row.role !== 'system' ? (
+                  <button
+                    type="button"
+                    className={MESSAGE_ACTION}
+                    title="Quote in reply"
+                    aria-label="Quote in reply"
+                    onClick={() => onQuote(row.text)}
+                  >
+                    <RiDoubleQuotesL aria-hidden />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            {row.createdAt !== undefined ? (
               <span
-                className="font-mono text-[0.65rem] text-ink-soft tabular-nums"
+                className="text-[11px] text-ink-soft tabular-nums"
                 title={formatTimestampTooltip(row.createdAt)}
               >
                 {formatTimestampShort(row.createdAt)}
               </span>
             ) : null}
-            {!isUser && !row.streaming && body ? <CopyButton text={body} /> : null}
           </div>
         ) : null}
       </div>
@@ -6917,7 +6949,7 @@ function useSampledText(text: string): string {
 function ReasoningStepView({ text }: { text: string }) {
   const shown = useSampledText(text);
   return (
-    <div className="flex items-start gap-2 font-mono text-xs text-ink-soft">
+    <div className="flex items-start gap-2 text-xs text-ink-soft">
       <span className="select-none">✻</span>
       <div className="chat-prose work-reasoning min-w-0 flex-1">
         {/* `shown` lagging `text` means the trace is still growing — the
@@ -6963,13 +6995,13 @@ function AskStepSummaryView({ summary }: { summary: AskStepSummary }) {
         )}
       </summary>
       {qs.length > 0 ? (
-        <div className="mt-1.5 ml-4 flex flex-col gap-2 border-l-2 border-black/20 pl-2.5">
+        <div className="mt-1.5 ml-4 flex flex-col gap-2 border-l border-line pl-2.5">
           {qs.map((q, idx) => {
             const chosen = new Set(q.selected ?? []);
             return (
               <div key={`${q.header}-${idx}`} className="flex flex-col gap-1">
                 <div className="flex items-baseline gap-1.5 flex-wrap">
-                  <span className="px-1 py-0.25 border border-black/40 rounded bg-canvas text-[10px] font-bold text-ink">
+                  <span className="px-1 py-0.25 border border-line rounded bg-canvas text-[10px] font-medium text-ink">
                     {q.header}
                   </span>
                   <span className="text-ink break-words [overflow-wrap:anywhere]">{q.question}</span>
@@ -6982,7 +7014,7 @@ function AskStepSummaryView({ summary }: { summary: AskStepSummary }) {
                         <li
                           key={`${opt.label}-${oIdx}`}
                           className={`flex items-baseline gap-1.5 rounded px-1 ${
-                            picked ? 'bg-brand/25 text-ink font-bold' : 'text-ink-soft'
+                            picked ? 'bg-selected text-ink font-medium' : 'text-ink-soft'
                           }`}
                         >
                           <span className="select-none shrink-0">{picked ? '✓' : '○'}</span>
@@ -6999,7 +7031,7 @@ function AskStepSummaryView({ summary }: { summary: AskStepSummary }) {
                 ) : null}
                 {q.other !== undefined && q.other !== '' ? (
                   <div className="pl-1 whitespace-pre-wrap text-ink">
-                    <span className="font-bold">Other:</span> {q.other}
+                    <span className="font-medium">Other:</span> {q.other}
                   </div>
                 ) : null}
                 {outcome !== null ? (
@@ -7032,7 +7064,7 @@ export function WorkStepView({
   }
   if (step.kind === 'status') {
     return (
-      <div className="flex items-center gap-2 font-mono text-xs text-ink-soft">
+      <div className="flex items-center gap-2 text-xs text-ink-soft">
         <span className="select-none shrink-0">⟳</span>
         <span className="break-words [overflow-wrap:anywhere]">{step.text}</span>
       </div>
@@ -7050,7 +7082,7 @@ export function WorkStepView({
           ? 'text-warn'
           : 'text-ink-soft';
     return (
-      <div className={`flex items-start gap-2 font-mono text-xs ${color}`}>
+      <div className={`flex items-start gap-2 text-xs ${color}`}>
         <span className="select-none shrink-0">△</span>
         <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{step.text}</span>
       </div>
@@ -7279,6 +7311,7 @@ function WorkMachineryRun({
   pendingAsks?: readonly PendingAsk[];
 }) {
   const [expanded, setExpanded] = useState(false);
+  const panelId = useId();
   const { boxed, panelOpen, toggleable } = workBlockDisplay(
     live,
     seg.steps.length > 0,
@@ -7303,31 +7336,41 @@ function WorkMachineryRun({
   // The spinner-first state hugs its content; once the panel is open the run
   // takes the full width so work has room.
   const compact = boxed && !panelOpen;
+  let calls = 0;
+  let failed = 0;
+  let denied = 0;
+  for (const step of seg.steps) {
+    if (step.kind !== 'tool') continue;
+    calls++;
+    if (step.toolStatus === 'error') failed++;
+    if (step.toolStatus === 'denied') denied++;
+  }
   return (
     <div
       className={`${
-        compact ? 'w-fit max-w-4xl' : 'w-full max-w-4xl'
+        compact ? 'w-fit max-w-thread' : 'w-full max-w-thread'
       } rounded-xl overflow-hidden border transition-all duration-300 ease-out ${
         boxed
           ? 'border-ink/15 bg-surface'
-          : 'border-transparent bg-transparent -ml-px'
+          : 'border-transparent bg-transparent -ml-px last:rounded-none last:border-b-line'
       }`}
     >
       <button
         type="button"
-        onClick={() => {
-          if (toggleable) setExpanded((e) => !e);
-        }}
-        className={`w-full flex items-center gap-2 py-2 font-mono text-xs text-left border-b transition-all duration-300 ease-out ${
+        aria-controls={panelId}
+        aria-expanded={panelOpen}
+        disabled={!toggleable}
+        onClick={() => setExpanded((e) => !e)}
+        className={`w-full flex items-center gap-2 py-2 text-xs text-left border-b transition-all duration-300 ease-out ${
           boxed ? 'px-3' : 'px-0'
         } ${
           panelOpen ? 'border-ink/10 bg-ink/3' : 'border-transparent bg-transparent'
-        } ${toggleable ? 'cursor-pointer' : 'cursor-default'}`}
+        } ${toggleable ? 'group/run focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent' : 'cursor-default'}`}
       >
         {live ? (
           <>
-            <RiLoader4Line className="text-sm text-brand animate-spin shrink-0" />
-            <span className="font-bold uppercase tracking-wider text-ink">Working</span>
+            <RiLoader4Line className="text-sm text-accent animate-spin shrink-0" />
+            <span className="font-medium text-ink">Working</span>
             {seg.startedAt !== undefined ? (
               <span className="text-ink-soft tabular-nums">
                 <LiveElapsed startedAt={seg.startedAt} />
@@ -7335,21 +7378,27 @@ function WorkMachineryRun({
             ) : null}
           </>
         ) : (
-          <>
-            <span className={cancelled ? 'text-err' : 'text-ink-soft'}>
-              {workRunLabel(seg, cancelled)}
-            </span>
-            {toggleable ? (
-              <RiArrowRightSLine
-                className={`text-sm text-ink-soft shrink-0 transition-transform duration-300 ease-out ${
-                  panelOpen ? 'rotate-90' : ''
-                }`}
-              />
-            ) : null}
-          </>
+          <span className={cancelled ? 'text-err' : 'text-ink-soft group-hover/run:text-ink'}>
+            {workRunLabel(seg, cancelled)}
+          </span>
         )}
+        {calls > 0 ? (
+          <span className="text-ink-soft"> · {calls} tool {calls === 1 ? 'call' : 'calls'}</span>
+        ) : null}
+        {failed > 0 ? <span className="text-err">{failed} failed</span> : null}
+        {denied > 0 ? <span className="text-warn">{denied} denied</span> : null}
+        {toggleable ? (
+          <RiArrowRightSLine
+            className={`text-sm text-ink-soft shrink-0 transition-transform duration-300 ease-out ${
+              panelOpen ? 'rotate-90' : ''
+            }`}
+            aria-hidden
+          />
+        ) : null}
       </button>
       <div
+        id={panelId}
+        inert={!panelOpen}
         className={`grid transition-[grid-template-rows] duration-300 ease-out ${
           panelOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'
         }`}
@@ -7378,7 +7427,7 @@ function WorkMachineryRun({
  *  when the turn ends and the card chrome fades out. */
 export function WorkSpeechRun({ steps }: { steps: WorkStep[] }) {
   return (
-    <div className="w-full max-w-4xl flex flex-col gap-2 py-1.5">
+    <div className="w-full max-w-thread flex flex-col gap-2 py-1.5">
       {steps.map((s) => (
         <div key={s.key} className="work-said chat-prose text-ink break-words">
           <MarkdownBody text={s.text ?? ''} />
@@ -7438,7 +7487,7 @@ export function WorkBlock({
           />
         ),
       )}
-      {!active ? <div aria-hidden className="w-full border-t border-black/20" /> : null}
+      {!active && runs.at(-1)?.kind === 'speech' ? <div aria-hidden className="w-full border-t border-line" /> : null}
     </div>
   );
 }
@@ -7505,7 +7554,7 @@ function CancelledTurnIndicator() {
   return (
     <div className="flex">
       <span
-        className="inline-flex items-center gap-1 px-2 py-0.5 border-2 border-warn/40 bg-warn/10 text-warn rounded-md font-mono text-[0.7rem] font-bold uppercase tracking-wider"
+        className="inline-flex items-center gap-1 px-2 py-0.5 border border-warn/40 bg-warn/10 text-warn rounded-md text-[0.7rem] font-medium"
         role="status"
         title="The turn stopped before a reply landed."
       >
@@ -7524,12 +7573,12 @@ function CancelledTurnIndicator() {
 function StoppedIndicator() {
   return (
     <div className="flex items-center gap-3 py-0.5 select-none" role="status">
-      <div className="flex-1 border-t border-black/15" />
-      <span className="flex items-center gap-1.5 font-mono text-[0.65rem] uppercase tracking-wider text-ink-soft">
+      <div className="flex-1 border-t border-line" />
+      <span className="flex items-center gap-1.5 text-[11px] text-ink-soft">
         <span className="w-1.5 h-1.5 bg-ink-soft shrink-0" aria-hidden />
         Stopped
       </span>
-      <div className="flex-1 border-t border-black/15" />
+      <div className="flex-1 border-t border-line" />
     </div>
   );
 }
@@ -7545,8 +7594,8 @@ function CompactionDivider({ at }: { at?: string }) {
       className="flex items-center gap-3 py-1 select-none"
       title="Everything above this line was compacted away. The model sees a summary of it, not these original messages."
     >
-      <div className="flex-1 border-t border-dashed border-black/25" />
-      <span className="flex items-center gap-1.5 font-mono text-[0.65rem] uppercase tracking-wider text-ink-soft">
+      <div className="flex-1 border-t border-dashed border-line" />
+      <span className="flex items-center gap-1.5 text-[11px] text-ink-soft">
         <RiHistoryLine className="text-sm shrink-0" aria-hidden />
         compacted
         {at != null ? (
@@ -7558,7 +7607,7 @@ function CompactionDivider({ at }: { at?: string }) {
           </span>
         ) : null}
       </span>
-      <div className="flex-1 border-t border-dashed border-black/25" />
+      <div className="flex-1 border-t border-dashed border-line" />
     </div>
   );
 }
@@ -7571,77 +7620,23 @@ function WorkingIndicator() {
   return (
     <div className="group flex flex-col items-start">
       <div
-        className="border-2 border-black rounded-md bg-white px-3 py-2 shadow-brutal-sm flex items-center gap-2 font-mono text-xs"
+        className="py-2 flex items-center gap-2 text-xs"
         aria-label="Assistant is working"
         role="status"
       >
-        <RiLoader4Line className="text-sm text-brand animate-spin" />
-        <span className="font-bold uppercase tracking-wider text-ink-soft">Working…</span>
+        <RiLoader4Line className="text-sm text-accent animate-spin" />
+        <span className="font-medium text-ink-soft">Working…</span>
       </div>
     </div>
   );
 }
 
-function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  const handle = useCallback(() => {
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1200);
-    });
-  }, [text]);
-  return (
-    <button
-      type="button"
-      onClick={handle}
-      className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-ink-soft hover:text-ink cursor-pointer"
-      title={copied ? 'Copied' : 'Copy message'}
-      aria-label="Copy message"
-    >
-      {copied ? <RiCheckLine className="text-xs" /> : <RiClipboardLine className="text-xs" />}
-    </button>
-  );
-}
+const MESSAGE_ACTION =
+  'size-6 grid place-items-center rounded-md text-[15px] hover:bg-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-accent transition-colors';
 
-function WelcomeEmpty({
-  slashCommands,
-  onPick,
-}: {
-  slashCommands: { command: string; description: string }[];
-  onPick: (value: string) => void;
-}) {
-  return (
-    <div className="max-w-3xl mx-auto pt-12 pb-6 flex flex-col gap-4">
-      <div className="border-2 border-black bg-white rounded-md shadow-brutal-sm p-4 flex flex-col gap-2">
-        <span className="text-2xl font-bold uppercase -tracking-[0.04em]">Start chatting</span>
-        <p className="text-sm font-mono text-ink-soft">
-          Send a message below. Shift+Enter inserts a newline; <code>/</code> opens the
-          command palette.
-        </p>
-      </div>
-      {slashCommands.length > 0 ? (
-        <div className="border-2 border-black bg-white rounded-md p-3 flex flex-col gap-2">
-          <span className="text-[0.7rem] font-bold uppercase tracking-wider text-ink-soft">
-            Slash commands
-          </span>
-          <ul className="flex flex-col gap-1">
-            {slashCommands.map((s) => (
-              <li key={s.command}>
-                <button
-                  type="button"
-                  onClick={() => onPick(`/${s.command} `)}
-                  className="w-full text-left px-2 py-1.5 hover:bg-gray-100 rounded font-mono text-sm flex items-center gap-3 cursor-pointer"
-                >
-                  <span className="font-bold shrink-0">/{s.command}</span>
-                  <span className="text-ink-soft truncate">{s.description}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-    </div>
-  );
+export function quotedDraft(text: string, draft: string): string {
+  const quote = text.replace(/\r\n?/g, '\n').replace(/^/gm, '> ');
+  return quote + '\n\n' + draft;
 }
 
 function ApprovalCard({
@@ -7673,67 +7668,66 @@ function ApprovalCard({
     onDecide(decision);
   };
   return (
-    <div className="border-2 border-black bg-white rounded-md shadow-brutal-sm p-3 flex flex-col gap-2">
+    <div className="border border-line bg-surface rounded-2xl shadow-card p-4 flex flex-col gap-2">
       <div className="flex items-baseline justify-between gap-2">
-        <span className="font-bold uppercase tracking-wider text-sm break-words [overflow-wrap:anywhere]">
+        <span className="font-medium text-sm break-words [overflow-wrap:anywhere]">
           Approval needed: {approval.tool}
         </span>
         {queuedCount > 0 ? (
-          <span className="shrink-0 px-1.5 py-0.5 rounded border border-black bg-canvas font-mono text-[11px] font-bold">
+          <span className="shrink-0 px-1.5 py-0.5 rounded border border-line bg-canvas text-[11px] font-medium">
             +{queuedCount} waiting
           </span>
         ) : null}
       </div>
       {approval.description ? (
-        <div className="text-sm font-mono text-ink-soft break-words [overflow-wrap:anywhere]">
+        <div className="text-sm text-ink-soft break-words [overflow-wrap:anywhere]">
           {approval.description}
         </div>
       ) : null}
-      <ul className="text-sm font-mono flex flex-col gap-0.5">
+      <ul className="text-sm flex flex-col gap-0.5">
         {approval.accesses.map((acc, i) => (
           <li key={i} className="text-ink-soft break-words [overflow-wrap:anywhere]">
             • {formatAccess(acc)}
           </li>
         ))}
       </ul>
-      <details className="text-xs font-mono">
+      <details className="text-xs">
         <summary className="cursor-pointer text-ink-soft hover:text-ink">
           parameters
         </summary>
-        <pre className="mt-1 p-2 bg-canvas border-2 border-black rounded text-[11px] overflow-auto">
+        <pre className="mt-1 p-2 bg-canvas border border-line rounded text-[11px] overflow-auto">
           {approval.paramsPreview}
         </pre>
       </details>
       {!connected ? (
-        <div className="text-[0.7rem] font-mono uppercase tracking-wider text-warn">
+        <div className="text-[0.7rem] text-warn">
           Waiting for connection — buttons disabled until the WS is back.
         </div>
       ) : null}
       <div className="flex gap-2 flex-wrap pt-1">
-        <button
+        <Button
           type="button"
           onClick={() => decide('approve')}
           disabled={buttonsDisabled}
-          className="px-3 py-1.5 bg-ok text-white border-2 border-black rounded-md shadow-brutal-sm font-bold uppercase tracking-wider text-[0.75rem] hover:opacity-90 active:translate-x-[2px] active:translate-y-[2px] active:shadow-none cursor-pointer flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed disabled:active:translate-x-0 disabled:active:translate-y-0 disabled:active:shadow-brutal-sm"
+          variant="success"
         >
           <RiCheckLine /> Approve
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
           onClick={() => decide('approve_always')}
           disabled={buttonsDisabled}
-          className="px-3 py-1.5 bg-white text-ink border-2 border-black rounded-md shadow-brutal-sm font-bold uppercase tracking-wider text-[0.75rem] hover:bg-gray-100 active:translate-x-[2px] active:translate-y-[2px] active:shadow-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:active:translate-x-0 disabled:active:translate-y-0 disabled:active:shadow-brutal-sm"
         >
           Approve always
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
           onClick={() => decide('deny')}
           disabled={buttonsDisabled}
-          className="px-3 py-1.5 bg-err text-white border-2 border-black rounded-md shadow-brutal-sm font-bold uppercase tracking-wider text-[0.75rem] hover:opacity-90 active:translate-x-[2px] active:translate-y-[2px] active:shadow-none cursor-pointer flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed disabled:active:translate-x-0 disabled:active:translate-y-0 disabled:active:shadow-brutal-sm"
+          variant="danger"
         >
           <RiCloseLine /> Deny
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -7776,24 +7770,9 @@ function ModelPicker({
   const [busy, setBusy] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
-  // Dismiss on outside click or Escape while the menu is open.
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  useDismiss({ open, root: rootRef, trigger, onDismiss: close });
 
   const pinned = current ?? null;
   const label = pinned ?? (defaultName ? `Default · ${defaultName}` : 'Default');
@@ -7811,30 +7790,29 @@ function ModelPicker({
   };
 
   return (
-    <div ref={rootRef} className="relative">
+    <div ref={rootRef} className="relative min-w-0">
       <button
+        ref={trigger}
+        aria-expanded={open}
         type="button"
         onClick={() => setOpen((o) => !o)}
         disabled={busy}
-        className="flex items-center gap-1.5 px-2 py-1 bg-white border-2 border-black rounded-md shadow-brutal-xs font-mono text-xs hover:bg-gray-100 active:translate-x-[1px] active:translate-y-[1px] active:shadow-none disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer max-w-[240px]"
+        className="flex items-center gap-1.5 px-3 h-8 text-ink-soft rounded-full text-[13px] hover:bg-hover disabled:opacity-50 disabled:cursor-not-allowed max-w-[min(240px,100%)]"
         title="Switch the model for this conversation"
       >
         {busy ? <RiLoader4Line className="text-sm animate-spin shrink-0" /> : null}
-        <span className="text-ink-soft uppercase tracking-wider text-[0.6rem] shrink-0">
-          model
-        </span>
-        <span className="font-bold truncate">{label}</span>
+        <span className="font-medium truncate">{label}</span>
         <RiArrowDownSLine className="text-sm shrink-0" />
       </button>
       {open ? (
-        <div className="absolute left-0 bottom-full mb-1 z-20 w-[260px] max-h-[60vh] overflow-auto bg-white border-2 border-black rounded-md shadow-brutal py-1">
+        <div className="absolute right-0 bottom-full mb-2 z-20 w-[260px] max-h-[50vh] overflow-auto bg-surface rounded-2xl shadow-panel p-1">
           <ModelPickerRow
             label={defaultName ? `Default · ${defaultName}` : 'Default (default-llm)'}
             sublabel="follow the global default"
             selected={pinned === null}
             onClick={() => void pick(null)}
           />
-          <div className="my-1 border-t-2 border-black/10" />
+          <div className="my-1 border-t border-line" />
           {models.map((m) => (
             <ModelPickerRow
               key={m.name}
@@ -7865,12 +7843,12 @@ function ModelPickerRow({
     <button
       type="button"
       onClick={onClick}
-      className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-canvas cursor-pointer"
+      className="w-full text-left rounded-xl px-3 py-2 flex items-center gap-2 hover:bg-hover"
     >
-      <RiCheckLine className={`text-sm shrink-0 ${selected ? 'text-brand' : 'invisible'}`} />
+      <RiCheckLine className={`text-sm shrink-0 ${selected ? 'text-accent' : 'invisible'}`} />
       <span className="min-w-0">
-        <span className="block font-mono text-xs font-bold truncate">{label}</span>
-        <span className="block font-mono text-[0.65rem] text-ink-soft truncate">{sublabel}</span>
+        <span className="block text-xs font-medium truncate">{label}</span>
+        <span className="block text-[11px] text-ink-soft truncate">{sublabel}</span>
       </span>
     </button>
   );
@@ -7878,7 +7856,7 @@ function ModelPickerRow({
 
 function ConnectionBadge({ status }: { status: ConnectionStatus }) {
   return (
-    <span className="flex items-center gap-1.5 text-xs font-mono uppercase tracking-wider text-ink-soft">
+    <span className="flex items-center gap-1.5 text-xs text-ink-soft">
       <span className={`w-2 h-2 rounded-full ${CONNECTION_BADGE_COLOR[status.state]}`} />
       {connectionBadgeLabel(status)}
     </span>

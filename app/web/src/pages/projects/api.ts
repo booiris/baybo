@@ -27,9 +27,11 @@ function failure(status: number, detail: string | undefined): Outcome<never> {
 export async function fetchProjects(
   client: AdminClient,
   includeArchived: boolean,
+  signal?: AbortSignal,
 ): Promise<Outcome<Project[]>> {
   try {
     const { data, error, response } = await client.GET('/v1/projects', {
+      signal,
       params: { query: { include_archived: includeArchived } },
     });
     if (response.status === 401) return { kind: 'unauthorized' };

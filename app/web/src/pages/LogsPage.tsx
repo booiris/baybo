@@ -1,53 +1,41 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  RiLoader4Line,
   RiBroadcastLine,
   RiDownloadLine,
   RiEyeLine,
   RiRefreshLine,
-  RiLoader4Line,
 } from 'react-icons/ri';
+import { MockToggle, TablePagination, Timestamp } from '../components/AdminTable';
+import { ModalDialog } from '../components/ModalDialog';
+import { AdminLoadError } from '../components/AdminLoadError';
 import { Button } from '../components/Button';
 import { IconButton } from '../components/IconButton';
 import { SearchBox } from '../components/SearchBox';
 import { SelectBox } from '../components/SelectBox';
+import { queryResult, useAdminQuery, type QueryResult } from '../api/useAdminQuery';
 import { useAdminClient, useAuth } from '../api/auth';
 import type { components } from '../api/schema';
 import { useMockMode, MOCK_LOGS } from '../api/mock';
 
 type LogEntry = components['schemas']['LogEntry'];
+type LogPage = components['schemas']['LogsResponse'];
 type ApiLogLevel = components['schemas']['LogLevel'];
 
 // Default page size for logs
 const DEFAULT_PAGE_SIZE = 50;
 const PAGE_SIZE_OPTIONS = [20, 50, 100, 200, 500];
 
-const LEVEL_META: Record<ApiLogLevel, { className: string }> = {
-  error: { className: 'bg-err text-white' },
-  warn: { className: 'bg-warn text-white' },
-  info: { className: 'bg-info text-white' },
-  debug: { className: 'bg-gray-200 text-ink border-ink' },
-  trace: { className: 'bg-gray-100 text-ink-soft border-ink-soft' },
+const LEVEL_META: Record<ApiLogLevel, string> = {
+  error: 'bg-err/10 text-err',
+  warn: 'bg-warn/10 text-warn',
+  info: 'bg-info/10 text-info',
+  debug: 'bg-hover text-ink-soft',
+  trace: 'bg-hover text-ink-soft',
 };
 
-const thCell =
-  'px-6 py-4 text-left font-bold text-[0.85rem] uppercase tracking-wider border-b-2 border-black sticky top-0 z-10 bg-white';
-
-function splitTimestamp(iso: string): { date: string; time: string } {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return { date: iso, time: '' };
-  
-  // Format as YYYY-MM-DD in local time
-  const date = d.toLocaleDateString('sv-SE'); 
-  // Format as HH:mm:ss in local time
-  const time = d.toLocaleTimeString([], { 
-    hour: '2-digit', 
-    minute: '2-digit', 
-    second: '2-digit',
-    hour12: false 
-  });
-
-  return { date, time };
+function LevelBadge({ level }: { level: ApiLogLevel }) {
+  return <span className={`status-badge ${LEVEL_META[level]}`}>{level}</span>;
 }
 
 function triggerDownload(filename: string, mime: string, body: string): void {
@@ -62,91 +50,70 @@ function triggerDownload(filename: string, mime: string, body: string): void {
   URL.revokeObjectURL(url);
 }
 
+function logFilters(level: ApiLogLevel | 'all', filter: string) {
+  return {
+    ...(level === 'all' ? {} : { level }),
+    ...(filter === '' ? {} : { q: filter }),
+    since: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+  };
+}
+
+const EMPTY_PAGE: LogPage = { items: [], total: 0 };
+
+export function mergeLogPage(snapshot: LogPage = EMPTY_PAGE, tail: LogPage = EMPTY_PAGE, limit: number): LogPage {
+  if (tail.total === 0) return snapshot;
+  const ids = new Set(tail.items.map(entry => entry.id));
+  const other = snapshot.items.filter(entry => !ids.has(entry.id));
+  return {
+    items: [...tail.items, ...other].slice(0, limit),
+    total: snapshot.total + tail.total - (snapshot.items.length - other.length),
+  };
+}
+
 export function LogsPage() {
   const isMock = useMockMode();
-  const [searchParams, setSearchParams] = useSearchParams();
   const client = useAdminClient();
-  const { token, baseUrl, logout } = useAuth();
+  const { token, baseUrl } = useAuth();
 
   const [filter, setFilter] = useState('');
   const [debouncedFilter, setDebouncedFilter] = useState('');
   const [level, setLevel] = useState<'all' | ApiLogLevel>('all');
   const [offset, setOffset] = useState(0);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
-  const [items, setItems] = useState<LogEntry[]>([]);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<LogEntry | null>(null);
   const [live, setLive] = useState(true);
   const [liveConnected, setLiveConnected] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  // Debounce the filter input so we don't hammer the gateway on every keystroke.
   useEffect(() => {
-    const handle = window.setTimeout(() => setDebouncedFilter(filter), 250);
+    if (debouncedFilter === filter.trim()) return;
+    const handle = window.setTimeout(() => {
+      setDebouncedFilter(filter.trim());
+      setOffset(0);
+    }, 250);
     return () => window.clearTimeout(handle);
-  }, [filter]);
+  }, [filter, debouncedFilter]);
 
-  // Any non-pagination filter change should reset to page 1.
-  const isFirstRender = useRef(true);
-  useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      return;
+  const load = useCallback(async (signal: AbortSignal): Promise<QueryResult<LogPage>> => {
+    if (isMock) {
+      const text = debouncedFilter.toLowerCase();
+      const matches = MOCK_LOGS.filter(entry => (level === 'all' || entry.level === level)
+        && (entry.target.toLowerCase().includes(text) || entry.message.toLowerCase().includes(text)));
+      return { kind: 'ok', data: { items: matches.slice(offset, offset + pageSize), total: matches.length } };
     }
-    setOffset(0);
-  }, [debouncedFilter, level, pageSize]);
+    return queryResult(await client.GET('/v1/logs', {
+      params: { query: { ...logFilters(level, debouncedFilter), limit: pageSize, offset } },
+      signal,
+    }));
+  }, [client, debouncedFilter, level, offset, pageSize, isMock]);
+  const { data, error: loadError, loading, refresh, request } = useAdminQuery(load);
 
-  // For the manual refresh button, we'll use a refresh counter.
-  const [refreshKey, setRefreshKey] = useState(0);
-
-  useEffect(() => {
-    let canceled = false;
-    async function fetchData() {
-      if (isMock) {
-        setItems(MOCK_LOGS.slice(offset, offset + pageSize));
-        setTotal(MOCK_LOGS.length);
-        setLoading(false);
-        setError(null);
-        return;
-      }
-
-      setLoading(true);
-      setError(null);
-      const query: Record<string, string | number> = {
-        limit: pageSize,
-        offset,
-      };
-      if (level !== 'all') query.level = level;
-      if (debouncedFilter.trim()) query.q = debouncedFilter.trim();
-      query.since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-
-      try {
-        const { data, error: apiError, response } = await client.GET('/v1/logs', {
-          params: { query },
-        });
-        if (canceled) return;
-        if (response.status === 401) {
-          logout();
-          return;
-        }
-        if (apiError || !response.ok) {
-          setError(apiError?.error || `HTTP Error ${response.status}`);
-          return;
-        }
-        setItems(data?.items ?? []);
-        setTotal(data?.total ?? 0);
-      } catch (e) {
-        if (canceled) return;
-        setError(e instanceof Error ? `Network error: ${e.message}` : 'Network error contacting gateway');
-      } finally {
-        if (!canceled) setLoading(false);
-      }
-    }
-    void fetchData();
-    return () => { canceled = true; };
-  }, [client, debouncedFilter, level, logout, offset, pageSize, refreshKey, isMock]);
+  // Streaming can start before the snapshot arrives. Keep a bounded tail
+  // for this request so a slow response cannot overwrite newer entries.
+  const [tail, setTail] = useState<{ request: typeof request; page: LogPage; warning?: string }>();
+  const current = tail?.request === request ? tail : undefined;
+  const error = loadError ?? current?.warning ?? null;
+  const { items, total } = mergeLogPage(data, current?.page, pageSize);
 
   // Reset scroll on page change
   useEffect(() => {
@@ -161,44 +128,46 @@ export function LogsPage() {
   // `?token=...` as a fallback). Re-opened whenever the filter changes.
   useEffect(() => {
     setLiveConnected(false);
-    if (isMock || !live || offset !== 0 || !token) return;
+    if (isMock || !live || offset !== 0 || token === null || token === '') return;
 
-    const params = new URLSearchParams();
-    params.set('token', token);
-    if (level !== 'all') params.set('level', level);
-    if (debouncedFilter.trim()) params.set('q', debouncedFilter.trim());
-    params.set(
-      'since',
-      new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
-    );
+    const params = new URLSearchParams({ ...logFilters(level, debouncedFilter), token });
     const base = baseUrl.replace(/\/$/, '');
     const url = `${base}/v1/logs/stream?${params.toString()}`;
     const es = new EventSource(url);
 
-    es.addEventListener('open', () => setLiveConnected(true));
+    let closed = false;
+    es.addEventListener('open', () => { if (!closed) setLiveConnected(true); });
 
     es.addEventListener('log', (evt) => {
+      if (closed) return;
       try {
-        const entry = JSON.parse((evt as MessageEvent).data) as LogEntry;
-        setItems((prev) => {
-          if (prev.some((e) => e.id === entry.id)) return prev;
-          const next = [entry, ...prev];
-          return next.length > pageSize ? next.slice(0, pageSize) : next;
+        const entry = JSON.parse((evt as MessageEvent<string>).data) as LogEntry;
+        setTail((prev) => {
+          const active = prev?.request === request ? prev : undefined;
+          const page = active?.page ?? EMPTY_PAGE;
+          if (page.items.some(e => e.id === entry.id)) return prev;
+          return { request, warning: active?.warning, page: {
+            items: [entry, ...page.items].slice(0, pageSize),
+            total: page.total + 1,
+          } };
         });
-        setTotal((t) => t + 1);
       } catch {
         // Malformed payload — skip rather than tear the stream down.
       }
     });
 
     es.addEventListener('lagged', (evt) => {
-      const dropped = (evt as MessageEvent).data;
-      setError(
-        `Live stream lagged behind — ${dropped} events were dropped. Refresh to resync.`,
-      );
+      if (closed) return;
+      const dropped = (evt as MessageEvent<string>).data;
+      setTail(prev => ({
+        request,
+        page: prev?.request === request ? prev.page : EMPTY_PAGE,
+        warning: `Live stream lagged behind — ${dropped} events were dropped. Refresh to resync.`,
+      }));
     });
 
     es.addEventListener('error', () => {
+      if (closed) return;
       setLiveConnected(false);
       // Browsers auto-reconnect EventSource on transient network
       // failures, so we don't tear it down here — the `open` handler
@@ -206,10 +175,11 @@ export function LogsPage() {
     });
 
     return () => {
+      closed = true;
       es.close();
       setLiveConnected(false);
     };
-  }, [live, offset, token, baseUrl, level, debouncedFilter, isMock, pageSize]);
+  }, [request, live, offset, token, baseUrl, level, debouncedFilter, isMock, pageSize]);
 
   // Pagination away from page 1 implicitly drops the user out of live
   // mode — the stream only makes sense at the head of the list.
@@ -217,83 +187,41 @@ export function LogsPage() {
     if (offset !== 0 && live) setLive(false);
   }, [offset, live]);
 
-  const pageStart = items.length === 0 ? 0 : offset + 1;
-  const pageEnd = offset + items.length;
-  const hasPrev = offset > 0;
-  const hasNext = pageEnd < total;
-
   const handleExport = useCallback(() => {
     const body = JSON.stringify(items, null, 2);
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     triggerDownload(`baybo-logs-${stamp}.json`, 'application/json', body);
   }, [items]);
 
-  const toggleMock = () => {
-    const newParams = new URLSearchParams(searchParams);
-    if (isMock) {
-      newParams.delete('mock');
-    } else {
-      newParams.set('mock', 'true');
-    }
-    setSearchParams(newParams);
-    setOffset(0);
-  };
-
-  const badge = useMemo(
-    () =>
-      ({ level: lvl }: { level: ApiLogLevel }) => {
-        const { className } = LEVEL_META[lvl];
-        return (
-          <span
-            className={`inline-flex items-center px-2 py-1 rounded-md text-[0.7rem] font-bold uppercase border-2 border-black shadow-brutal-xs ${className}`}
-          >
-            <span>{lvl}</span>
-          </span>
-        );
-      },
-    [],
-  );
-
   return (
     <div className="p-5 h-full flex flex-col overflow-hidden">
-      <div className="flex justify-between items-start mb-3">
-        <div>
-          <h2 className="text-[1.7rem] font-bold uppercase -tracking-[0.05em] mb-1">
-            SYSTEM LOGS
-          </h2>
-        </div>
+      <div className="admin-header">
+        <h2>System logs</h2>
         <div className="flex gap-3">
-          {import.meta.env.DEV && (
-            <Button
-              variant={isMock ? 'primary' : 'default'}
-              onClick={toggleMock}
-              className="!py-2 !px-4 !text-[0.9rem] h-10 w-[140px] justify-center gap-1.5"
-            >
-              {isMock ? 'Mock: ON' : 'Mock: OFF'}
-            </Button>
-          )}
+          {import.meta.env.DEV && <MockToggle onChange={() => setOffset(0)} />}
           <Button 
             variant="primary" 
             onClick={handleExport} 
             disabled={items.length === 0}
-            className="!py-2 !px-4 !text-[0.9rem] h-10 w-[120px] justify-center gap-1.5"
+            className="h-9"
           >
             <RiDownloadLine className="text-lg shrink-0" /> Export
           </Button>
         </div>
       </div>
 
-      <div className="flex items-center gap-3 mb-4">
+      <div className="flex flex-wrap items-center gap-2 mb-4">
         <SearchBox
           placeholder="Filter by message or source..."
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
-          className="h-10"
+          className="h-9"
         />
         <SelectBox
+          aria-label="Log level"
           value={level}
-          onChange={(e) => setLevel(e.target.value as 'all' | ApiLogLevel)}
-          className="h-10 px-3"
+          onChange={(e) => { setLevel(e.target.value as 'all' | ApiLogLevel); setOffset(0); }}
+          className="h-9"
         >
           <option value="all">All Levels</option>
           <option value="error">Error</option>
@@ -308,7 +236,7 @@ export function LogsPage() {
           onClick={() => setLive((v) => !v)}
           aria-pressed={live}
           disabled={offset !== 0 || isMock}
-          className="!py-2 !px-4 !text-[0.9rem] h-10 w-[120px] justify-center gap-1.5"
+          className="h-9"
           title={
             isMock 
               ? 'Live tail disabled in mock mode'
@@ -327,122 +255,87 @@ export function LogsPage() {
           Live
         </Button>
         <Button
-          onClick={() => setRefreshKey((k) => k + 1)}
+          onClick={refresh}
           disabled={loading || isMock}
-          className="!py-2 !px-4 !text-[0.9rem] h-10 w-[120px] justify-center gap-1.5"
+          className="h-9"
         >
           <RiRefreshLine className="text-lg shrink-0" /> Refresh
         </Button>
       </div>
 
-      {error && (
-        <div className="mb-6 bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
+      {error !== null && items.length > 0 && (
+        <div role="alert" className="mb-6 bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
           {error}
         </div>
       )}
 
-      <div className="flex-1 flex flex-col min-h-0 bg-white border-[3px] border-black rounded-md shadow-brutal">
-        <div ref={scrollRef} className="flex-1 overflow-auto overscroll-none">
-          <table className="w-full border-separate border-spacing-0">
-          <thead>
-            <tr>
-              <th className={`${thCell} w-[160px]`}>Timestamp</th>
-              <th className={`${thCell} w-[160px]`}>Level</th>
-              <th className={`${thCell} w-[400px]`}>Source</th>
-              <th className={thCell}>Message</th>
-              <th className={`${thCell} w-[100px] text-right`}>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.length === 0 && !loading && (
-              <tr>
-                <td
-                  colSpan={5}
-                  className="px-6 py-10 text-center text-ink-soft text-[0.9rem]"
-                >
-                  No logs match the current filters.
-                </td>
-              </tr>
-            )}
-            {items.map((log) => {
-              const { date, time } = splitTimestamp(log.timestamp);
-              const cell = `px-6 py-4 align-middle border-b border-black`;
-              return (
-                <tr key={log.id} className="hover:bg-gray-50">
-                  <td className={cell}>
-                    <div className="text-ink-soft text-[0.85rem] leading-snug whitespace-nowrap">
-                      {date}
-                      <br />
-                      {time}
-                    </div>
-                  </td>
-                  <td className={cell}>{badge({ level: log.level })}</td>
-                  <td className={cell}>
-                    <code className="font-mono text-[0.9rem] break-all">{log.target}</code>
-                  </td>
-                  <td className={cell}>
-                    <span className="text-[0.9rem] break-words">{log.message}</span>
-                  </td>
-                  <td className={`${cell} text-right`}>
-                    <IconButton
-                      aria-label="View log detail"
-                      onClick={() => setSelected(log)}
-                    >
-                      <RiEyeLine />
-                    </IconButton>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+      <div className="table-panel">
+        {error !== null && items.length === 0 ? (
+          <AdminLoadError title="Couldn't load logs" message={error} onRetry={refresh} />
+        ) : (
+          <>
+            <div ref={scrollRef} className="flex-1 overflow-auto overscroll-none">
+              <table className="data-table table-fixed min-w-[720px]">
+                <thead>
+                  <tr>
+                    <th className="w-[132px]">Timestamp</th>
+                    <th className="w-[100px]">Level</th>
+                    <th className="w-[24%]">Source</th>
+                    <th>Message</th>
+                    <th className="w-[90px] text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.length === 0 && !loading && (
+                    <tr>
+                      <td
+                        colSpan={5}
+                        className="px-6 py-10 text-center text-ink-soft text-sm"
+                      >
+                        No logs match the current filters.
+                      </td>
+                    </tr>
+                  )}
+                  {items.map((log) => (
+                    <tr key={log.id}>
+                      <td>
+                        <Timestamp iso={log.timestamp} />
+                      </td>
+                      <td><LevelBadge level={log.level} /></td>
+                      <td>
+                        <code className="font-mono text-sm break-all">{log.target}</code>
+                      </td>
+                      <td>
+                        <span className="text-sm break-words">{log.message}</span>
+                      </td>
+                      <td className="text-right">
+                        <IconButton
+                          aria-label="View log detail"
+                          onClick={() => setSelected(log)}
+                        >
+                          <RiEyeLine />
+                        </IconButton>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
 
-        <div className="flex justify-between items-center px-4 py-3 border-t-2 border-black bg-white">
-          <span className="text-[0.85rem] text-ink-soft min-w-[200px]">
-            {loading ? (
-              <span className="flex items-center gap-2">
-                <RiLoader4Line className="animate-spin" /> Loading logs...
-              </span>
-            ) : total === 0 ? (
-              'No logs'
-            ) : (
-              `Showing ${pageStart} to ${pageEnd} of ${total.toLocaleString()} logs`
-            )}
-          </span>
-          <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2">
-              <span className="text-[0.85rem] text-ink-soft whitespace-nowrap">Per page:</span>
-              <SelectBox
-                value={pageSize}
-                onChange={(e) => setPageSize(Number(e.target.value))}
-                className="h-8 px-2"
-              >
-                {PAGE_SIZE_OPTIONS.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt}
-                  </option>
-                ))}
-              </SelectBox>
-            </div>
-            <div className="flex gap-2">
-              <Button
-                onClick={() => setOffset((o) => Math.max(0, o - pageSize))}
-                disabled={!hasPrev || loading}
-                className="!py-1 !px-3 !text-[0.85rem] h-8"
-              >
-                Prev
-              </Button>
-              <Button
-                onClick={() => setOffset((o) => o + pageSize)}
-                disabled={!hasNext || loading}
-                className="!py-1 !px-3 !text-[0.85rem] h-8"
-              >
-                Next
-              </Button>
-            </div>
-          </div>
-        </div>
+            <TablePagination
+              label="logs"
+              live={liveConnected}
+              loading={loading}
+              offset={offset}
+              count={items.length}
+              total={total}
+              pageSize={pageSize}
+              pageSizes={PAGE_SIZE_OPTIONS}
+              onPageSize={(size) => { setPageSize(size); setOffset(0); }}
+              onOffset={setOffset}
+            />
+          </>
+        )}
       </div>
 
       {selected && <LogDetailModal entry={selected} onClose={() => setSelected(null)} />}
@@ -451,55 +344,37 @@ export function LogsPage() {
 }
 
 function LogDetailModal({ entry, onClose }: { entry: LogEntry; onClose: () => void }) {
-  const { date, time } = splitTimestamp(entry.timestamp);
-  const { className } = LEVEL_META[entry.level];
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-6"
-      role="dialog"
-      aria-modal="true"
-      onClick={onClose}
-    >
-      <div
-        className="max-w-2xl w-full bg-white border-[3px] border-black rounded-md shadow-brutal overflow-hidden max-h-full flex flex-col"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <header className="shrink-0 flex items-center justify-between px-6 py-4 border-b-2 border-black">
-          <div className="flex items-center gap-3 min-w-0">
-            <span
-              className={`inline-flex items-center px-2.5 py-1 rounded-md text-[0.7rem] font-bold uppercase border-2 border-black shadow-brutal-xs shrink-0 ${className}`}
-            >
-              {entry.level}
-            </span>
-            <code className="font-mono text-[0.9rem] break-all">{entry.target}</code>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-[0.85rem] font-bold uppercase tracking-wider text-ink-soft hover:text-ink cursor-pointer"
-          >
-            Close
-          </button>
-        </header>
-        <div className="px-6 py-4 space-y-4 overflow-y-auto min-h-0">
-          <div className="text-ink-soft text-[0.85rem] font-mono">
-            {date} {time}
-          </div>
-          <pre className="whitespace-pre-wrap break-words font-mono text-[0.9rem] bg-gray-50 border-2 border-black rounded-md px-4 py-3">
-            {entry.message}
-          </pre>
-          {entry.fields.length > 0 && (
-            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 font-mono text-[0.85rem]">
-              {entry.fields.map((f, i) => (
-                <div key={`${f.name}-${i}`} className="contents">
-                  <dt className="font-bold text-ink-soft">{f.name}</dt>
-                  <dd className="break-words">{f.value}</dd>
-                </div>
-              ))}
-            </dl>
-          )}
+    <ModalDialog label="Log details" onDismiss={onClose}>
+      <header className="shrink-0 flex items-center justify-between px-6 py-4 border-b border-line">
+        <div className="flex items-center gap-3 min-w-0">
+          <LevelBadge level={entry.level} />
+          <code className="font-mono text-sm break-all">{entry.target}</code>
         </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="text-[13px] font-medium text-ink-soft hover:text-ink cursor-pointer"
+        >
+          Close
+        </button>
+      </header>
+      <div className="px-6 py-4 space-y-4 overflow-y-auto min-h-0">
+        <Timestamp iso={entry.timestamp} inline />
+        <pre className="whitespace-pre-wrap break-words font-mono text-sm bg-canvas border border-line rounded-md px-4 py-3">
+          {entry.message}
+        </pre>
+        {entry.fields.length > 0 && (
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-[13px]">
+            {entry.fields.map((f, i) => (
+              <div key={`${f.name}-${i}`} className="contents">
+                <dt className="font-medium text-ink-soft">{f.name}</dt>
+                <dd className="break-words">{f.value}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
       </div>
-    </div>
+    </ModalDialog>
   );
 }

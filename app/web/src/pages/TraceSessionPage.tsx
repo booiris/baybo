@@ -7,9 +7,12 @@ import {
   RiCornerDownLeftLine,
   RiCornerDownRightLine,
   RiCpuLine,
+  RiNodeTree,
   RiLoader4Line,
   RiRefreshLine,
 } from 'react-icons/ri';
+import { TurnRequests, type TurnRequest } from '../components/trace/turnRequests';
+import { TraceJson } from '../components/trace/TraceJson';
 import { IconButton } from '../components/IconButton';
 import { Button } from '../components/Button';
 import { SearchBox } from '../components/SearchBox';
@@ -23,7 +26,6 @@ import {
   useMockMode,
 } from '../api/mock';
 import type {
-  TurnStatusKind,
   ExternalAgentKind,
   LineageSession,
   LlmCallInputs,
@@ -45,6 +47,7 @@ import type {
 import { resolveInputMessages, resolveToolCallOutput } from '../types/trace';
 import { MessageList } from '../components/trace/MessageList';
 import { renderWithSanitizeChips, SanitizeChip } from '../components/trace/SanitizeChip';
+import { TraceWorkspace } from '../components/trace/TraceWorkspace';
 import { TraceTree } from '../components/trace/TraceTree';
 import { TraceOverviewBar } from '../components/trace/TraceOverviewBar';
 import { ContextTab } from '../components/trace/ContextTab';
@@ -66,7 +69,6 @@ import {
   turnQueuedMs,
   OutcomeBadge,
   SPAWN_SUBAGENT_TOOL,
-  spanVisual,
   spanVisualOf,
   stepSummaryText,
   stepVisual,
@@ -90,12 +92,13 @@ import {
   stepOrder,
   traceHasPendingSpan,
 } from '../components/trace/traceTreeModel';
-import { scrollToAnchor } from '../components/trace/scrollToAnchor';
+import { scrollToAnchor, traceSelector } from '../components/trace/scrollToAnchor';
 
 const POLL_ACTIVE_MS = 2_000;
 const POLL_TERMINAL_MS = 10_000;
 
-type DetailTab = 'io' | 'meta' | 'tools' | 'context' | 'events';
+const DETAIL_TABS = ['io', 'meta', 'context', 'tools', 'events', 'json'] as const;
+type DetailTab = (typeof DETAIL_TABS)[number];
 
 /** Tool sets resolved by hash. One entry serves every span of a session — the
  *  set is stable across its calls, which is why the span carries a reference
@@ -133,20 +136,20 @@ function LlmCallDetail({
   const inputMessages = resolveInputMessages(begin.input_messages, messageLog, span.started_at);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {failureReason != null && (
         <section>
-          <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-err pb-1 text-err">
+          <h4 className="text-sm font-medium mb-2 text-err">
             Failure reason
           </h4>
-          <div className="font-mono text-[0.85rem] bg-err/5 border-2 border-err rounded-md p-3 whitespace-pre-wrap break-all text-err">
+          <div className="text-[13px] bg-err/5 border border-err/20 rounded-xl p-3 whitespace-pre-wrap break-all text-err">
             {failureReason}
           </div>
         </section>
       )}
 
       <section>
-        <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">
+        <h4 className="text-sm font-medium mb-2">
           Input messages
         </h4>
         <MessageList messages={inputMessages} kindHint={hint} focusIndex={focusIndex} />
@@ -154,31 +157,31 @@ function LlmCallDetail({
 
       {result && (
         <section>
-          <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">
+          <h4 className="text-sm font-medium mb-2">
             Output
           </h4>
           {result.output_content != null && result.output_content !== '' && (
-            <pre className="whitespace-pre-wrap break-all font-mono text-[0.85rem] bg-gray-50 border-2 border-black rounded-md p-3">
+            <pre className="trace-block">
               {renderWithSanitizeChips(result.output_content, hint)}
             </pre>
           )}
           {result.thinking != null && result.thinking !== '' && (
             <details className="mt-2">
-              <summary className="cursor-pointer text-[0.75rem] uppercase font-bold tracking-wider text-ink-soft">
+              <summary className="cursor-pointer text-xs font-medium text-ink-soft">
                 Thinking ({result.thinking.length.toLocaleString()} chars)
               </summary>
-              <pre className="mt-1 whitespace-pre-wrap break-all font-mono text-[0.8rem] italic bg-gray-50 border-2 border-black rounded-md p-3">
+              <pre className="mt-1 whitespace-pre-wrap break-all font-mono text-[13px] italic bg-canvas border border-line rounded-md p-3">
                 {result.thinking}
               </pre>
             </details>
           )}
           {result.tool_calls && result.tool_calls.length > 0 && (
             <div className="mt-3 space-y-2">
-              <div className="text-[0.75rem] uppercase font-bold tracking-wider text-ink-soft">Emitted tool calls</div>
+              <div className="text-xs font-medium text-ink-soft">Emitted tool calls</div>
               {result.tool_calls.map((tc) => (
-                <div key={tc.id} className="border-2 border-black rounded-md p-2 bg-canvas font-mono text-[0.8rem]">
+                <div key={tc.id} className="border border-line rounded-md p-2 bg-canvas font-mono text-[13px]">
                   <div className="text-ink-soft break-all">
-                    {tc.id} → <span className="text-brand font-bold">{tc.name}</span>
+                    {tc.id} → <span className="text-accent font-medium">{tc.name}</span>
                   </div>
                   <pre className="mt-1 whitespace-pre-wrap break-all">{JSON.stringify(tc.arguments, null, 2)}</pre>
                 </div>
@@ -213,16 +216,16 @@ function ToolCallDetail({
     begin.tool_name === SPAWN_SUBAGENT_TOOL && output != null ? childSessionOf(output) : null;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {childId != null && <SubagentLink childId={childId} onDrillIn={onDrillIn} />}
       <section>
-        <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">Tool</h4>
-        <div className="font-mono text-[0.95rem] font-bold break-all">{begin.tool_name}</div>
+        <h4 className="text-sm font-medium mb-2">Tool</h4>
+        <div className="text-[0.95rem] font-medium break-all">{begin.tool_name}</div>
         {begin.triggered_by && (
           <button
             type="button"
             onClick={() => onJumpToLlm(begin.triggered_by!.llm_span_id)}
-            className="mt-2 inline-flex items-center gap-1 text-[0.75rem] uppercase font-bold tracking-wider text-brand hover:underline cursor-pointer"
+            className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline cursor-pointer"
           >
             <RiCornerDownRightLine />
             Triggered by LLM span ({begin.triggered_by.tool_use_id})
@@ -232,34 +235,34 @@ function ToolCallDetail({
 
       {failureReason != null && (
         <section>
-          <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-err pb-1 text-err">
+          <h4 className="text-sm font-medium mb-2 text-err">
             Failure reason
           </h4>
-          <div className="font-mono text-[0.85rem] bg-err/5 border-2 border-err rounded-md p-3 whitespace-pre-wrap break-all text-err">
+          <div className="text-[13px] bg-err/5 border border-err/20 rounded-xl p-3 whitespace-pre-wrap break-all text-err">
             {failureReason}
           </div>
         </section>
       )}
 
       <section>
-        <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">Params</h4>
-        <pre className="whitespace-pre-wrap break-all font-mono text-[0.85rem] bg-gray-50 border-2 border-black rounded-md p-3">
+        <h4 className="text-sm font-medium mb-2">Input parameters</h4>
+        <pre className="trace-block">
           {renderWithSanitizeChips(JSON.stringify(begin.params, null, 2), hint)}
         </pre>
       </section>
 
       {result && (
         <section>
-          <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">
+          <h4 className="text-sm font-medium mb-2">
             Output {result.success ? '(success)' : '(failed)'}
           </h4>
           {result.output_truncated_from != null && (
-            <p className="mb-2 font-mono text-[0.75rem] text-warning font-bold">
+            <p className="mb-2 text-xs text-warn font-medium">
               partial output — {result.output_truncated_from.toLocaleString()} serialized bytes
               originally. Tool results entering model context use the same 32 KiB ceiling.
             </p>
           )}
-          <pre className="whitespace-pre-wrap break-all font-mono text-[0.85rem] bg-gray-50 border-2 border-black rounded-md p-3">
+          <pre className="trace-block">
             {renderWithSanitizeChips(
               typeof output === 'string' ? output : JSON.stringify(output, null, 2),
               hint,
@@ -284,13 +287,13 @@ function childSessionOf(output: unknown): string | null {
 function SubagentLink({ childId, onDrillIn }: { childId: string; onDrillIn: (id: string) => void }) {
   return (
     <section>
-      <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">
+      <h4 className="text-sm font-medium mb-2">
         Subagent
       </h4>
-      <p className="text-[0.85rem] text-ink-soft mb-2">
+      <p className="text-[13px] text-ink-soft mb-2">
         This call spawned a child session; the work itself runs there.
       </p>
-      <Button variant="primary" onClick={() => onDrillIn(childId)} className="!py-2 !px-4 !text-[0.85rem] gap-2">
+      <Button variant="primary" onClick={() => onDrillIn(childId)} className="!py-2 !px-4 !text-[13px] gap-2">
         Open child session <RiArrowRightLine />
       </Button>
     </section>
@@ -299,7 +302,7 @@ function SubagentLink({ childId, onDrillIn }: { childId: string; onDrillIn: (id:
 
 function MetaTab({ span, order }: { span: Span; order: SpanOrder | null }) {
   const ms = durationMs(span);
-  const visual = spanVisual(span.kind.kind);
+  const visual = spanVisualOf(span);
   const baseRows: [string, ReactNode][] = [
     ['Span ID', <code className="break-all">{span.id}</code>],
     ['Step ID', <code className="break-all">{span.step_id}</code>],
@@ -358,10 +361,10 @@ function MetaTab({ span, order }: { span: Span; order: SpanOrder | null }) {
     }
   }
   return (
-    <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-3 font-mono text-[0.85rem]">
+    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 wrap-anywhere tabular-nums gap-y-3 text-[13px]">
       {baseRows.map(([k, v], i) => (
         <div key={`${k}-${i}`} className="contents">
-          <dt className="font-bold text-ink-soft">{k}</dt>
+          <dt className="font-medium text-ink-soft">{k}</dt>
           <dd className="break-all">{v}</dd>
         </div>
       ))}
@@ -400,12 +403,12 @@ function ToolsTab({
 
   if (tools == null) {
     return loading ? (
-      <div className="text-ink-soft text-[0.85rem] italic flex items-center gap-2">
+      <div className="text-ink-soft text-[13px] italic flex items-center gap-2">
         <RiLoader4Line className="animate-spin" /> Loading {reference.count} tool
         {reference.count === 1 ? '' : 's'}…
       </div>
     ) : (
-      <div className="text-ink-soft text-[0.85rem]">
+      <div className="text-ink-soft text-[13px]">
         The {reference.count} tool{reference.count === 1 ? '' : 's'} this call offered are no longer
         stored (set <code className="break-all">{reference.hash.slice(0, 12)}</code>).
       </div>
@@ -421,26 +424,26 @@ function ToolsTab({
           placeholder="Filter tools…"
           className="min-w-0 !px-3"
         />
-        <span className="shrink-0 font-mono text-[0.75rem] text-ink-soft">
+        <span className="shrink-0 text-xs text-ink-soft">
           {shown.length === tools.length ? tools.length : `${shown.length}/${tools.length}`}
         </span>
       </div>
       {shown.map((t) => (
-        <details key={t.name} className="border-2 border-black rounded-md bg-canvas">
+        <details key={t.name} className="border border-line rounded-md bg-canvas">
           <summary className="cursor-pointer px-3 py-2">
-            <span className="font-mono font-bold text-[0.85rem] text-brand break-all">{t.name}</span>
+            <span className="font-medium text-[13px] text-accent break-all">{t.name}</span>
             {t.description !== '' && (
-              <div className="mt-1 text-[0.78rem] text-ink-soft whitespace-pre-wrap break-words">
+              <div className="mt-1 text-[13px] text-ink-soft whitespace-pre-wrap break-words">
                 {t.description}
               </div>
             )}
           </summary>
-          <pre className="border-t-2 border-black px-3 py-2 whitespace-pre-wrap break-all font-mono text-[0.75rem] bg-gray-50">
+          <pre className="border-t border-line px-3 py-2 whitespace-pre-wrap break-all font-mono text-xs bg-canvas">
             {safeJson(t.parameters_schema)}
           </pre>
         </details>
       ))}
-      {shown.length === 0 && <div className="text-ink-soft text-[0.85rem] italic">No match.</div>}
+      {shown.length === 0 && <div className="text-ink-soft text-[13px] italic">No match.</div>}
     </div>
   );
 }
@@ -448,28 +451,28 @@ function ToolsTab({
 function ToolEventRow({ action, payload }: { action: string; payload: ToolEventPayload }) {
   if (payload.type === 'phase') {
     return (
-      <div className="flex items-baseline justify-between font-mono text-[0.85rem] gap-3">
+      <div className="flex items-baseline justify-between text-[13px] gap-3">
         <span className="break-all">{action}</span>
-        <span className="font-bold tabular-nums shrink-0">{payload.duration_ms} ms</span>
+        <span className="font-medium tabular-nums shrink-0">{payload.duration_ms} ms</span>
       </div>
     );
   }
   if (payload.type === 'http_fetch') {
     return (
-      <div className="space-y-1 font-mono text-[0.85rem]">
+      <div className="space-y-1 text-[13px]">
         <div className="flex items-baseline justify-between gap-3">
           <span className="break-all">{action}</span>
-          <span className="font-bold tabular-nums shrink-0">
+          <span className="font-medium tabular-nums shrink-0">
             {payload.status} · {payload.bytes} B
           </span>
         </div>
         {payload.content_type != null && <div className="text-ink-soft break-all">{payload.content_type}</div>}
         {payload.body_preview != null && payload.body_preview !== '' && (
           <details>
-            <summary className="cursor-pointer text-[0.75rem] uppercase font-bold tracking-wider text-ink-soft">
+            <summary className="cursor-pointer text-xs font-medium text-ink-soft">
               Body preview ({payload.body_preview.length} chars)
             </summary>
-            <pre className="mt-1 whitespace-pre-wrap break-all text-[0.75rem] text-ink-soft">{payload.body_preview}</pre>
+            <pre className="mt-1 whitespace-pre-wrap break-all text-xs text-ink-soft">{payload.body_preview}</pre>
           </details>
         )}
       </div>
@@ -477,32 +480,32 @@ function ToolEventRow({ action, payload }: { action: string; payload: ToolEventP
   }
   if (payload.type === 'parse_failure') {
     return (
-      <div className="space-y-1 font-mono text-[0.85rem]">
+      <div className="space-y-1 text-[13px]">
         <div className="flex items-baseline justify-between gap-3">
           <span className="break-all">{action}</span>
-          <span className="font-bold shrink-0 text-warning">parse failed</span>
+          <span className="font-medium shrink-0 text-warn">parse failed</span>
         </div>
-        <pre className="mt-1 whitespace-pre-wrap break-all text-[0.75rem] text-ink-soft">{payload.command}</pre>
+        <pre className="mt-1 whitespace-pre-wrap break-all text-xs text-ink-soft">{payload.command}</pre>
       </div>
     );
   }
   return (
-    <div className="space-y-1 font-mono text-[0.85rem]">
+    <div className="space-y-1 text-[13px]">
       <div className="flex items-baseline justify-between gap-3">
         <span className="break-all">{action}</span>
-        <span className="font-bold break-all text-right">{payload.model}</span>
+        <span className="font-medium break-all text-right">{payload.model}</span>
       </div>
       <details>
-        <summary className="cursor-pointer text-[0.75rem] uppercase font-bold tracking-wider text-ink-soft">
+        <summary className="cursor-pointer text-xs font-medium text-ink-soft">
           Input ({payload.input.length} chars)
         </summary>
-        <pre className="mt-1 whitespace-pre-wrap break-all text-[0.75rem] text-ink-soft">{payload.input}</pre>
+        <pre className="mt-1 whitespace-pre-wrap break-all text-xs text-ink-soft">{payload.input}</pre>
       </details>
       <details>
-        <summary className="cursor-pointer text-[0.75rem] uppercase font-bold tracking-wider text-ink-soft">
+        <summary className="cursor-pointer text-xs font-medium text-ink-soft">
           Output ({payload.output.length} chars)
         </summary>
-        <pre className="mt-1 whitespace-pre-wrap break-all text-[0.75rem] text-ink-soft">{payload.output}</pre>
+        <pre className="mt-1 whitespace-pre-wrap break-all text-xs text-ink-soft">{payload.output}</pre>
       </details>
     </div>
   );
@@ -510,14 +513,14 @@ function ToolEventRow({ action, payload }: { action: string; payload: ToolEventP
 
 function EventsTab({ events }: { events: SpanEvent[] }) {
   if (events.length === 0) {
-    return <div className="text-ink-soft text-[0.85rem]">No events.</div>;
+    return <div className="text-ink-soft text-[13px]">No events.</div>;
   }
   return (
     <div className="space-y-3">
       {events.map((e) => (
-        <div key={`${e.span_id}-${e.seq}`} className="border-2 border-black rounded-md p-3 bg-canvas">
+        <div key={`${e.span_id}-${e.seq}`} className="border border-line rounded-md p-3 bg-canvas">
           <div className="flex items-center justify-between mb-2">
-            <span className="font-bold uppercase tracking-wider text-[0.75rem]">
+            <span className="font-medium text-xs">
               {e.kind.kind === 'sanitize_hit'
                 ? 'sanitize hit'
                 : e.kind.kind === 'approval'
@@ -530,11 +533,11 @@ function EventsTab({ events }: { events: SpanEvent[] }) {
                         ? 'http fetch'
                         : 'llm call'}
             </span>
-            <span className="text-ink-soft font-mono text-[0.75rem]">{formatTime(e.at)}</span>
+            <span className="text-ink-soft text-xs">{formatTime(e.at)}</span>
           </div>
           {e.kind.kind === 'sanitize_hit' ? (
             <div className="space-y-2">
-              <div className="text-[0.85rem] font-mono">
+              <div className="text-[13px]">
                 {e.kind.hits_count} {e.kind.hits_count === 1 ? 'hit' : 'hits'}
               </div>
               <div className="flex flex-wrap gap-1">
@@ -544,10 +547,10 @@ function EventsTab({ events }: { events: SpanEvent[] }) {
               </div>
               {e.kind.placeholder_ids.length > 0 && (
                 <details>
-                  <summary className="cursor-pointer text-[0.75rem] uppercase font-bold tracking-wider text-ink-soft">
+                  <summary className="cursor-pointer text-xs font-medium text-ink-soft">
                     Placeholder IDs ({e.kind.placeholder_ids.length})
                   </summary>
-                  <ul className="mt-1 font-mono text-[0.75rem] text-ink-soft space-y-0.5">
+                  <ul className="mt-1 text-xs text-ink-soft space-y-0.5">
                     {e.kind.placeholder_ids.map((p, i) => (
                       <li key={i} className="break-all">
                         {p}
@@ -558,11 +561,11 @@ function EventsTab({ events }: { events: SpanEvent[] }) {
               )}
             </div>
           ) : e.kind.kind === 'approval' ? (
-            <div className="space-y-1 font-mono text-[0.85rem]">
+            <div className="space-y-1 text-[13px]">
               <div>
                 Decision:{' '}
                 <span
-                  className={`font-bold uppercase ${
+                  className={`font-medium ${
                     e.kind.decision === 'approve'
                       ? 'text-ok'
                       : e.kind.decision === 'approve_always'
@@ -583,10 +586,10 @@ function EventsTab({ events }: { events: SpanEvent[] }) {
               </div>
             </div>
           ) : e.kind.kind === 'question' ? (
-            <div className="font-mono text-[0.85rem]">
+            <div className="text-[13px]">
               Outcome:{' '}
               <span
-                className={`font-bold uppercase ${
+                className={`font-medium ${
                   e.kind.outcome === 'answered'
                     ? 'text-ok'
                     : e.kind.outcome === 'declined'
@@ -637,7 +640,7 @@ function SpanDetailPanel({
   focusedMessage: number | null;
   onJumpToPiece: (segment: ScaledSegment) => void;
 }) {
-  const visual = spanVisual(span.kind.kind);
+  const visual = spanVisualOf(span);
   const Icon = visual.icon;
   const events = span.events ?? [];
   const eventCount = events.length;
@@ -646,6 +649,14 @@ function SpanDetailPanel({
   // A tab the current span doesn't have must not leave the panel blank when
   // the selection moves (the tab is a sticky URL param).
   const isLlmCall = span.kind.kind === 'llm_call';
+  const labels: Record<DetailTab, string> = {
+    io: 'Preview',
+    meta: 'Metadata',
+    context: 'Context',
+    tools: `Tools (${toolSetRef?.count ?? 0})`,
+    events: `Events (${eventCount})`,
+    json: 'JSON',
+  };
   const shownTab: DetailTab =
     (tab === 'tools' && toolSetRef == null) ||
     (tab === 'context' && !isLlmCall) ||
@@ -655,24 +666,24 @@ function SpanDetailPanel({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      <div className="flex flex-col border-b-[3px] border-black bg-canvas">
+      <div className="flex flex-col border-b border-line bg-surface">
         <div className="flex items-center p-4 pb-2">
           <div className="flex items-center gap-3 min-w-0">
-            <div className={`w-10 h-10 rounded-full border-2 border-black flex items-center justify-center shrink-0 ${visual.bg}`}>
+            <div className={`size-9 rounded-xl flex items-center justify-center shrink-0 ${visual.bg}`}>
               <Icon className={`${visual.accent} text-xl`} />
             </div>
             <div className="min-w-0">
-              <h3 className="font-bold uppercase tracking-wider leading-tight text-[1rem] truncate">
-                {order ? `${visual.label} ${order.turn}.${order.step}.${order.span}` : visual.label}
+              <h3 className="font-medium leading-tight text-[1rem] truncate">
+                {span.kind.kind === 'llm_call' ? span.kind.begin.model_id : span.kind.begin.tool_name}
               </h3>
-              <div className="text-ink-soft text-[0.8rem] font-mono">
-                {span.kind.kind} • {formatDuration(ms)}
+              <div className="text-ink-soft text-[13px] truncate">
+                {order ? `${visual.label} ${order.turn}.${order.step}.${order.span}` : visual.label} · {formatDuration(ms)} · {formatTime(span.started_at)}
               </div>
             </div>
           </div>
         </div>
-        <div className="flex px-4 gap-6 relative top-[3px]">
-          {(['io', 'meta', 'context', 'tools', 'events'] as const).map((t) => {
+        <div className="flex flex-wrap gap-x-3 gap-y-1 px-4 -mb-px">
+          {DETAIL_TABS.map((t) => {
             if (t === 'events' && eventCount === 0) return null;
             if (t === 'tools' && toolSetRef == null) return null;
             if (t === 'context' && !isLlmCall) return null;
@@ -681,27 +692,20 @@ function SpanDetailPanel({
               <button
                 type="button"
                 key={t}
+                aria-pressed={active}
                 onClick={() => onTabChange(t)}
-                className={`pb-2 font-bold uppercase tracking-wider text-[0.8rem] border-b-[3px] transition-colors cursor-pointer ${
-                  active ? 'border-brand text-ink' : 'border-transparent text-ink-soft hover:text-ink'
+                className={`whitespace-nowrap py-2 font-medium text-[13px] border-b-2 transition-colors ${
+                  active ? 'border-accent text-accent' : 'border-transparent text-ink-soft hover:text-ink'
                 }`}
               >
-                {t === 'io'
-                  ? 'I/O Data'
-                  : t === 'meta'
-                    ? 'Metadata'
-                    : t === 'context'
-                      ? 'Context'
-                      : t === 'tools'
-                        ? `Tools (${toolSetRef?.count ?? 0})`
-                        : `Events (${eventCount})`}
+                {labels[t]}
               </button>
             );
           })}
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-scroll p-5">
+      <div key={span.id + shownTab} className="flex-1 min-h-0 overflow-y-auto p-4">
         {shownTab === 'io' &&
           (span.kind.kind === 'llm_call' ? (
             <LlmCallDetail span={span} messageLog={messageLog} focusIndex={focusedMessage} />
@@ -713,6 +717,7 @@ function SpanDetailPanel({
               onDrillIn={onDrillIn}
             />
           ))}
+        {shownTab === 'json' && <TraceJson value={span} />}
         {shownTab === 'meta' && <MetaTab span={span} order={order} />}
         {shownTab === 'tools' && toolSetRef != null && (
           <ToolsTab
@@ -762,72 +767,72 @@ function StepDetail({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      <div className="flex items-center gap-3 min-w-0 p-4 border-b-[3px] border-black bg-canvas">
-        <div className={`w-10 h-10 rounded-full border-2 border-black flex items-center justify-center shrink-0 ${visual.bg}`}>
+      <div className="flex items-center gap-3 min-w-0 p-4 border-b border-line bg-surface">
+        <div className={`size-9 rounded-xl flex items-center justify-center shrink-0 ${visual.bg}`}>
           <Icon className={`${visual.accent} text-xl`} />
         </div>
         <div className="min-w-0">
-          <h3 className="font-bold uppercase tracking-wider leading-tight text-[1rem] truncate">
+          <h3 className="font-medium leading-tight text-[1rem] truncate">
             {order ? `${visual.label} ${order.turn}.${order.step}` : visual.label}
           </h3>
-          <div className="text-ink-soft text-[0.8rem] font-mono flex items-center gap-2">
+          <div className="text-ink-soft text-[13px] flex items-center gap-2">
             <OutcomeBadge state={step.outcome} /> • {formatDuration(ms)}
           </div>
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-scroll p-5 space-y-6">
+      <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-5">
         <section>
-          <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">Summary</h4>
-          <div className="font-mono text-[0.85rem] text-ink-soft break-all">{stepSummaryText(step, spans)}</div>
+          <h4 className="text-sm font-medium mb-2">Summary</h4>
+          <div className="text-[13px] text-ink-soft break-all">{stepSummaryText(step, spans)}</div>
         </section>
 
         <section>
-          <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">
+          <h4 className="text-sm font-medium mb-2">
             Usage
           </h4>
-          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 font-mono text-[0.85rem]">
-            <dt className="font-bold text-ink-soft">Step ID</dt>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 wrap-anywhere tabular-nums gap-y-2 text-[13px]">
+            <dt className="font-medium text-ink-soft">Step ID</dt>
             <dd className="break-all">
               <code>{step.id}</code>
             </dd>
             {order && (
               <>
-                <dt className="font-bold text-ink-soft">Order</dt>
+                <dt className="font-medium text-ink-soft">Order</dt>
                 <dd>
                   {order.turn}.{order.step} · step {order.step} of {order.stepTotal}
                 </dd>
               </>
             )}
-            <dt className="font-bold text-ink-soft">Duration</dt>
+            <dt className="font-medium text-ink-soft">Duration</dt>
             <dd>{formatDuration(ms)}</dd>
-            <dt className="font-bold text-ink-soft">Input tokens</dt>
+            <dt className="font-medium text-ink-soft">Input tokens</dt>
             <dd>{tokens.input.toLocaleString()}</dd>
-            <dt className="font-bold text-ink-soft">Output tokens</dt>
+            <dt className="font-medium text-ink-soft">Output tokens</dt>
             <dd>{tokens.output.toLocaleString()}</dd>
             {(tokens.cached > 0 || tokens.cacheCreate > 0) && (
               <>
-                <dt className="font-bold text-ink-soft">Cache reads</dt>
+                <dt className="font-medium text-ink-soft">Cache reads</dt>
                 <dd>{tokens.cached.toLocaleString()}</dd>
                 {tokens.cacheCreate > 0 && (
                   <>
-                    <dt className="font-bold text-ink-soft">Cache writes</dt>
+                    <dt className="font-medium text-ink-soft">Cache writes</dt>
                     <dd>{tokens.cacheCreate.toLocaleString()}</dd>
                   </>
                 )}
               </>
             )}
-            <dt className="font-bold text-ink-soft">Total tokens</dt>
-            <dd className="text-brand font-bold">{(tokens.input + tokens.output).toLocaleString()}</dd>
+            <dt className="font-medium text-ink-soft">Total tokens</dt>
+            <dd className="text-accent font-medium">{(tokens.input + tokens.output).toLocaleString()}</dd>
           </dl>
         </section>
 
         {failureReason != null && (
           <section>
-            <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-err pb-1 text-err">
+            <h4 className="text-sm font-medium mb-2 text-err">
               Failure reason
             </h4>
-            <div className="font-mono text-[0.85rem] bg-err/5 border-2 border-err rounded-md p-3 whitespace-pre-wrap break-all text-err">
+            <div className="text-[13px] bg-err/5 border border-err/20 rounded-xl p-3 whitespace-pre-wrap break-all text-err">
               {failureReason}
             </div>
           </section>
@@ -835,7 +840,7 @@ function StepDetail({
 
         {spans.length > 0 && (
           <section>
-            <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">
+            <h4 className="text-sm font-medium mb-2">
               Spans ({spans.length})
             </h4>
             <div className="space-y-2">
@@ -849,20 +854,20 @@ function StepDetail({
                     key={s.id}
                     type="button"
                     onClick={() => onSelectSpan(turnId, s.id)}
-                    className="w-full text-left flex items-center gap-3 px-3 py-2 border-2 border-black rounded-md bg-white hover:bg-gray-50 hover:shadow-brutal-xs transition-all"
+                    className="w-full text-left flex items-center gap-3 px-3 py-2 border border-line rounded-md bg-surface hover:bg-hover hover:shadow-card transition-all"
                   >
-                    <span className="shrink-0 font-mono text-[0.7rem] font-bold text-ink-soft tabular-nums">
+                    <span className="shrink-0 text-xs font-medium text-ink-soft tabular-nums">
                       {order ? `${order.turn}.${order.step}.${i + 1}` : `${i + 1}`}
                     </span>
-                    <div className={`w-8 h-8 rounded-full border-2 border-black flex items-center justify-center shrink-0 ${sv.bg}`}>
+                    <div className={`w-8 h-8 rounded-full border border-line flex items-center justify-center shrink-0 ${sv.bg}`}>
                       <SvIcon className={`${sv.accent} text-base`} />
                     </div>
                     <div className="flex-1 min-w-0">
-                      <div className="font-bold text-[0.85rem] truncate">{title}</div>
-                      <div className="text-[0.72rem] text-ink-soft font-mono">{sv.label}</div>
+                      <div className="font-medium text-[13px] truncate">{title}</div>
+                      <div className="text-xs text-ink-soft">{sv.label}</div>
                     </div>
                     {spanTokens.input + spanTokens.output > 0 && (
-                      <span className="shrink-0 font-mono text-[0.7rem] text-ink-soft tabular-nums">
+                      <span className="shrink-0 text-xs text-ink-soft tabular-nums">
                         ↑{formatTok(spanTokens.input)} ↓{formatTok(spanTokens.output)}
                       </span>
                     )}
@@ -903,7 +908,7 @@ function TurnSummaryPanel({
 }) {
   const interjectionCount = interjections.length;
   if (!summary) {
-    return <div className="flex-1 min-h-0 p-5 text-ink-soft italic text-[0.85rem]">No turn available.</div>;
+    return <div className="flex-1 min-h-0 p-5 text-ink-soft italic text-[13px]">No turn available.</div>;
   }
   const { input, output, cached, cacheCreate } = turnTokens(summary, trace);
   const total = input + output;
@@ -931,16 +936,16 @@ function TurnSummaryPanel({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      <div className="border-b-[3px] border-black bg-canvas p-4">
+      <div className="border-b border-line bg-surface p-4">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-full border-2 border-black flex items-center justify-center shrink-0 bg-brand/10">
-            <RiCpuLine className="text-brand text-xl" />
+          <div className="size-9 rounded-xl flex items-center justify-center shrink-0 bg-brand/10">
+            <RiCpuLine className="text-accent text-xl" />
           </div>
           <div className="min-w-0">
-            <h3 className="font-bold uppercase tracking-wider leading-tight text-[1rem] truncate">
+            <h3 className="font-medium leading-tight text-[1rem] truncate">
               {turnIndex >= 0 ? `Turn #${turnIndex + 1}` : 'Turn overview'}
             </h3>
-            <div className="text-ink-soft text-[0.8rem] font-mono truncate">
+            <div className="text-ink-soft text-[13px] truncate">
               {externalAgent != null && `${externalAgentLabel(externalAgent)} · `}
               {summary.turn_status_kind}
               {trace
@@ -952,9 +957,9 @@ function TurnSummaryPanel({
             {interjectionCount > 0 && (
               <div
                 title="This turn folded in mid-turn user message(s) (steering)"
-                className="mt-1 inline-flex items-center gap-1 border-2 border-black rounded bg-warn/15 px-1.5 py-0.5 text-[0.65rem] font-bold uppercase tracking-wider text-warn"
+                className="mt-1 inline-flex items-center gap-1 rounded-lg bg-warn/10 px-1.5 py-0.5 text-xs font-medium text-warn"
               >
-                <RiCornerDownLeftLine className="text-[0.8rem]" />
+                <RiCornerDownLeftLine className="text-[13px]" />
                 {interjectionCount} interjection{interjectionCount === 1 ? '' : 's'}
               </div>
             )}
@@ -962,35 +967,35 @@ function TurnSummaryPanel({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-scroll p-5 space-y-6">
+      <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-5">
         <section>
-          <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">Input</h4>
+          <h4 className="text-sm font-medium mb-2">Input</h4>
           {inputText != null && inputText !== '' ? (
-            <pre className="whitespace-pre-wrap break-all font-mono text-[0.85rem] bg-gray-50 border-2 border-black rounded-md p-3 max-h-72 overflow-y-auto">
+            <pre className="trace-block font-sans text-sm max-h-72 overflow-y-auto">
               {inputText}
             </pre>
           ) : traceLoading ? (
-            <div className="text-ink-soft text-[0.8rem] italic flex items-center gap-2">
+            <div className="text-ink-soft text-[13px] italic flex items-center gap-2">
               <RiLoader4Line className="animate-spin" /> Loading turn…
             </div>
           ) : (
-            <div className="text-ink-soft text-[0.8rem] italic">No user input recorded.</div>
+            <div className="text-ink-soft text-[13px] italic">No user input recorded.</div>
           )}
         </section>
 
         {interjectionCount > 0 && (
           <section>
-            <h4 className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-warn pb-1 text-warn">
-              <RiCornerDownLeftLine className="text-[0.9rem]" />
+            <h4 className="flex items-center gap-1.5 text-sm font-medium mb-2 text-warn">
+              <RiCornerDownLeftLine className="text-sm" />
               Interjections ({interjectionCount})
             </h4>
             <div className="space-y-2">
               {interjections.map((r) => (
-                <div key={r.ordinal} className="border-2 border-warn rounded-md bg-warn/5 p-3">
-                  <div className="mb-1 font-mono text-[0.65rem] uppercase tracking-wider text-warn">
+                <div key={r.ordinal} className="rounded-xl bg-warn/5 p-3">
+                  <div className="mb-1 text-xs text-warn">
                     {formatTime(r.created_at)}
                   </div>
-                  <pre className="whitespace-pre-wrap break-all font-mono text-[0.85rem] text-ink max-h-48 overflow-y-auto">
+                  <pre className="whitespace-pre-wrap wrap-anywhere text-sm text-ink font-sans max-h-48 overflow-y-auto">
                     {contentText(r.message.content) || '[no text]'}
                   </pre>
                 </div>
@@ -1000,73 +1005,73 @@ function TurnSummaryPanel({
         )}
 
         <section>
-          <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">Output</h4>
+          <h4 className="text-sm font-medium mb-2">Output</h4>
           {outputText != null && outputText !== '' ? (
-            <pre className="whitespace-pre-wrap break-all font-mono text-[0.85rem] bg-gray-50 border-2 border-black rounded-md p-3 max-h-72 overflow-y-auto">
+            <pre className="trace-block font-sans text-sm max-h-72 overflow-y-auto">
               {outputText}
             </pre>
           ) : traceLoading ? (
-            <div className="text-ink-soft text-[0.8rem] italic flex items-center gap-2">
+            <div className="text-ink-soft text-[13px] italic flex items-center gap-2">
               <RiLoader4Line className="animate-spin" /> Loading turn…
             </div>
           ) : (
-            <div className="text-ink-soft text-[0.8rem] italic">
+            <div className="text-ink-soft text-[13px] italic">
               {summary.turn_status_kind === 'completed' ? 'No output text.' : 'Awaiting final output…'}
             </div>
           )}
         </section>
 
         <section>
-          <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">Activity</h4>
-          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 font-mono text-[0.85rem]">
-            <dt className="font-bold text-ink-soft">Turn ID</dt>
+          <h4 className="text-sm font-medium mb-2">Activity</h4>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-2.5 rounded-xl border border-line p-3.5 text-[13px] wrap-anywhere tabular-nums">
+            <dt className="font-medium text-ink-soft">Turn ID</dt>
             <dd className="break-all">
               <code>{summary.turn_id}</code>
             </dd>
-            <dt className="font-bold text-ink-soft">Status</dt>
+            <dt className="font-medium text-ink-soft">Status</dt>
             <dd>{summary.turn_status_kind}</dd>
-            <dt className="font-bold text-ink-soft">Duration</dt>
+            <dt className="font-medium text-ink-soft">Duration</dt>
             <dd>{formatDuration(durMs)}</dd>
             {queuedMs !== null && queuedMs > 0 && (
               <>
-                <dt className="font-bold text-ink-soft">Queued</dt>
+                <dt className="font-medium text-ink-soft">Queued</dt>
                 <dd>{formatDuration(queuedMs)}</dd>
               </>
             )}
-            <dt className="font-bold text-ink-soft">Steps</dt>
+            <dt className="font-medium text-ink-soft">Steps</dt>
             <dd>{stepCount}</dd>
-            <dt className="font-bold text-ink-soft">LLM calls</dt>
+            <dt className="font-medium text-ink-soft">LLM calls</dt>
             <dd>{llmCount}</dd>
-            <dt className="font-bold text-ink-soft">Tool calls</dt>
+            <dt className="font-medium text-ink-soft">Tool calls</dt>
             <dd>{toolCount}</dd>
             {interjectionCount > 0 && (
               <>
-                <dt className="font-bold text-ink-soft">Interjections</dt>
-                <dd className="text-warn font-bold">{interjectionCount}</dd>
+                <dt className="font-medium text-ink-soft">Interjections</dt>
+                <dd className="text-warn font-medium">{interjectionCount}</dd>
               </>
             )}
-            <dt className="font-bold text-ink-soft">Input tokens</dt>
+            <dt className="font-medium text-ink-soft">Input tokens</dt>
             <dd>{input.toLocaleString()}</dd>
-            <dt className="font-bold text-ink-soft">Output tokens</dt>
+            <dt className="font-medium text-ink-soft">Output tokens</dt>
             <dd>{output.toLocaleString()}</dd>
             {(cached > 0 || cacheCreate > 0) && (
               <>
-                <dt className="font-bold text-ink-soft">Cache reads</dt>
+                <dt className="font-medium text-ink-soft">Cache reads</dt>
                 <dd>{cached.toLocaleString()}</dd>
                 {cacheCreate > 0 && (
                   <>
-                    <dt className="font-bold text-ink-soft">Cache writes</dt>
+                    <dt className="font-medium text-ink-soft">Cache writes</dt>
                     <dd>{cacheCreate.toLocaleString()}</dd>
                   </>
                 )}
               </>
             )}
-            <dt className="font-bold text-ink-soft">Total tokens</dt>
-            <dd className="text-brand font-bold">{total.toLocaleString()}</dd>
+            <dt className="font-medium text-ink-soft">Total tokens</dt>
+            <dd className="text-accent font-medium">{total.toLocaleString()}</dd>
           </dl>
         </section>
 
-        <section className="text-[0.8rem] text-ink-soft italic">
+        <section className="text-[13px] text-ink-soft italic">
           {externalAgent != null
             ? 'This backend runs its own loop out of process — the tree shows its transcript instead of a step tree. Select a row there for its full text.'
             : 'Select a step or span in the tree to inspect its inputs, outputs, and metadata.'}
@@ -1092,39 +1097,39 @@ function TranscriptNodePanel({
   const Icon = visual.icon;
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      <div className="flex items-center gap-3 min-w-0 p-4 border-b-[3px] border-black bg-canvas">
-        <div className={`w-10 h-10 rounded-full border-2 border-black flex items-center justify-center shrink-0 ${visual.bg}`}>
+      <div className="flex items-center gap-3 min-w-0 p-4 border-b border-line bg-surface">
+        <div className={`size-9 rounded-xl flex items-center justify-center shrink-0 ${visual.bg}`}>
           <Icon className={`${visual.accent} text-xl`} />
         </div>
         <div className="min-w-0">
-          <h3 className="font-bold uppercase tracking-wider leading-tight text-[1rem] truncate">{node.title}</h3>
-          <div className="text-ink-soft text-[0.8rem] font-mono truncate">
+          <h3 className="font-medium leading-tight text-[1rem] truncate">{node.title}</h3>
+          <div className="text-ink-soft text-[13px] truncate">
             {externalAgent != null ? `${externalAgentLabel(externalAgent)} · ` : ''}#{node.ordinal} ·{' '}
             {formatTime(node.created_at)}
           </div>
         </div>
       </div>
-      <div className="flex-1 overflow-y-scroll p-5 space-y-6">
+      <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-5">
         {node.tool ? (
           <>
             <section>
-              <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">
+              <h4 className="text-sm font-medium mb-2">
                 Params
               </h4>
-              <pre className="whitespace-pre-wrap break-all font-mono text-[0.85rem] bg-gray-50 border-2 border-black rounded-md p-3 max-h-80 overflow-y-auto">
+              <pre className="trace-block max-h-80 overflow-y-auto">
                 {safeJson(node.tool.input)}
               </pre>
             </section>
             <section>
-              <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">
+              <h4 className="text-sm font-medium mb-2">
                 Result
               </h4>
               {node.tool.output != null ? (
-                <pre className="whitespace-pre-wrap break-all font-mono text-[0.85rem] bg-gray-50 border-2 border-black rounded-md p-3 max-h-[32rem] overflow-y-auto">
+                <pre className="trace-block max-h-[32rem] overflow-y-auto">
                   {node.tool.output}
                 </pre>
               ) : (
-                <div className="text-ink-soft text-[0.8rem] italic flex items-center gap-2">
+                <div className="text-ink-soft text-[13px] italic flex items-center gap-2">
                   <RiLoader4Line className="animate-spin" /> Still running…
                 </div>
               )}
@@ -1132,15 +1137,15 @@ function TranscriptNodePanel({
           </>
         ) : (
           <section>
-            <h4 className="font-bold uppercase tracking-wider text-[0.8rem] mb-2 border-b-2 border-black pb-1">
+            <h4 className="text-sm font-medium mb-2">
               {visual.label}
             </h4>
-            <pre className="whitespace-pre-wrap break-all font-mono text-[0.85rem] bg-gray-50 border-2 border-black rounded-md p-3">
+            <pre className="trace-block">
               {node.text || '[no text]'}
             </pre>
           </section>
         )}
-        <section className="text-[0.8rem] text-ink-soft italic">
+        <section className="text-[13px] text-ink-soft italic">
           This backend runs its own loop out of process, so baybo records its
           messages rather than a step/span tree.
         </section>
@@ -1240,8 +1245,26 @@ function interjectionInputCount(
 
 export function TraceSessionPage() {
   const { id } = useParams<{ id: string }>();
+  const [params, setParams] = useSearchParams();
+  return (
+    <TraceSessionView
+      key={id}
+      sessionId={id ?? ''}
+      searchParams={params}
+      onSelectionChange={(next) => setParams(next, { replace: true })}
+    />
+  );
+}
+
+interface TraceSessionViewProps {
+  sessionId: string;
+  searchParams: URLSearchParams;
+  onSelectionChange: (params: URLSearchParams) => void;
+  embedded?: boolean;
+}
+
+export function TraceSessionView({ sessionId, searchParams, onSelectionChange, embedded }: TraceSessionViewProps) {
   const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
   const isMock = useMockMode();
   const client = useAdminClient();
   const { logout } = useAuth();
@@ -1279,10 +1302,6 @@ export function TraceSessionPage() {
   overviewRef.current = overview;
 
   const inFlight = useRef<Set<string>>(new Set());
-  // The turn_status_kind each cached trace was fetched at, so a status change
-  // (live → terminal) triggers a refetch of the finalized tree — a pending-span
-  // heuristic alone misses a turn cached at a no-pending moment that then ends.
-  const fetchedStatus = useRef<Map<string, TurnStatusKind>>(new Map());
 
   // Debounce the tree filter text (matches TracesPage/LogsPage cadence).
   useEffect(() => {
@@ -1291,12 +1310,11 @@ export function TraceSessionPage() {
   }, [filterRaw]);
   const filtering = failuresOnly || filter.trim() !== '';
 
-  const sessionId = id ?? '';
   const turnIdParam = searchParams.get('turn');
   const stepIdParam = searchParams.get('step');
   const spanIdParam = searchParams.get('span');
   const msgIdParam = searchParams.get('msg');
-  const tabParam = (searchParams.get('tab') as DetailTab | null) ?? 'io';
+  const tabParam = DETAIL_TABS.find((tab) => tab === searchParams.get('tab')) ?? 'io';
 
   // Reset per-session caches when the session id changes.
   //
@@ -1313,7 +1331,6 @@ export function TraceSessionPage() {
     lineageRef.current = [];
     lastLineageFetch.current = 0;
     inFlight.current = new Set();
-    fetchedStatus.current = new Map();
   }, [sessionId]);
 
   // Fetch the overview (session messages + turn summaries). A same-session poll
@@ -1552,93 +1569,51 @@ export function TraceSessionPage() {
   }, [activeTurnId, activeMessageLog, overview?.turns]);
   const interjectionIndex = useMemo(() => buildInterjectionIndex(messageLog), [messageLog]);
 
-  const fetchTurnTrace = useCallback(
-    async (turnId: string, status?: TurnStatusKind, ownerSessionId?: string) => {
-      if (!turnId) return;
-      // `inFlight` dedupes concurrent fetches (double-invoke, overlapping
-      // polls); the cache-hit skip lives in the caller, which holds current
-      // `turnTraces` — so this callback stays a stable identity.
-      if (inFlight.current.has(turnId)) return;
-      inFlight.current.add(turnId);
-      setLoadingTurns((prev) => {
-        const next = new Set(prev);
-        next.add(turnId);
-        return next;
+  const requests = useMemo(() => new TurnRequests(
+    async (turnId, signal) => {
+      if (isMock) return getMockTurnTrace(sessionId, turnId) ?? null;
+      const { data, error: apiError, response } = await client.GET('/v1/traces/{session_id}/turns/{turn_id}', {
+        params: { path: { session_id: sessionId, turn_id: turnId } },
+        signal,
       });
-      const record = () => {
-        if (status) fetchedStatus.current.set(turnId, status);
-      };
-      try {
-        const owner = ownerSessionId ?? sessionId;
-        if (isMock) {
-          const mock = getMockTurnTrace(owner, turnId);
-          if (mock) {
-            setTurnTraces((prev) => new Map(prev).set(turnId, mock));
-            record();
-          }
-          return;
-        }
-        const { data, error: apiError, response } = await client.GET('/v1/traces/{session_id}/turns/{turn_id}', {
-          params: { path: { session_id: owner, turn_id: turnId } },
-        });
-        if (response.status === 401) {
-          logout();
-          return;
-        }
-        if (apiError || !response.ok) {
-          // Non-fatal — keep the overview visible; the next poll retries.
-          return;
-        }
-        setTurnTraces((prev) => new Map(prev).set(turnId, data as unknown as TurnTrace));
-        record();
-      } catch {
-        // Network errors on the per-turn fetch are non-fatal.
-      } finally {
-        inFlight.current.delete(turnId);
-        setLoadingTurns((prev) => {
-          const next = new Set(prev);
-          next.delete(turnId);
+      if (response.status === 401) logout();
+      return apiError || !response.ok ? null : data as unknown as TurnTrace;
+    },
+    (loading, batch) => {
+      setLoadingTurns(loading);
+      if (batch.size > 0) {
+        setTurnTraces((prev) => {
+          const next = new Map(prev);
+          for (const [id, trace] of batch) next.set(id, trace);
           return next;
         });
       }
     },
-    [client, isMock, logout, sessionId],
-  );
+  ), [client, isMock, logout, sessionId]);
 
-  // The turns whose step tree we need loaded: the failure path + expanded +
-  // selection. While a filter is active every turn must load — a content filter
-  // that searched only the already-loaded turns would silently hide matches.
+  useEffect(() => () => requests.cancel(), [requests]);
+
   const neededTurns = useMemo(() => {
-    const out: { turnId: string; status: TurnStatusKind; sessionId: string }[] = [];
-    if (!overview) return out;
-    const take = (turns: TraceTurnSummary[], owner: string) => {
-      const wanted = new Set(
-        filtering ? turns.map((t) => t.turn_id) : neededTurnIds(turns, userToggles, activeTurnId),
-      );
-      for (const t of turns) {
-        if (wanted.has(t.turn_id)) out.push({ turnId: t.turn_id, status: t.turn_status_kind, sessionId: owner });
-      }
-    };
-    take(overview.turns, overview.session_id);
-    return out;
+    if (!overview || overview.external_agent != null) return [];
+    const wanted = filtering ? null : new Set(neededTurnIds(overview.turns, userToggles, activeTurnId));
+    return overview.turns.filter((turn) => !wanted || wanted.has(turn.turn_id));
   }, [overview, userToggles, activeTurnId, filtering]);
 
-  // Load missing needed turns and keep live ones fresh. A poll bumps
-  // `refreshKey` → overview refetches → `neededIds` gets a new identity → this
-  // effect re-runs, refreshing live turns at the fast cadence. `turnTraces` is
-  // read as a snapshot, NOT a dep — a turn becomes needed solely via
-  // `neededIds`/`overview`, and depending on `turnTraces` would make a live
-  // turn's completed fetch re-trigger and refetch forever.
+  const lastPoll = useRef<TraceOverview | null>(null);
   useEffect(() => {
     if (!overview) return;
-    for (const { turnId, status, sessionId: owner } of neededTurns) {
-      const missing = !turnTraces.has(turnId);
-      if (missing || isTurnLive(status)) void fetchTurnTrace(turnId, status, owner);
+    const poll = lastPoll.current !== overview;
+    lastPoll.current = overview;
+    const jobs: TurnRequest[] = [];
+    for (const turn of neededTurns) {
+      if (!turnTraces.has(turn.turn_id) || (poll && isTurnLive(turn.turn_status_kind))) {
+        jobs.push({ turnId: turn.turn_id, status: turn.turn_status_kind });
+      }
     }
-    // `turnTraces` is a deliberate snapshot read: adding it as a dep would make a
-    // completed fetch re-fire this effect and refetch a live turn forever.
+    requests.schedule(jobs, activeTurnId);
+    // A completed fetch must not trigger another request for a live turn.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [neededTurns, overview, fetchTurnTrace]);
+  }, [activeTurnId, neededTurns, overview, requests]);
 
   // Completion catcher: a turn whose cached trace was fetched at a now-stale
   // status (its last fetch happened while live, before it went terminal) is
@@ -1648,14 +1623,16 @@ export function TraceSessionPage() {
   // so `status` settling makes it converge instead of looping.
   useEffect(() => {
     if (!overview) return;
-    for (const [turnId, { turn, sessionId: owner }] of turnIndex) {
+    const finalized: TurnRequest[] = [];
+    for (const [turnId, { turn }] of turnIndex) {
       if (!turnTraces.has(turnId)) continue;
       if (isTurnLive(turn.turn_status_kind)) continue;
-      if (fetchedStatus.current.get(turnId) !== turn.turn_status_kind) {
-        void fetchTurnTrace(turnId, turn.turn_status_kind, owner);
+      if (!requests.hasStatus(turnId, turn.turn_status_kind)) {
+        finalized.push({ turnId, status: turn.turn_status_kind });
       }
     }
-  }, [turnTraces, turnIndex, overview, fetchTurnTrace]);
+    if (finalized.length > 0) requests.schedule(finalized);
+  }, [turnTraces, turnIndex, overview, requests]);
 
   // Interjections folded into each turn (the [started, ended) window contains
   // the interjection row's created_at). Turns run sequentially → unambiguous.
@@ -1790,9 +1767,9 @@ export function TraceSessionPage() {
         if (v == null || v === '') sp.delete(k);
         else sp.set(k, v);
       }
-      setSearchParams(sp, { replace: true });
+      onSelectionChange(sp);
     },
-    [searchParams, setSearchParams],
+    [searchParams, onSelectionChange],
   );
 
   const handleToggle = useCallback((nodeId: string, currentlyOpen: boolean) => {
@@ -1839,20 +1816,15 @@ export function TraceSessionPage() {
   const handleJumpToLlm = useCallback(
     (llmSpanId: string) => {
       updateUrl({ span: llmSpanId, step: null });
-      const found = findSpan(activeTurnTrace, llmSpanId);
-      if (found) {
-        setTimeout(() => {
-          document.querySelector(`[data-step-id="${found.stepId}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }, 16);
-      }
+      scrollToAnchor(traceSelector({ turnId: activeTurnId, spanId: llmSpanId }), 'center');
     },
-    [activeTurnTrace, updateUrl],
+    [activeTurnId, updateUrl],
   );
 
   // Child traces are separate pages; the parent tree renders only this jump.
   const handleDrillIntoChild = useCallback(
-    (childSessionId: string) => navigate(`/traces/${encodeURIComponent(childSessionId)}`),
-    [navigate],
+    (childSessionId: string) => navigate(`/traces/${encodeURIComponent(childSessionId)}${isMock ? '?mock=true' : ''}`),
+    [navigate, isMock],
   );
 
   const handleManualRefresh = useCallback(() => setRefreshKey((k) => k + 1), []);
@@ -1878,10 +1850,7 @@ export function TraceSessionPage() {
       msg: null,
       child: null,
     });
-    scrollToAnchor(
-      target.stepId == null ? `[data-turn-id="${target.turnId}"]` : `[data-step-id="${target.stepId}"]`,
-      'center',
-    );
+    scrollToAnchor(traceSelector(target), 'center');
   }, [filterRaw, turnTraces, overview?.turns, updateUrl]);
 
   // The tool definitions behind the selected span's reference, fetched only
@@ -1956,7 +1925,7 @@ export function TraceSessionPage() {
   if (error != null && !overview) {
     return (
       <div className="p-5">
-        <div className="bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
+        <div className="bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
           {error}
         </div>
       </div>
@@ -1975,67 +1944,52 @@ export function TraceSessionPage() {
       : null;
   const activeTurnIndex = activeTurnSummary ? overview.turns.indexOf(activeTurnSummary) : -1;
 
-  const activeTokens = activeTurnSummary ? turnTokens(activeTurnSummary, activeTurnTrace) : null;
-
   return (
-    <div className="flex flex-col h-full overflow-hidden bg-canvas">
-      {/* One row, never two: the metadata sits beside the title rather than under
-          it, and carries no `flex-wrap` — the session id is the only shrinkable
-          item, so a narrow window truncates the id instead of growing the bar
-          and stealing height from the tree. */}
-      <div className="px-5 py-2 shrink-0 flex items-center gap-3 bg-canvas border-b-[3px] border-black z-10">
-        <IconButton onClick={() => navigate(-1)} aria-label="Go back">
-          <RiArrowLeftLine />
-        </IconButton>
-        <h2 className="shrink-0 text-[1.1rem] font-bold uppercase -tracking-[0.04em] leading-none">
-          Trace details
-        </h2>
-        <div className="flex-1 min-w-0 overflow-hidden flex items-center gap-3 text-ink-soft text-[0.8rem] font-mono">
-          <span className="inline-flex items-center gap-1 min-w-0">
-            <RiCpuLine className="shrink-0" />
-            <span className="truncate">{overview.session_id}</span>
-          </span>
-          <span className="shrink-0">
-            {overview.turns.length} {overview.turns.length === 1 ? 'turn' : 'turns'}
-          </span>
-          {activeTurnSummary && activeTokens && (
-            <span className="shrink-0 inline-flex items-center gap-2">
-              <span className="text-ink-soft uppercase text-[0.7rem] font-bold tracking-wider">
-                {activeTurnIndex < 0 ? 'Tokens' : `Turn #${activeTurnIndex + 1}`}
+    <TraceWorkspace
+      header={
+        <>
+          {embedded !== true && (
+            <IconButton onClick={() => navigate(-1)} aria-label="Go back">
+              <RiArrowLeftLine />
+            </IconButton>
+          )}
+          <h2 className="shrink-0 text-base font-medium leading-none">
+            Trace details
+          </h2>
+          <div className="flex-1 min-w-0 overflow-hidden flex items-center gap-3 text-ink-soft text-[13px]">
+            <span className="inline-flex items-center gap-1 min-w-0">
+              <RiNodeTree className="shrink-0 text-ok" />
+              <span className="truncate font-mono text-xs select-all" title={overview.session_id}>{overview.session_id}</span>
+            </span>
+            {polling && !isMock && (
+              <span className="shrink-0 text-info inline-flex items-center gap-1 font-medium">
+                <RiLoader4Line className="animate-spin" /> live
               </span>
-              <span className="text-ink">↑ {activeTokens.input.toLocaleString()}</span>
-              <span className="text-ink">↓ {activeTokens.output.toLocaleString()}</span>
-              <span className="text-ink-soft">• {formatDuration(turnDurationMs(activeTurnSummary, activeTurnTrace))}</span>
-            </span>
-          )}
-          {polling && !isMock && (
-            <span className="shrink-0 text-info inline-flex items-center gap-1 font-bold">
-              <RiLoader4Line className="animate-spin" /> live
-            </span>
-          )}
-        </div>
-        <Button
-          onClick={handleManualRefresh}
-          disabled={overviewLoading || isMock}
-          className="shrink-0 !py-1.5 !px-3 !text-[0.8rem] h-8 gap-1.5"
-        >
-          <RiRefreshLine className="text-base shrink-0" /> Refresh
-        </Button>
-      </div>
-
-      <TraceOverviewBar
-        overview={overview}
-        turnTraces={turnTraces}
-        loadingTurns={loadingTurns}
-        highlight={highlight}
-        onHighlight={setHighlight}
-        selectedSpanId={selectedSpan?.id ?? null}
-        selectedStepId={selectedStepRs?.step.id ?? null}
-        onSelectSpan={handleSelectSpan}
-        onSelectStep={handleSelectStep}
-      />
-
-      <div className="flex-1 flex overflow-hidden min-h-0">
+            )}
+          </div>
+          <Button
+            onClick={handleManualRefresh}
+            disabled={overviewLoading || isMock}
+            className="shrink-0 !py-1.5 !px-3 !text-[13px] h-8 gap-1.5"
+          >
+            <RiRefreshLine className="text-base shrink-0" /> Refresh
+          </Button>
+        </>
+      }
+      overview={
+        <TraceOverviewBar
+          overview={overview}
+          turnTraces={turnTraces}
+          loadingTurns={loadingTurns}
+          highlight={highlight}
+          onHighlight={setHighlight}
+          selectedSpanId={selectedSpan?.id ?? null}
+          selectedStepId={selectedStepRs?.step.id ?? null}
+          onSelectSpan={handleSelectSpan}
+          onSelectStep={handleSelectStep}
+        />
+      }
+      turns={overview.turns.length > 1 ? (
         <TurnAnchors
           overview={overview}
           turnTraces={turnTraces}
@@ -2043,76 +1997,76 @@ export function TraceSessionPage() {
           activeTurnId={activeTurnId}
           onSelectTurn={handleJumpToTurn}
         />
-        <TraceTree
-          overview={overview}
-          turnTraces={turnTraces}
-          loadingTurns={loadingTurns}
-          userToggles={userToggles}
-          onToggle={handleToggle}
-          selectedTurnId={activeTurnId}
-          selectedStepId={selectedStepRs?.step.id ?? null}
-          selectedSpanId={selectedSpan?.id ?? null}
-          selectedMessageId={selectedMessage?.id ?? null}
-          onSelectTurn={handleSelectTurn}
-          onSelectStep={handleSelectStep}
-          onSelectSpan={handleSelectSpan}
-          onSelectMessage={handleSelectMessage}
-          onOpenSession={handleDrillIntoChild}
-          interjectionCountByTurn={interjectionCountByTurn}
-          interjectionSpanIds={interjectionSpanIds}
-          messageLog={messageLog}
-          forest={forest}
-          highlight={highlight}
-          filterRaw={filterRaw}
-          onFilterRawChange={setFilterRaw}
-          failuresOnly={failuresOnly}
-          onToggleFailures={() => setFailuresOnly((v) => !v)}
-          filter={filter}
-        />
-
-        <aside className="w-[480px] shrink-0 border-l-[3px] border-black bg-surface flex flex-col z-20 shadow-[-4px_0_0_0_rgba(0,0,0,0.1)]">
-          {selectedSpan ? (
-            <SpanDetailPanel
-              span={selectedSpan}
-              order={spanOrder(activeTurnTrace, selectedSpan.id, activeTurnIndex + 1)}
-              messageLog={activeMessageLog}
-              tab={tabParam}
-              onTabChange={(t) => updateUrl({ tab: t })}
-              onJumpToLlm={handleJumpToLlm}
-              onDrillIn={handleDrillIntoChild}
-              toolSets={toolSets}
-              loadingToolSets={loadingToolSets}
-              spanContexts={spanContexts}
-              loadingContexts={loadingContexts}
-              onRetryContext={(spanId) =>
-                void fetchSpanContext(activeTurnEntry?.sessionId ?? sessionId, spanId)
-              }
-              focusedMessage={focusedMessage}
-              onJumpToPiece={handleJumpToPiece}
-            />
-          ) : selectedStepRs ? (
-            <StepDetail
-              rs={selectedStepRs}
-              order={stepOrder(activeTurnTrace, selectedStepRs.step.id, activeTurnIndex + 1)}
-              turnId={activeTurnId}
-              onSelectSpan={handleSelectSpan}
-            />
-          ) : selectedMessage ? (
-            <TranscriptNodePanel node={selectedMessage} externalAgent={activeExternalAgent} />
-          ) : (
-            <TurnSummaryPanel
-              summary={activeTurnSummary}
-              trace={activeTurnTrace}
-              traceLoading={loadingTurns.has(activeTurnId)}
-              messageLog={activeMessageLog}
-              turnMessages={activeTurnMessages}
-              externalAgent={activeExternalAgent}
-              turnIndex={activeTurnIndex}
-              interjections={interjectionsByTurn.get(activeTurnId) ?? []}
-            />
-          )}
-        </aside>
-      </div>
-    </div>
+      ) : null}
+      details={
+        selectedSpan ? (
+          <SpanDetailPanel
+            span={selectedSpan}
+            order={spanOrder(activeTurnTrace, selectedSpan.id, activeTurnIndex + 1)}
+            messageLog={activeMessageLog}
+            tab={tabParam}
+            onTabChange={(t) => updateUrl({ tab: t })}
+            onJumpToLlm={handleJumpToLlm}
+            onDrillIn={handleDrillIntoChild}
+            toolSets={toolSets}
+            loadingToolSets={loadingToolSets}
+            spanContexts={spanContexts}
+            loadingContexts={loadingContexts}
+            onRetryContext={(spanId) =>
+              void fetchSpanContext(activeTurnEntry?.sessionId ?? sessionId, spanId)
+            }
+            focusedMessage={focusedMessage}
+            onJumpToPiece={handleJumpToPiece}
+          />
+        ) : selectedStepRs ? (
+          <StepDetail
+            rs={selectedStepRs}
+            order={stepOrder(activeTurnTrace, selectedStepRs.step.id, activeTurnIndex + 1)}
+            turnId={activeTurnId}
+            onSelectSpan={handleSelectSpan}
+          />
+        ) : selectedMessage ? (
+          <TranscriptNodePanel node={selectedMessage} externalAgent={activeExternalAgent} />
+        ) : (
+          <TurnSummaryPanel
+            summary={activeTurnSummary}
+            trace={activeTurnTrace}
+            traceLoading={loadingTurns.has(activeTurnId)}
+            messageLog={activeMessageLog}
+            turnMessages={activeTurnMessages}
+            externalAgent={activeExternalAgent}
+            turnIndex={activeTurnIndex}
+            interjections={interjectionsByTurn.get(activeTurnId) ?? []}
+          />
+        )
+      }
+    >
+      <TraceTree
+        overview={overview}
+        turnTraces={turnTraces}
+        loadingTurns={loadingTurns}
+        userToggles={userToggles}
+        onToggle={handleToggle}
+        selectedTurnId={activeTurnId}
+        selectedStepId={selectedStepRs?.step.id ?? null}
+        selectedSpanId={selectedSpan?.id ?? null}
+        selectedMessageId={selectedMessage?.id ?? null}
+        onSelectTurn={handleSelectTurn}
+        onSelectStep={handleSelectStep}
+        onSelectSpan={handleSelectSpan}
+        onSelectMessage={handleSelectMessage}
+        onOpenSession={handleDrillIntoChild}
+        interjectionCountByTurn={interjectionCountByTurn}
+        interjectionSpanIds={interjectionSpanIds}
+        messageLog={messageLog}
+        forest={forest}
+        highlight={highlight}
+        filterRaw={filterRaw}
+        onFilterRawChange={setFilterRaw}
+        failuresOnly={failuresOnly}
+        onToggleFailures={() => setFailuresOnly((v) => !v)}
+        filter={filter}
+      />
+    </TraceWorkspace>
   );
 }

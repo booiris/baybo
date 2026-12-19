@@ -49,6 +49,7 @@ export function useDismiss({
     }
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== 'Escape') return;
+      event.preventDefault();
       event.stopPropagation();
       onDismiss();
       trigger?.current?.focus();

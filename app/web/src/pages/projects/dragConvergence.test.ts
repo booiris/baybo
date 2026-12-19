@@ -40,11 +40,11 @@ import { boardCollisionDetection } from './dropTarget';
 
 /// `p-4` on the board scroller.
 const BOARD_PAD = 16;
-/// `min-w-[210px]` per column, `gap-3` between them, `border-2` around each.
+/// `min-w-[210px]` per column, `gap-3` between them, `border` around each.
 const COLUMN_W = 210;
 const COLUMN_GAP = 12;
-const BORDER = 2;
-const HEADER_H = 37;
+const BORDER = 1;
+const HEADER_H = 40;
 /// `p-2` inside the list, `gap-2` between cards.
 const LIST_PAD = 8;
 const CARD_H = 90;

@@ -279,7 +279,8 @@ describe('ProjectSettings', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Archive' }));
     await userEvent.click(screen.getByRole('button', { name: 'Never mind' }));
 
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: 'Archive project' })).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: 'Project settings' })).toBeVisible();
     expect(api.setProjectArchived).not.toHaveBeenCalled();
   });
 

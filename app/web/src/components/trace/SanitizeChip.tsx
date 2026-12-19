@@ -15,10 +15,10 @@ const KIND_LABEL: Record<SecretKind, string> = {
 export function SanitizeChip({ kind }: { kind: SecretKind }) {
   return (
     <span
-      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border-2 border-black bg-warn/15 text-warn text-[0.7rem] font-bold uppercase tracking-wider align-baseline"
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-line bg-warn/15 text-warn text-xs font-medium align-baseline"
       title={`Sanitized ${kind}`}
     >
-      <RiLockLine className="text-[0.85rem]" />
+      <RiLockLine className="text-[13px]" />
       {KIND_LABEL[kind] ?? kind}
     </span>
   );

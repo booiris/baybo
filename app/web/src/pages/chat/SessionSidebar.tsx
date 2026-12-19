@@ -4,7 +4,7 @@ import {
   RiAddLine,
   RiChat1Line,
   RiCloseLine,
-  RiDeleteBin6Line,
+  RiEyeOffLine,
   RiLoader4Line,
   RiPushpin2Fill,
   RiPushpin2Line,
@@ -73,10 +73,10 @@ const CHAT_PREFIX = 'chat:';
 const FOLDER_PREFIX = 'folder:';
 const UNCATEGORIZED_DROP_ID = 'drop:uncategorized';
 
-/** The gold unread pill, shared by a chat row and a collapsed cron group's
+/** The unread pill, shared by a chat row and a collapsed cron group's
  *  header (which sums the unread of the rows it is hiding). */
 const UNREAD_BADGE =
-  'shrink-0 min-w-[20px] h-5 px-1.5 rounded-full bg-brand text-ink border-2 border-black font-mono text-[0.65rem] font-bold flex items-center justify-center leading-none';
+  'shrink-0 min-w-[20px] h-5 px-1.5 rounded-full bg-accent text-white text-[11px] font-medium flex items-center justify-center leading-none';
 
 function unreadLabel(count: number): string {
   return `${count} unread message${count === 1 ? '' : 's'}`;
@@ -160,9 +160,10 @@ function SessionRow({
   // `folder_id` is ignored, so filing one would write a folder the sidebar
   // never reads — a dead affordance. The context menu hides "Move to folder"
   // on the same rows for the same reason.
+  const draggable = session.cron_job_id === undefined;
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
     id: `${CHAT_PREFIX}${session.session_id}`,
-    disabled: session.cron_job_id !== undefined,
+    disabled: !draggable,
   });
   const style = {
     paddingLeft: depth > 0 ? `${depth * 14 + 12}px` : undefined,
@@ -175,20 +176,16 @@ function SessionRow({
   const iconBtn = `flex items-center justify-center h-5 w-5 rounded shrink-0 ${
     active ? 'text-ink hover:bg-white/40' : 'text-ink-soft hover:bg-white'
   }`;
-  const rowClass = `group relative flex items-center gap-2 px-3 py-1.5 rounded-md border-2 touch-none ${
-    active
-      ? 'bg-selected text-ink border-black shadow-brutal-sm'
-      : 'border-transparent hover:bg-gray-100 text-ink'
-  }`;
+  const rowTone = active ? 'bg-row-active text-ink' : 'hover:bg-hover focus-within:bg-hover text-ink';
   // While renaming, the row is a plain div rather than a draggable Link. The
   // input would otherwise sit inside an anchor that navigates on click, a
   // draggable that swallows pointer moves, and dnd-kit's KeyboardSensor, which
   // claims Space and the arrow keys — the three things typing a name needs.
   if (renaming) {
     return (
-      <div style={style} className={rowClass}>
+      <div style={style} className={`flex items-center gap-1.5 px-2 py-1.5 rounded-xl ${rowTone}`}>
         <RiChat1Line
-          className={`text-[0.8rem] shrink-0 ${active ? 'text-ink/70' : 'text-ink-soft'}`}
+          className={`text-[0.8rem] shrink-0 ${active ? 'text-ink' : 'text-ink-soft'}`}
           aria-hidden
         />
         <input
@@ -207,96 +204,76 @@ function SessionRow({
             }
           }}
           onBlur={onRenameCommit}
-          className="flex-1 min-w-0 bg-surface border-2 border-black rounded px-1.5 py-0.5 font-mono text-xs text-ink focus:outline-none"
+          className="flex-1 min-w-0 bg-surface border border-line rounded px-1.5 py-0.5 text-xs text-ink focus:outline-none focus:border-accent"
         />
       </div>
     );
   }
+  const label = session.title ?? session.last_user_text;
+  const age = relativeAge(session.last_active);
+  const showAge = !showUnread && queueCount === 0 && !hasPending;
   return (
-    <Link
-      ref={setNodeRef}
-      style={style}
-      {...attributes}
-      {...listeners}
-      to={`/chat/${session.session_id}`}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        onContextMenu(session, e.clientX, e.clientY);
-      }}
-      className={rowClass}
-      title={session.session_id}
-    >
-      {/* Leading conversation glyph — distinguishes a chat row from a
-          folder row (which carries a folder glyph) at a glance. */}
-      <RiChat1Line
-        className={`text-[0.8rem] shrink-0 ${active ? 'text-ink/70' : 'text-ink-soft'}`}
-        aria-hidden
-      />
-      {/* Persistent pin glyph on pinned rows so the state reads at a
-          glance even before hovering; hidden on hover where the
-          interactive toggle takes its place. */}
-      {session.pinned ? (
-        <RiPushpin2Fill
-          className={`text-[0.7rem] shrink-0 group-hover:hidden ${
-            active ? 'text-ink/70' : 'text-ink-soft'
-          }`}
-          title="Pinned"
-        />
-      ) : null}
-      {(() => {
-        const label = session.title ?? session.last_user_text;
-        return (
-          <span
-            className={`text-sm flex-1 truncate text-ink ${active ? 'font-bold' : ''} ${
-              label ? '' : 'italic opacity-70'
-            }`}
-            title={label ?? undefined}
-          >
-            {label ?? 'New conversation'}
-          </span>
-        );
-      })()}
-      {/* Parked interjection-queue count — shown for ALL sessions (incl. the
-          active row); reads the shared queue store, independent of WS subs. */}
-      {queueCount > 0 ? (
-        <span
-          className={`shrink-0 inline-flex items-center gap-0.5 min-w-[20px] h-5 px-1.5 rounded-full border-2 border-black font-mono text-[0.65rem] font-bold leading-none ${
-            active ? 'bg-white/60 text-ink' : 'bg-canvas text-ink-soft'
-          }`}
-          title={`${queueCount} queued message${queueCount === 1 ? '' : 's'}`}
-          aria-label={`${queueCount} queued message${queueCount === 1 ? '' : 's'}`}
-        >
-          <RiStackLine className="text-[0.7rem]" aria-hidden />
-          {queueCount > 99 ? '99+' : queueCount}
-        </span>
-      ) : null}
-      {showUnread ? (
-        <span className={UNREAD_BADGE} title={unreadLabel(unreadCount)}>
-          {unreadDigits(unreadCount)}
-        </span>
-      ) : null}
-      {hasPending ? (
-        <span
-          className={`w-2 h-2 rounded-full shrink-0 ${active ? 'bg-white' : 'bg-warn'}`}
-          title="Waiting for you"
-        />
-      ) : null}
-      <span
-        className={`shrink-0 font-mono text-[0.65rem] group-hover:hidden ${
-          active ? 'text-ink/70' : 'text-ink-soft'
-        }`}
+    <div className={`group/row relative flex items-center rounded-xl transition-colors ${rowTone}`}>
+      <Link
+        ref={setNodeRef}
+        style={style}
+        {...(draggable ? attributes : {})}
+        {...listeners}
+        role="link"
+        aria-current={active ? 'page' : undefined}
+        to={`/chat/${session.session_id}`}
+        onKeyDown={(event) => {
+          // Keep Enter for navigation. Space still starts a keyboard drag.
+          if (event.key !== 'Enter') listeners?.onKeyDown(event);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onContextMenu(session, e.clientX, e.clientY);
+        }}
+        className="flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1.5 rounded-xl touch-none"
+        title={session.session_id}
       >
-        {relativeAge(session.last_active)}
-      </span>
-      <div className="hidden group-hover:flex items-center gap-0.5">
+        {session.pinned ? (
+          <RiPushpin2Fill className="text-[13px] shrink-0 text-ink-soft" title="Pinned" />
+        ) : (
+          <RiChat1Line className={`text-[13px] shrink-0 ${active ? 'text-ink' : 'text-ink-soft'}`} aria-hidden />
+        )}
+        <span
+          className={`text-sm flex-1 truncate ${label ? '' : 'italic opacity-70'}`}
+          title={label ?? undefined}
+        >
+          {label ?? 'New conversation'}
+        </span>
+        {queueCount > 0 ? (
+          <span
+            className="shrink-0 inline-flex items-center gap-0.5 text-[11px] tabular-nums text-ink-soft"
+            title={`${queueCount} queued message${queueCount === 1 ? '' : 's'}`}
+          >
+            <RiStackLine className="text-[13px]" aria-hidden />
+            <span className="sr-only">Queued messages </span>
+            {queueCount > 99 ? '99+' : queueCount}
+          </span>
+        ) : null}
+        {showUnread ? (
+          <span className={UNREAD_BADGE} title={unreadLabel(unreadCount)}>
+            {unreadDigits(unreadCount)}
+          </span>
+        ) : null}
+        {hasPending ? (
+          <span className="size-2 rounded-full shrink-0 bg-warn" title="Waiting for you" />
+        ) : null}
+        <span
+          className={showAge
+            ? 'shrink-0 text-[11px] text-ink-soft group-hover/row:hidden group-focus-within/row:hidden'
+            : 'sr-only'}
+        >
+          {age}
+        </span>
+      </Link>
+      <div className="flex w-0 shrink-0 items-center gap-0.5 overflow-clip group-hover/row:w-auto group-focus-within/row:w-auto group-focus-within/row:overflow-visible">
         <button
           type="button"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            onTogglePin(session.session_id, !session.pinned);
-          }}
+          onClick={() => onTogglePin(session.session_id, !session.pinned)}
           className={iconBtn}
           title={session.pinned ? 'Unpin from top' : 'Pin to top'}
           aria-label={session.pinned ? 'Unpin conversation' : 'Pin conversation to top'}
@@ -309,27 +286,22 @@ function SessionRow({
         </button>
         <button
           type="button"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            onHide(session.session_id);
-          }}
-          className={iconBtn}
-          title="Hide from list (server-side row is kept)"
+          onClick={() => onHide(session.session_id)}
+          className={`${iconBtn} mr-1`}
+          title="Hide from conversation list"
           aria-label="Hide conversation"
         >
-          <RiDeleteBin6Line className="text-sm" />
+          <RiEyeOffLine className="text-sm" />
         </button>
       </div>
-    </Link>
+    </div>
   );
 }
 
 /** A static (non-draggable) preview of a chat row for the DragOverlay. */
 function ChatDragPreview({ session }: { session: SessionSummary }) {
   return (
-    <div className="flex items-center gap-2 px-3 py-1.5 rounded-md border-2 border-black bg-surface shadow-brutal-sm w-[240px]">
+    <div className="flex items-center gap-2 px-3 py-1.5 rounded-md border border-line bg-surface shadow-card w-[240px]">
       <RiChat1Line className="text-[0.8rem] shrink-0 text-ink-soft" aria-hidden />
       <span className="text-sm flex-1 truncate text-ink">
         {session.title ?? session.last_user_text ?? 'New conversation'}
@@ -338,11 +310,11 @@ function ChatDragPreview({ session }: { session: SessionSummary }) {
   );
 }
 
-/** Small uppercase divider label for the pinned / uncategorized blocks. */
+/** Small divider label for the pinned / uncategorized blocks. */
 function SectionLabel({ children, action }: { children: ReactNode; action?: ReactNode }) {
   return (
     <div className="px-2 pt-2 pb-0.5 flex items-center justify-between gap-2 select-none">
-      <span className="font-mono text-[0.6rem] font-bold uppercase tracking-wider text-ink-soft">
+      <span className="text-[13px] font-medium text-ink-soft">
         {children}
       </span>
       {action}
@@ -397,8 +369,8 @@ function FolderHeader({
         e.preventDefault();
         onContextMenu(folder, e.clientX, e.clientY);
       }}
-      className={`group flex items-center gap-1.5 pr-2 py-1 rounded-md border-2 touch-none ${
-        isOver ? 'border-black bg-brand/30 shadow-brutal-xs' : 'border-transparent hover:bg-gray-100'
+      className={`group flex items-center gap-1.5 pr-2 py-1 rounded-md border touch-none ${
+        isOver ? 'border-accent bg-selected' : 'border-transparent hover:bg-hover'
       }`}
     >
       <button
@@ -437,11 +409,11 @@ function FolderHeader({
             }
           }}
           onBlur={onRenameCommit}
-          className="flex-1 min-w-0 bg-surface border-2 border-black rounded px-1.5 py-0.5 font-mono text-xs text-ink focus:outline-none"
+          className="flex-1 min-w-0 bg-surface border border-line rounded px-1.5 py-0.5 text-xs text-ink focus:outline-none focus:border-accent"
         />
       ) : (
         <span
-          className="flex-1 min-w-0 truncate font-mono text-xs font-bold text-ink cursor-grab active:cursor-grabbing"
+          className="flex-1 min-w-0 truncate text-xs font-medium text-ink cursor-grab active:cursor-grabbing"
           {...attributes}
           {...listeners}
           title={folder.name}
@@ -473,7 +445,7 @@ function CronGroupHeader({
   onTogglePin: (jobId: string, pinned: boolean) => void;
 }) {
   return (
-    <div className="group flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-md border-2 border-transparent hover:bg-gray-100">
+    <div className="group flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-md border border-transparent hover:bg-hover">
       <button
         type="button"
         onClick={onToggle}
@@ -493,7 +465,7 @@ function CronGroupHeader({
       <button
         type="button"
         onClick={onToggle}
-        className="flex-1 min-w-0 truncate text-left font-mono text-xs font-bold text-ink cursor-pointer"
+        className="flex-1 min-w-0 truncate text-left text-xs font-medium text-ink cursor-pointer"
         title={group.title}
       >
         {group.title}
@@ -503,14 +475,14 @@ function CronGroupHeader({
           any one fire: a fire is a moment, the job is the recurring thing. */}
       {group.pinned ? (
         <RiPushpin2Fill
-          className="text-[0.7rem] shrink-0 text-ink-soft group-hover:hidden"
+          className="text-[0.7rem] shrink-0 text-ink-soft group-hover:hidden group-focus-within:hidden"
           title="Pinned"
         />
       ) : null}
       <button
         type="button"
         onClick={() => onTogglePin(group.jobId, !group.pinned)}
-        className="hidden group-hover:flex shrink-0 items-center justify-center h-5 w-5 text-ink-soft hover:text-ink cursor-pointer"
+        className="hidden group-hover:flex group-focus-within:flex shrink-0 items-center justify-center h-5 w-5 text-ink-soft hover:text-ink cursor-pointer"
         title={group.pinned ? 'Unpin group' : 'Pin group to the top'}
         aria-label={group.pinned ? 'Unpin scheduled group' : 'Pin scheduled group'}
       >
@@ -569,7 +541,7 @@ function NewFolderRow({
         }}
         onBlur={commit}
         placeholder="Folder name…"
-        className="flex-1 min-w-0 bg-surface border-2 border-black rounded px-1.5 py-0.5 font-mono text-xs text-ink focus:outline-none"
+        className="flex-1 min-w-0 bg-surface border border-line rounded px-1.5 py-0.5 text-xs text-ink focus:outline-none focus:border-accent"
       />
     </div>
   );
@@ -582,7 +554,7 @@ function UncategorizedDropZone({ children }: { children: ReactNode }) {
   return (
     <div
       ref={setNodeRef}
-      className={`rounded-md ${isOver ? 'bg-brand/20 ring-2 ring-black/30' : ''}`}
+      className={`rounded-md ${isOver ? 'bg-selected ring-1 ring-accent' : ''}`}
     >
       {children}
     </div>
@@ -601,6 +573,7 @@ interface ChatMenuState {
 }
 
 export function SessionSidebar({
+  hidden = false,
   sessions,
   activeSessionId,
   pendingIds,
@@ -619,6 +592,7 @@ export function SessionSidebar({
   onDeleteFolder,
   onNewChatInFolder,
 }: {
+  hidden?: boolean;
   sessions: SessionSummary[];
   activeSessionId: string | null | undefined;
   pendingIds: ReadonlySet<string>;
@@ -821,41 +795,39 @@ export function SessionSidebar({
       }
 
       // ── Dragging a FOLDER ──
-      if (src.kind === 'folder') {
-        const dragged = folderById.get(src.id);
-        if (!dragged) return;
+      const dragged = folderById.get(src.id);
+      if (!dragged) return;
 
-        // Promote to top-level.
-        if (overRaw === UNCATEGORIZED_DROP_ID) {
-          if (dragged.parent_id != null) onMoveFolder(src.id, null);
-          return;
-        }
-
-        const overParsed = parseDragId(overRaw);
-        if (overParsed?.kind !== 'folder') return;
-        const target = folderById.get(overParsed.id);
-        if (!target || target.id === dragged.id) return;
-
-        const sameParent = (dragged.parent_id ?? null) === (target.parent_id ?? null);
-        if (sameParent) {
-          // Reorder within the sibling group.
-          const parentId = dragged.parent_id ?? null;
-          const siblings = (childFolders.get(parentId) ?? []).map((f) => f.id);
-          const oldIndex = siblings.indexOf(dragged.id);
-          const newIndex = siblings.indexOf(target.id);
-          if (oldIndex < 0 || newIndex < 0 || oldIndex === newIndex) return;
-          onReorderFolders(parentId, arrayMove(siblings, oldIndex, newIndex));
-          return;
-        }
-
-        // Nest under `target`. Validity (client-side; server is final arbiter):
-        //  - reject if target is itself nested (would exceed depth 2),
-        //  - reject if the dragged folder already has children,
-        //  - reject if target is a descendant (self-drop covered above).
-        if (target.parent_id != null) return;
-        if (folderHasChildren(dragged.id)) return;
-        onMoveFolder(dragged.id, target.id);
+      // Promote to top-level.
+      if (overRaw === UNCATEGORIZED_DROP_ID) {
+        if (dragged.parent_id != null) onMoveFolder(src.id, null);
+        return;
       }
+
+      const overParsed = parseDragId(overRaw);
+      if (overParsed?.kind !== 'folder') return;
+      const target = folderById.get(overParsed.id);
+      if (!target || target.id === dragged.id) return;
+
+      const sameParent = (dragged.parent_id ?? null) === (target.parent_id ?? null);
+      if (sameParent) {
+        // Reorder within the sibling group.
+        const parentId = dragged.parent_id ?? null;
+        const siblings = (childFolders.get(parentId) ?? []).map((f) => f.id);
+        const oldIndex = siblings.indexOf(dragged.id);
+        const newIndex = siblings.indexOf(target.id);
+        if (oldIndex < 0 || newIndex < 0 || oldIndex === newIndex) return;
+        onReorderFolders(parentId, arrayMove(siblings, oldIndex, newIndex));
+        return;
+      }
+
+      // Nest under `target`. Validity (client-side; server is final arbiter):
+      //  - reject if target is itself nested (would exceed depth 2),
+      //  - reject if the dragged folder already has children,
+      //  - reject if target is a descendant (self-drop covered above).
+      if (target.parent_id != null) return;
+      if (folderHasChildren(dragged.id)) return;
+      onMoveFolder(dragged.id, target.id);
     },
     [folderById, childFolders, folderHasChildren, onAssignFolder, onMoveFolder, onReorderFolders],
   );
@@ -967,19 +939,23 @@ export function SessionSidebar({
     dragging?.kind === 'folder' ? folderById.get(dragging.id) : undefined;
 
   return (
-    <aside className="w-[260px] border-r-2 border-black flex flex-col bg-canvas shrink-0">
-      <div className="px-3 py-3 border-b-2 border-black flex flex-col gap-2">
+    <aside
+      id="conversation-sidebar"
+      hidden={hidden}
+      className="w-[clamp(232px,19vw,272px)] border-r border-line flex flex-col bg-canvas shrink-0"
+    >
+      <div className="px-3 pt-3 pb-1 flex flex-col gap-2">
         <button
           type="button"
           onClick={onNewChat}
           disabled={creating}
-          className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-brand text-ink border-2 border-black rounded-md shadow-brutal-sm font-bold uppercase tracking-wider text-[0.85rem] hover:bg-brand-hover active:translate-x-[2px] active:translate-y-[2px] active:shadow-none disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+          className="w-full flex items-center justify-center gap-2 px-3 h-[38px] bg-surface text-ink border border-line rounded-xl text-sm hover:bg-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         >
           <RiAddLine className="text-lg" />
           New chat
         </button>
         <div className="relative">
-          <RiSearchLine className="absolute left-2 top-1/2 -translate-y-1/2 text-ink-soft pointer-events-none" />
+          <RiSearchLine className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-soft pointer-events-none" />
           {/* `type="text"`, not `"search"`: webkit paints its own clear button
               inside a search input, which would sit next to ours. The native one
               can't be styled to match and doesn't fire our Escape handling. */}
@@ -992,7 +968,7 @@ export function SessionSidebar({
             }}
             placeholder="Search conversations"
             aria-label="Search titles and messages"
-            className="w-full pl-8 pr-7 py-1.5 bg-white border-2 border-black rounded-md text-[0.8rem] font-mono placeholder:text-ink-soft focus:outline-none focus:shadow-brutal-sm"
+            className="w-full pl-9 pr-7 h-9 bg-hover border border-transparent rounded-xl text-[13px] placeholder:text-ink-soft focus:outline-none focus:bg-surface focus:border-accent"
           />
           {search.length > 0 ? (
             <button
@@ -1021,7 +997,7 @@ export function SessionSidebar({
             <RiLoader4Line className="text-2xl animate-spin" />
           </div>
         ) : sessions.length === 0 && folders.length === 0 ? (
-          <div className="text-center text-ink-soft text-sm py-6 font-mono">
+          <div className="text-center text-ink-soft text-sm py-6">
             No conversations yet.
           </div>
         ) : (
@@ -1069,7 +1045,7 @@ export function SessionSidebar({
                 />
               ) : null}
               {topLevelFolders.length === 0 && creatingIn !== null ? (
-                <div className="px-3 py-1 font-mono text-[0.65rem] text-ink-soft italic">
+                <div className="px-3 py-1 text-[11px] text-ink-soft italic">
                   No folders yet.
                 </div>
               ) : null}
@@ -1108,7 +1084,7 @@ export function SessionSidebar({
                 {uncategorized.length > 0 ? (
                   uncategorized.map((s) => renderChatRow(s, 0))
                 ) : (
-                  <div className="px-3 py-1.5 font-mono text-[0.65rem] text-ink-soft italic select-none">
+                  <div className="px-3 py-1.5 text-[11px] text-ink-soft italic select-none">
                     Drop a chat here to remove its folder.
                   </div>
                 )}
@@ -1119,9 +1095,9 @@ export function SessionSidebar({
               {draggingSession ? (
                 <ChatDragPreview session={draggingSession} />
               ) : draggingFolder ? (
-                <div className="flex items-center gap-1.5 px-2 py-1 rounded-md border-2 border-black bg-surface shadow-brutal-sm w-[220px]">
+                <div className="flex items-center gap-1.5 px-2 py-1 rounded-md border border-line bg-surface shadow-card w-[220px]">
                   <RiFolder3Line className="text-base text-ink-soft shrink-0" aria-hidden />
-                  <span className="font-mono text-xs font-bold truncate">
+                  <span className="text-xs font-medium truncate">
                     {draggingFolder.name}
                   </span>
                 </div>

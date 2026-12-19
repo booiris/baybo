@@ -83,18 +83,14 @@ export function QueuePanel({
   if (items.length === 0) return null;
 
   return (
-    <div className="pointer-events-auto relative z-10 mx-auto w-full max-w-3xl flex flex-col gap-1.5">
+    <div className="pointer-events-auto relative z-10 mb-2 w-full flex flex-col gap-1.5">
       {pauseReason && onResume ? <CancelledBanner reason={pauseReason} onResume={onResume} /> : null}
-      {/* Slightly narrower than the input box and resting flush on the pill.
-          No bottom border — the pill's top border is the single shared divider
-          so the box's bottom coincides with the input box. Scrolls past max
-          height. */}
       <div
         ref={scrollRef}
         onScroll={updateScrollHint}
-        className="max-h-56 overflow-y-auto border-2 border-black border-b-0 rounded-t-md bg-canvas [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="max-h-56 overflow-y-auto border border-line rounded-2xl bg-canvas [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
-        <div className="flex flex-col divide-y divide-black/15">
+        <div className="flex flex-col divide-y divide-line">
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
@@ -118,7 +114,7 @@ export function QueuePanel({
       </div>
       {showMore ? (
         <div className="pointer-events-none absolute bottom-0.5 left-0.5 right-0.5 flex items-end justify-center rounded-b-md pt-6 pb-1 bg-linear-to-t from-canvas to-transparent">
-          <span className="flex items-center gap-1 font-mono text-[0.55rem] font-bold uppercase tracking-wider text-ink-soft">
+          <span className="flex items-center gap-1 text-[11px] font-medium text-ink-soft">
             <RiArrowDownSLine className="text-xs" />
             scroll for more
           </span>
@@ -170,7 +166,7 @@ function QueuedRow({
       ref={setNodeRef}
       style={style}
       className={`group relative flex items-start gap-2 px-2.5 py-2 ${
-        isDragging ? 'z-30 bg-surface shadow-brutal-xs' : 'bg-canvas hover:bg-surface'
+        isDragging ? 'z-30 bg-surface' : 'bg-canvas hover:bg-surface'
       }`}
     >
       <button
@@ -202,7 +198,7 @@ function QueuedRow({
               }
             }}
             rows={Math.min(6, Math.max(1, draft.split('\n').length))}
-            className="w-full resize-none bg-canvas border-2 border-black rounded-md px-2 py-1 font-sans text-sm text-ink focus:outline-none"
+            className="w-full resize-none bg-canvas border border-line rounded-md px-2 py-1 font-sans text-sm text-ink focus:outline-none focus:border-accent"
             placeholder="Edit message… (Enter saves, Esc cancels)"
           />
         ) : item.text ? (
@@ -225,7 +221,7 @@ function QueuedRow({
               ) : (
                 <span
                   key={`${a.blob_id}-${i}`}
-                  className="flex items-center gap-1.5 px-2 py-0.5 bg-canvas border-2 border-black rounded-md font-mono text-[0.65rem] max-w-full"
+                  className="flex items-center gap-1.5 px-2 py-0.5 bg-canvas border border-line rounded-md text-[11px] max-w-full"
                   title={a.filename ?? a.mime_type}
                 >
                   <RiFileLine className="text-xs shrink-0" />
@@ -243,7 +239,7 @@ function QueuedRow({
               onClick={saveEdit}
               title="Save"
               label="Save edit"
-              className="bg-brand hover:bg-brand-hover text-ink"
+              className="bg-accent hover:bg-accent-hover text-white"
             >
               <RiCheckLine className="text-sm" />
             </RowIconButton>
@@ -263,7 +259,7 @@ function QueuedRow({
                 onClick={onFire}
                 title="Send now"
                 label="Send this message now"
-                className="bg-brand hover:bg-brand-hover text-ink"
+                className="bg-accent hover:bg-accent-hover text-white"
               >
                 <RiSendPlane2Line className="text-sm" />
               </RowIconButton>
@@ -313,7 +309,7 @@ function RowIconButton({
         e.stopPropagation();
         onClick();
       }}
-      className={`h-6 w-6 flex items-center justify-center border-2 border-black rounded-md shadow-brutal-xs active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer transition-colors ${className}`}
+      className={`h-6 w-6 flex items-center justify-center border border-line rounded-md cursor-pointer transition-colors ${className}`}
       title={title}
       aria-label={label}
     >
@@ -336,15 +332,15 @@ function CancelledBanner({
 }) {
   const tone = reason === 'error' ? 'border-err bg-err/10' : 'border-warn bg-warn/10';
   return (
-    <div className={`flex items-center justify-between gap-3 border-2 rounded-md px-3 py-2 ${tone}`}>
-      <span className="font-mono text-[0.7rem] text-ink min-w-0">{BANNER_TEXT[reason]}</span>
+    <div className={`flex items-center justify-between gap-3 border rounded-md px-3 py-2 ${tone}`}>
+      <span className="text-[0.7rem] text-ink min-w-0">{BANNER_TEXT[reason]}</span>
       <button
         type="button"
         onClick={(e) => {
           e.preventDefault();
           onResume();
         }}
-        className="shrink-0 px-2.5 py-1 bg-brand hover:bg-brand-hover text-ink border-2 border-black rounded-md shadow-brutal-xs font-mono text-[0.65rem] font-bold uppercase tracking-wider active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer"
+        className="shrink-0 px-2.5 py-1 bg-accent hover:bg-accent-hover text-white border border-line rounded-md text-[11px] font-medium cursor-pointer"
       >
         Send remaining
       </button>

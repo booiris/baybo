@@ -3,8 +3,8 @@
  * glance header: a clickable sequence minimap (one cell per step/span across the
  * whole session, colour-coded by kind, red for failures), token totals, wall-
  * clock, and per-tool call counts. Clicking a cell selects that node and scrolls
- * the tree to it. Aggregates from turn summaries (tokens, always available) plus
- * whatever turn step-trees have loaded (cells, counts, tools).
+ * the tree to it. Loaded trees supply cells, counts and tools. Unloaded turns
+ * still contribute the token totals recorded in their summaries.
  */
 import { useMemo, useState } from 'react';
 import { RiArrowDownSLine, RiArrowRightSLine } from 'react-icons/ri';
@@ -17,10 +17,10 @@ import {
   spanToolName,
   spanVisualOf,
   stepVisual,
-  summaryTokens,
+  turnTokens,
   TRACE_LEGEND,
 } from './traceFormat';
-import { scrollToAnchor } from './scrollToAnchor';
+import { scrollToAnchor, traceSelector } from './scrollToAnchor';
 
 interface Cell {
   key: string;
@@ -126,11 +126,11 @@ function overallDuration(turns: TraceTurnSummary[]): number | null {
   return Math.max(0, end - minS);
 }
 
-function Stat({ label, value, accent }: { label: string; value: string; accent?: string }) {
+function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <span className="inline-flex items-baseline gap-1 font-mono">
-      <span className="text-[0.6rem] uppercase tracking-wider text-ink-soft font-bold">{label}</span>
-      <span className={`text-[0.8rem] font-bold ${accent ?? 'text-ink'}`}>{value}</span>
+    <span className="inline-flex items-baseline gap-1.5 tabular-nums">
+      <span className="text-xs text-ink-soft">{label}</span>
+      <span className="font-mono text-xs text-ink">{value}</span>
     </span>
   );
 }
@@ -157,7 +157,7 @@ export function TraceOverviewBar({
   onSelectSpan: (turnId: string, spanId: string) => void;
   onSelectStep: (turnId: string, stepId: string) => void;
 }) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(false);
 
   const { cells, stepCount, spanCount, toolCounts } = useMemo(
     () => buildAggregate(overview, turnTraces),
@@ -169,13 +169,13 @@ export function TraceOverviewBar({
     let output = 0;
     let cached = 0;
     for (const j of overview.turns) {
-      const t = summaryTokens(j);
+      const t = turnTokens(j, turnTraces.get(j.turn_id));
       input += t.input;
       output += t.output;
       cached += t.cached + t.cacheCreate;
     }
     return { input, output, cached };
-  }, [overview]);
+  }, [overview, turnTraces]);
 
   const dur = overallDuration(overview.turns);
   const failCells = cells.filter((c) => c.failed);
@@ -183,39 +183,45 @@ export function TraceOverviewBar({
   const jump = (c: Cell) => {
     if (c.spanId != null) onSelectSpan(c.turnId, c.spanId);
     else onSelectStep(c.turnId, c.stepId);
-    scrollToAnchor(`[data-step-id="${c.stepId}"]`, 'center');
+    scrollToAnchor(traceSelector(c), 'center');
   };
 
   return (
-    <div className="shrink-0 border-b-[3px] border-black bg-canvas px-5 py-2">
-      <div className="flex items-center gap-3 flex-wrap">
+    <div className="shrink-0 border-b border-line bg-surface px-5 pb-2.5 max-h-[30%] overflow-y-auto">
+      <div className="flex items-center gap-x-5 gap-y-2 flex-wrap">
         <button
           type="button"
+          aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
-          className="flex items-center gap-1 text-[0.7rem] font-bold uppercase tracking-wider text-ink-soft hover:text-ink cursor-pointer"
+          className="flex items-center gap-1 text-[13px] font-medium hover:text-accent"
         >
           {open ? <RiArrowDownSLine /> : <RiArrowRightSLine />}
-          Trace overview
+          Overview
         </button>
-        <Stat label="turns" value={String(overview.turns.length)} />
-        <Stat label="steps" value={String(stepCount)} />
-        <Stat label="spans" value={String(spanCount)} />
-        <Stat label="↑" value={formatTok(tokens.input)} />
-        <Stat label="↓" value={formatTok(tokens.output)} />
-        {/* Cache reads and writes are a breakdown of `↑`, never an addend —
-            shown so a session's cache hit rate is legible at a glance. */}
-        {tokens.cached > 0 && <Stat label="cache" value={formatTok(tokens.cached)} />}
-        {dur !== null && <Stat label="dur" value={formatDuration(dur)} />}
-        {failCells.length > 0 && <Stat label="fail" value={String(failCells.length)} accent="text-err" />}
+        {dur !== null && <Stat label="Duration" value={formatDuration(dur)} />}
+        <Stat label="Input" value={formatTok(tokens.input)} />
+        <Stat label="Output" value={formatTok(tokens.output)} />
+        {tokens.cached > 0 && <Stat label="Cached" value={formatTok(tokens.cached)} />}
+        <Stat label="Steps" value={String(stepCount)} />
+        <Stat label="Spans" value={String(spanCount)} />
+        {failCells.length > 0 && (
+          <button
+            type="button"
+            title="Jump to the first failure"
+            onClick={() => jump(failCells[0])}
+            className="rounded-full bg-err/10 px-2.5 py-1 text-xs font-medium text-err hover:bg-err/15"
+          >
+            {failCells.length} {failCells.length === 1 ? 'failure' : 'failures'} →
+          </button>
+        )}
         {loadingTurns.size > 0 && (
-          <span className="text-[0.62rem] font-mono text-ink-soft italic">loading {loadingTurns.size}…</span>
+          <span className="text-[11px] text-ink-soft italic">loading {loadingTurns.size}…</span>
         )}
       </div>
 
-      {open && cells.length > 0 && (
-        <div className="mt-2 flex items-start gap-2">
-          <span className="text-[0.6rem] font-bold uppercase tracking-wider text-ink-soft shrink-0 pt-1 w-14">sequence</span>
-          <div className="flex flex-wrap gap-0.5 max-h-20 overflow-y-auto">
+      {open && (
+        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
+          <div className="empty:hidden flex flex-wrap min-w-0 gap-[3px] max-h-20 overflow-y-auto p-1">
             {cells.map((c) => {
               const selected =
                 c.spanId != null ? c.spanId === selectedSpanId : c.stepId === selectedStepId;
@@ -224,75 +230,63 @@ export function TraceOverviewBar({
                   key={c.key}
                   type="button"
                   title={`${c.label}${c.failed ? ' · failed' : ''}`}
+                  aria-current={selected}
                   onClick={() => jump(c)}
-                  className={`h-3.5 w-2.5 rounded-[2px] border border-black/40 cursor-pointer transition-opacity ${
+                  className={`h-4 w-3 rounded-[3px] hover:opacity-70 transition-opacity ${
                     c.cellClass
-                  } ${selected ? 'ring-2 ring-black ring-offset-1' : ''} ${
+                  } ${selected ? 'ring-2 ring-ink ring-offset-1' : ''} ${
                     highlight != null && c.group !== highlight ? 'opacity-20' : ''
                   }`}
                 />
               );
             })}
           </div>
-          {failCells.length > 0 && (
-            <button
-              type="button"
-              title="Jump to the first failure"
-              onClick={() => jump(failCells[0])}
-              className="shrink-0 text-[0.65rem] font-bold text-err hover:underline cursor-pointer pt-0.5"
-            >
-              {failCells.length} fail →
-            </button>
-          )}
-        </div>
-      )}
-
-      {open && toolCounts.length > 0 && (
-        <div className="mt-1.5 flex items-start gap-2 flex-wrap">
-          <span className="text-[0.6rem] font-bold uppercase tracking-wider text-ink-soft shrink-0 pt-0.5 w-14">tools</span>
-          <div className="flex flex-wrap gap-1">
-            {toolCounts.map(([name, count]) => (
-              <span
-                key={name}
-                className="inline-flex items-center gap-1 border border-black/30 rounded px-1 py-px text-[0.65rem] font-mono bg-white"
+          <div className="flex items-center gap-x-1 gap-y-1 flex-wrap text-xs text-ink-soft">
+            {TRACE_LEGEND.map((l) => {
+              const on = highlight === l.group;
+              return (
+                <button
+                  key={l.group}
+                  aria-pressed={on}
+                  type="button"
+                  onClick={() => onHighlight(on ? null : l.group)}
+                  title={on ? `Showing all — click to clear` : `Highlight ${l.label} nodes`}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-1.5 py-1 transition-colors ${
+                    on ? 'bg-selected text-accent font-medium' : 'hover:bg-hover'
+                  }`}
+                >
+                  <span className={`inline-block size-2 rounded-full ${l.cell}`} />
+                  {l.label}
+                </button>
+              );
+            })}
+            {highlight != null && (
+              <button
+                type="button"
+                onClick={() => onHighlight(null)}
+                className="font-medium text-accent-hover hover:underline cursor-pointer"
               >
-                <span className="text-ink font-bold">{name}</span>
-                <span className="text-ink-soft">{count}</span>
-              </span>
-            ))}
+                Clear
+              </button>
+            )}
           </div>
         </div>
       )}
 
-      {open && (
-        <div className="mt-1.5 flex items-center gap-x-3 gap-y-1 flex-wrap text-[0.6rem] text-ink-soft font-mono">
-          <span className="font-bold uppercase tracking-wider w-14 shrink-0">legend</span>
-          {TRACE_LEGEND.map((l) => {
-            const on = highlight === l.group;
-            return (
-              <button
-                key={l.group}
-                type="button"
-                onClick={() => onHighlight(on ? null : l.group)}
-                title={on ? `Showing all — click to clear` : `Highlight ${l.label} nodes`}
-                className={`inline-flex items-center gap-1 rounded px-1 cursor-pointer transition-colors ${
-                  on ? 'bg-ink text-canvas font-bold' : 'hover:bg-black/5'
-                }`}
+      {open && toolCounts.length > 0 && (
+        <div className="mt-1.5 flex items-center gap-2">
+          <span className="text-xs text-ink-soft shrink-0">Tools</span>
+          <div className="flex gap-1.5 overflow-x-auto">
+            {toolCounts.map(([name, count]) => (
+              <span
+                key={name}
+                className="inline-flex shrink-0 items-center gap-2 rounded-lg px-2 py-1 text-xs bg-canvas"
               >
-                <span className={`inline-block h-2.5 w-2.5 rounded-[2px] border border-black/40 ${l.cell}`} />
-                {l.label}
-              </button>
-            );
-          })}
-          {highlight != null && (
-            <button
-              type="button"
-              onClick={() => onHighlight(null)}
-              className="font-bold uppercase tracking-wider text-brand-hover hover:underline cursor-pointer"
-            >
-              clear
-            </button>
-          )}
+                <span className="text-ink font-medium">{name}</span>
+                <span className="text-ink-soft">{count}</span>
+              </span>
+            ))}
+          </div>
         </div>
       )}
     </div>

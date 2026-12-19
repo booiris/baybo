@@ -53,7 +53,7 @@ export function AttachmentImage({
 
   if (failed) {
     return (
-      <span className="flex items-center gap-1.5 px-2 py-1 bg-canvas border-2 border-black rounded-md font-mono text-[0.7rem] max-w-full">
+      <span className="flex items-center gap-1.5 px-2 py-1 bg-canvas border border-line rounded-md text-[0.7rem] max-w-full">
         <RiImageLine className="text-sm shrink-0" />
         <span className="truncate">{alt}</span>
       </span>
@@ -61,7 +61,7 @@ export function AttachmentImage({
   }
   if (!url) {
     return (
-      <div className="flex items-center justify-center h-24 w-24 bg-canvas border-2 border-black rounded-md">
+      <div className="flex items-center justify-center h-24 w-24 bg-canvas border border-line rounded-md">
         <RiLoader4Line className="text-lg animate-spin text-ink-soft" />
       </div>
     );
@@ -77,7 +77,7 @@ export function AttachmentImage({
         <img
           src={url}
           alt={alt}
-          className="max-h-48 max-w-full rounded-md border-2 border-black object-contain"
+          className="max-h-48 max-w-full rounded-md border border-line object-contain"
         />
       </button>
       {viewing ? <ImageLightbox url={url} alt={alt} onClose={() => setViewing(false)} /> : null}

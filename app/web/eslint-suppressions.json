@@ -29,49 +29,12 @@
       "count": 1
     }
   },
-  "src/pages/AnalyticsPage.tsx": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 1
-    },
-    "@typescript-eslint/strict-boolean-expressions": {
-      "count": 3
-    }
-  },
   "src/pages/ChatPage.tsx": {
     "@typescript-eslint/no-unnecessary-condition": {
       "count": 41
     },
     "@typescript-eslint/strict-boolean-expressions": {
-      "count": 105
-    }
-  },
-  "src/pages/CronPage.tsx": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 3
-    }
-  },
-  "src/pages/LlmPage.tsx": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 2
-    },
-    "@typescript-eslint/strict-boolean-expressions": {
-      "count": 12
-    }
-  },
-  "src/pages/LogsPage.tsx": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 4
-    },
-    "@typescript-eslint/strict-boolean-expressions": {
-      "count": 3
-    }
-  },
-  "src/pages/TracesPage.tsx": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 6
-    },
-    "@typescript-eslint/strict-boolean-expressions": {
-      "count": 5
+      "count": 99
     }
   },
   "src/pages/chat/AttachmentImage.tsx": {
@@ -96,9 +59,6 @@
     }
   },
   "src/pages/chat/SessionSidebar.tsx": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 1
-    },
     "@typescript-eslint/strict-boolean-expressions": {
       "count": 6
     }

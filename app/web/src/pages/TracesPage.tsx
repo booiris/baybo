@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams, useNavigate } from 'react-router-dom';
-import { RiLoader4Line, RiRefreshLine } from 'react-icons/ri';
+import { Link, useSearchParams } from 'react-router-dom';
+import { RiLayoutRightLine, RiNodeTree, RiRefreshLine } from 'react-icons/ri';
+import { MockToggle, TablePagination } from '../components/AdminTable';
+import { useTraceColumns, type TraceQuery, type TraceOrder, type TraceSummary } from '../components/trace/TraceColumns';
+import { TraceDrawer } from './TraceDrawer';
 import { Button } from '../components/Button';
 import { SearchBox } from '../components/SearchBox';
 import { SelectBox } from '../components/SelectBox';
@@ -8,7 +11,6 @@ import { useAdminClient, useAuth } from '../api/auth';
 import type { components } from '../api/schema';
 import { useMockMode, MOCK_TRACE_SUMMARIES } from '../api/mock';
 
-type TraceSessionSummary = components['schemas']['TraceSessionSummary'];
 type TurnStatusKind = components['schemas']['TurnStatusKind'];
 type SessionKind = components['schemas']['SessionKind'];
 
@@ -34,68 +36,25 @@ const KIND_OPTIONS: { value: 'all' | SessionKind; label: string }[] = [
   { value: 'user', label: 'User' },
   { value: 'subagent', label: 'Subagent' },
   { value: 'cron', label: 'Cron' },
+  { value: 'issue', label: 'Issue' },
 ];
-
-const STATUS_BADGE_CLASS: Record<TurnStatusKind, string> = {
-  pending: 'bg-gray-200 text-ink border-ink',
-  in_progress: 'bg-info text-white',
-  stuck: 'bg-warn text-white',
-  completed: 'bg-ok text-white',
-  failed: 'bg-err text-white',
-  cancelled: 'bg-gray-300 text-ink border-ink-soft',
-};
-
-const KIND_BADGE_CLASS: Record<SessionKind, string> = {
-  user: 'bg-white text-ink',
-  cron: 'bg-warn/15 text-warn',
-  subagent: 'bg-brand/10 text-brand',
-  issue: 'bg-info/15 text-info',
-};
-
-const KIND_BADGE_LABEL: Record<SessionKind, string> = {
-  user: 'user',
-  cron: 'cron',
-  subagent: 'subagent',
-  issue: 'issue',
-};
 
 // Only genuinely in-flight kinds keep the list poll alive. `stuck` is
 // excluded on purpose: a stuck row never advances on its own, so polling
 // for it would run forever with nothing to observe.
 const ACTIVE_KINDS: TurnStatusKind[] = ['pending', 'in_progress'];
 
-const thCell =
-  'px-6 py-4 text-left font-bold text-[0.85rem] uppercase tracking-wider border-b-2 border-black sticky top-0 z-10 bg-white';
-
-function splitTimestamp(iso: string): { date: string; time: string } {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return { date: iso, time: '' };
-  return {
-    date: d.toLocaleDateString('sv-SE'),
-    time: d.toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    }),
-  };
-}
-
-function formatNumber(n: number): string {
-  if (n < 1_000) return n.toString();
-  if (n < 1_000_000) return `${(n / 1_000).toFixed(1)}k`;
-  return `${(n / 1_000_000).toFixed(2)}M`;
-}
-
 function applyMockFilters(
-  rows: TraceSessionSummary[],
+  rows: TraceSummary[],
   status: 'all' | TurnStatusKind,
   kind: 'all' | SessionKind,
   query: string,
+  order: TraceOrder,
+  minTurns: number,
   since?: string,
   until?: string,
-): TraceSessionSummary[] {
-  let out = rows;
+): TraceSummary[] {
+  let out = rows.filter((row) => row.turn_count >= minTurns);
   if (status !== 'all') {
     out = out.filter((r) => r.latest_turn_status?.kind === status);
   }
@@ -104,55 +63,41 @@ function applyMockFilters(
   }
   if (query) {
     const needle = query.toLowerCase();
-    out = out.filter((r) => r.session_id.toLowerCase().includes(needle));
+    out = out.filter(
+      (r) => r.session_id.toLowerCase().includes(needle) || r.title?.toLowerCase().includes(needle) === true,
+    );
   }
-  if (since) {
+  if (since != null && since !== '') {
     const t = new Date(since).getTime();
     out = out.filter((r) => new Date(r.last_active).getTime() >= t);
   }
-  if (until) {
+  if (until != null && until !== '') {
     const t = new Date(until).getTime();
     out = out.filter((r) => new Date(r.last_active).getTime() < t);
   }
-  return out;
-}
-
-function KindBadge({ kind }: { kind: SessionKind }) {
-  return (
-    <span
-      className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[0.65rem] font-bold uppercase tracking-wider border-2 border-black ${KIND_BADGE_CLASS[kind]}`}
-    >
-      {KIND_BADGE_LABEL[kind]}
-    </span>
-  );
-}
-
-function StatusBadge({ status }: { status?: components['schemas']['TurnStatus'] | null }) {
-  if (!status) {
-    return (
-      <span className="inline-flex items-center px-2 py-1 rounded-md text-[0.7rem] font-bold uppercase border-2 border-black shadow-brutal-xs bg-gray-100 text-ink-soft">
-        no turns
-      </span>
-    );
-  }
-  const cls = STATUS_BADGE_CLASS[status.kind] ?? 'bg-gray-100 text-ink';
-  return (
-    <span
-      className={`inline-flex items-center px-2 py-1 rounded-md text-[0.7rem] font-bold uppercase border-2 border-black shadow-brutal-xs ${cls}`}
-      title={status.reason ?? status.cancel_reason ?? undefined}
-    >
-      {status.kind.replace('_', ' ')}
-    </span>
-  );
+  const key = (row: TraceSummary) => (order.sort === 'status' ? (row.latest_turn_status?.kind ?? '') : row[order.sort]);
+  return out.sort((a, b) => {
+    const left = key(a);
+    const right = key(b);
+    const cmp = left < right ? -1 : left > right ? 1 : 0;
+    if (cmp !== 0) return order.ascending ? cmp : -cmp;
+    const recent = b.last_active.localeCompare(a.last_active);
+    return recent !== 0 ? recent : a.session_id.localeCompare(b.session_id);
+  });
 }
 
 export function TracesPage() {
   const isMock = useMockMode();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const pageEdge = useRef<'first' | 'last' | null>(null);
+  const currentRow = useRef<HTMLButtonElement>(null);
+  const [loadedOffset, setLoadedOffset] = useState(0);
   const client = useAdminClient();
   const { logout } = useAuth();
 
+  const { order, menu, headers, cells, minWidth } = useTraceColumns();
+  const [minTurns, setMinTurns] = useState(1);
   const [filter, setFilter] = useState('');
   const [debouncedFilter, setDebouncedFilter] = useState('');
   const [status, setStatus] = useState<'all' | TurnStatusKind>('all');
@@ -162,7 +107,7 @@ export function TracesPage() {
 
   const [offset, setOffset] = useState(0);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
-  const [items, setItems] = useState<TraceSessionSummary[]>([]);
+  const [items, setItems] = useState<TraceSummary[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -182,10 +127,22 @@ export function TracesPage() {
       return;
     }
     setOffset(0);
-  }, [debouncedFilter, status, kind, pageSize, since, until]);
+  }, [debouncedFilter, status, kind, pageSize, since, until, order, minTurns]);
 
   useEffect(() => {
     let canceled = false;
+    function acceptPage(rows: TraceSummary[], count: number) {
+      setLoadedOffset(offset);
+      setItems(rows);
+      setTotal(count);
+      if (pageEdge.current != null) {
+        const row = pageEdge.current === 'first' ? rows[0] : rows.at(-1);
+        setPreviewId(row?.session_id ?? null);
+        pageEdge.current = null;
+      } else {
+        setPreviewId((id) => (rows.some((row) => row.session_id === id) ? id : null));
+      }
+    }
     async function fetchData() {
       if (isMock) {
         const filtered = applyMockFilters(
@@ -193,11 +150,12 @@ export function TracesPage() {
           status,
           kind,
           debouncedFilter.trim(),
+          order,
+          minTurns,
           since || undefined,
           until || undefined,
         );
-        setItems(filtered.slice(offset, offset + pageSize));
-        setTotal(filtered.length);
+        acceptPage(filtered.slice(offset, offset + pageSize), filtered.length);
         setLoading(false);
         setError(null);
         return;
@@ -205,10 +163,12 @@ export function TracesPage() {
 
       setLoading(true);
       setError(null);
-      const query: Record<string, string | number> = {
+      const query: TraceQuery = {
+        ...order,
         limit: pageSize,
         offset,
       };
+      if (minTurns > 1) query.min_turns = minTurns;
       if (status !== 'all') query.status = status;
       if (kind !== 'all') query.kind = kind;
       if (debouncedFilter.trim()) query.q = debouncedFilter.trim();
@@ -216,7 +176,11 @@ export function TracesPage() {
       if (until) query.until = new Date(until).toISOString();
 
       try {
-        const { data, error: apiError, response } = await client.GET('/v1/traces', {
+        const {
+          data,
+          error: apiError,
+          response,
+        } = await client.GET('/v1/traces', {
           params: { query },
         });
         if (canceled) return;
@@ -225,16 +189,13 @@ export function TracesPage() {
           return;
         }
         if (apiError || !response.ok) {
-          setError(apiError?.error || `HTTP Error ${response.status}`);
+          setError(apiError?.error ?? `HTTP Error ${response.status}`);
           return;
         }
-        setItems(data?.items ?? []);
-        setTotal(data?.total ?? 0);
+        acceptPage(data.items, data.total);
       } catch (e) {
         if (canceled) return;
-        setError(
-          e instanceof Error ? `Network error: ${e.message}` : 'Network error contacting gateway',
-        );
+        setError(e instanceof Error ? `Network error: ${e.message}` : 'Network error contacting gateway');
       } finally {
         if (!canceled) setLoading(false);
       }
@@ -246,6 +207,8 @@ export function TracesPage() {
   }, [
     client,
     debouncedFilter,
+    order,
+    minTurns,
     status,
     kind,
     since,
@@ -261,44 +224,51 @@ export function TracesPage() {
   // visible row is in a non-terminal state, and only while the tab is
   // visible.
   const hasActive = useMemo(
-    () =>
-      items.some(
-        (it) =>
-          it.latest_turn_status &&
-          ACTIVE_KINDS.includes(it.latest_turn_status.kind),
-      ),
+    () => items.some((it) => it.latest_turn_status != null && ACTIVE_KINDS.includes(it.latest_turn_status.kind)),
     [items],
   );
 
   useEffect(() => {
-    if (isMock || !hasActive) return;
-    let timer: number | undefined;
+    if (isMock || !hasActive || previewId != null) return;
     const tick = () => {
       if (document.visibilityState === 'visible') {
         setRefreshKey((k) => k + 1);
       }
     };
-    timer = window.setInterval(tick, ACTIVE_POLL_MS);
+    const timer = window.setInterval(tick, ACTIVE_POLL_MS);
     return () => {
-      if (timer !== undefined) window.clearInterval(timer);
+      window.clearInterval(timer);
     };
-  }, [hasActive, isMock]);
+  }, [hasActive, isMock, previewId]);
 
-  const pageStart = items.length === 0 ? 0 : offset + 1;
-  const pageEnd = offset + items.length;
-  const hasPrev = offset > 0;
-  const hasNext = pageEnd < total;
+  const previewIndex = items.findIndex((row) => row.session_id === previewId);
+  const preview = previewIndex < 0 ? undefined : items[previewIndex];
 
-  const toggleMock = () => {
-    const newParams = new URLSearchParams(searchParams);
-    if (isMock) {
-      newParams.delete('mock');
-    } else {
-      newParams.set('mock', 'true');
+  function movePreview(direction: -1 | 1) {
+    if (loading || previewIndex < 0) return;
+    const index = previewIndex + direction;
+    const adjacent = index < 0 ? undefined : items.at(index);
+    if (adjacent) {
+      pageEdge.current = null;
+      setOffset(loadedOffset);
+      setPreviewId(adjacent.session_id);
+    } else if (direction === 1 ? loadedOffset + items.length < total : loadedOffset > 0) {
+      pageEdge.current = direction === 1 ? 'first' : 'last';
+      const next = loadedOffset + direction * pageSize;
+      if (next === offset) setRefreshKey((key) => key + 1);
+      else setOffset(next);
     }
-    setSearchParams(newParams);
-    setOffset(0);
-  };
+  }
+
+  function closePreview() {
+    if (pageEdge.current != null) {
+      setOffset(loadedOffset);
+      pageEdge.current = null;
+    }
+    setPreviewId(null);
+    const button = currentRow.current;
+    requestAnimationFrame(() => button?.focus());
+  }
 
   const buildDetailHref = (id: string) => {
     const next = new URLSearchParams(searchParams);
@@ -306,42 +276,33 @@ export function TracesPage() {
   };
 
   return (
-    <div className="p-5 h-full flex flex-col overflow-hidden">
-      <div className="flex justify-between items-start mb-3">
-        <div>
-          <h2 className="text-[1.7rem] font-bold uppercase -tracking-[0.05em] mb-1">TRACES</h2>
-        </div>
+    <div className="h-full flex flex-col overflow-hidden bg-surface">
+      <div className="flex items-center justify-between h-14 px-5 border-b border-line">
+        <h2 className="flex items-center gap-2 text-base font-medium">
+          <RiNodeTree className="text-ok" /> Traces
+        </h2>
         <div className="flex gap-3">
-          {import.meta.env.DEV && (
-            <Button
-              variant={isMock ? 'primary' : 'default'}
-              onClick={toggleMock}
-              className="!py-2 !px-4 !text-[0.9rem] h-10 w-[140px] justify-center gap-1.5"
-            >
-              {isMock ? 'Mock: ON' : 'Mock: OFF'}
-            </Button>
-          )}
-          <Button
-            onClick={() => setRefreshKey((k) => k + 1)}
-            disabled={loading || isMock}
-            className="!py-2 !px-4 !text-[0.9rem] h-10 w-[120px] justify-center gap-1.5"
-          >
+          {menu}
+          {import.meta.env.DEV && <MockToggle onChange={() => setOffset(0)} />}
+          <Button onClick={() => setRefreshKey((k) => k + 1)} disabled={loading || isMock} className="h-9">
             <RiRefreshLine className="text-lg shrink-0" /> Refresh
           </Button>
         </div>
       </div>
 
-      <div className="flex items-center gap-3 mb-4 flex-wrap">
+      <div className="flex flex-wrap items-center gap-2 px-4 py-3">
         <SearchBox
-          placeholder="Filter by session id..."
+          aria-label="Search by session ID or saved title"
+          placeholder="Search ID or saved title…"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
-          className="h-10"
+          className="h-9"
         />
         <SelectBox
+          aria-label="Status"
           value={status}
           onChange={(e) => setStatus(e.target.value as 'all' | TurnStatusKind)}
-          className="h-10 px-3"
+          className="h-9"
         >
           {STATUS_OPTIONS.map((opt) => (
             <option key={opt.value} value={opt.value}>
@@ -350,9 +311,10 @@ export function TracesPage() {
           ))}
         </SelectBox>
         <SelectBox
+          aria-label="Session kind"
           value={kind}
           onChange={(e) => setKind(e.target.value as 'all' | SessionKind)}
-          className="h-10 px-3"
+          className="h-9"
         >
           {KIND_OPTIONS.map((opt) => (
             <option key={opt.value} value={opt.value}>
@@ -360,194 +322,144 @@ export function TracesPage() {
             </option>
           ))}
         </SelectBox>
-        <label className="flex items-center gap-2 text-[0.85rem] uppercase font-bold tracking-wider text-ink-soft">
-          From
-          <input
-            type="datetime-local"
-            value={since}
-            onChange={(e) => setSince(e.target.value)}
-            className="border-2 border-black rounded-md px-2 h-10 font-mono text-[0.85rem] bg-white"
-          />
-        </label>
-        <label className="flex items-center gap-2 text-[0.85rem] uppercase font-bold tracking-wider text-ink-soft">
-          To
-          <input
-            type="datetime-local"
-            value={until}
-            onChange={(e) => setUntil(e.target.value)}
-            className="border-2 border-black rounded-md px-2 h-10 font-mono text-[0.85rem] bg-white"
-          />
-        </label>
-        {(since || until) && (
-          <Button
-            onClick={() => {
-              setSince('');
-              setUntil('');
-            }}
-            className="!py-1 !px-3 !text-[0.8rem] h-10"
-          >
-            Clear range
-          </Button>
-        )}
+        <SelectBox
+          aria-label="Minimum turns"
+          className="h-9"
+          value={minTurns}
+          onChange={(e) => setMinTurns(Number(e.target.value))}
+        >
+          <option value={1}>Any length</option>
+          {[2, 5, 10, 25, 50, 100].map((n) => (
+            <option key={n} value={n}>
+              {n}+ turns
+            </option>
+          ))}
+        </SelectBox>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-2 text-[13px] font-medium text-ink-soft">
+            From
+            <input
+              type="datetime-local"
+              value={since}
+              onChange={(e) => setSince(e.target.value)}
+              className="border border-line rounded-xl px-2 h-9 text-[13px] bg-surface"
+            />
+          </label>
+          <label className="flex items-center gap-2 text-[13px] font-medium text-ink-soft">
+            To
+            <input
+              type="datetime-local"
+              value={until}
+              onChange={(e) => setUntil(e.target.value)}
+              className="border border-line rounded-xl px-2 h-9 text-[13px] bg-surface"
+            />
+          </label>
+          {(since || until) && (
+            <Button
+              onClick={() => {
+                setSince('');
+                setUntil('');
+              }}
+              className="h-9"
+            >
+              Clear range
+            </Button>
+          )}
+        </div>
       </div>
 
-      {error && (
-        <div className="mb-6 bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
+      {error != null && (
+        <div className="mb-6 bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
           {error}
         </div>
       )}
 
-      <div className="flex-1 flex flex-col min-h-0 bg-white border-[3px] border-black rounded-md shadow-brutal">
+      <div className="table-panel rounded-none border-x-0 border-b-0">
         <div className="flex-1 overflow-auto overscroll-none">
-          <table className="w-full min-w-[1540px] border-separate border-spacing-0 table-fixed">
+          <table className="data-table [&_td]:py-2 table-fixed" style={{ minWidth }}>
             <thead>
               <tr>
-                <th className={`${thCell} w-[160px]`}>Created</th>
-                <th className={`${thCell} w-[160px]`}>Last Active</th>
-                <th className={`${thCell} w-[280px]`}>Title</th>
-                <th className={`${thCell} w-[300px]`}>Session ID</th>
-                <th className={`${thCell} w-[140px]`}>Status</th>
-                <th className={`${thCell} w-[110px]`}>Spans</th>
-                <th className={`${thCell} w-[130px] whitespace-nowrap`}>Tok In</th>
-                <th className={`${thCell} w-[130px] whitespace-nowrap`}>Tok Out</th>
-                <th className={`${thCell} w-[130px] whitespace-nowrap`}>Cached</th>
+                <th>Name</th>
+                {headers}
               </tr>
             </thead>
             <tbody>
               {items.length === 0 && !loading && (
                 <tr>
-                  <td colSpan={9} className="px-6 py-10 text-center text-ink-soft text-[0.9rem]">
+                  <td colSpan={headers.length + 1} className="px-6 py-10 text-center text-ink-soft text-sm">
                     No sessions found.
                   </td>
                 </tr>
               )}
-              {items.map((row) => {
-                const created = splitTimestamp(row.created_at);
-                const active = splitTimestamp(row.last_active);
-                const cell = `px-6 py-4 align-middle border-b border-black`;
-                return (
-                  <tr
-                    key={row.session_id}
-                    className="hover:bg-gray-50 cursor-pointer group"
-                    onClick={() => navigate(buildDetailHref(row.session_id))}
-                  >
-                    <td className={cell}>
-                      <div className="text-ink-soft text-[0.85rem] leading-snug whitespace-nowrap">
-                        {created.date}
-                        <br />
-                        {created.time}
-                      </div>
-                    </td>
-                    <td className={cell}>
-                      <div className="text-ink-soft text-[0.85rem] leading-snug whitespace-nowrap">
-                        {active.date}
-                        <br />
-                        {active.time}
-                      </div>
-                    </td>
-                    <td className={cell}>
-                      <div
-                        className="truncate font-bold text-[0.9rem]"
-                        title={row.title ?? undefined}
+              {items.map((row) => (
+                <tr
+                  key={row.session_id}
+                  className="cursor-pointer group aria-current:bg-selected"
+                  aria-current={previewId === row.session_id}
+                  onClick={() => {
+                    if (window.getSelection()?.type === 'Range') return;
+                    setPreviewId(row.session_id);
+                  }}
+                >
+                  <td>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        ref={previewId === row.session_id ? currentRow : undefined}
+                        aria-haspopup="dialog"
+                        aria-label={`Preview ${row.title ?? row.session_id}`}
+                        title="Preview trace"
+                        className="shrink-0 rounded p-1 text-ink-soft hover:bg-selected hover:text-accent"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setPreviewId(row.session_id);
+                        }}
                       >
-                        {row.title ?? '—'}
-                      </div>
-                    </td>
-                    <td className={cell}>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <code className="font-mono text-[0.9rem] break-all group-hover:text-brand">
-                          {row.session_id}
-                        </code>
-                        <KindBadge kind={row.kind} />
-                      </div>
-                      <div className="text-ink-soft text-[0.75rem] mt-1">
-                        {row.turn_count} {row.turn_count === 1 ? 'turn' : 'turns'}
-                      </div>
-                    </td>
-                    <td className={cell}>
-                      <StatusBadge status={row.latest_turn_status} />
-                    </td>
-                    <td className={cell}>
-                      <span className="text-[0.9rem] font-mono">{row.span_count}</span>
-                    </td>
-                    <td className={cell}>
-                      <span className="text-[0.9rem] font-mono text-ink-soft">
-                        {formatNumber(row.input_tokens)}
-                      </span>
-                    </td>
-                    <td className={cell}>
-                      <span className="text-[0.9rem] font-mono text-ink-soft">
-                        {formatNumber(row.output_tokens)}
-                      </span>
-                    </td>
-                    <td className={cell}>
-                      <span className="text-[0.9rem] font-mono text-ink-soft">
-                        {formatNumber(row.cached_input_tokens)}
-                        {row.cache_creation_input_tokens > 0 && (
-                          <span className="text-[0.75rem] ml-1">
-                            (+{formatNumber(row.cache_creation_input_tokens)})
-                          </span>
-                        )}
-                      </span>
-                    </td>
-                  </tr>
-                );
-              })}
+                        <RiLayoutRightLine />
+                      </button>
+                      <Link
+                        to={buildDetailHref(row.session_id)}
+                        onClick={(event) => event.stopPropagation()}
+                        className="block truncate font-medium group-hover:text-accent"
+                        title={row.title ?? row.session_id}
+                      >
+                        {(row.title ?? '').trim() || 'Untitled session'}
+                      </Link>
+                    </div>
+                  </td>
+                  {cells(row)}
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
 
-        <div className="flex justify-between items-center px-4 py-3 border-t-2 border-black bg-white">
-          <span className="text-[0.85rem] text-ink-soft min-w-[200px]">
-            {loading ? (
-              <span className="flex items-center gap-2">
-                <RiLoader4Line className="animate-spin" /> Loading sessions...
-              </span>
-            ) : total === 0 ? (
-              'No sessions'
-            ) : (
-              <>
-                Showing {pageStart} to {pageEnd} of {total.toLocaleString()} sessions
-                {hasActive && !isMock && (
-                  <span className="ml-2 text-info font-bold">• live</span>
-                )}
-              </>
-            )}
-          </span>
-          <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2">
-              <span className="text-[0.85rem] text-ink-soft whitespace-nowrap">Per page:</span>
-              <SelectBox
-                value={pageSize}
-                onChange={(e) => setPageSize(Number(e.target.value))}
-                className="h-8 px-2"
-              >
-                {PAGE_SIZE_OPTIONS.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt}
-                  </option>
-                ))}
-              </SelectBox>
-            </div>
-            <div className="flex gap-2">
-              <Button
-                onClick={() => setOffset((o) => Math.max(0, o - pageSize))}
-                disabled={!hasPrev || loading}
-                className="!py-1 !px-3 !text-[0.85rem] h-8"
-              >
-                Prev
-              </Button>
-              <Button
-                onClick={() => setOffset((o) => o + pageSize)}
-                disabled={!hasNext || loading}
-                className="!py-1 !px-3 !text-[0.85rem] h-8"
-              >
-                Next
-              </Button>
-            </div>
-          </div>
-        </div>
+        <TablePagination
+          label="sessions"
+          live={hasActive && !isMock}
+          loading={loading}
+          offset={offset}
+          count={items.length}
+          total={total}
+          pageSize={pageSize}
+          pageSizes={PAGE_SIZE_OPTIONS}
+          onPageSize={setPageSize}
+          onOffset={setOffset}
+        />
       </div>
+      {preview && (
+        <TraceDrawer
+          sessionId={preview.session_id}
+          title={preview.title ?? preview.session_id}
+          position={loadedOffset + previewIndex + 1}
+          total={total}
+          loading={loading}
+          error={error}
+          onMove={movePreview}
+          onClose={closePreview}
+          href={buildDetailHref(preview.session_id)}
+        />
+      )}
     </div>
   );
 }
