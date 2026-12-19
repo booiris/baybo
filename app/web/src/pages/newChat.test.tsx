@@ -11,6 +11,7 @@ import { FolderProvider } from './chat/folderStore';
 import { QueueProvider } from './chat/queueStore';
 
 const sendMessage = vi.fn();
+const setModel = vi.fn<(id: string, pin: unknown) => Promise<Response>>();
 vi.mock('../api/chatWs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../api/chatWs')>()),
   ChatWs: class {
@@ -38,9 +39,18 @@ function mount(path: string, create: () => Promise<Response>, empty = false) {
     }
     if (url.pathname.endsWith('/models')) {
       return Response.json({
-        items: ['Main', 'Other'].map((name) => ({ name, provider: 'test', model: name })),
+        items: [
+          { name: 'Main', provider: 'test', model: 'main-id' },
+          { name: 'Other', provider: 'test', model: 'regular', model_list: [{ model: 'fast' }] },
+        ],
         default_name: 'Main',
       });
+    }
+    if (req.method === 'PUT' && url.pathname.endsWith('/model')) {
+      return setModel(url.pathname, await req.json());
+    }
+    if (url.pathname === '/v1/chat/sessions/existing') {
+      return Response.json({ last_llm: 'Other', last_model: 'fast', last_effort: 'high' });
     }
     if (url.pathname.endsWith('/sync')) return Response.json({ rows: [], next_cursor: 0 });
     return Response.json({ items: [] });
@@ -125,13 +135,48 @@ it('restores the unsent text and model after leaving and reopening New chat', as
   const picker = await screen.findByTitle('Switch the model for this conversation');
   fireEvent.click(picker);
   fireEvent.click(screen.getByText('Other'));
+  fireEvent.click(screen.getByRole('button', { name: 'fast' }));
   fireEvent.change(input, { target: { value: 'unfinished' } });
   fireEvent.click(screen.getByRole('link', { name: /Previous/ }));
   await waitFor(() => expect(input).toHaveValue(''));
   fireEvent.change(input, { target: { value: 'another draft' } });
   fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
   await waitFor(() => expect(input).toHaveValue('unfinished'));
-  expect(screen.getByTitle('Switch the model for this conversation')).toHaveTextContent('Other');
+  expect(screen.getByTitle('Switch the model for this conversation')).toHaveTextContent('fast · Other');
   expect(create).not.toHaveBeenCalled();
+  expect(setModel).not.toHaveBeenCalled();
   expect(sendMessage).not.toHaveBeenCalled();
+});
+
+it('waits for the draft’s exact model before sending the first message', async () => {
+  const create = vi.fn(async () => Response.json({ session_id: 'first' }));
+  const input = mount('/chat?new', create);
+  let confirm!: (response: Response) => void;
+  setModel.mockImplementationOnce(() => new Promise((resolve) => { confirm = resolve; }));
+  fireEvent.click(await screen.findByTitle('Switch the model for this conversation'));
+  fireEvent.click(screen.getByRole('button', { name: 'Other' }));
+  fireEvent.click(screen.getByRole('button', { name: 'fast' }));
+  fireEvent.change(input, { target: { value: 'hello' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  await waitFor(() => expect(setModel).toHaveBeenCalledExactlyOnceWith(
+    '/v1/chat/sessions/first/model',
+    { llm: 'Other', model: 'fast', reasoning_effort: null },
+  ));
+  expect(sendMessage).not.toHaveBeenCalled();
+  await act(async () => confirm(Response.json({ last_llm: 'Other', last_model: 'fast' })));
+  await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+});
+
+it('changes the model within an existing entry and keeps the session effort', async () => {
+  mount('/chat/existing', vi.fn());
+  setModel.mockResolvedValueOnce(Response.json({
+    last_llm: 'Other', last_model: 'regular', last_effort: 'high',
+  }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Model fast · Other' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Other' }));
+  fireEvent.click(screen.getByRole('button', { name: 'regular' }));
+  await screen.findByRole('button', { name: 'Model regular · Other' });
+  expect(setModel).toHaveBeenCalledExactlyOnceWith('/v1/chat/sessions/existing/model', {
+    llm: 'Other', model: 'regular', reasoning_effort: 'high',
+  });
 });

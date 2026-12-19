@@ -1212,6 +1212,53 @@ fn convert_stream_event<R: GetTokenUsage>(
 }
 
 /// Provider-specific fields absent from rig's `CompletionRequest`.
+/// How the target provider's wire converter consumes `AssistantContent::Reasoning`.
+///
+/// Transcripts retain every provider's `ContentBlock::Thinking` verbatim so
+/// traces stay complete and a conversation can move back to its original
+/// provider. Replaying a foreign provider's thinking unmodified breaks both
+/// billing and protocol validity:
+///
+/// - rig's `Reasoning::display_text()` emits `ReasoningContent::Redacted`
+///   verbatim, so plain-text `reasoning_content` / `thought` converters
+///   (DeepSeek, OpenAI Chat Completions, Moonshot, Ollama, Cohere, Gemini)
+///   would send opaque OpenAI `encrypted_content` JSON ciphertext as literal
+///   prompt text.
+/// - rig's OpenAI Responses and xAI converters require `id: Some(_)` and
+///   error on `id: None`, and expect raw `encrypted_content` rather than
+///   `openai-subscription`'s whole-item JSON wrapper.
+/// - Anthropic Messages rejects unsigned `thinking` blocks (OpenAI summaries,
+///   DeepSeek plain reasoning), Gemini-stamped signatures, and foreign
+///   `redacted_thinking` blobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReasoningWire {
+    /// Providers whose converter serialises reasoning via `display_text()`
+    /// (DeepSeek, OpenAI Chat Completions, Z.ai, XiaomiMiMo, Moonshot,
+    /// Ollama, Cohere, Groq, Together, Hyperbolic, llamafile, OpenCode Chat)
+    /// or discards it (Mistral, Perplexity, HuggingFace). Only unsigned
+    /// plain-text reasoning (`Text { signature: None }`) is forwarded.
+    PlainText,
+    /// `openai-subscription`'s custom Responses adapter: echoes only its own
+    /// JSON `{"type":"reasoning",…}` redacted items.
+    OpenAiSubscriptionResponses,
+    /// rig's OpenAI Responses (`OpenAIResponses`, OpenCode Responses) and xAI
+    /// (`Xai`): require `id: Some(_)` and raw encrypted payloads, never
+    /// `openai-subscription`'s JSON item wrapper.
+    EncryptedResponses,
+    /// Strict Anthropic Messages (`Anthropic`, OpenCode Messages for
+    /// `claude-*`): requires `id: None`, non-Gemini signed `Text`, and
+    /// non-subscription `Redacted`.
+    AnthropicStrict,
+    /// Anthropic-compatible Messages (`Minimax`, non-Claude OpenCode Messages):
+    /// allows unsigned `Text` in addition to `AnthropicStrict`, while still
+    /// dropping OpenAI summaries, `id: Some(_)` items, and subscription JSON.
+    AnthropicCompat,
+    /// Gemini (`Gemini`, `OpencodeGemini`, OpenCode Gemini): forwards `Text`
+    /// only (no `Summary` or `Redacted`); `providers::gemini::prepare_request`
+    /// then enforces per-model thought-signature ownership.
+    Gemini,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ProviderCallExtras<'a> {
     pub effort: Option<&'a str>,
@@ -1348,6 +1395,32 @@ impl AnyCompletionModel {
                 | Self::OpenAiSubscription(_)
                 | Self::OpenAIResponses(_)
         )
+    }
+
+    /// Which reasoning wire dialect this provider's outbound converter speaks.
+    fn reasoning_wire(&self) -> ReasoningWire {
+        match self {
+            Self::Opencode(model) => model.reasoning_wire(),
+            Self::OpenAiSubscription(_) => ReasoningWire::OpenAiSubscriptionResponses,
+            Self::OpenAIResponses(_) | Self::Xai(_) => ReasoningWire::EncryptedResponses,
+            Self::Anthropic(_) => ReasoningWire::AnthropicStrict,
+            Self::Minimax(_) => ReasoningWire::AnthropicCompat,
+            Self::Gemini(_) | Self::OpencodeGemini(_) => ReasoningWire::Gemini,
+            Self::OpenAI(_)
+            | Self::DeepSeek(_)
+            | Self::Mistral(_)
+            | Self::Cohere(_)
+            | Self::Perplexity(_)
+            | Self::Moonshot(_)
+            | Self::Zai(_)
+            | Self::XiaomiMimo(_)
+            | Self::Groq(_)
+            | Self::Together(_)
+            | Self::Ollama(_)
+            | Self::Llamafile(_)
+            | Self::Hyperbolic(_)
+            | Self::HuggingFace(_) => ReasoningWire::PlainText,
+        }
     }
 
     /// The level a provider that resolves its own default would apply to a
@@ -1787,7 +1860,13 @@ impl LlmClient {
                                 ));
                             }
                             baybo_model::ContentBlock::Thinking { id, content } => {
-                                parts.push(convert_thinking_to_reasoning(id, content));
+                                if let Some(part) = convert_thinking_for_wire(
+                                    self.model.reasoning_wire(),
+                                    id,
+                                    content,
+                                ) {
+                                    parts.push(part);
+                                }
                             }
                             _ => {}
                         }
@@ -2409,31 +2488,139 @@ fn convert_reasoning_to_block(
     }
 }
 
-/// Convert our `ContentBlock::Thinking` back into a rig
-/// `AssistantContent::Reasoning` for the completion request.
-fn convert_thinking_to_reasoning(
+/// Parse `data` as an `openai-subscription` Responses `reasoning` JSON item
+/// (`{"type":"reasoning",…}`), returning `None` for raw base64 ciphertexts
+/// (native OpenAI Responses, Anthropic `redacted_thinking`, xAI) and any
+/// non-reasoning JSON.
+pub(crate) fn parse_openai_subscription_reasoning_item(data: &str) -> Option<serde_json::Value> {
+    let trimmed = data.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    (value.get("type").and_then(serde_json::Value::as_str) == Some("reasoning")).then_some(value)
+}
+
+fn is_openai_subscription_reasoning_item(data: &str) -> bool {
+    parse_openai_subscription_reasoning_item(data).is_some()
+}
+
+/// Convert a persisted `ContentBlock::Thinking` into a rig
+/// `AssistantContent::Reasoning` shaped for `wire`, returning `None` when
+/// nothing in the block belongs on that provider's wire format.
+fn convert_thinking_for_wire(
+    wire: ReasoningWire,
     id: &Option<String>,
     content: &[baybo_model::ThinkingContent],
-) -> AssistantContent {
+) -> Option<AssistantContent> {
+    use baybo_model::ThinkingContent;
     use rig::completion::message::{Reasoning, ReasoningContent};
-    let blocks = content
-        .iter()
-        .map(|tc| match tc {
-            baybo_model::ThinkingContent::Text { text, signature } => ReasoningContent::Text {
-                text: text.clone(),
-                signature: signature.clone(),
-            },
-            baybo_model::ThinkingContent::Summary { text } => {
-                ReasoningContent::Summary(text.clone())
+
+    let blocks: Vec<ReasoningContent> = match wire {
+        ReasoningWire::PlainText => content
+            .iter()
+            .filter_map(|tc| match tc {
+                ThinkingContent::Text {
+                    text,
+                    signature: None,
+                } if !text.is_empty() => Some(ReasoningContent::Text {
+                    text: text.clone(),
+                    signature: None,
+                }),
+                _ => None,
+            })
+            .collect(),
+
+        ReasoningWire::OpenAiSubscriptionResponses => content
+            .iter()
+            .filter_map(|tc| match tc {
+                ThinkingContent::Redacted { data }
+                    if is_openai_subscription_reasoning_item(data) =>
+                {
+                    Some(ReasoningContent::Redacted { data: data.clone() })
+                }
+                _ => None,
+            })
+            .collect(),
+
+        ReasoningWire::EncryptedResponses => {
+            if id.is_none()
+                || content.iter().any(|tc| {
+                    matches!(
+                        tc,
+                        ThinkingContent::Redacted { data }
+                            if is_openai_subscription_reasoning_item(data)
+                    )
+                })
+            {
+                return None;
             }
-            baybo_model::ThinkingContent::Redacted { data } => {
-                ReasoningContent::Redacted { data: data.clone() }
+            content
+                .iter()
+                .map(|tc| match tc {
+                    ThinkingContent::Text { text, signature } => ReasoningContent::Text {
+                        text: text.clone(),
+                        signature: signature.clone(),
+                    },
+                    ThinkingContent::Summary { text } => ReasoningContent::Summary(text.clone()),
+                    ThinkingContent::Redacted { data } => ReasoningContent::Encrypted(data.clone()),
+                })
+                .collect()
+        }
+
+        ReasoningWire::AnthropicStrict | ReasoningWire::AnthropicCompat => {
+            if id.is_some() {
+                return None;
             }
-        })
-        .collect();
+            let require_signature = wire == ReasoningWire::AnthropicStrict;
+            content
+                .iter()
+                .filter_map(|tc| match tc {
+                    ThinkingContent::Text {
+                        text,
+                        signature: Some(sig),
+                    } if !crate::providers::gemini::is_stamped_signature(sig) => {
+                        Some(ReasoningContent::Text {
+                            text: text.clone(),
+                            signature: Some(sig.clone()),
+                        })
+                    }
+                    ThinkingContent::Text {
+                        text,
+                        signature: None,
+                    } if !require_signature && !text.is_empty() => Some(ReasoningContent::Text {
+                        text: text.clone(),
+                        signature: None,
+                    }),
+                    ThinkingContent::Redacted { data }
+                        if !is_openai_subscription_reasoning_item(data) =>
+                    {
+                        Some(ReasoningContent::Redacted { data: data.clone() })
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        ReasoningWire::Gemini => content
+            .iter()
+            .filter_map(|tc| match tc {
+                ThinkingContent::Text { text, signature } => Some(ReasoningContent::Text {
+                    text: text.clone(),
+                    signature: signature.clone(),
+                }),
+                ThinkingContent::Summary { .. } | ThinkingContent::Redacted { .. } => None,
+            })
+            .collect(),
+    };
+
+    if blocks.is_empty() {
+        return None;
+    }
+
     let mut reasoning = Reasoning::new("").optional_id(id.clone());
     reasoning.content = blocks;
-    AssistantContent::Reasoning(reasoning)
+    Some(AssistantContent::Reasoning(reasoning))
 }
 
 #[cfg(test)]
@@ -4746,5 +4933,375 @@ mod tool_result_grouping_tests {
             .map(|m| &m["role"])
             .collect();
         assert_eq!(roles, ["user", "assistant", "tool", "tool"], "{body}");
+    }
+}
+
+#[cfg(test)]
+mod reasoning_wire_tests {
+    use baybo_model::{ChatMessage, ContentBlock, ThinkingContent};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::mock_http::endpoint;
+    use crate::registry::{LlmProviderConfig, LlmProviderRegistry};
+
+    fn client(provider: &str, model: &str, base_url: Option<String>) -> LlmClient {
+        LlmProviderRegistry::with_default_providers()
+            .build_client(&LlmProviderConfig {
+                provider: provider.into(),
+                api_key: Some("test-key".into()),
+                base_url,
+                model: model.into(),
+                supports_vision: None,
+                context_window: None,
+                pricing: None,
+                reasoning_effort: None,
+                vault: None,
+                proxy: None,
+            })
+            .unwrap()
+    }
+
+    fn openai_subscription_thinking() -> ContentBlock {
+        ContentBlock::Thinking {
+            id: Some("rs_sub_1".into()),
+            content: vec![
+                ThinkingContent::Summary {
+                    text: "**OpenAI subscription summary**".into(),
+                },
+                ThinkingContent::Redacted {
+                    data: json!({
+                        "type": "reasoning",
+                        "id": "rs_sub_1",
+                        "summary": [{"type": "summary_text", "text": "**OpenAI subscription summary**"}],
+                        "encrypted_content": "gAAAAAB_SUBSCRIPTION_CIPHERTEXT_BLOB",
+                    })
+                    .to_string(),
+                },
+            ],
+        }
+    }
+
+    fn openai_native_responses_thinking() -> ContentBlock {
+        ContentBlock::Thinking {
+            id: Some("rs_native_1".into()),
+            content: vec![
+                ThinkingContent::Summary {
+                    text: "native responses summary".into(),
+                },
+                ThinkingContent::Redacted {
+                    data: "gAAAAAB_NATIVE_CIPHERTEXT".into(),
+                },
+            ],
+        }
+    }
+
+    fn anthropic_thinking() -> ContentBlock {
+        ContentBlock::Thinking {
+            id: None,
+            content: vec![
+                ThinkingContent::Text {
+                    text: "claude thought".into(),
+                    signature: Some("anthropic_sig_abc".into()),
+                },
+                ThinkingContent::Redacted {
+                    data: "ANTHROPIC_REDACTED_BLOB".into(),
+                },
+            ],
+        }
+    }
+
+    fn gemini_thinking() -> ContentBlock {
+        ContentBlock::Thinking {
+            id: None,
+            content: vec![ThinkingContent::Text {
+                text: "gemini thought".into(),
+                signature: Some("baybo:gemini-sig:v1:gemini-2.5-pro|gem_sig".into()),
+            }],
+        }
+    }
+
+    fn plain_thinking() -> ContentBlock {
+        ContentBlock::Thinking {
+            id: None,
+            content: vec![ThinkingContent::Text {
+                text: "deepseek plain thought".into(),
+                signature: None,
+            }],
+        }
+    }
+
+    fn mixed_history() -> ChatRequest {
+        ChatRequest {
+            messages: vec![
+                ChatMessage::user(vec![ContentBlock::Text("turn 1".into())]),
+                ChatMessage::assistant(vec![
+                    openai_subscription_thinking(),
+                    ContentBlock::Text("from subscription".into()),
+                ]),
+                ChatMessage::user(vec![ContentBlock::Text("turn 2".into())]),
+                ChatMessage::assistant(vec![
+                    openai_native_responses_thinking(),
+                    ContentBlock::Text("from native responses".into()),
+                ]),
+                ChatMessage::user(vec![ContentBlock::Text("turn 3".into())]),
+                ChatMessage::assistant(vec![
+                    anthropic_thinking(),
+                    ContentBlock::Text("from anthropic".into()),
+                ]),
+                ChatMessage::user(vec![ContentBlock::Text("turn 4".into())]),
+                ChatMessage::assistant(vec![
+                    gemini_thinking(),
+                    ContentBlock::Text("from gemini".into()),
+                ]),
+                ChatMessage::user(vec![ContentBlock::Text("turn 5".into())]),
+                ChatMessage::assistant(vec![
+                    plain_thinking(),
+                    ContentBlock::Text("from deepseek".into()),
+                ]),
+                ChatMessage::user(vec![ContentBlock::Text("turn 6".into())]),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn deepseek_never_leaks_foreign_redacted_or_summary_thinking() {
+        let reply = json!({
+            "id": "ds1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "deepseek-chat",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "prompt_cache_hit_tokens": 0,
+                "prompt_cache_miss_tokens": 10,
+                "total_tokens": 12
+            }
+        });
+        let (origin, mut captured) =
+            endpoint(vec![(200, "application/json", reply.to_string())]).await;
+        client("deepseek", "deepseek-chat", Some(origin))
+            .chat(&mixed_history())
+            .await
+            .unwrap();
+        let body = captured.recv().await.unwrap().body;
+        let raw = body.to_string();
+        assert!(!raw.contains("SUBSCRIPTION_CIPHERTEXT"), "{raw}");
+        assert!(!raw.contains("NATIVE_CIPHERTEXT"), "{raw}");
+        assert!(!raw.contains("ANTHROPIC_REDACTED_BLOB"), "{raw}");
+        assert!(!raw.contains("OpenAI subscription summary"), "{raw}");
+        assert!(!raw.contains("claude thought"), "{raw}");
+        assert!(!raw.contains("gemini thought"), "{raw}");
+
+        let assistant_reasonings: Vec<Option<&str>> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .map(|m| m.get("reasoning_content").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            assistant_reasonings,
+            vec![None, None, None, None, Some("deepseek plain thought")],
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_replays_only_anthropic_signed_and_redacted_thinking() {
+        let reply = json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 2}
+        });
+        let (origin, mut captured) =
+            endpoint(vec![(200, "application/json", reply.to_string())]).await;
+        client("anthropic", "claude-sonnet-4-6", Some(origin))
+            .chat(&mixed_history())
+            .await
+            .unwrap();
+        let body = captured.recv().await.unwrap().body;
+        let raw = body.to_string();
+        assert!(!raw.contains("SUBSCRIPTION_CIPHERTEXT"), "{raw}");
+        assert!(!raw.contains("NATIVE_CIPHERTEXT"), "{raw}");
+        assert!(!raw.contains("OpenAI subscription summary"), "{raw}");
+        assert!(!raw.contains("gemini thought"), "{raw}");
+        assert!(!raw.contains("deepseek plain thought"), "{raw}");
+
+        let thinking_blocks: Vec<&Value> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+            .collect();
+        assert_eq!(
+            thinking_blocks,
+            vec![
+                &json!({"type": "thinking", "thinking": "claude thought", "signature": "anthropic_sig_abc"}),
+                &json!({"type": "redacted_thinking", "data": "ANTHROPIC_REDACTED_BLOB"}),
+            ],
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_responses_drops_idless_and_subscription_thinking() {
+        let reply = json!({
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 0,
+            "status": "completed",
+            "model": "gpt-5.4",
+            "output": [{
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok", "annotations": []}]
+            }],
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 12
+            }
+        });
+        let (origin, mut captured) =
+            endpoint(vec![(200, "application/json", reply.to_string())]).await;
+        client("opencode", "gpt-5.4", Some(origin))
+            .chat(&mixed_history())
+            .await
+            .unwrap();
+        let body = captured.recv().await.unwrap().body;
+        let raw = body.to_string();
+        assert!(!raw.contains("SUBSCRIPTION_CIPHERTEXT"), "{raw}");
+        assert!(!raw.contains("ANTHROPIC_REDACTED_BLOB"), "{raw}");
+        assert!(!raw.contains("deepseek plain thought"), "{raw}");
+
+        let reasoning_items: Vec<&Value> = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .collect();
+        assert_eq!(reasoning_items.len(), 1, "{body}");
+        assert_eq!(reasoning_items[0]["id"], "rs_native_1");
+        assert_eq!(
+            reasoning_items[0]["encrypted_content"],
+            "gAAAAAB_NATIVE_CIPHERTEXT"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_never_receives_openai_redacted_or_summary_thinking() {
+        let reply = json!({
+            "responseId": "r1",
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "ok"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12}
+        });
+        let (origin, mut captured) =
+            endpoint(vec![(200, "application/json", reply.to_string())]).await;
+        client("gemini", "gemini-2.5-pro", Some(origin))
+            .chat(&mixed_history())
+            .await
+            .unwrap();
+        let body = captured.recv().await.unwrap().body;
+        let raw = body.to_string();
+        assert!(!raw.contains("SUBSCRIPTION_CIPHERTEXT"), "{raw}");
+        assert!(!raw.contains("NATIVE_CIPHERTEXT"), "{raw}");
+        assert!(!raw.contains("ANTHROPIC_REDACTED_BLOB"), "{raw}");
+        assert!(!raw.contains("OpenAI subscription summary"), "{raw}");
+        assert!(raw.contains("gemini thought"), "{raw}");
+    }
+
+    #[test]
+    fn subscription_wire_keeps_only_reasoning_json_items() {
+        let ContentBlock::Thinking { id, content } = openai_subscription_thinking() else {
+            unreachable!()
+        };
+        let converted =
+            convert_thinking_for_wire(ReasoningWire::OpenAiSubscriptionResponses, &id, &content);
+        let Some(AssistantContent::Reasoning(reasoning)) = converted else {
+            panic!("expected subscription reasoning item to survive");
+        };
+        assert_eq!(reasoning.content.len(), 1);
+        assert!(matches!(
+            &reasoning.content[0],
+            rig::message::ReasoningContent::Redacted { data }
+                if data.contains("SUBSCRIPTION_CIPHERTEXT")
+        ));
+
+        let ContentBlock::Thinking { id, content } = anthropic_thinking() else {
+            unreachable!()
+        };
+        assert!(
+            convert_thinking_for_wire(ReasoningWire::OpenAiSubscriptionResponses, &id, &content)
+                .is_none()
+        );
+
+        let non_reasoning_json = vec![ThinkingContent::Redacted {
+            data: json!({"type": "message", "text": "not reasoning"}).to_string(),
+        }];
+        assert!(
+            convert_thinking_for_wire(
+                ReasoningWire::OpenAiSubscriptionResponses,
+                &None,
+                &non_reasoning_json
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn anthropic_compat_keeps_unsigned_text_but_drops_openai_blocks() {
+        let ContentBlock::Thinking { id, content } = plain_thinking() else {
+            unreachable!()
+        };
+        assert!(convert_thinking_for_wire(ReasoningWire::AnthropicCompat, &id, &content).is_some());
+        assert!(convert_thinking_for_wire(ReasoningWire::AnthropicStrict, &id, &content).is_none());
+
+        let ContentBlock::Thinking { id, content } = openai_subscription_thinking() else {
+            unreachable!()
+        };
+        assert!(convert_thinking_for_wire(ReasoningWire::AnthropicCompat, &id, &content).is_none());
+    }
+
+    #[tokio::test]
+    async fn thinking_only_foreign_turn_is_omitted_without_empty_reasoning() {
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::user(vec![ContentBlock::Text("hi".into())]),
+                ChatMessage::assistant(vec![openai_subscription_thinking()]),
+                ChatMessage::user(vec![ContentBlock::Text("next".into())]),
+            ],
+            ..Default::default()
+        };
+        let built = client("deepseek", "deepseek-chat", None)
+            .build_completion_request(&req)
+            .await;
+        assert!(
+            built
+                .chat_history
+                .iter()
+                .all(|m| !matches!(m, Message::Assistant { .. })),
+            "expected foreign thinking-only turn to be omitted, got {:?}",
+            built.chat_history
+        );
     }
 }
