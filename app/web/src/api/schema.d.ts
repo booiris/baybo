@@ -488,6 +488,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/chat/sessions/{session_id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["session_usage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/chat/slash-manifest": {
         parameters: {
             query?: never;
@@ -2104,6 +2120,14 @@ export interface components {
              *     `SessionActivity` pings. `0` when caught up.
              */
             unread_count: number;
+        };
+        ChatSessionUsage: {
+            cache_creation_input_tokens: number;
+            cached_input_tokens: number;
+            calls: number;
+            /** @description Includes cache reads and writes. */
+            input_tokens: number;
+            output_tokens: number;
         };
         ChatSessionsList: {
             items: components["schemas"]["ChatSessionSummary"][];
@@ -5902,6 +5926,46 @@ export interface operations {
             };
         };
     };
+    session_usage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recorded model calls and tokens across the session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatSessionUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     slash_manifest: {
         parameters: {
             query?: never;
@@ -9330,7 +9394,13 @@ export interface operations {
                 since?: string;
                 /** @description Exclusive upper bound on `last_active`. */
                 until?: string;
-                /** @description Case-insensitive substring on session id. */
+                /** @description Minimum number of turns in the session. */
+                min_turns?: number;
+                /** @description Ordering applied before pagination. Defaults to last_active. */
+                sort?: "last_active" | "created_at" | "turn_count" | "session_id" | "status";
+                /** @description Sort ascending instead of the default descending order. */
+                ascending?: boolean;
+                /** @description Case-insensitive substring on session id or stored title. */
                 q?: string;
                 /** @description Filter on coarse trigger/lineage label. */
                 kind?: components["schemas"]["SessionKind"];
@@ -9343,7 +9413,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Paginated session summaries (newest active first) */
+            /** @description Paginated session summaries (newest active first by default) */
             200: {
                 headers: {
                     [name: string]: unknown;

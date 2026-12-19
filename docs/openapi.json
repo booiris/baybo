@@ -2361,6 +2361,56 @@
         }
       }
     },
+    "/v1/chat/sessions/{session_id}/usage": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "operationId": "session_usage",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recorded model calls and tokens across the session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSessionUsage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/chat/slash-manifest": {
       "get": {
         "tags": [
@@ -7090,9 +7140,44 @@
             }
           },
           {
+            "name": "min_turns",
+            "in": "query",
+            "description": "Minimum number of turns in the session.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "Ordering applied before pagination. Defaults to last_active.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "last_active",
+                "created_at",
+                "turn_count",
+                "session_id",
+                "status"
+              ]
+            }
+          },
+          {
+            "name": "ascending",
+            "in": "query",
+            "description": "Sort ascending instead of the default descending order.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "q",
             "in": "query",
-            "description": "Case-insensitive substring on session id.",
+            "description": "Case-insensitive substring on session id or stored title.",
             "required": false,
             "schema": {
               "type": "string"
@@ -7128,7 +7213,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Paginated session summaries (newest active first)",
+            "description": "Paginated session summaries (newest active first by default)",
             "content": {
               "application/json": {
                 "schema": {
@@ -8708,6 +8793,39 @@
             "type": "integer",
             "format": "int64",
             "description": "Number of unread assistant replies — final assistant messages persisted\nwith `ordinal` above this session's read cursor\n(`PUT /v1/chat/sessions/{id}/read`), capped at [`UNREAD_COUNT_CAP`]\n(the client renders the cap as \"N+\"). Server-computed, so it is\naccurate across a cold restart / a device that missed the live\n`SessionActivity` pings. `0` when caught up."
+          }
+        }
+      },
+      "ChatSessionUsage": {
+        "type": "object",
+        "required": [
+          "calls",
+          "input_tokens",
+          "output_tokens",
+          "cached_input_tokens",
+          "cache_creation_input_tokens"
+        ],
+        "properties": {
+          "cache_creation_input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cached_input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "calls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "input_tokens": {
+            "type": "integer",
+            "description": "Includes cache reads and writes.",
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },

@@ -952,6 +952,28 @@ impl From<SessionKind> for baybo_query::SessionKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceSort {
+    LastActive,
+    CreatedAt,
+    TurnCount,
+    SessionId,
+    Status,
+}
+
+impl From<TraceSort> for baybo_query::SessionSummarySort {
+    fn from(sort: TraceSort) -> Self {
+        match sort {
+            TraceSort::LastActive => Self::LastActive,
+            TraceSort::CreatedAt => Self::CreatedAt,
+            TraceSort::TurnCount => Self::TurnCount,
+            TraceSort::SessionId => Self::SessionId,
+            TraceSort::Status => Self::Status,
+        }
+    }
+}
+
 /// `GET /v1/traces` query params. All fields are optional; `None`
 /// removes that constraint.
 #[derive(Debug, Deserialize, Default, utoipa::IntoParams)]
@@ -966,7 +988,14 @@ pub struct TracesListQuery {
     /// Exclusive upper bound on `last_active`.
     #[serde(default)]
     pub until: Option<DateTime<Utc>>,
-    /// Case-insensitive substring on session id.
+    /// Minimum number of turns in the session.
+    pub min_turns: Option<usize>,
+    /// Ordering applied before pagination. Defaults to last_active.
+    #[param(inline)]
+    pub sort: Option<TraceSort>,
+    /// Sort ascending instead of the default descending order.
+    pub ascending: Option<bool>,
+    /// Case-insensitive substring on session id or stored title.
     #[serde(default)]
     pub q: Option<String>,
     /// Filter on coarse trigger/lineage label.

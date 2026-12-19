@@ -88,6 +88,7 @@ pub fn routes() -> OpenApiRouter<AdminState> {
         .routes(routes!(sync_subagent))
         .routes(routes!(lookup_session_message))
         .routes(routes!(get_tool_call))
+        .routes(routes!(session_usage))
         .routes(routes!(set_session_model))
         .routes(routes!(set_session_pin))
         .routes(routes!(set_session_archive))
@@ -2061,6 +2062,48 @@ pub struct SetSessionModelResponse {
     /// updated because no actor is currently running (the next user
     /// message spawns one that reads the pin).
     pub applied_to_live_actor: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ChatSessionUsage {
+    calls: usize,
+    /// Includes cache reads and writes.
+    input_tokens: usize,
+    output_tokens: usize,
+    cached_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+}
+
+#[utoipa::path(
+    get,
+    path = "/chat/sessions/{session_id}/usage",
+    tag = "chat",
+    params(("session_id" = String, Path)),
+    responses(
+        (status = 200, description = "Recorded model calls and tokens across the session", body = ChatSessionUsage),
+        (status = 401, description = "Unauthorized", body = ErrorBody),
+        (status = 404, description = "Session not found", body = ErrorBody),
+    )
+)]
+async fn session_usage(
+    State(state): State<AdminState>,
+    Path(session_id): Path<String>,
+    authed: Option<Extension<AuthedClient>>,
+) -> Result<Json<ChatSessionUsage>> {
+    let (sid, _) =
+        load_scoped_chat_session(&state, &session_id, authed.as_ref().map(|ext| &ext.0)).await?;
+    let summary = state
+        .query_api
+        .cost_summary(baybo_query::CostScope::Session(sid))
+        .await
+        .map_err(|e| GatewayError::Internal(format!("load session usage: {e}")))?;
+    Ok(Json(ChatSessionUsage {
+        calls: summary.record_count,
+        input_tokens: summary.total_input_tokens,
+        output_tokens: summary.total_output_tokens,
+        cached_input_tokens: summary.total_cached_input_tokens,
+        cache_creation_input_tokens: summary.total_cache_creation_input_tokens,
+    }))
 }
 
 const CARD_RUN_FOLLOWS_ITS_AGENT: &str =
