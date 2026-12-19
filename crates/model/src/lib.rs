@@ -33,8 +33,8 @@ pub use approval::{
 pub use control_event::{ControlEvent, ControlEventKind, control_event_row_id};
 pub use cost::{CallReason, CostRecord, CostSummary, TimeRange};
 pub use cron::{
-    BuiltinCronJob, CronExecution, CronJob, CronJobPatch, CronSchedule, CronStatus,
-    ExecutionOutcome, ExecutionStatus, PendingCronResult,
+    BuiltinCronJob, CronExecution, CronJob, CronJobPatch, CronPreflight, CronSchedule, CronStatus,
+    ExecutionOutcome, ExecutionStatus, PendingCronResult, PreflightDecision, PreflightResult,
 };
 pub use external_agent::{
     BAYBO_BACKEND_TAG, ExternalAgentKind, SubagentBackend, SubagentBackendKind, SubagentBackendTag,

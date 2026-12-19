@@ -17,6 +17,7 @@ struct CronJobRowTests {
         nextTriggerAt: String? = nil
     ) -> CronJobSummary {
         CronJobSummary(
+            preflight: nil,
             id: "j1",
             title: title,
             prompt: prompt,

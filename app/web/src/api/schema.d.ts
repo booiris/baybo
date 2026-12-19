@@ -600,6 +600,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/cron/preflight/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_cron_preflight"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/cron/{id}": {
         parameters: {
             query?: never;
@@ -2479,6 +2495,7 @@ export interface components {
         CreateCronRequest: {
             channel?: null | components["schemas"]["ChannelType"];
             origin_session_id?: string | null;
+            preflight?: null | components["schemas"]["CronPreflight"];
             /**
              * @description Point this job at a board: its fires run as that project's lead and
              *     can open issues on it. Absent is an ordinary job.
@@ -2616,6 +2633,7 @@ export interface components {
              *     matching `cron_group_pinned` on the chat-list summary.
              */
             pinned?: boolean;
+            preflight?: null | components["schemas"]["CronPreflight"];
             prompt: string;
             schedule: components["schemas"]["CronSchedule"];
             status: components["schemas"]["CronStatus"];
@@ -2628,6 +2646,14 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
             user_id: string;
+        };
+        CronPreflight: {
+            /** @description Bash command or script invocation. Exit 10 skips this scheduled slot. */
+            command: string;
+            /** Format: int64 */
+            timeout_seconds?: number;
+            /** @description Relative to the workspace work directory. */
+            workdir?: string | null;
         };
         /** @description Mirror of [`baybo_cron::CronSchedule`]. */
         CronSchedule: {
@@ -3480,6 +3506,16 @@ export interface components {
          * @enum {string}
          */
         OfferOutcome: "accepted" | "declined:auth" | "declined:stale" | "declined:replayed" | "declined:over_cap" | "declined:unbound";
+        /** @enum {string} */
+        PreflightDecision: "run" | "skip" | "error" | "timeout" | "denied" | "unavailable" | "invalid_workdir";
+        PreflightResult: {
+            decision: components["schemas"]["PreflightDecision"];
+            /** Format: int64 */
+            duration_ms: number;
+            /** Format: int32 */
+            exit_code?: number | null;
+            output?: string | null;
+        };
         ProjectDto: {
             /**
              * @description Whether this board's agents may land a card's branch in the
@@ -3946,6 +3982,7 @@ export interface components {
          *     or moved by `POST /v1/cron/{id}/{pause,resume}`.
          */
         UpdateCronRequest: {
+            preflight?: null | components["schemas"]["CronPreflight"];
             prompt?: string | null;
             schedule?: null | components["schemas"]["CronSchedule"];
             /**
@@ -6348,6 +6385,7 @@ export interface operations {
                              *     matching `cron_group_pinned` on the chat-list summary.
                              */
                             pinned?: boolean;
+                            preflight?: null | components["schemas"]["CronPreflight"];
                             prompt: string;
                             schedule: components["schemas"]["CronSchedule"];
                             status: components["schemas"]["CronStatus"];
@@ -6418,6 +6456,57 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    test_cron_preflight: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CronPreflight"];
+            };
+        };
+        responses: {
+            /** @description Run only the Bash check without saving or dispatching a job */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreflightResult"];
+                };
+            };
+            /** @description Invalid preflight */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Preflight preview capacity reached */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

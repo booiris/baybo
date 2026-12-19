@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{
     ChatSearchGroup, ChatSearchHit, ChatSearchResults, ChatSessionSummary, ChatSubagentList,
-    ChatSubagentStatus, ChatSubagentSummary, CronJobStatus, CronJobSummary, DeckCardInfo,
-    DeckLayoutEntryInput, DeckSnapshotInfo, DeckView, HiredBy, IssueAttachmentInfo,
-    IssueAttachmentInput, IssueInfo, IssuePriority, IssueRunInfo, IssueStatus, LlmModelCatalog,
-    LlmModelInfo, ProjectActivity, ProjectAttention, ProjectInfo, RunStatus, RunTrigger,
-    SessionModelPin, SubIssueProgress, SubagentCursor, TeamMemberInfo, ToolCallSource,
+    ChatSubagentStatus, ChatSubagentSummary, CronJobStatus, CronJobSummary, CronPreflight,
+    CronPreflightPreview, DeckCardInfo, DeckLayoutEntryInput, DeckSnapshotInfo, DeckView, HiredBy,
+    IssueAttachmentInfo, IssueAttachmentInput, IssueInfo, IssuePriority, IssueRunInfo, IssueStatus,
+    LlmModelCatalog, LlmModelInfo, ProjectActivity, ProjectAttention, ProjectInfo, RunStatus,
+    RunTrigger, SessionModelPin, SubIssueProgress, SubagentCursor, TeamMemberInfo, ToolCallSource,
 };
 
 const PATH_CHAT_SESSIONS: &str = "/v1/chat/sessions";
@@ -198,6 +198,7 @@ struct CronJobsList {
 /// arrive, because the request asks for the live list.
 #[derive(Deserialize)]
 struct WireCronJob {
+    preflight: Option<CronPreflight>,
     id: String,
     /// Empty on rows minted before the field existed.
     #[serde(default)]
@@ -659,6 +660,7 @@ pub(crate) async fn list_cron_jobs<C: GatewayJsonClient + Sync>(
                 return None;
             };
             Some(CronJobSummary {
+                preflight: job.preflight,
                 id: job.id,
                 title: job.title,
                 prompt: job.prompt,
@@ -806,6 +808,32 @@ pub(crate) async fn restore_deck_card<C: GatewayJsonClient + Sync>(
     let path = format!("{PATH_DECK}/cards/{card_id}/restore");
     let card: WireDeckCard = client.post_json(&path, Vec::new()).await?;
     Ok(card.into_info())
+}
+
+pub(crate) async fn set_cron_preflight<C: GatewayJsonClient + Sync>(
+    client: &C,
+    job_id: String,
+    preflight: Option<CronPreflight>,
+) -> Result<(), String> {
+    validate_path_segment(&job_id, "job_id")?;
+    let path = format!("{PATH_CRON}/{job_id}");
+    let body = serde_json::to_vec(&serde_json::json!({"preflight":preflight}))
+        .map_err(|e| e.to_string())?;
+    let updated: WireCronJob = client.patch_json(&path, body).await?;
+    if updated.preflight != preflight {
+        return Err("The gateway did not save the preflight".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn test_cron_preflight<C: GatewayJsonClient + Sync>(
+    client: &C,
+    preflight: CronPreflight,
+) -> Result<CronPreflightPreview, String> {
+    let body = serde_json::to_vec(&preflight).map_err(|e| e.to_string())?;
+    client
+        .post_json_once(&format!("{PATH_CRON}/preflight/test"), body)
+        .await
 }
 
 /// Pause or resume a scheduled job (`POST /v1/cron/{id}/pause|resume`).
@@ -3257,9 +3285,42 @@ mod tests {
         );
     }
 
-    /// Both schedule kinds ride the same list — the user asked for every live
-    /// Every recurring job survives with its fields intact, and a one-shot is
-    /// dropped whole — never mangled into an expression, never counted.
+    #[tokio::test]
+    async fn cron_preflight_patch_and_test_send_only_the_check() {
+        let check = CronPreflight {
+            command: "bash check.sh".into(),
+            workdir: None,
+            timeout_seconds: 15,
+        };
+        let client = RecordingClient::new(r#"{"decision":"skip","duration_ms":11,"exit_code":10}"#);
+        let result = test_cron_preflight(&client, check.clone()).await.unwrap();
+        assert_eq!(result.exit_code, Some(10));
+        assert_eq!(client.only_call().path, "/v1/cron/preflight/test");
+        let client = RecordingClient::new(
+            r#"{"id":"j","prompt":"go","schedule":{"kind":"cron","expr":"0 9 * * *"},"timezone":"UTC","status":"enabled","preflight":{"command":"bash check.sh"}}"#,
+        );
+        set_cron_preflight(&client, "j".into(), Some(check.clone()))
+            .await
+            .unwrap();
+        let call = client.only_call();
+        assert_eq!(call.method, "PATCH");
+        assert_eq!(call.path, "/v1/cron/j");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&call.body).unwrap(),
+            serde_json::json!({"preflight":check})
+        );
+
+        let client = RecordingClient::new(
+            r#"{"id":"j","prompt":"go","schedule":{"kind":"cron","expr":"0 9 * * *"},"timezone":"UTC","status":"enabled"}"#,
+        );
+        set_cron_preflight(&client, "j".into(), None).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&client.only_call().body).unwrap(),
+            serde_json::json!({"preflight":null})
+        );
+    }
+
+    /// The gateway returns both kinds. Only recurring jobs belong in this list.
     #[tokio::test]
     async fn list_cron_jobs_carries_recurring_jobs_and_drops_one_shots() {
         let client = RecordingClient::new(

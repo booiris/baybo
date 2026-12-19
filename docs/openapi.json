@@ -2898,6 +2898,16 @@
                             "type": "boolean",
                             "description": "Whether this job's **cron group** — the chat-list row collapsing its\nfires — is pinned to the top of the list (`docs/cron-groups.md`).\n`#[serde(default)]` so it is not required on the wire (defaults false),\nmatching `cron_group_pinned` on the chat-list summary."
                           },
+                          "preflight": {
+                            "oneOf": [
+                              {
+                                "type": "null"
+                              },
+                              {
+                                "$ref": "#/components/schemas/CronPreflight"
+                              }
+                            ]
+                          },
                           "prompt": {
                             "type": "string"
                           },
@@ -2995,6 +3005,66 @@
           },
           "401": {
             "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/cron/preflight/test": {
+      "post": {
+        "tags": [
+          "cron"
+        ],
+        "operationId": "test_cron_preflight",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CronPreflight"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Run only the Bash check without saving or dispatching a job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreflightResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid preflight",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Preflight preview capacity reached",
             "content": {
               "application/json": {
                 "schema": {
@@ -9315,6 +9385,16 @@
               "null"
             ]
           },
+          "preflight": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CronPreflight"
+              }
+            ]
+          },
           "project_id": {
             "type": [
               "string",
@@ -9551,6 +9631,16 @@
             "type": "boolean",
             "description": "Whether this job's **cron group** — the chat-list row collapsing its\nfires — is pinned to the top of the list (`docs/cron-groups.md`).\n`#[serde(default)]` so it is not required on the wire (defaults false),\nmatching `cron_group_pinned` on the chat-list summary."
           },
+          "preflight": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CronPreflight"
+              }
+            ]
+          },
           "prompt": {
             "type": "string"
           },
@@ -9575,6 +9665,31 @@
             "type": "string"
           }
         }
+      },
+      "CronPreflight": {
+        "type": "object",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "Bash command or script invocation. Exit 10 skips this scheduled slot."
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "workdir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Relative to the workspace work directory."
+          }
+        },
+        "additionalProperties": false
       },
       "CronSchedule": {
         "oneOf": [
@@ -11626,6 +11741,48 @@
           "declined:unbound"
         ]
       },
+      "PreflightDecision": {
+        "type": "string",
+        "enum": [
+          "run",
+          "skip",
+          "error",
+          "timeout",
+          "denied",
+          "unavailable",
+          "invalid_workdir"
+        ]
+      },
+      "PreflightResult": {
+        "type": "object",
+        "required": [
+          "decision",
+          "duration_ms"
+        ],
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/PreflightDecision"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "output": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ProjectDto": {
         "type": "object",
         "required": [
@@ -12553,6 +12710,17 @@
         "type": "object",
         "description": "`PATCH /v1/cron/{id}` body: a partial edit of the job's authored fields.\nEvery field is optional and named exactly as it is on [`CronJob`], so a\nclient patches by sending back the subset it changed on the job it fetched.\nAn absent field keeps the value the job already has, and a body that sets\nnothing at all is rejected — there is nothing to write, and answering with\nthe unchanged job would tell the user their edit landed.\n\nThe scheduler's own fields (`status`, `next_trigger_at`,\n`last_triggered_at`) are not patchable: they are derived from the schedule,\nor moved by `POST /v1/cron/{id}/{pause,resume}`.",
         "properties": {
+          "preflight": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CronPreflight",
+                "description": "Omit to preserve, send null to clear, or send the complete replacement."
+              }
+            ]
+          },
           "prompt": {
             "type": [
               "string",

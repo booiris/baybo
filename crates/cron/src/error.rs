@@ -4,6 +4,10 @@ pub enum CronError {
     NotFound(String),
     #[error("invalid schedule: {0}")]
     InvalidSchedule(String),
+    #[error("invalid cron preflight: {0}")]
+    InvalidPreflight(String),
+    #[error("too many preflight previews in progress; try again")]
+    PreviewBusy,
     /// An in-place edit whose patch sets no field. Always a caller bug: there is
     /// nothing to write, and reporting success would tell the user their job
     /// changed when nothing about it did.

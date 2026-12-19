@@ -58,6 +58,7 @@ fn execution_from_row(row: &rusqlite::Row<'_>) -> anyhow::Result<CronExecution> 
     // touches the column without rewriting `data`.
     exec.status = match status.as_str() {
         "dispatched" => ExecutionStatus::Dispatched,
+        "skipped" => ExecutionStatus::Skipped,
         _ => ExecutionStatus::Pending,
     };
     Ok(exec)
@@ -117,6 +118,7 @@ fn execution_status_str(status: ExecutionStatus) -> &'static str {
     match status {
         ExecutionStatus::Pending => "pending",
         ExecutionStatus::Dispatched => "dispatched",
+        ExecutionStatus::Skipped => "skipped",
     }
 }
 
@@ -682,6 +684,7 @@ mod tests {
     fn test_job(id: &str, user_id: &str, status: CronStatus) -> CronJob {
         let now = Utc::now();
         CronJob {
+            preflight: None,
             id: id.to_string(),
             user_id: user_id.to_string(),
             channel: ChannelType::tui(),
@@ -1663,6 +1666,32 @@ mod tests {
         let execs = store.list_executions_by_job("cj-dup").await.unwrap();
         assert_eq!(execs.len(), 1);
         assert_eq!(execs[0].id, "ce-dup-a");
+    }
+
+    #[tokio::test]
+    async fn skipped_preflight_survives_storage_and_never_enters_pending_recovery() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::open(tmpdir.path().join("test.db"))
+            .await
+            .unwrap();
+        let store = SqliteCronStore::new(pool);
+        let mut execution = test_execution("ce-1", "cj-1", "u1");
+        execution.preflight = Some(serde_json::from_str(r#"{"command":"exit 10"}"#).unwrap());
+        execution.status = ExecutionStatus::Skipped;
+        record_test_execution(&store, execution).await;
+        let rows = store
+            .list_executions_by_status(ExecutionStatus::Skipped)
+            .await
+            .unwrap();
+        assert_eq!(rows[0].status, ExecutionStatus::Skipped);
+        assert_eq!(rows[0].preflight.as_ref().unwrap().command, "exit 10");
+        assert!(
+            store
+                .list_executions_by_status(ExecutionStatus::Pending)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

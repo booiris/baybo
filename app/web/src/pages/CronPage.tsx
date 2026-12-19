@@ -25,6 +25,9 @@ import type { AdminClient } from '../api/client';
 import type { components } from '../api/schema';
 import { useMockMode, MOCK_CRONS } from '../api/mock';
 
+type CronPreflight = components['schemas']['CronPreflight'];
+const DEFAULT_CHECK_TIMEOUT = 15;
+const MAX_CHECK_TIMEOUT = 60;
 type CronJob = components['schemas']['CronJob'];
 type CronStatus = components['schemas']['CronStatus'];
 type CronSchedule = components['schemas']['CronSchedule'];
@@ -174,6 +177,9 @@ export async function updateCronJob(
 
 /** The edit modal's boxes. The patch is the diff between this and the job. */
 export interface CronEditForm {
+  command: string;
+  workdir: string;
+  timeout: string;
   title: string;
   prompt: string;
   timezone: string;
@@ -203,6 +209,9 @@ function isoFromLocalInput(value: string): string | null {
 
 export function jobToEditForm(job: CronJob): CronEditForm {
   return {
+    command: job.preflight?.command ?? '',
+    workdir: job.preflight?.workdir ?? '',
+    timeout: String(job.preflight?.timeout_seconds ?? DEFAULT_CHECK_TIMEOUT),
     title: job.title,
     prompt: job.prompt,
     timezone: job.timezone,
@@ -215,9 +224,23 @@ export function jobToEditForm(job: CronJob): CronEditForm {
 /** A box left blank that the gateway would only refuse. Save stays disabled. */
 export function cronEditIncomplete(form: CronEditForm): boolean {
   if (!form.timezone.trim() || !form.prompt.trim()) return true;
+  if (form.scheduleKind === 'cron' && form.command.trim() && !validTimeout(form.timeout)) return true;
   return form.scheduleKind === 'cron'
     ? !form.expr.trim()
     : isoFromLocalInput(form.at) === null;
+}
+
+function validTimeout(timeout: string): boolean {
+  const n = Number(timeout);
+  return Number.isInteger(n) && n > 0 && n <= MAX_CHECK_TIMEOUT;
+}
+
+function preflightFromForm(form: CronEditForm): CronPreflight {
+  return {
+    command: form.command,
+    workdir: form.workdir || undefined,
+    timeout_seconds: Number(form.timeout),
+  };
 }
 
 function editedSchedule(initial: CronEditForm, form: CronEditForm): CronSchedule | null {
@@ -248,6 +271,12 @@ export function cronEditPatch(job: CronJob, form: CronEditForm): UpdateCronReque
   if (form.timezone.trim() !== initial.timezone) patch.timezone = form.timezone.trim();
   const schedule = editedSchedule(initial, form);
   if (schedule) patch.schedule = schedule;
+  if (form.scheduleKind === 'at' || !form.command.trim()) {
+    if (job.preflight) patch.preflight = null;
+  } else if (form.command !== initial.command || form.workdir !== initial.workdir
+    || form.timeout !== initial.timeout) {
+    patch.preflight = preflightFromForm(form);
+  }
   return patch;
 }
 
@@ -827,6 +856,16 @@ function CronDetailModal({
           </div>
         </div>
 
+        {job.preflight && (
+          <div>
+            <div className={fieldLabel}>Bash preflight</div>
+            <pre className="admin-field whitespace-pre-wrap break-all">{job.preflight.command}</pre>
+            <p className="mt-1 text-xs text-ink-soft">
+              work/{job.preflight.workdir} · {job.preflight.timeout_seconds ?? DEFAULT_CHECK_TIMEOUT}s
+            </p>
+          </div>
+        )}
+
         {job.origin_session_id !== null && job.origin_session_id !== undefined && (
           <div>
             <label className={fieldLabel}>Origin Session</label>
@@ -835,6 +874,46 @@ function CronDetailModal({
         )}
       </div>
     </ModalDialog>
+  );
+}
+
+function TestPreflight({ form, disabled }: { form: CronEditForm; disabled: boolean }) {
+  const client = useAdminClient();
+  const mock = useMockMode();
+  const { logout } = useAuth();
+  const [pending, setPending] = useState(false);
+  const [result, setResult] = useState<{ key: string; text: string } | null>(null);
+  const body = preflightFromForm(form);
+  const key = JSON.stringify(body);
+  async function runCheck() {
+    setPending(true);
+    setResult(null);
+    try {
+      const { data, error, response } = await client.POST('/v1/cron/preflight/test', { body });
+      if (response.status === 401) { logout(); return; }
+      const text = data
+        ? [data.decision, data.exit_code != null && 'exit ' + data.exit_code,
+            data.duration_ms + ' ms'].filter(Boolean).join(' · ') + (data.output != null ? '\n' + data.output : '')
+        : responseErrorMessage(error, response.status);
+      setResult({ key, text });
+    } catch (e) {
+      setResult({ key, text: networkMessage(e) });
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <div>
+      <Button type="button" onClick={() => void runCheck()}
+        disabled={disabled || mock || pending || !validTimeout(form.timeout)}>
+        {pending ? 'Testing…' : 'Test preflight'}
+      </Button>
+      {result?.key === key && (
+        <pre role="status" className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-md bg-canvas p-2 text-xs">
+          {result.text}
+        </pre>
+      )}
+    </div>
   );
 }
 
@@ -1017,6 +1096,39 @@ function CronEditModal({
             placeholder="What the job should do when it fires"
           />
         </div>
+
+        {job.builtin !== true && form.scheduleKind === 'cron' && (
+          <fieldset className="space-y-3 border-t border-line pt-4" disabled={submitting}>
+            <div>
+              <label htmlFor="cron-preflight-command" className={fieldLabel}>Bash preflight (optional)</label>
+              <textarea id="cron-preflight-command" rows={2} className="admin-field font-mono resize-y"
+                placeholder="bash scripts/check.sh" value={form.command}
+                onChange={e => set('command', e.target.value)} />
+              <p className="mt-1 text-xs text-ink-soft">
+                Exit 10 skips the run. Exit 0 sends stdout to the agent. Errors also wake the agent.
+                Tests and scheduled checks run directly on the gateway host and can modify files and use the network. Clear the command to remove the check.
+              </p>
+            </div>
+            {form.command.trim() && (
+              <>
+                <div className="grid grid-cols-2 gap-4">
+                  <label className={fieldLabel}>Directory under work/
+                    <input className="admin-field mt-1" placeholder="." value={form.workdir}
+                      onChange={e => set('workdir', e.target.value)} />
+                  </label>
+                  <label className={fieldLabel}>Timeout (1–{MAX_CHECK_TIMEOUT} seconds)
+                    <input type="number" min={1} max={MAX_CHECK_TIMEOUT} className="admin-field mt-1"
+                      value={form.timeout} onChange={e => set('timeout', e.target.value)} />
+                  </label>
+                </div>
+                <TestPreflight form={form} disabled={submitting} />
+              </>
+            )}
+          </fieldset>
+        )}
+        {job.preflight && form.scheduleKind === 'at' && (
+          <div className={modalNotice}>Saving a one-shot schedule removes the Bash preflight.</div>
+        )}
 
         {reschedules && job.status !== 'disabled' && (
           <div className={modalNotice}>
