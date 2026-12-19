@@ -18,7 +18,6 @@ import {
 } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ToolCallHeader, ToolSourceContext, type ToolSource } from './chat/ToolCallDetail';
-import { useDismiss } from '../components/useDismiss';
 import { ModalDialog } from '../components/ModalDialog';
 import { Button } from '../components/Button';
 import { IconButton } from '../components/IconButton';
@@ -33,7 +32,6 @@ import rehypeKatex from 'rehype-katex';
 import {
   RiAlertLine,
   RiArrowDownLine,
-  RiArrowDownSLine,
   RiArrowRightSLine,
   RiAddLine,
   RiAttachmentLine,
@@ -71,6 +69,8 @@ import {
 } from '../api/chatWs';
 import type { components } from '../api/schema';
 import { AttachmentList } from './chat/AttachmentList';
+import { ModelPicker } from './chat/ModelPicker';
+import { sessionModelPin, type SessionModelPin } from './chat/modelPin';
 import { QuestionCard } from './chat/QuestionCard';
 import { QueuePanel } from './chat/QueuePanel';
 import { SessionSidebar } from './chat/SessionSidebar';
@@ -242,18 +242,6 @@ export type PendingAsk = PendingApproval | PendingQuestion;
 
 type ApprovalDecision = 'approve' | 'approve_always' | 'deny';
 
-/** One selectable model in the header picker, projected from a
- *  `GET /v1/llm/models` entry. `name` is the `baybo.json` entry name
- *  (the value `PUT …/model` expects); `provider`/`model` are shown as
- *  the secondary label so two entries on the same provider stay
- *  distinguishable. */
-interface ModelOption {
-  name: string;
-  provider: string;
-  model: string;
-  isDefault: boolean;
-}
-
 /**
  * State for one session in the tab's view. The tab keeps one of these
  * per session it has visited — switching sessions doesn't drop the
@@ -289,12 +277,9 @@ export interface SessionView {
    *  as the activity signal) or on a non-streaming assistant
    *  `Frame::Message`, and on Reset / session switch. */
   awaitingReply: boolean;
-  /** Per-session LLM pin (`session.state.last_llm`) for the header
-   *  model picker. `null` = follow `default-llm`; a string is the
-   *  pinned `baybo.json` entry name. Seeded from the GET-session
-   *  detail's `last_llm` on history load and updated on a successful
-   *  `PUT …/model`. */
-  model?: string | null;
+  /** Null until the detail read supplies the entire pin, including effort. */
+  modelPin: SessionModelPin | null;
+  modelSaving: boolean;
   /** Server-authoritative "is a turn in flight, since when (epoch ms)".
    *  Fed by `Frame::TurnState` — broadcast at every turn start/end and
    *  snapshotted to this connection on every Subscribe — so a tab that
@@ -324,7 +309,8 @@ export const EMPTY_VIEW: SessionView = {
   oldestOrdinal: null,
   hasMore: false,
   awaitingReply: false,
-  model: null,
+  modelPin: null,
+  modelSaving: false,
   turn: null,
   compactionPoints: [],
 };
@@ -611,11 +597,7 @@ export function ChatPage() {
   const creatingRef = useRef(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [slashCommands, setSlashCommands] = useState<{ command: string; description: string }[]>([]);
-  // Switchable models for the header picker + the name of the global
-  // `default-llm`, both from `GET /v1/llm/models`. Fetched once on
-  // mount; the picker only renders when more than one model exists.
-  const [models, setModels] = useState<ModelOption[]>([]);
-  const [defaultModelName, setDefaultModelName] = useState('');
+  const [modelCatalog, setModelCatalog] = useState<components['schemas']['LlmModelsResponse']>();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const anchorSessionIdRef = useRef<string | null>(null);
@@ -709,6 +691,7 @@ export function ChatPage() {
     };
   }, [draftKey]);
   const draft = draftAt(drafts, draftKey);
+  const modelPin = showWelcome ? draft.model ?? sessionModelPin({}) : currentView.modelPin;
   const composer = draft.text;
   const attachments = draft.attachments;
   const setComposer = useCallback(
@@ -1115,9 +1098,8 @@ export function ChatPage() {
           const unconfirmed = outbox.unconfirmedIds(sid);
           // Every sync response carries the session's whole boundary set (empty
           // ⇒ never compacted), so this is the authoritative refresh — the meta
-          // GET can't be, since a warm re-entry syncs without it, a `gap` /
-          // reconnect recovery never re-issues it, and a failed one is
-          // swallowed. A stale set is not cosmetic: `crossesCompaction` is the
+          // GET can't be, since a gap or reconnect never re-issues it.
+          // A stale set is not cosmetic: `crossesCompaction` is the
           // ONLY guard against fusing the two halves of a turn a watermark cut
           // in the gap between two pages, and the divider that explains the
           // split to the reader draws off the same data. iOS refreshes on every
@@ -1341,15 +1323,7 @@ export function ChatPage() {
           created_at: f.created_at,
         })),
       );
-      setModels(
-        (modelList?.items ?? []).map((m) => ({
-          name: m.name,
-          provider: m.provider,
-          model: m.model,
-          isDefault: m.is_default,
-        })),
-      );
-      setDefaultModelName(modelList?.default_name ?? '');
+      setModelCatalog(modelList);
       const existing: SessionSummary[] = (list?.items ?? []).map((s) => ({
         session_id: s.session_id,
         created_at: s.created_at,
@@ -1763,37 +1737,37 @@ export function ChatPage() {
   // effect above caps the per-tab bucket count at `VIEW_CACHE_LIMIT`
   // and drops the WS subscription alongside the freed transcript.
   //
-  // The transcript itself comes from the one sync loop: a cold open runs
-  // a baseline sync (`since` absent → newest-page REPLACE), a revisit of
-  // a loaded view re-syncs from its cursor (merge). The GET-session call
-  // is kept only to read the session meta (`last_llm`) for the model
-  // picker — its transcript slice (limit 1) is ignored. Turn/work state
-  // arrives via the `subscribe_state` bundle, never from history.
+  // Model changes on other clients have no WS event. Re-read the pin
+  // even on a warm open, independently of transcript sync.
   useEffect(() => {
     if (!sessionId || !wsRef.current) return;
     wsRef.current.subscribe(sessionId);
-    const existing = views[sessionId];
-    if (existing && existing.historyLoading) return;
-    if (existing && existing.historyLoaded) {
-      void runSyncSession(sessionId);
-      return;
+    const existing = viewsRef.current[sessionId];
+    if (existing?.historyLoaded !== true && existing?.historyLoading !== true) {
+      setViews((prev) => mergeView(prev, sessionId, { historyLoading: true }));
     }
-    setViews((prev) => mergeView(prev, sessionId, { historyLoading: true }));
+    void runSyncSession(sessionId);
+    if (existing?.modelSaving === true) return;
+
+    let cancelled = false;
     void client
       .GET('/v1/chat/sessions/{session_id}', {
         params: { path: { session_id: sessionId }, query: { limit: 1 } },
       })
       .then(({ data }) => {
-        if (!data) return;
-        setViews((prev) =>
-          mergeView(prev, sessionId, {
-            model: data.last_llm ?? null,
-            compactionPoints: (data.compaction_points ?? []).map((p) => ({
-              ordinal: p.ordinal,
-              at: p.at,
-            })),
-          }),
-        );
+        if (cancelled || !data) return;
+        setViews((prev) => {
+          if (!(sessionId in prev)) return prev;
+          const view = prev[sessionId];
+          // A pick made while refreshing a cached view wins over the earlier GET.
+          if (view.modelSaving || view.modelPin !== (existing?.modelPin ?? null)) return prev;
+          return mergeView(prev, sessionId, {
+            modelPin: sessionModelPin(data),
+            compactionPoints: view.historyLoaded
+              ? view.compactionPoints
+              : (data.compaction_points ?? []).map(({ ordinal, at }) => ({ ordinal, at })),
+          });
+        });
         // Seed the conversation title from the detail response so the header's
         // `activeTitle` and the sidebar row converge even when the list fetch
         // predated the title (or this tab was disconnected and missed the WS
@@ -1805,9 +1779,10 @@ export function ChatPage() {
         }
       })
       .catch((e) => console.warn('chat session meta load failed', sessionId, e));
-    void runSyncSession(sessionId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, adminToken, runSyncSession]); // views intentionally excluded — we react to nav; the sync loop self-guards
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, adminToken, client, runSyncSession]);
 
   // Auto-scroll on transcript append — but only if the user is already
   // parked at the bottom. Otherwise raise the "new messages" pill so
@@ -2587,15 +2562,19 @@ export function ChatPage() {
   );
 
   const applyModel = useCallback(
-    async (sid: string, name: string | null) => {
+    async (sid: string, pin: SessionModelPin) => {
+      setViews((prev) => mergeView(prev, sid, { modelSaving: true }));
       let reason: string;
       try {
         const { response, data, error } = await client.PUT('/v1/chat/sessions/{session_id}/model', {
           params: { path: { session_id: sid } },
-          body: { llm: name },
+          body: pin,
         });
-        if (response.ok) {
-          setViews((prev) => mergeView(prev, sid, { model: data?.last_llm ?? null }));
+        if (response.ok && data !== undefined) {
+          setViews((prev) => sid in prev
+            ? mergeView(prev, sid, { modelPin: sessionModelPin(data), modelSaving: false })
+            : prev,
+          );
           return true;
         }
         reason = responseErrorMessage(error, response.status);
@@ -2604,10 +2583,11 @@ export function ChatPage() {
       }
       const text = `Couldn't switch model: ${reason}.`;
       setViews((prev) => {
-        const view = prev[sid] ?? EMPTY_VIEW;
+        if (!(sid in prev)) return prev;
         return mergeView(prev, sid, {
+          modelSaving: false,
           transcript: [
-            ...view.transcript,
+            ...prev[sid].transcript,
             { key: `model-err-${Date.now()}`, role: 'system', text: '', notice: { level: 'error', text } },
           ],
         });
@@ -3420,9 +3400,9 @@ export function ChatPage() {
   }, [client, hidePrompt, releaseSessionView, draftApi, sessionId, visibleSessions]);
 
   const handleSelectModel = useCallback(
-    async (name: string | null) => {
-      if (sessionId === undefined) draftApi.setModel(draftKey, name);
-      else await applyModel(sessionId, name);
+    async (pin: SessionModelPin) => {
+      if (sessionId === undefined) draftApi.setModel(draftKey, pin.llm === null ? null : pin);
+      else await applyModel(sessionId, pin);
     },
     [applyModel, sessionId, draftApi, draftKey],
   );
@@ -3794,11 +3774,12 @@ export function ChatPage() {
                     </button>
                   )}
                 </div>
-                {!resolvingChat && models.length > 1 ? (
+                {!resolvingChat && modelCatalog && modelPin ? (
                   <ModelPicker
-                    models={models}
-                    defaultName={defaultModelName}
-                    current={showWelcome ? draft.model : currentView.model}
+                    key={draftKey}
+                    catalog={modelCatalog}
+                    current={modelPin}
+                    busy={showWelcome ? creating : currentView.modelSaving}
                     onSelect={handleSelectModel}
                   />
                 ) : null}
@@ -7744,110 +7725,6 @@ function connectionBadgeLabel(status: ConnectionStatus): string {
     case 'disconnected':
       return `reconnecting in ${Math.round(status.retryInMs / 1000)}s`;
   }
-}
-
-/** Composer-footer dropdown for switching the active conversation's
- *  model. `current` is the session's pin (`null` ⇒ following
- *  `default-llm`); selecting an entry (or "Default") calls `onSelect`,
- *  which PUTs the change. Opens upward since it sits at the bottom of
- *  the viewport. Rendered only when more than one model is configured. */
-function ModelPicker({
-  models,
-  defaultName,
-  current,
-  onSelect,
-}: {
-  models: ModelOption[];
-  defaultName: string;
-  current: string | null | undefined;
-  onSelect: (name: string | null) => void | Promise<void>;
-}) {
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-
-  const trigger = useRef<HTMLButtonElement>(null);
-  const close = useCallback(() => setOpen(false), []);
-  useDismiss({ open, root: rootRef, trigger, onDismiss: close });
-
-  const pinned = current ?? null;
-  const label = pinned ?? (defaultName ? `Default · ${defaultName}` : 'Default');
-
-  const pick = async (name: string | null) => {
-    setOpen(false);
-    // Re-selecting the active pin is a no-op — skip the round-trip.
-    if ((name ?? null) === pinned) return;
-    setBusy(true);
-    try {
-      await onSelect(name);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div ref={rootRef} className="relative min-w-0">
-      <button
-        ref={trigger}
-        aria-expanded={open}
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        disabled={busy}
-        className="flex items-center gap-1.5 px-3 h-8 text-ink-soft rounded-full text-[13px] hover:bg-hover disabled:opacity-50 disabled:cursor-not-allowed max-w-[min(240px,100%)]"
-        title="Switch the model for this conversation"
-      >
-        {busy ? <RiLoader4Line className="text-sm animate-spin shrink-0" /> : null}
-        <span className="font-medium truncate">{label}</span>
-        <RiArrowDownSLine className="text-sm shrink-0" />
-      </button>
-      {open ? (
-        <div className="absolute right-0 bottom-full mb-2 z-20 w-[260px] max-h-[50vh] overflow-auto bg-surface rounded-2xl shadow-panel p-1">
-          <ModelPickerRow
-            label={defaultName ? `Default · ${defaultName}` : 'Default (default-llm)'}
-            sublabel="follow the global default"
-            selected={pinned === null}
-            onClick={() => void pick(null)}
-          />
-          <div className="my-1 border-t border-line" />
-          {models.map((m) => (
-            <ModelPickerRow
-              key={m.name}
-              label={m.name}
-              sublabel={`${m.provider} · ${m.model}`}
-              selected={pinned === m.name}
-              onClick={() => void pick(m.name)}
-            />
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function ModelPickerRow({
-  label,
-  sublabel,
-  selected,
-  onClick,
-}: {
-  label: string;
-  sublabel: string;
-  selected: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="w-full text-left rounded-xl px-3 py-2 flex items-center gap-2 hover:bg-hover"
-    >
-      <RiCheckLine className={`text-sm shrink-0 ${selected ? 'text-accent' : 'invisible'}`} />
-      <span className="min-w-0">
-        <span className="block text-xs font-medium truncate">{label}</span>
-        <span className="block text-[11px] text-ink-soft truncate">{sublabel}</span>
-      </span>
-    </button>
-  );
 }
 
 function ConnectionBadge({ status }: { status: ConnectionStatus }) {
