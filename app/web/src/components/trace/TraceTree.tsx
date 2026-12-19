@@ -35,9 +35,9 @@ import type {
 } from '../../types/trace';
 import { resolveToolCallOutput } from '../../types/trace';
 import { SearchBox } from '../SearchBox';
-import { FULL_VIEW, sessionWindow, timelinePosition, turnWindow, visibleBar } from './traceTimeline';
+import { FULL_VIEW, axisDuration, focusTime, pan, sessionWindow, timelinePosition, turnWindow, visibleBar } from './traceTimeline';
 import type { Viewport } from './traceTimeline';
-import { TimelineControls, TimelineRuler } from './TimelineControls';
+import { TimelineControls, TimelineRuler, useTimelineGestures } from './TimelineControls';
 import { TraceRows, type TraceBlock } from './TraceRows';
 import { traceSelector } from './scrollToAnchor';
 import { callBranches } from './traceGraph';
@@ -61,9 +61,11 @@ import type { TraceForest } from './traceForest';
 import { sessionHasFailure, sessionIsLive } from './traceForest';
 import type { TranscriptNode } from './transcriptModel';
 import { buildTranscriptNodes, transcriptPreview, transcriptSearchText } from './transcriptModel';
-import type { TurnRollup } from './traceTreeModel';
+import type { JumpTarget, TurnRollup } from './traceTreeModel';
 import {
   attention,
+  findSpan,
+  findStep,
   isExternalAgentTurn,
   isTurnLive,
   partitionTranscript,
@@ -79,8 +81,12 @@ const INDENT_CHILD_LINK = INDENT_SPAN + 18;
 
 export interface TraceTreeProps {
   overview: TraceOverview;
+  jumpTarget: JumpTarget | null;
   turnTraces: Map<string, TurnTrace>;
   loadingTurns: Set<string>;
+  turnErrors: Map<string, string>;
+  onRetryTurn: (id: string) => void;
+  onVisible: (ids: Set<string>) => void;
   userToggles: Map<string, boolean>;
   /** Toggle a node's expansion. `currentlyOpen` is its displayed state, so the
    *  handler can flip it regardless of whether it was open by default. */
@@ -331,7 +337,9 @@ function SpanRow({
       title={timeline ? `${order} · ${title} · ${subtitle}` : undefined}
     >
       {!timeline && <OrderMark label={order} />}
-      <visual.icon aria-label={visual.label} className={`shrink-0 text-base ${visual.accent}`} />
+      <span title={visual.label} className={`grid size-5 place-items-center rounded-md shrink-0 ${visual.bg}`}>
+        <visual.icon aria-label={visual.label} className={`text-sm ${visual.accent}`} />
+      </span>
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 min-w-0">
           <span className="font-medium text-[13px] truncate" title={timeline ? undefined : title}>
@@ -468,7 +476,7 @@ function TurnRow({
         )}
         {loading && <RiLoader4Line className="text-ink-soft animate-spin text-xs" />}
         {rollup.hasFailure && <RollupBadge count={rollup.count} />}
-        <span className="font-mono text-[11px] text-ink-soft w-14 text-right">{formatDuration(dur)}</span>
+        <span className="font-mono text-[11px] text-ink-soft min-w-14 whitespace-nowrap text-right">{formatDuration(dur)}</span>
       </div>
     </div>
   );
@@ -601,9 +609,11 @@ interface TreeCtx {
   graph: boolean;
   sessionAxis: ReturnType<typeof turnWindow>;
   view: Viewport;
-  onView: (view: Viewport) => void;
   turnTraces: Map<string, TurnTrace>;
   loadingTurns: Set<string>;
+  turnErrors: Map<string, string>;
+  onRetryTurn: (id: string) => void;
+  onVisible: (ids: Set<string>) => void;
   userToggles: Map<string, boolean>;
   onToggle: (id: string, currentlyOpen: boolean) => void;
   selectedTurnId: string | null;
@@ -694,7 +704,7 @@ function SessionTurns({
   turns.forEach((turn, i) => {
     appendTurn(rows, turn, i + 1, labels[i].long, transcripts.get(turn.turn_id) ?? [], messages, externalAgent, ctx);
   });
-  return <TraceRows rows={rows} />;
+  return <TraceRows rows={rows} onVisible={ctx.onVisible} />;
 }
 
 function appendTurn(
@@ -708,6 +718,7 @@ function appendTurn(
   ctx: TreeCtx,
 ) {
   const trace = ctx.turnTraces.get(turn.turn_id);
+  const error = ctx.turnErrors.get(turn.turn_id);
   const loading = ctx.loadingTurns.has(turn.turn_id);
   const rollup = turnRollup(turn, trace);
 
@@ -739,7 +750,7 @@ function appendTurn(
     // make "failures only" render a failed external subagent as an empty row.
     const known = external || !!trace;
     const statusOnly = ctx.failuresOnly && !ctx.q && rollup.hasFailure && known && !deepSteps;
-    if (!(turnShallow || turnDeep || statusOnly || loading)) return;
+    if (!(turnShallow || turnDeep || statusOnly || loading || error != null)) return;
     showAllChildren = statusOnly;
   }
 
@@ -753,6 +764,7 @@ function appendTurn(
 
   rows.push({
     key: turn.turn_id,
+    turnId: turn.turn_id,
     selected: turnSelected,
     height: axis && turnOpen ? 80 : 48,
     render: () => (
@@ -772,7 +784,15 @@ function appendTurn(
         {turnOpen && (
           <>
             {axis && trace && trace.steps.length > 0 && (
-              <TimelineRuler duration={axis.end - axis.start} view={ctx.view} onChange={ctx.onView} />
+              <TimelineRuler axis={axis} view={ctx.view} />
+            )}
+            {error != null && (
+              <div className="ml-8 flex items-center gap-2 py-1 text-xs text-err">
+                <span className="truncate" title={error}>{trace ? 'Refresh failed' : 'Turn unavailable'} · {error}</span>
+                <button type="button" className="shrink-0 underline" onClick={() => ctx.onRetryTurn(turn.turn_id)}>
+                  Retry
+                </button>
+              </div>
             )}
             {loading && !trace && !external && (
               <div
@@ -982,6 +1002,9 @@ export function TraceTree(props: TraceTreeProps) {
     overview,
     turnTraces,
     loadingTurns,
+    turnErrors,
+    onRetryTurn,
+    onVisible,
     userToggles,
     onToggle,
     selectedTurnId,
@@ -1020,10 +1043,41 @@ export function TraceTree(props: TraceTreeProps) {
   const timeline = mode === 'Timeline';
   const [view, setView] = useState(FULL_VIEW);
   const [session, setSession] = useState(false);
+  const [foldIdle, setFoldIdle] = useState(true);
+  const gestures = useTimelineGestures({ view, onChange: setView });
   const sessionAxis = useMemo(
-    () => (timeline && session ? sessionWindow(overview.turns, turnTraces, Date.now()) : null),
-    [timeline, session, overview.turns, turnTraces],
+    () => (timeline ? sessionWindow(overview.turns, turnTraces, Date.now(), foldIdle) : null),
+    [timeline, foldIdle, overview.turns, turnTraces],
   );
+  const turn = overview.turns.find(t => t.turn_id === selectedTurnId);
+  const trace = turn && turnTraces.get(turn.turn_id);
+  const selected = selectedSpanId != null
+    ? findSpan(trace, selectedSpanId)?.span
+    : selectedStepId != null ? findStep(trace, selectedStepId)?.step : undefined;
+  const ownAxis = timeline && turn ? turnWindow(turn, trace, Date.now()) : null;
+  const axis = session ? sessionAxis : ownAxis;
+  const position = axis && turn && timelinePosition(selected ?? turn, axis);
+  // Keep the zoomed session window anchored when live time grows on a poll.
+  const duration = session && sessionAxis ? axisDuration(sessionAxis) : 0;
+  const lastDuration = useRef(duration);
+  useLayoutEffect(() => {
+    const previous = lastDuration.current;
+    lastDuration.current = duration;
+    if (previous > 0 && duration > 0 && previous !== duration) {
+      setView(old => old.zoom === 1 ? old : pan(old.zoom, old.start * previous / duration));
+    }
+  }, [duration]);
+
+  const lastJump = useRef(props.jumpTarget);
+  useLayoutEffect(() => {
+    const target = props.jumpTarget;
+    if (!target || lastJump.current === target) return;
+    // Router selection can commit a render after the overview button was pressed.
+    if (target.turnId !== selectedTurnId || target.spanId !== selectedSpanId ||
+        (target.spanId == null && target.stepId !== selectedStepId)) return;
+    lastJump.current = target;
+    if (position) setView(focusTime(position));
+  }, [props.jumpTarget, position, selectedTurnId, selectedSpanId, selectedStepId]);
   const [heat, setHeat] = useState(false);
   const [preview, setPreview] = useState(false);
 
@@ -1043,9 +1097,8 @@ export function TraceTree(props: TraceTreeProps) {
   const ctx: TreeCtx = {
     timeline,
     graph: mode === 'Graph',
-    sessionAxis,
+    sessionAxis: session ? sessionAxis : null,
     view,
-    onView: setView,
     childVisible: (child) => {
       const cached = childVisibleCache.get(child.session_id);
       if (cached !== undefined) return cached;
@@ -1057,6 +1110,9 @@ export function TraceTree(props: TraceTreeProps) {
     },
     turnTraces,
     loadingTurns,
+    turnErrors,
+    onRetryTurn,
+    onVisible,
     userToggles,
     onToggle,
     selectedTurnId,
@@ -1131,7 +1187,22 @@ export function TraceTree(props: TraceTreeProps) {
           </Toggle>
           <div className="ml-auto text-[11px] text-ink-soft">
             {timeline ? (
-              <TimelineControls view={view} onChange={setView} session={session} onScope={setSession} />
+              <TimelineControls
+                view={view}
+                onChange={setView}
+                session={session}
+                foldIdle={foldIdle}
+                onFoldIdle={() => {
+                  setFoldIdle(value => !value);
+                  setView(FULL_VIEW);
+                }}
+                onFocus={position ? () => setView(focusTime(position)) : undefined}
+                onScope={next => {
+                  setSession(next);
+                  const range = next && sessionAxis && turn ? timelinePosition(turn, sessionAxis) : null;
+                  setView(range && range.width < 0.1 ? focusTime(range) : FULL_VIEW);
+                }}
+              />
             ) : (
               <>
                 {turnCount} {turnCount === 1 ? 'turn' : 'turns'}
@@ -1143,7 +1214,7 @@ export function TraceTree(props: TraceTreeProps) {
         </div>
       </div>
 
-      <div ref={viewport} className="flex-1 overflow-y-auto p-1.5">
+      <div ref={viewport} {...(timeline ? gestures : {})} className="flex-1 overflow-y-auto p-1.5">
         <SessionTurns turns={overview.turns} messages={messageLog} externalAgent={overview.external_agent} ctx={ctx} />
       </div>
     </div>

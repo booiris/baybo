@@ -7,10 +7,11 @@
  * still contribute the token totals recorded in their summaries.
  */
 import { useMemo, useState } from 'react';
-import { RiArrowDownSLine, RiArrowRightSLine } from 'react-icons/ri';
+import { RiArrowDownSLine, RiArrowRightSLine, RiTimeLine, RiSpeedUpLine } from 'react-icons/ri';
 import type { LifecycleState, TraceOverview, TraceTurnSummary, TurnTrace } from '../../types/trace';
 import type { TraceGroup } from './traceFormat';
 import {
+  durationMs,
   formatDuration,
   formatTok,
   nodeGroup,
@@ -20,7 +21,7 @@ import {
   turnTokens,
   TRACE_LEGEND,
 } from './traceFormat';
-import { scrollToAnchor, traceSelector } from './scrollToAnchor';
+import { failureCount, turnFailed, type JumpTarget } from './traceTreeModel';
 
 interface Cell {
   key: string;
@@ -35,6 +36,9 @@ interface Cell {
 
 interface Aggregate {
   cells: Cell[];
+  failures: JumpTarget[];
+  slowest: (JumpTarget & { ms: number }) | null;
+  loaded: number;
   stepCount: number;
   spanCount: number;
   toolCounts: [string, number][];
@@ -46,15 +50,29 @@ function isFail(outcome: LifecycleState['outcome']): boolean {
 
 function buildAggregate(overview: TraceOverview, turnTraces: Map<string, TurnTrace>): Aggregate {
   const cells: Cell[] = [];
+  const failures: JumpTarget[] = [];
+  let slowest: Aggregate['slowest'] = null;
+  let loaded = 0;
   const tools = new Map<string, number>();
   let stepCount = 0;
   let spanCount = 0;
 
   for (const turn of overview.turns) {
     const trace = turnTraces.get(turn.turn_id);
+    const count = trace ? failureCount(trace, target => failures.push(target)) : 0;
+    if (count === 0 && turnFailed(turn.turn_status_kind)) {
+      failures.push({ turnId: turn.turn_id, stepId: null, spanId: null });
+    }
     if (!trace) continue;
+    loaded++;
     for (const rs of trace.steps) {
       stepCount += 1;
+      for (const span of rs.spans) {
+        const ms = durationMs(span);
+        if (ms != null && (!slowest || ms > slowest.ms)) {
+          slowest = { turnId: turn.turn_id, stepId: rs.step.id, spanId: span.id, ms };
+        }
+      }
       if (rs.step.kind.kind === 'llm_iteration') {
         for (const span of rs.spans) {
           spanCount += 1;
@@ -104,7 +122,7 @@ function buildAggregate(overview: TraceOverview, turnTraces: Map<string, TurnTra
   }
 
   const toolCounts = [...tools.entries()].sort((a, b) => (b[1] - a[1] !== 0 ? b[1] - a[1] : a[0].localeCompare(b[0])));
-  return { cells, stepCount, spanCount, toolCounts };
+  return { cells, stepCount, spanCount, toolCounts, failures, slowest, loaded };
 }
 
 // Wall-clock across the session: earliest start → latest end, using `now` as the
@@ -143,8 +161,10 @@ export function TraceOverviewBar({
   onHighlight,
   selectedSpanId,
   selectedStepId,
-  onSelectSpan,
-  onSelectStep,
+  selectedTurnId,
+  onJump,
+  onLoadAll,
+  errors,
 }: {
   overview: TraceOverview;
   turnTraces: Map<string, TurnTrace>;
@@ -154,12 +174,14 @@ export function TraceOverviewBar({
   onHighlight: (g: TraceGroup | null) => void;
   selectedSpanId: string | null;
   selectedStepId: string | null;
-  onSelectSpan: (turnId: string, spanId: string) => void;
-  onSelectStep: (turnId: string, stepId: string) => void;
+  selectedTurnId: string;
+  onJump: (target: JumpTarget) => void;
+  onLoadAll: () => void;
+  errors: number;
 }) {
   const [open, setOpen] = useState(false);
 
-  const { cells, stepCount, spanCount, toolCounts } = useMemo(
+  const { cells, stepCount, spanCount, toolCounts, failures, slowest, loaded } = useMemo(
     () => buildAggregate(overview, turnTraces),
     [overview, turnTraces],
   );
@@ -178,17 +200,16 @@ export function TraceOverviewBar({
   }, [overview, turnTraces]);
 
   const dur = overallDuration(overview.turns);
-  const failCells = cells.filter((c) => c.failed);
-
-  const jump = (c: Cell) => {
-    if (c.spanId != null) onSelectSpan(c.turnId, c.spanId);
-    else onSelectStep(c.turnId, c.stepId);
-    scrollToAnchor(traceSelector(c), 'center');
-  };
+  const partial = !overview.external_agent && loaded < overview.turns.length;
+  const current = failures.findIndex(target =>
+    target.turnId === selectedTurnId && target.spanId === selectedSpanId &&
+    (target.spanId != null || target.stepId === selectedStepId)
+  );
+  const next = failures.at(current + 1) ?? failures.at(0);
 
   return (
     <div className="shrink-0 border-b border-line bg-surface px-5 pb-2.5 max-h-[30%] overflow-y-auto">
-      <div className="flex items-center gap-x-5 gap-y-2 flex-wrap">
+      <div className="flex items-center gap-x-3 gap-y-2 flex-wrap">
         <button
           type="button"
           aria-expanded={open}
@@ -198,20 +219,49 @@ export function TraceOverviewBar({
           {open ? <RiArrowDownSLine /> : <RiArrowRightSLine />}
           Overview
         </button>
-        {dur !== null && <Stat label="Duration" value={formatDuration(dur)} />}
-        <Stat label="Input" value={formatTok(tokens.input)} />
-        <Stat label="Output" value={formatTok(tokens.output)} />
-        {tokens.cached > 0 && <Stat label="Cached" value={formatTok(tokens.cached)} />}
-        <Stat label="Steps" value={String(stepCount)} />
-        <Stat label="Spans" value={String(spanCount)} />
-        {failCells.length > 0 && (
+        {dur !== null && (
+          <span className="flex items-center gap-1.5 text-xs font-medium tabular-nums" title="Session duration">
+            <RiTimeLine className="text-sm text-ink-soft" />
+            {formatDuration(dur)}
+          </span>
+        )}
+        <span className="flex items-center gap-3 border-l border-line pl-3">
+          <Stat label="Input" value={formatTok(tokens.input)} />
+          <Stat label="Output" value={formatTok(tokens.output)} />
+          {tokens.cached > 0 && <Stat label="Cached" value={formatTok(tokens.cached)} />}
+        </span>
+        {!overview.external_agent && (
+          <span className="flex items-center gap-3 border-l border-line pl-3">
+            {loaded > 0 && <>
+              <Stat label="Steps" value={String(stepCount)} />
+              <Stat label="Spans" value={String(spanCount)} />
+            </>}
+            {partial && (
+              <button type="button" className="text-xs text-accent hover:underline"
+                title="Counts cover loaded turns only. Load all turns for a full comparison."
+                onClick={onLoadAll}>
+                {loaded}/{overview.turns.length} turns · Load all
+              </button>
+            )}
+          </span>
+        )}
+        {errors > 0 && <span className="text-xs text-err">{errors} unavailable</span>}
+        {slowest && (
+          <button type="button" onClick={() => onJump(slowest)}
+            title={partial ? 'Jump to slowest loaded call' : 'Jump to slowest call'}
+            className="flex items-center gap-1.5 rounded-md bg-canvas px-2 py-1 text-xs text-ink-soft hover:bg-hover">
+            <RiSpeedUpLine className="text-sm" />
+            Slowest{partial ? ' loaded' : ''} <span className="font-medium tabular-nums text-ink">{formatDuration(slowest.ms)}</span>
+          </button>
+        )}
+        {next && (
           <button
             type="button"
-            title="Jump to the first failure"
-            onClick={() => jump(failCells[0])}
-            className="rounded-full bg-err/10 px-2.5 py-1 text-xs font-medium text-err hover:bg-err/15"
+            title="Jump to the next failure"
+            onClick={() => onJump(next)}
+            className="rounded-md bg-err/10 px-2 py-1 text-xs font-medium text-err hover:bg-err/15"
           >
-            {failCells.length} {failCells.length === 1 ? 'failure' : 'failures'} →
+            {failures.length} {failures.length === 1 ? 'failure' : 'failures'} →
           </button>
         )}
         {loadingTurns.size > 0 && (
@@ -231,7 +281,7 @@ export function TraceOverviewBar({
                   type="button"
                   title={`${c.label}${c.failed ? ' · failed' : ''}`}
                   aria-current={selected}
-                  onClick={() => jump(c)}
+                  onClick={() => onJump(c)}
                   className={`h-4 w-3 rounded-[3px] hover:opacity-70 transition-opacity ${
                     c.cellClass
                   } ${selected ? 'ring-2 ring-ink ring-offset-1' : ''} ${

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Step, TraceTurnSummary, TurnTrace } from '../../types/trace';
-import { FULL_VIEW, MAX_ZOOM, pan, sessionWindow, timelinePosition, timelineTicks, turnWindow, visibleBar, zoomAtCenter } from './traceTimeline';
+import { FULL_VIEW, MAX_ZOOM, axisDuration, focusTime, zoomRange, pan, sessionWindow, timelinePosition, timelineTicks, turnWindow, visibleBar, zoomAtCenter } from './traceTimeline';
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const turn: TraceTurnSummary = {
@@ -46,9 +46,9 @@ describe('trace timeline', () => {
 
 describe('timeline viewport', () => {
   it('aligns ruler ticks to quarters of the visible time window', () => {
-    expect(timelineTicks(2400, FULL_VIEW)).toEqual(['0', '0.6s', '1.2s', '1.8s', '2.4s']);
-    expect(timelineTicks(800, pan(2, 0.25))).toEqual(['200ms', '300ms', '400ms', '500ms', '600ms']);
-    expect(new Set(timelineTicks(10, pan(MAX_ZOOM, 0.5))).size).toBe(5);
+    expect(timelineTicks({ start: 0, end: 2400 }, FULL_VIEW)).toEqual(['0', '0.6s', '1.2s', '1.8s', '2.4s']);
+    expect(timelineTicks({ start: 0, end: 800 }, pan(2, 0.25))).toEqual(['200ms', '300ms', '400ms', '500ms', '600ms']);
+    expect(new Set(timelineTicks({ start: 0, end: 10 }, pan(MAX_ZOOM, 0.5))).size).toBe(5);
   });
 
   it('retains gaps between turns and includes live turns without loaded steps', () => {
@@ -57,6 +57,23 @@ describe('timeline viewport', () => {
     expect(axis).toEqual({ start: 100, end: 1100 });
     expect(timelinePosition(step, axis)).toEqual({ left: 0.1, width: 0.2, offset: 100 });
     expect(sessionWindow([], new Map(), 0)).toBeNull();
+  });
+
+  it('folds idle gaps without changing wall-clock offsets, real tick labels or overlapping intervals', () => {
+    const nested = { ...turn, turn_id: 'nested', started_at: iso(200), ended_at: iso(300) };
+    const second = { ...turn, turn_id: 'second', started_at: iso(2500), ended_at: iso(2900) };
+    const axis = sessionWindow([second, turn, nested], new Map(), 3000, true)!;
+    expect(axis.gaps).toEqual([{ start: 500, elapsed: 400, duration: 2000 }]);
+    expect(axisDuration(axis)).toBe(800);
+    expect(timelinePosition(second, axis)).toEqual({ offset: 2400, left: 0.5, width: 0.5 });
+    expect(timelineTicks(axis, FULL_VIEW)).toEqual(['0', '0.2s', '2.4s', '2.6s', '2.8s']);
+  });
+
+  it('maps a backwards drag inside a zoomed window and focuses point events at both edges', () => {
+    expect(zoomRange(pan(2, 0.25), 0.75, 0.25)).toEqual({ zoom: 4, start: 0.375 });
+    expect(focusTime({ left: 0, width: 0 })).toEqual({ zoom: MAX_ZOOM, start: 0 });
+    expect(focusTime({ left: 1, width: 0 })).toEqual({ zoom: MAX_ZOOM, start: 1 - 1 / MAX_ZOOM });
+    expect(focusTime({ left: 0, width: 1 })).toEqual(FULL_VIEW);
   });
 
   it('centers zoom, clamps panning and returns to the original scale', () => {

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
-import { TracesPage } from './TracesPage';
+import { MemoryRouter, Routes, Route, useNavigate } from 'react-router-dom';
+import { TraceHistory, TracesPage } from './TracesPage';
 import { installMemoryLocalStorage } from '../test/memoryStorage';
 
 const { client, auth } = vi.hoisted(() => ({ client: { GET: vi.fn() }, auth: { logout: vi.fn() } }));
@@ -31,6 +31,11 @@ function result(offset: number, length: number) {
   return { response: { ok: true, status: 200 }, data: { items, total: 21 } };
 }
 
+function Details() {
+  const navigate = useNavigate();
+  return <button onClick={() => navigate(-1)}>Go back</button>;
+}
+
 beforeEach(() => {
   installMemoryLocalStorage();
   client.GET.mockReset().mockResolvedValueOnce(result(0, 20));
@@ -43,8 +48,13 @@ beforeEach(() => {
     },
   });
   render(
-    <MemoryRouter>
-      <TracesPage />
+    <MemoryRouter initialEntries={['/traces']}>
+      <Routes>
+        <Route path="/traces" element={<TraceHistory />}>
+          <Route index element={<TracesPage />} />
+          <Route path=":id" element={<Details />} />
+        </Route>
+      </Routes>
     </MemoryRouter>,
   );
 });
@@ -61,6 +71,40 @@ describe('Trace list preview', () => {
     expect(full()).toHaveAttribute('href', '/traces/session-1');
     fireEvent.click(screen.getByLabelText('Close preview'));
     await waitFor(() => expect(screen.getByLabelText('Preview session-1')).toHaveFocus());
+  });
+
+  it('restores the query, page and scroll offset when returning from details', async () => {
+    await screen.findByLabelText('Preview session-0');
+    client.GET.mockResolvedValueOnce(result(0, 20)).mockResolvedValueOnce(result(0, 20)).mockResolvedValue(result(20, 1));
+    fireEvent.click(screen.getByRole('button', { name: 'Turns' }));
+    await screen.findByLabelText('Preview session-0');
+    fireEvent.change(screen.getByLabelText('Minimum turns'), { target: { value: '2' } });
+    await screen.findByLabelText('Preview session-0');
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await screen.findByLabelText('Preview session-20');
+    const table = screen.getByRole('table').parentElement!;
+    table.scrollTop = 112;
+    table.scrollLeft = 16;
+    fireEvent.click(screen.getByRole('link', { name: 'Untitled session' }));
+    fireEvent.click(await screen.findByText('Go back'));
+    await screen.findByLabelText('Preview session-20');
+    expect(client.GET.mock.lastCall?.[1].params.query.offset).toBe(20);
+    expect(screen.getByLabelText('Minimum turns')).toHaveValue('2');
+    expect(screen.getByRole('columnheader', { name: 'Turns' })).toHaveAttribute('aria-sort', 'descending');
+    expect(screen.getByRole('table').parentElement).toMatchObject({ scrollTop: 112, scrollLeft: 16 });
+  });
+
+  it('removes stale rows on a failed filter and retries that same filter', async () => {
+    await screen.findByLabelText('Preview session-0');
+    client.GET.mockResolvedValueOnce({ response: { ok: false, status: 503 }, error: { error: 'Offline' } })
+      .mockResolvedValueOnce(result(30, 1));
+    fireEvent.change(screen.getByLabelText('Status'), { target: { value: 'failed' } });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Offline');
+    expect(screen.queryByLabelText('Preview session-0')).toBeNull();
+    expect(screen.queryByText('No sessions found.')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByLabelText('Preview session-30')).toBeVisible();
+    expect(client.GET.mock.lastCall?.[1].params.query.status).toBe('failed');
   });
 
   it('retains the current page on error and can retry both page boundaries', async () => {

@@ -102,7 +102,7 @@ export function traceHasPendingSpan(trace: TurnTrace | undefined): boolean {
  * `failed`/`cancelled`, plus any span-less step that itself failed. Drives the
  * precise roll-up count on a turn/step row once its tree is loaded.
  */
-export function failureCount(trace: TurnTrace): number {
+export function failureCount(trace: TurnTrace, visit?: (target: JumpTarget) => void): number {
   let n = 0;
   for (const rs of trace.steps) {
     let stepSpanFailures = 0;
@@ -110,6 +110,7 @@ export function failureCount(trace: TurnTrace): number {
       if (s.outcome.outcome === 'failed' || s.outcome.outcome === 'cancelled') {
         n += 1;
         stepSpanFailures += 1;
+        visit?.({ turnId: trace.turn_id, stepId: rs.step.id, spanId: s.id });
       }
     }
     if (
@@ -117,6 +118,7 @@ export function failureCount(trace: TurnTrace): number {
       (rs.step.outcome.outcome === 'failed' || rs.step.outcome.outcome === 'cancelled')
     ) {
       n += 1;
+      visit?.({ turnId: trace.turn_id, stepId: rs.step.id, spanId: null });
     }
   }
   return n;
@@ -155,20 +157,16 @@ export function resolveExpanded(id: string, userToggles: Map<string, boolean>, d
   return override === undefined ? def : override;
 }
 
-/**
- * The set of turn ids whose step tree must be fetched. Since every turn is
- * expanded by default (nothing collapsed), that's every turn — except the ones
- * the user explicitly collapsed (a collapsed turn needs no tree). The selected
- * turn is always included.
- */
+/** A full-session search omits the viewport constraint. Selection always wins. */
 export function neededTurnIds(
   turns: TraceTurnSummary[],
   userToggles: Map<string, boolean>,
   selectedTurnId: string | null,
+  visible?: ReadonlySet<string>,
 ): string[] {
   const out: string[] = [];
   for (const j of turns) {
-    if (j.turn_id === selectedTurnId || resolveExpanded(j.turn_id, userToggles, true)) {
+    if (j.turn_id === selectedTurnId || ((!visible || visible.has(j.turn_id)) && resolveExpanded(j.turn_id, userToggles, true))) {
       out.push(j.turn_id);
     }
   }

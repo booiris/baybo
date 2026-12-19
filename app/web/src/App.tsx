@@ -21,6 +21,7 @@ function routePage(load: () => Promise<ComponentType>) {
 }
 
 const LogsPage = routePage(() => import('./pages/LogsPage').then(m => m.LogsPage));
+const TraceHistory = routePage(() => import('./pages/TracesPage').then(m => m.TraceHistory));
 const TracesPage = routePage(() => import('./pages/TracesPage').then(m => m.TracesPage));
 const TraceSessionPage = routePage(() => import('./pages/TraceSessionPage').then(m => m.TraceSessionPage));
 const CronPage = routePage(() => import('./pages/CronPage').then(m => m.CronPage));
@@ -101,8 +102,10 @@ export default function App() {
             <Route path="/projects/:pid/board/:status" element={<ColumnPage />} />
             <Route path="/projects/:pid/issues/:num" element={<IssueDetailPage />} />
             <Route path="/logs" element={<LogsPage />} />
-            <Route path="/traces" element={<TracesPage />} />
-            <Route path="/traces/:id" element={<TraceSessionPage />} />
+            <Route path="/traces" element={<TraceHistory />}>
+              <Route index element={<TracesPage />} />
+              <Route path=":id" element={<TraceSessionPage />} />
+            </Route>
             <Route path="/cron" element={<CronPage />} />
             <Route path="/analytics" element={<AnalyticsPage />} />
             <Route path="/llm" element={<LlmPage />} />

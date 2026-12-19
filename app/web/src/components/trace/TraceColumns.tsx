@@ -111,9 +111,9 @@ function numeric(id: ColumnKey) {
   return id === 'turn_count' || !sortable(id);
 }
 
-export function useTraceColumns() {
+export function useTraceColumns(initialOrder = DEFAULT_ORDER) {
   const [hidden, setHidden] = useState(readHidden);
-  const [order, setOrder] = useState(DEFAULT_ORDER);
+  const [order, setOrder] = useState(initialOrder);
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);

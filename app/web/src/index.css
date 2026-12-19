@@ -18,7 +18,7 @@
   }
 
   .trace-time-ruler span:first-child { transform: translateY(-50%); }
-  .trace-time-ruler span:last-child { transform: translate(-100%, -50%); }
+  .trace-time-ruler span:last-of-type { transform: translate(-100%, -50%); }
 
   @container (width < 300px) {
     .trace-time-ruler span:nth-child(even) { display: none; }
@@ -36,7 +36,21 @@
     .trace-time-ruler span:nth-child(3) { display: none; }
   }
 
+  .trace-time-grid::after {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    inset-block: 0;
+    left: var(--trace-guide, -9999px);
+    width: var(--trace-width, 0px);
+    border-inline-start: 1px solid var(--color-accent);
+    background: color-mix(in srgb, var(--color-accent) 14%, transparent);
+  }
+
   .trace-time-grid {
+    cursor: crosshair;
+    user-select: none;
+    touch-action: none;
     position: relative;
     height: 32px;
     background: linear-gradient(to right, var(--color-line) 1px, transparent 1px) 0 0 / 25% 100%;

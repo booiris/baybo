@@ -12,8 +12,10 @@ import {
   RiRefreshLine,
 } from 'react-icons/ri';
 import { TurnRequests, type TurnRequest } from '../components/trace/turnRequests';
+import { CopyTextButton } from '../components/MarkdownCodeBlock';
 import { TraceJson } from '../components/trace/TraceJson';
 import { IconButton } from '../components/IconButton';
+import { AdminLoadError } from '../components/AdminLoadError';
 import { Button } from '../components/Button';
 import { SearchBox } from '../components/SearchBox';
 import { useAdminClient, useAuth } from '../api/auth';
@@ -79,7 +81,7 @@ import { buildForest, liveSessions } from '../components/trace/traceForest';
 import { mergeOverviewPage, pollCursor } from '../components/trace/overviewSync';
 import type { TranscriptNode } from '../components/trace/transcriptModel';
 import { buildTranscriptNodes } from '../components/trace/transcriptModel';
-import type { SpanOrder, StepOrder } from '../components/trace/traceTreeModel';
+import type { JumpTarget, SpanOrder, StepOrder } from '../components/trace/traceTreeModel';
 import {
   findSpan,
   findStep,
@@ -120,6 +122,49 @@ function sanitizeKindHint(events: SpanEvent[] | undefined): SecretKind | undefin
   return undefined;
 }
 
+function Payload({
+  title, value, hint, children, status,
+}: {
+  title: string;
+  value: unknown;
+  hint?: SecretKind;
+  children?: ReactNode;
+  status?: boolean;
+}) {
+  const [fields, setFields] = useState(false);
+  const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  const structured = value != null && typeof value === 'object';
+  return (
+    <section>
+      <div className="flex items-center gap-2 mb-1.5">
+        <h4 className="text-[13px] font-medium">{title}</h4>
+        {status != null && (
+          <span className={`text-[11px] px-1.5 rounded ${status ? 'bg-ok/10 text-ok' : 'bg-err/10 text-err'}`}>
+            {status ? 'Success' : 'Failed'}
+          </span>
+        )}
+        <div className="ml-auto flex items-center gap-1">
+          {structured && (
+            <button type="button" aria-pressed={fields} aria-label={'Inspect ' + title}
+              onClick={() => setFields(!fields)}
+              className="rounded-md h-6 px-2 text-xs text-ink-soft hover:bg-hover aria-pressed:text-accent aria-pressed:bg-selected">
+              Fields
+            </button>
+          )}
+          <CopyTextButton text={text} label={'Copy ' + title}
+            className="grid size-6 place-items-center text-sm text-ink-soft rounded-md hover:bg-hover hover:text-ink" />
+        </div>
+      </div>
+      {children}
+      {fields && structured ? (
+        <div className="h-72 overflow-auto"><TraceJson value={value} /></div>
+      ) : (
+        <pre className="trace-block">{renderWithSanitizeChips(text, hint)}</pre>
+      )}
+    </section>
+  );
+}
+
 function LlmCallDetail({
   span,
   messageLog,
@@ -136,7 +181,7 @@ function LlmCallDetail({
   const inputMessages = resolveInputMessages(begin.input_messages, messageLog, span.started_at);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3">
       {failureReason != null && (
         <section>
           <h4 className="text-sm font-medium mb-2 text-err">
@@ -157,13 +202,8 @@ function LlmCallDetail({
 
       {result && (
         <section>
-          <h4 className="text-sm font-medium mb-2">
-            Output
-          </h4>
           {result.output_content != null && result.output_content !== '' && (
-            <pre className="trace-block">
-              {renderWithSanitizeChips(result.output_content, hint)}
-            </pre>
+            <Payload title="Output" value={result.output_content} hint={hint} />
           )}
           {result.thinking != null && result.thinking !== '' && (
             <details className="mt-2">
@@ -216,22 +256,18 @@ function ToolCallDetail({
     begin.tool_name === SPAWN_SUBAGENT_TOOL && output != null ? childSessionOf(output) : null;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3">
       {childId != null && <SubagentLink childId={childId} onDrillIn={onDrillIn} />}
-      <section>
-        <h4 className="text-sm font-medium mb-2">Tool</h4>
-        <div className="text-[0.95rem] font-medium break-all">{begin.tool_name}</div>
-        {begin.triggered_by && (
-          <button
-            type="button"
-            onClick={() => onJumpToLlm(begin.triggered_by!.llm_span_id)}
-            className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline cursor-pointer"
-          >
-            <RiCornerDownRightLine />
-            Triggered by LLM span ({begin.triggered_by.tool_use_id})
-          </button>
-        )}
-      </section>
+      {begin.triggered_by && (
+        <button
+          type="button"
+          onClick={() => onJumpToLlm(begin.triggered_by!.llm_span_id)}
+          className="flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+        >
+          <RiCornerDownRightLine />
+          Triggered by LLM span ({begin.triggered_by.tool_use_id})
+        </button>
+      )}
 
       {failureReason != null && (
         <section>
@@ -244,31 +280,17 @@ function ToolCallDetail({
         </section>
       )}
 
-      <section>
-        <h4 className="text-sm font-medium mb-2">Input parameters</h4>
-        <pre className="trace-block">
-          {renderWithSanitizeChips(JSON.stringify(begin.params, null, 2), hint)}
-        </pre>
-      </section>
+      <Payload title="Input parameters" value={begin.params} hint={hint} />
 
       {result && (
-        <section>
-          <h4 className="text-sm font-medium mb-2">
-            Output {result.success ? '(success)' : '(failed)'}
-          </h4>
+        <Payload title="Output" value={output} hint={hint} status={result.success}>
           {result.output_truncated_from != null && (
             <p className="mb-2 text-xs text-warn font-medium">
               partial output — {result.output_truncated_from.toLocaleString()} serialized bytes
               originally. Tool results entering model context use the same 32 KiB ceiling.
             </p>
           )}
-          <pre className="trace-block">
-            {renderWithSanitizeChips(
-              typeof output === 'string' ? output : JSON.stringify(output, null, 2),
-              hint,
-            )}
-          </pre>
-        </section>
+        </Payload>
       )}
     </div>
   );
@@ -677,7 +699,8 @@ function SpanDetailPanel({
                 {span.kind.kind === 'llm_call' ? span.kind.begin.model_id : span.kind.begin.tool_name}
               </h3>
               <div className="text-ink-soft text-[13px] truncate">
-                {order ? `${visual.label} ${order.turn}.${order.step}.${order.span}` : visual.label} · {formatDuration(ms)} · {formatTime(span.started_at)}
+                <span className={`font-medium ${visual.accent}`}>{visual.label}</span>
+                {order && ` ${order.turn}.${order.step}.${order.span}`} · {formatDuration(ms)} · {formatTime(span.started_at)}
               </div>
             </div>
           </div>
@@ -1275,6 +1298,10 @@ export function TraceSessionView({ sessionId, searchParams, onSelectionChange, e
   // its effect depend on the state it sets.
   const lineageRef = useRef<LineageSession[]>([]);
   const [turnTraces, setTurnTraces] = useState<Map<string, TurnTrace>>(() => new Map());
+  const [visibleTurns, setVisibleTurns] = useState(() => new Set<string>());
+  const [turnErrors, setTurnErrors] = useState(() => new Map<string, string>());
+  const [jumpTarget, setJumpTarget] = useState<JumpTarget | null>(null);
+  const [loadAll, setLoadAll] = useState(false);
   const [loadingTurns, setLoadingTurns] = useState<Set<string>>(() => new Set());
   const [toolSets, setToolSets] = useState<ToolSetCache>(() => new Map());
   const [loadingToolSets, setLoadingToolSets] = useState<Set<string>>(() => new Set());
@@ -1577,9 +1604,11 @@ export function TraceSessionView({ sessionId, searchParams, onSelectionChange, e
         signal,
       });
       if (response.status === 401) logout();
-      return apiError || !response.ok ? null : data as unknown as TurnTrace;
+      if (apiError || !response.ok) throw new Error(apiError?.error ?? 'HTTP ' + response.status);
+      return data as unknown as TurnTrace;
     },
-    (loading, batch) => {
+    (loading, batch, errors) => {
+      setTurnErrors(errors);
       setLoadingTurns(loading);
       if (batch.size > 0) {
         setTurnTraces((prev) => {
@@ -1593,46 +1622,29 @@ export function TraceSessionView({ sessionId, searchParams, onSelectionChange, e
 
   useEffect(() => () => requests.cancel(), [requests]);
 
-  const neededTurns = useMemo(() => {
-    if (!overview || overview.external_agent != null) return [];
-    const wanted = filtering ? null : new Set(neededTurnIds(overview.turns, userToggles, activeTurnId));
-    return overview.turns.filter((turn) => !wanted || wanted.has(turn.turn_id));
-  }, [overview, userToggles, activeTurnId, filtering]);
+  const retryTurn = useCallback((turnId: string) => {
+    const turn = turnIndex.get(turnId)?.turn;
+    if (turn) requests.retry({ turnId, status: turn.turn_status_kind });
+  }, [requests, turnIndex]);
 
   const lastPoll = useRef<TraceOverview | null>(null);
   useEffect(() => {
-    if (!overview) return;
+    if (!overview || overview.external_agent != null) return;
     const poll = lastPoll.current !== overview;
     lastPoll.current = overview;
+    const all = filtering || loadAll;
+    const wanted = new Set(neededTurnIds(overview.turns, userToggles, activeTurnId, visibleTurns));
     const jobs: TurnRequest[] = [];
-    for (const turn of neededTurns) {
-      if (!turnTraces.has(turn.turn_id) || (poll && isTurnLive(turn.turn_status_kind))) {
-        jobs.push({ turnId: turn.turn_id, status: turn.turn_status_kind });
-      }
+    for (const { turn_id: turnId, turn_status_kind: status } of overview.turns) {
+      const cached = turnTraces.has(turnId);
+      const live = isTurnLive(status);
+      const finalize = cached && !live && !requests.hasStatus(turnId, status);
+      if (!all && !wanted.has(turnId) && !finalize && !(cached && live)) continue;
+      if (requests.hasError(turnId) && !poll) continue;
+      if (!cached || finalize || (poll && live)) jobs.push({ turnId, status });
     }
     requests.schedule(jobs, activeTurnId);
-    // A completed fetch must not trigger another request for a live turn.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTurnId, neededTurns, overview, requests]);
-
-  // Completion catcher: a turn whose cached trace was fetched at a now-stale
-  // status (its last fetch happened while live, before it went terminal) is
-  // refetched once so the finalized tree/output loads. Keyed on `turnTraces` so
-  // it fires even after polling stops (the fast-path load effect above can miss
-  // this when a per-turn fetch outlives the poll interval). Excludes live turns,
-  // so `status` settling makes it converge instead of looping.
-  useEffect(() => {
-    if (!overview) return;
-    const finalized: TurnRequest[] = [];
-    for (const [turnId, { turn }] of turnIndex) {
-      if (!turnTraces.has(turnId)) continue;
-      if (isTurnLive(turn.turn_status_kind)) continue;
-      if (!requests.hasStatus(turnId, turn.turn_status_kind)) {
-        finalized.push({ turnId, status: turn.turn_status_kind });
-      }
-    }
-    if (finalized.length > 0) requests.schedule(finalized);
-  }, [turnTraces, turnIndex, overview, requests]);
+  }, [activeTurnId, filtering, loadAll, overview, requests, turnTraces, userToggles, visibleTurns]);
 
   // Interjections folded into each turn (the [started, ended) window contains
   // the interjection row's created_at). Turns run sequentially → unambiguous.
@@ -1923,13 +1935,7 @@ export function TraceSessionView({ sessionId, searchParams, onSelectionChange, e
     );
   }
   if (error != null && !overview) {
-    return (
-      <div className="p-5">
-        <div className="bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
-          {error}
-        </div>
-      </div>
-    );
+    return <AdminLoadError title="Could not load trace" message={error} onRetry={handleManualRefresh} />;
   }
   if (!overview) {
     return <div className="p-5 text-ink-soft">No trace.</div>;
@@ -1977,17 +1983,44 @@ export function TraceSessionView({ sessionId, searchParams, onSelectionChange, e
         </>
       }
       overview={
-        <TraceOverviewBar
-          overview={overview}
-          turnTraces={turnTraces}
-          loadingTurns={loadingTurns}
-          highlight={highlight}
-          onHighlight={setHighlight}
-          selectedSpanId={selectedSpan?.id ?? null}
-          selectedStepId={selectedStepRs?.step.id ?? null}
-          onSelectSpan={handleSelectSpan}
-          onSelectStep={handleSelectStep}
-        />
+        <>
+          {error != null && (
+            <div role="alert" className="bg-err/5 px-5 py-2 text-xs text-err">
+              Showing the last loaded trace · {error}
+              <button className="ml-3 underline" onClick={handleManualRefresh}>Retry</button>
+            </div>
+          )}
+          <TraceOverviewBar
+            onLoadAll={() => {
+              setLoadAll(true);
+              if (turnErrors.size > 0) handleManualRefresh();
+            }}
+            errors={turnErrors.size}
+            overview={overview}
+            turnTraces={turnTraces}
+            loadingTurns={loadingTurns}
+            highlight={highlight}
+            onHighlight={setHighlight}
+            selectedSpanId={selectedSpan?.id ?? null}
+            selectedStepId={selectedStepRs?.step.id ?? null}
+            selectedTurnId={activeTurnId}
+            onJump={(target) => {
+              setFailuresOnly(false);
+              setFilterRaw('');
+              setFilter('');
+              setJumpTarget({ ...target });
+              updateUrl({ turn: target.turnId, step: target.spanId != null ? null : target.stepId,
+                span: target.spanId, child: null, msg: null, tab: 'io' });
+              setUserToggles(prev => {
+                const next = new Map(prev);
+                next.delete(target.turnId);
+                if (target.stepId != null) next.delete(target.stepId);
+                return next;
+              });
+              scrollToAnchor(traceSelector(target), 'center');
+            }}
+          />
+        </>
       }
       turns={overview.turns.length > 1 ? (
         <TurnAnchors
@@ -1999,7 +2032,15 @@ export function TraceSessionView({ sessionId, searchParams, onSelectionChange, e
         />
       ) : null}
       details={
-        selectedSpan ? (
+        turnErrors.has(activeTurnId) ? (
+          <AdminLoadError
+            title="Could not load turn details"
+            message={turnErrors.get(activeTurnId)!}
+            onRetry={() => retryTurn(activeTurnId)}
+          />
+        ) : activeTurnSummary && !activeTurnTrace && !activeExternalAgent ? (
+          <div role="status" className="p-5 text-sm text-ink-soft">Loading turn…</div>
+        ) : selectedSpan ? (
           <SpanDetailPanel
             span={selectedSpan}
             order={spanOrder(activeTurnTrace, selectedSpan.id, activeTurnIndex + 1)}
@@ -2045,6 +2086,10 @@ export function TraceSessionView({ sessionId, searchParams, onSelectionChange, e
         overview={overview}
         turnTraces={turnTraces}
         loadingTurns={loadingTurns}
+        jumpTarget={jumpTarget}
+        turnErrors={turnErrors}
+        onRetryTurn={retryTurn}
+        onVisible={setVisibleTurns}
         userToggles={userToggles}
         onToggle={handleToggle}
         selectedTurnId={activeTurnId}

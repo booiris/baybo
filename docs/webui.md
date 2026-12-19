@@ -104,7 +104,10 @@ Click a trace row or its preview button to inspect it in a drawer. Up and Down
 step through the filtered list across page boundaries. Escape returns focus to
 the current row. List polling pauses while the drawer is open. The session name
 opens the full page directly. Expanding a preview carries the selected node
-and inspector tab to the full page.
+and inspector tab to the full page. Going back restores the filters, sort,
+page, page size and scroll position in memory. A failed list query offers
+Retry and clears stale results. A failed page change inside the drawer
+keeps the current preview open so navigation can be retried.
 
 The list searches IDs and stored titles. A name derived from the first input
 is available for display only. The gateway applies the minimum turn count,
@@ -122,30 +125,42 @@ Timeline displays operations and durations beside a waterfall chart. Thin bars
 represent steps and thicker bars show individual spans. Hover over an operation
 for its position and summary. The ruler and grid follow the visible time window.
 Timeline defaults to a separate scale for each turn. Session aligns all turns
-on one axis including the time between messages. The scale includes every
-timed node in the loaded traces and all turn summaries, even when filtered.
-Zoom with the plus and minus buttons, pan with the slider or drag a ruler,
-and click the zoom factor to reset. Heat compares siblings by duration. Overview and turn rows
+on one axis. Fold idle gaps initially removes pauses of at least one second
+between turns. Hover over a // mark to see the omitted duration. Ticks, tooltips
+and durations use the original timestamps. The scale includes every timed
+node in loaded traces and all turn summaries, even when filtered.
+
+Drag across the bars to zoom into an interval. A vertical guide follows
+the pointer across rows. When zoomed, drag the ruler to pan or Shift-drag
+to zoom further. Double-click the chart or click the zoom factor to reset.
+Fit selection centers the active node. Switching to Session focuses a turn
+that occupies less than 10% of the full axis. The overview jumps to the
+slowest completed call or cycles through failures. Heat compares siblings by duration. Overview and turn rows
 both use `turnTokens` to include live span usage and fall back to the summary
 for unloaded or stepless turns.
 
 The inspector's Preview tab keeps the existing `?tab=io` link. Preview
 resolves content references and renders sanitization markers as chips.
-JSON keeps the stored references. Search matches fields, values and exact
+The Fields toggle opens the same JSON explorer for structured tool arguments
+and resolved outputs. The JSON tab keeps the stored references. Search matches fields, values and exact
 paths even inside folded objects. Copy path and Copy value act on one row.
 Raw and Copy JSON expose the complete span independent of search and folding.
 
-The navigator, turn outline and message lists use TanStack Virtual beyond
-60 rows. The current selection stays mounted for jumps from the overview,
+The navigator uses TanStack Virtual beyond 12 rows. Turn outlines and
+message lists use it beyond 60 rows. The current selection stays mounted for jumps from the overview,
 context breakdown or search. Graph measures a whole step as one row to keep
 its branches together. JSON fields use their own virtual scroll area.
 Turn requests share six slots per viewer, with priority for the selected
-turn. Completed requests update the display together on the next frame.
+turn. The viewer loads expanded turns in and near the viewport, plus the
+selection. Queued work follows the viewport when scrolling. Search, Failures
+and Load all request the whole session. Counts and the slowest call reflect
+loaded details, with coverage shown until complete. A failed turn has its
+own retry action. Completed requests update the display together on the next frame.
 Leaving the session aborts outstanding turn requests and drops queued work.
 
 ## Trace viewer polling
 
-The per-session trace page (`app/web/src/pages/TraceSessionPage.tsx`) refreshes on a **two-tier, visibility-gated cadence** that stops entirely once nothing is live. There is **one** interval, not two: a tick bumps `refreshKey`, which refetches the overview and cascades into the step trees of every live turn. Its period is `POLL_ACTIVE_MS` (2s) when the selected turn is non-terminal or its tree holds a pending span, and `POLL_TERMINAL_MS` (10s) when the only live thing is another turn in the session or a subagent represented by a jump row. Both are skipped while the tab is hidden (`document.visibilityState !== 'visible'`), and when nothing is live no interval runs at all.
+The per-session trace page (`app/web/src/pages/TraceSessionPage.tsx`) refreshes on a **two-tier, visibility-gated cadence** that stops entirely once nothing is live. There is **one** interval, not two: a tick bumps `refreshKey`, which refetches the overview and cascades into the step trees of loaded and visible live turns. Its period is `POLL_ACTIVE_MS` (2s) when the selected turn is non-terminal or its tree holds a pending span, and `POLL_TERMINAL_MS` (10s) when the only live thing is another turn in the session or a subagent represented by a jump row. Both are skipped while the tab is hidden (`document.visibilityState !== 'visible'`), and when nothing is live no interval runs at all.
 
 The live-subagent clause keeps the page on the **slow** tier after the parent turn settles, so a subagent jump row can eventually move from running to completed. It does not select the fast tier: child trace data is never rendered or fetched on the parent page. `liveSessions` (`components/trace/traceForest.ts`) counts only `pending`/`in_progress`, deliberately **not** `stuck`: a stuck subagent is not producing anything new and must not keep polling forever.
 

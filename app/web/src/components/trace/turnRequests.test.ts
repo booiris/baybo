@@ -36,6 +36,38 @@ describe('turn loading', () => {
     expect(publish.mock.calls.flatMap(([, batch]) => [...batch.keys()])).toHaveLength(turns.length);
   });
 
+  it('reports missing responses and network errors and retries just one turn', async () => {
+    const publish = vi.fn();
+    const load = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ turn_id: '1', steps: [] });
+    const pool = new TurnRequests(load, publish);
+    pool.schedule(turns.slice(0, 2));
+    await vi.runAllTimersAsync();
+    expect(pool.hasError('0')).toBe(true);
+    expect(publish.mock.lastCall?.[2].get('1')).toBe('offline');
+    pool.retry(turns[1]);
+    await vi.runAllTimersAsync();
+    expect(load.mock.calls.map(([id]) => id)).toEqual(['0', '1', '1']);
+    expect(pool.hasError('1')).toBe(false);
+    expect([...publish.mock.lastCall?.[2].keys()]).toEqual(['0']);
+    expect([...publish.mock.lastCall?.[1].keys()]).toEqual(['1']);
+  });
+
+  it('drops queued rows after a fast scroll and prioritizes the new target', async () => {
+    const calls: string[] = [];
+    const pool = new TurnRequests(async (id) => {
+      calls.push(id);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return null;
+    }, vi.fn());
+    pool.schedule(turns.slice(0, 20));
+    pool.schedule(turns.slice(-2), '119');
+    await vi.runAllTimersAsync();
+    expect(calls).toEqual(['0', '1', '2', '3', '4', '5', '119', '118']);
+  });
+
   it('cancels requests and pending renders when leaving a session', async () => {
     const publish = vi.fn<(loading: Set<string>, batch: Map<string, TurnTrace>) => void>();
     const signals: AbortSignal[] = [];

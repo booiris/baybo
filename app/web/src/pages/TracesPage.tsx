@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, Outlet, useLocation, useOutletContext, useSearchParams } from 'react-router-dom';
 import { RiLayoutRightLine, RiNodeTree, RiRefreshLine } from 'react-icons/ri';
 import { MockToggle, TablePagination } from '../components/AdminTable';
 import { useTraceColumns, type TraceQuery, type TraceOrder, type TraceSummary } from '../components/trace/TraceColumns';
 import { TraceDrawer } from './TraceDrawer';
+import { AdminLoadError } from '../components/AdminLoadError';
 import { Button } from '../components/Button';
 import { SearchBox } from '../components/SearchBox';
 import { SelectBox } from '../components/SelectBox';
@@ -16,6 +17,7 @@ type SessionKind = components['schemas']['SessionKind'];
 
 const PAGE_SIZE_OPTIONS = [20, 50, 100];
 const DEFAULT_PAGE_SIZE = 20;
+const MAX_SAVED_LISTS = 10;
 
 // Smart-poll cadence: only re-fetch when the visible page contains an
 // in-flight session. Static pages (everything terminal) just sit.
@@ -86,30 +88,55 @@ function applyMockFilters(
   });
 }
 
+interface ListPosition {
+  filter: string;
+  status: 'all' | TurnStatusKind;
+  kind: 'all' | SessionKind;
+  order: TraceOrder;
+  minTurns: number;
+  since: string;
+  until: string;
+  offset: number;
+  pageSize: number;
+  top: number;
+  left: number;
+}
+
+// Keep the query in memory while navigating within the trace viewer.
+export function TraceHistory() {
+  const [positions] = useState(() => new Map<string, ListPosition>());
+  return <Outlet context={positions} />;
+}
+
 export function TracesPage() {
   const isMock = useMockMode();
   const [searchParams] = useSearchParams();
+  const { key } = useLocation();
+  const positions = useOutletContext<Map<string, ListPosition>>();
+  const [saved] = useState(() => positions.get(key));
+  const table = useRef<HTMLDivElement>(null);
+  const restore = useRef(saved);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const pageEdge = useRef<'first' | 'last' | null>(null);
   const currentRow = useRef<HTMLButtonElement>(null);
-  const [loadedOffset, setLoadedOffset] = useState(0);
+  const [loadedOffset, setLoadedOffset] = useState(saved?.offset ?? 0);
   const client = useAdminClient();
   const { logout } = useAuth();
 
-  const { order, menu, headers, cells, minWidth } = useTraceColumns();
-  const [minTurns, setMinTurns] = useState(1);
-  const [filter, setFilter] = useState('');
-  const [debouncedFilter, setDebouncedFilter] = useState('');
-  const [status, setStatus] = useState<'all' | TurnStatusKind>('all');
-  const [kind, setKind] = useState<'all' | SessionKind>('all');
-  const [since, setSince] = useState<string>('');
-  const [until, setUntil] = useState<string>('');
+  const { order, menu, headers, cells, minWidth } = useTraceColumns(saved?.order);
+  const [minTurns, setMinTurns] = useState(saved?.minTurns ?? 1);
+  const [filter, setFilter] = useState(saved?.filter ?? '');
+  const [debouncedFilter, setDebouncedFilter] = useState(saved?.filter ?? '');
+  const [status, setStatus] = useState<'all' | TurnStatusKind>(saved?.status ?? 'all');
+  const [kind, setKind] = useState<'all' | SessionKind>(saved?.kind ?? 'all');
+  const [since, setSince] = useState<string>(saved?.since ?? '');
+  const [until, setUntil] = useState<string>(saved?.until ?? '');
 
-  const [offset, setOffset] = useState(0);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
+  const [offset, setOffset] = useState(saved?.offset ?? 0);
+  const [pageSize, setPageSize] = useState(saved?.pageSize ?? DEFAULT_PAGE_SIZE);
   const [items, setItems] = useState<TraceSummary[]>([]);
   const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
@@ -119,18 +146,41 @@ export function TracesPage() {
     return () => window.clearTimeout(handle);
   }, [filter]);
 
-  // Filter changes reset to page 1.
-  const isFirstRender = useRef(true);
-  useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      return;
-    }
+  const criteria = useMemo(() => ({ filter: debouncedFilter, status, kind, pageSize, since, until, order, minTurns }),
+    [debouncedFilter, status, kind, pageSize, since, until, order, minTurns]);
+  const [previousCriteria, setPreviousCriteria] = useState(criteria);
+  if (previousCriteria !== criteria) {
+    setPreviousCriteria(criteria);
+    setItems([]);
+    setTotal(0);
+    setLoading(true);
     setOffset(0);
-  }, [debouncedFilter, status, kind, pageSize, since, until, order, minTurns]);
+  }
+
+  useLayoutEffect(() => {
+    const node = table.current;
+    if (!node || loading || error != null) return;
+    if (restore.current) {
+      node.scrollTop = restore.current.top;
+      node.scrollLeft = restore.current.left;
+      restore.current = undefined;
+    }
+    return () => {
+      positions.set(key, { ...criteria, offset: loadedOffset, top: node.scrollTop, left: node.scrollLeft });
+      if (positions.size > MAX_SAVED_LISTS) positions.delete(positions.keys().next().value!);
+    };
+  }, [criteria, loadedOffset, key, loading, error, positions]);
 
   useEffect(() => {
     let canceled = false;
+    function fail(message: string) {
+      if (!pageEdge.current) {
+        setItems([]);
+        setTotal(0);
+        setPreviewId(null);
+      }
+      setError(message);
+    }
     function acceptPage(rows: TraceSummary[], count: number) {
       setLoadedOffset(offset);
       setItems(rows);
@@ -189,13 +239,13 @@ export function TracesPage() {
           return;
         }
         if (apiError || !response.ok) {
-          setError(apiError?.error ?? `HTTP Error ${response.status}`);
+          fail(apiError?.error ?? `HTTP Error ${response.status}`);
           return;
         }
         acceptPage(data.items, data.total);
       } catch (e) {
         if (canceled) return;
-        setError(e instanceof Error ? `Network error: ${e.message}` : 'Network error contacting gateway');
+        fail(e instanceof Error ? `Network error: ${e.message}` : 'Network error contacting gateway');
       } finally {
         if (!canceled) setLoading(false);
       }
@@ -368,85 +418,83 @@ export function TracesPage() {
         </div>
       </div>
 
-      {error != null && (
-        <div className="mb-6 bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
-          {error}
+      {error != null && !preview ? (
+        <AdminLoadError title="Could not load traces" message={error} onRetry={() => setRefreshKey((k) => k + 1)} />
+      ) : (
+        <div className="table-panel rounded-none border-x-0 border-b-0">
+          <div ref={table} className="flex-1 overflow-auto overscroll-none">
+            <table className="data-table [&_td]:py-2 table-fixed" style={{ minWidth }}>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  {headers}
+                </tr>
+              </thead>
+              <tbody>
+                {items.length === 0 && !loading && (
+                  <tr>
+                    <td colSpan={headers.length + 1} className="px-6 py-10 text-center text-ink-soft text-sm">
+                      No sessions found.
+                    </td>
+                  </tr>
+                )}
+                {items.map((row) => (
+                  <tr
+                    key={row.session_id}
+                    className="cursor-pointer group aria-current:bg-selected"
+                    aria-current={previewId === row.session_id}
+                    onClick={() => {
+                      if (window.getSelection()?.type === 'Range') return;
+                      setPreviewId(row.session_id);
+                    }}
+                  >
+                    <td>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          ref={previewId === row.session_id ? currentRow : undefined}
+                          aria-haspopup="dialog"
+                          aria-label={`Preview ${row.title ?? row.session_id}`}
+                          title="Preview trace"
+                          className="shrink-0 rounded p-1 text-ink-soft hover:bg-selected hover:text-accent"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setPreviewId(row.session_id);
+                          }}
+                        >
+                          <RiLayoutRightLine />
+                        </button>
+                        <Link
+                          to={buildDetailHref(row.session_id)}
+                          onClick={(event) => event.stopPropagation()}
+                          className="block truncate font-medium group-hover:text-accent"
+                          title={row.title ?? row.session_id}
+                        >
+                          {(row.title ?? '').trim() || 'Untitled session'}
+                        </Link>
+                      </div>
+                    </td>
+                    {cells(row)}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <TablePagination
+            label="sessions"
+            live={hasActive && !isMock}
+            loading={loading}
+            offset={offset}
+            count={items.length}
+            total={total}
+            pageSize={pageSize}
+            pageSizes={PAGE_SIZE_OPTIONS}
+            onPageSize={setPageSize}
+            onOffset={setOffset}
+          />
         </div>
       )}
-
-      <div className="table-panel rounded-none border-x-0 border-b-0">
-        <div className="flex-1 overflow-auto overscroll-none">
-          <table className="data-table [&_td]:py-2 table-fixed" style={{ minWidth }}>
-            <thead>
-              <tr>
-                <th>Name</th>
-                {headers}
-              </tr>
-            </thead>
-            <tbody>
-              {items.length === 0 && !loading && (
-                <tr>
-                  <td colSpan={headers.length + 1} className="px-6 py-10 text-center text-ink-soft text-sm">
-                    No sessions found.
-                  </td>
-                </tr>
-              )}
-              {items.map((row) => (
-                <tr
-                  key={row.session_id}
-                  className="cursor-pointer group aria-current:bg-selected"
-                  aria-current={previewId === row.session_id}
-                  onClick={() => {
-                    if (window.getSelection()?.type === 'Range') return;
-                    setPreviewId(row.session_id);
-                  }}
-                >
-                  <td>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        ref={previewId === row.session_id ? currentRow : undefined}
-                        aria-haspopup="dialog"
-                        aria-label={`Preview ${row.title ?? row.session_id}`}
-                        title="Preview trace"
-                        className="shrink-0 rounded p-1 text-ink-soft hover:bg-selected hover:text-accent"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setPreviewId(row.session_id);
-                        }}
-                      >
-                        <RiLayoutRightLine />
-                      </button>
-                      <Link
-                        to={buildDetailHref(row.session_id)}
-                        onClick={(event) => event.stopPropagation()}
-                        className="block truncate font-medium group-hover:text-accent"
-                        title={row.title ?? row.session_id}
-                      >
-                        {(row.title ?? '').trim() || 'Untitled session'}
-                      </Link>
-                    </div>
-                  </td>
-                  {cells(row)}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        <TablePagination
-          label="sessions"
-          live={hasActive && !isMock}
-          loading={loading}
-          offset={offset}
-          count={items.length}
-          total={total}
-          pageSize={pageSize}
-          pageSizes={PAGE_SIZE_OPTIONS}
-          onPageSize={setPageSize}
-          onOffset={setOffset}
-        />
-      </div>
       {preview && (
         <TraceDrawer
           sessionId={preview.session_id}
