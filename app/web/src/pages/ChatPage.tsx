@@ -53,7 +53,7 @@ import {
 import { atBottom, useHoldBottomEdge } from '../components/scrollPin';
 import { SessionUsage } from './chat/SessionUsage';
 import { CopyTextButton, MarkdownCodeBlock, MarkdownStreamingContext } from '../components/MarkdownCodeBlock';
-import { networkMessage } from '../api/useAdminQuery';
+import { networkMessage, responseErrorMessage } from '../api/useAdminQuery';
 import { useAdminClient, useAuth } from '../api/auth';
 import {
   ChatWs,
@@ -581,8 +581,16 @@ export function classifyQueueFrame(frame: Frame, ctx: QueueFrameCtx): QueueFrame
   return 'none';
 }
 
+function newChatPath(folderId = '') {
+  return folderId === '' ? '/chat?new' : `/chat?new=${encodeURIComponent(folderId)}`;
+}
+
 export function ChatPage() {
   const { sessionId } = useParams<{ sessionId?: string }>();
+  const [searchParams] = useSearchParams();
+  const newChatFolder = sessionId === undefined ? searchParams.get('new') : null;
+  const showWelcome = newChatFolder !== null;
+  const resolvingChat = sessionId === undefined && !showWelcome;
   const navigate = useNavigate();
   const client = useAdminClient();
   const { baseUrl, token: adminToken } = useAuth();
@@ -600,7 +608,8 @@ export function ChatPage() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [creating, setCreating] = useState(false);
-  const [newSessionId, setNewSessionId] = useState<string>();
+  const creatingRef = useRef(false);
+  const [createError, setCreateError] = useState<string | null>(null);
   const [slashCommands, setSlashCommands] = useState<{ command: string; description: string }[]>([]);
   // Switchable models for the header picker + the name of the global
   // `default-llm`, both from `GET /v1/llm/models`. Fetched once on
@@ -689,7 +698,16 @@ export function ChatPage() {
   // switch, resizing the box to the restored draft.
   const drafts = useDrafts();
   const draftApi = useDraftApi();
-  const draftKey = draftKeyFor(sessionId);
+  // Keep explicit new chats separate from the transient /chat draft, which
+  // bootstrap may hand to an existing conversation.
+  const draftKey = showWelcome ? newChatPath(newChatFolder) : draftKeyFor(sessionId);
+  const activeDraftKey = useRef<string | null>(draftKey);
+  useLayoutEffect(() => {
+    activeDraftKey.current = draftKey;
+    return () => {
+      activeDraftKey.current = null;
+    };
+  }, [draftKey]);
   const draft = draftAt(drafts, draftKey);
   const composer = draft.text;
   const attachments = draft.attachments;
@@ -1268,30 +1286,16 @@ export function ChatPage() {
     [outbox, markSendRow, resendOutboxEntry],
   );
 
-  const openNewSession = useCallback((sid: string, options: { folderId?: string; replace?: boolean }) => {
+  const registerSession = useCallback((sid: string) => {
     const now = new Date().toISOString();
-    // The Created broadcast can add the sidebar row before the POST returns.
+    // Keep server timestamps when the Created broadcast beats the POST.
     setSessions((prev) =>
       prev.some((s) => s.session_id === sid)
         ? prev
-        : [
-            {
-              session_id: sid,
-              created_at: now,
-              last_active: now,
-              unread: 0,
-              archived: false,
-              pinned: false,
-              folder_id: options.folderId,
-            },
-            ...prev,
-          ],
+        : applySessionPatch(prev, sid, { created_at: now, last_active: now }),
     );
-    // Change the welcome layout with the route, never on the outgoing chat.
-    startTransition(() => {
-      setNewSessionId(sid);
-      navigateRef.current(`/chat/${sid}`, { replace: options.replace });
-    });
+    // A fresh session has no older history to hide the optimistic send behind.
+    setViews((prev) => mergeView(prev, sid, { historyLoaded: true }));
   }, []);
 
   // ── Bootstrap: load session list + slash manifest ──────────────────
@@ -1300,7 +1304,7 @@ export function ChatPage() {
   //      a tab to `/chat/<id>` should land on *that* session, not silently
   //      hop to "newest".
   //   2. Otherwise the most-recent existing http session (`existing[0]`).
-  //   3. Otherwise mint a fresh one.
+  //   3. Otherwise stay local until the first send.
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -1361,42 +1365,41 @@ export function ChatPage() {
         cron_group_pinned: s.cron_group_pinned ?? false,
         awaiting_human: s.awaiting_human ?? false,
       }));
-      setSessions(existing);
+      // A first send can finish before a slow bootstrap list reaches the tab.
+      setSessions((prev) => {
+        if (prev.length === 0) return existing;
+        const listed = new Set(existing.map((s) => s.session_id));
+        return [...prev.filter((s) => !listed.has(s.session_id)), ...existing];
+      });
       setSlashCommands(manifest?.items ?? []);
       setSessionsLoading(false);
 
-      // Prefer the URL's session if it exists in the list — keeps
-      // bookmark / copy-link semantics intact and avoids the
-      // "every tab mints against existing[0]" thrash that revokes
-      // sibling tabs' tokens. A named archived session still opens
-      // (the link is the way in); only the *fallback* skips them, so
-      // a cold start can't land on a conversation with no row.
-      const preferred =
-        sessionId && existing.some((s) => s.session_id === sessionId)
-          ? sessionId
-          : withoutArchived(existing)[0]?.session_id;
-
-      if (preferred) {
-        anchorSessionIdRef.current = preferred;
-        if (!sessionId || sessionId !== preferred) {
-          navigateRef.current(`/chat/${preferred}`, { replace: true });
-        }
-      } else {
-        const { data, error } = await client.POST('/v1/chat/sessions', { body: {} });
-        if (cancelled) return;
-        if (!data?.session_id) {
-          console.warn('chat bootstrap: create session failed', error);
-          return;
-        }
-        anchorSessionIdRef.current = data.session_id;
-        openNewSession(data.session_id, { replace: true });
+      if (sessionId === undefined || activeDraftKey.current !== draftKey) return;
+      if (existing.some((s) => s.session_id === sessionId)) {
+        anchorSessionIdRef.current = sessionId;
+        return;
       }
+      const fallback = withoutArchived(existing).at(0)?.session_id;
+      navigateRef.current(fallback !== undefined ? `/chat/${fallback}` : newChatPath(), { replace: true });
     })();
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, folderStore, openNewSession]); // intentionally NOT depending on sessionId — bootstrap is one-shot
+  }, [client, folderStore]); // intentionally NOT depending on sessionId — bootstrap is one-shot
+
+  // The rail can land on bare /chat again without remounting ChatPage.
+  useEffect(() => {
+    if (!resolvingChat || sessionsLoading) return;
+    const preferred = visibleSessions.at(0)?.session_id;
+    if (preferred !== undefined) {
+      anchorSessionIdRef.current = preferred;
+      navigateRef.current(`/chat/${preferred}`, { replace: true });
+    } else {
+      draftApi.adopt(NO_SESSION_DRAFT_KEY, newChatPath());
+      navigateRef.current(newChatPath(), { replace: true });
+    }
+  }, [resolvingChat, sessionsLoading, visibleSessions, draftApi]);
 
   /** Re-read a session's compaction boundaries (the light `?limit=1` meta
    *  fetch, whose transcript slice is ignored). Fired when a live `compacted`
@@ -1527,7 +1530,7 @@ export function ChatPage() {
             // throw away unsent text.
             draftApi.discard(frame.session_id);
             if (currentSessionIdRef.current === frame.session_id) {
-              navigateRef.current('/chat', { replace: true });
+              navigateRef.current(newChatPath(), { replace: true });
             }
           }
           return;
@@ -1855,7 +1858,7 @@ export function ChatPage() {
     pinnedToBottomRef.current = true;
     setHasNewBelow(false);
     currentSessionIdRef.current = sessionId;
-    setNewSessionId((id) => (id === sessionId ? id : undefined));
+    setCreateError(null);
     // A refiltered popup starts at the top, and the input ring's walk does not
     // cross a switch: left mid-walk in one conversation, a Down here would
     // write that conversation's next entry into the draft of this one, where it
@@ -1881,7 +1884,7 @@ export function ChatPage() {
       // it read). Otherwise the badge would reappear on the next list refetch.
       markReadRef.current(sessionId);
     }
-  }, [sessionId, inputHistory, draftApi]);
+  }, [sessionId, draftKey, inputHistory, draftApi]);
 
   // LRU eviction. Active session is protected — yanking its bucket
   // mid-render would flash an empty transcript. Eviction drops the
@@ -2096,7 +2099,6 @@ export function ChatPage() {
   // conversation opens on, so the row has to be *fetched* before it can be
   // scrolled to — walk the page floor down to it, then hand the scroll to the
   // layout effect below.
-  const [searchParams] = useSearchParams();
   const jumpTarget = parseJumpTarget(searchParams.get('m'));
   const jumpQuery = searchParams.get('q') ?? '';
   // One walk per (session, ordinal). The effect re-fires on every commit the
@@ -2465,14 +2467,14 @@ export function ChatPage() {
    *  `Enter` reaches the submit handler through `form.requestSubmit()`, which
    *  never consults the send button's `disabled`. */
   const sendText = useCallback(
-    (raw: string, wireAttachments: WireAttachment[] = []): boolean => {
+    (sessionId: string | undefined, raw: string, wireAttachments: WireAttachment[] = []): boolean => {
       const trimmed = raw.trim();
       if ((!trimmed && wireAttachments.length === 0) || !sessionId || !wsRef.current)
         return false;
-      if (status.state !== 'connected') return false;
+      if (statusRef.current.state !== 'connected') return false;
       // Non-stop sends go through the shared session-agnostic path.
       if (!isStopCommand(trimmed)) {
-        return sendToSession(sessionId, raw, wireAttachments, { foreground: true });
+        return sendToSession(sessionId, raw, wireAttachments);
       }
       // `/stop` is the one command we can reflect without the backend: the
       // user's own action means "cancel", so collapse the live work block to
@@ -2533,7 +2535,7 @@ export function ChatPage() {
       });
       return true;
     },
-    [sessionId, status.state, sendToSession, flushPacerKeepStreaming],
+    [sendToSession, flushPacerKeepStreaming],
   );
 
   const oldestAsk = currentView.pendingAsks.at(0);
@@ -2551,6 +2553,127 @@ export function ChatPage() {
   // matrix and whether a submit does anything.
   const hasContent =
     composerTrimmed.length > 0 || attachments.some((a) => a.status === 'ready');
+
+  const handleAssignFolder = useCallback(
+    async (id: string, folderId: string | null) => {
+      let prevFolder: string | undefined;
+      setSessions((prev) => {
+        const idx = prev.findIndex((s) => s.session_id === id);
+        if (idx === -1) return prev;
+        prevFolder = prev[idx].folder_id;
+        const next = prev.slice();
+        next[idx] = { ...prev[idx], folder_id: folderId ?? undefined };
+        return next;
+      });
+      try {
+        const { error, response } = await client.PUT('/v1/chat/sessions/{session_id}/folder', {
+          params: { path: { session_id: id } },
+          body: { folder_id: folderId },
+        });
+        if (response.ok) return;
+        console.warn('assign folder failed', id, error);
+      } catch (error) {
+        console.warn('assign folder failed', id, error);
+      }
+      setSessions((prev) => {
+        const idx = prev.findIndex((s) => s.session_id === id);
+        if (idx === -1) return prev;
+        const next = prev.slice();
+        next[idx] = { ...prev[idx], folder_id: prevFolder };
+        return next;
+      });
+    },
+    [client],
+  );
+
+  const applyModel = useCallback(
+    async (sid: string, name: string | null) => {
+      let reason: string;
+      try {
+        const { response, data, error } = await client.PUT('/v1/chat/sessions/{session_id}/model', {
+          params: { path: { session_id: sid } },
+          body: { llm: name },
+        });
+        if (response.ok) {
+          setViews((prev) => mergeView(prev, sid, { model: data?.last_llm ?? null }));
+          return true;
+        }
+        reason = responseErrorMessage(error, response.status);
+      } catch (error) {
+        reason = networkMessage(error);
+      }
+      const text = `Couldn't switch model: ${reason}.`;
+      setViews((prev) => {
+        const view = prev[sid] ?? EMPTY_VIEW;
+        return mergeView(prev, sid, {
+          transcript: [
+            ...view.transcript,
+            { key: `model-err-${Date.now()}`, role: 'system', text: '', notice: { level: 'error', text } },
+          ],
+        });
+      });
+      return false;
+    },
+    [client],
+  );
+
+  const finishSend = useCallback(() => {
+    inputHistory.commit(composer);
+    draftApi.discard(draftKey);
+    if (activeDraftKey.current === draftKey) setSlashHintsFor(null);
+  }, [inputHistory, composer, draftApi, draftKey]);
+
+  const sendFirstMessage = useCallback(
+    async (text: string, wire: WireAttachment[]) => {
+      if (newChatFolder === null || creating || creatingRef.current || statusRef.current.state !== 'connected') {
+        return;
+      }
+      creatingRef.current = true;
+      setCreating(true);
+      setCreateError(null);
+      try {
+        const { data, error, response } = await client.POST('/v1/chat/sessions', { body: {} });
+        if (data === undefined || data.session_id === '') {
+          setCreateError(responseErrorMessage(error, response.status));
+          return;
+        }
+        const sid = data.session_id;
+        registerSession(sid);
+        if (newChatFolder !== '') await handleAssignFolder(sid, newChatFolder);
+        const ready = draft.model === undefined || (await applyModel(sid, draft.model));
+        const sent = ready && sendText(sid, text, wire);
+        startTransition(() => {
+          if (sent) finishSend();
+          else {
+            // A session already exists. Retry there, without another POST.
+            draftApi.setModel(draftKey, null);
+            draftApi.adopt(draftKey, sid);
+          }
+          if (activeDraftKey.current === draftKey) {
+            navigateRef.current(`/chat/${sid}`, { replace: true });
+          }
+        });
+      } catch (error) {
+        setCreateError(networkMessage(error));
+      } finally {
+        creatingRef.current = false;
+        startTransition(() => setCreating(false));
+      }
+    },
+    [
+      newChatFolder,
+      creating,
+      client,
+      registerSession,
+      handleAssignFolder,
+      draft.model,
+      applyModel,
+      sendText,
+      finishSend,
+      draftApi,
+      draftKey,
+    ],
+  );
 
   const handleSend = useCallback(
     (e: FormEvent) => {
@@ -2580,29 +2703,28 @@ export function ChatPage() {
       if (action === 'noop') return;
       if (action === 'park') {
         queue.enqueue({ id: uuid(), text: trimmed, attachments: wire });
-      } else if (!(action === 'stop' ? sendText('/stop') : sendText(composer, wire))) {
-        return;
+      } else {
+        const text = action === 'stop' ? '/stop' : composer;
+        const files = action === 'stop' ? [] : wire;
+        if (showWelcome) {
+          void sendFirstMessage(text, files);
+          return;
+        }
+        if (!sendText(sessionId, text, files)) return;
       }
-      // Record the submitted line in the input ring (send, park, or a
-      // typed `/stop` all count; `commit` trims, dedupes, and ignores empties).
-      inputHistory.commit(composer);
-      // Sending is one of exactly two things that end a draft. `draftKey` is
-      // this render's — the same conversation `sendText` posted to — never a
-      // live ref: a send racing a switch would otherwise wipe the destination
-      // conversation's untouched draft while leaving the sent one's in place.
-      draftApi.discard(draftKey);
-      setSlashHintsFor(null);
+      finishSend();
     },
     [
-      composer,
-      busy,
       attachments,
-      sendText,
-      queue,
-      inputHistory,
-      draftApi,
-      draftKey,
+      composer,
       hasPendingQuestion,
+      busy,
+      queue,
+      showWelcome,
+      sendFirstMessage,
+      sendText,
+      sessionId,
+      finishSend,
     ],
   );
 
@@ -2619,9 +2741,9 @@ export function ChatPage() {
       e.preventDefault();
       // The stop button issues `/stop` through the same path as typing it,
       // ignoring any draft already in the composer.
-      sendText('/stop');
+      sendText(sessionId, '/stop');
     },
-    [sendText],
+    [sendText, sessionId],
   );
 
   // Interjection queue: react to inbound frames. On a LIVE normal completion
@@ -3197,35 +3319,6 @@ export function ChatPage() {
   // server's SessionPatch broadcast converges every tab. A pinned row
   // stays pinned (no auto-unpin) — the assignment just takes effect when
   // it's unpinned. On failure we revert to the prior folder.
-  const handleAssignFolder = useCallback(
-    async (id: string, folderId: string | null) => {
-      let prevFolder: string | undefined;
-      setSessions((prev) => {
-        const idx = prev.findIndex((s) => s.session_id === id);
-        if (idx === -1) return prev;
-        prevFolder = prev[idx].folder_id;
-        const next = prev.slice();
-        next[idx] = { ...prev[idx], folder_id: folderId ?? undefined };
-        return next;
-      });
-      const { error, response } = await client.PUT('/v1/chat/sessions/{session_id}/folder', {
-        params: { path: { session_id: id } },
-        body: { folder_id: folderId },
-      });
-      if (error || !response.ok) {
-        console.warn('assign folder failed', id, error);
-        setSessions((prev) => {
-          const idx = prev.findIndex((s) => s.session_id === id);
-          if (idx === -1) return prev;
-          const next = prev.slice();
-          next[idx] = { ...prev[idx], folder_id: prevFolder };
-          return next;
-        });
-      }
-    },
-    [client],
-  );
-
   // Folder CRUD — fire-and-converge: the server broadcasts a
   // Frame::FoldersChanged snapshot that the folderStore swaps in, so we
   // don't optimistically mutate the (store-owned) folder list here.
@@ -3276,26 +3369,12 @@ export function ChatPage() {
     },
     [client],
   );
-  const handleNewChat = useCallback(
-    async (folderId?: string) => {
-      setCreating(true);
-      try {
-        const { data } = await client.POST('/v1/chat/sessions', { body: {} });
-        if (!data?.session_id) return;
-        const sid = data.session_id;
-        if (folderId !== undefined) {
-          await client.PUT('/v1/chat/sessions/{session_id}/folder', {
-            params: { path: { session_id: sid } },
-            body: { folder_id: folderId },
-          });
-        }
-        openNewSession(sid, { folderId });
-      } finally {
-        setCreating(false);
-      }
-    },
-    [client, openNewSession],
-  );
+  const handleNewChat = useCallback((folderId?: string) => {
+    if (creatingRef.current) return;
+    const path = newChatPath(folderId);
+    if (activeDraftKey.current !== path) navigateRef.current(path);
+    composerRef.current?.focus({ preventScroll: true });
+  }, []);
 
   const cancelHideSession = useCallback(() => {
     if (hideSubmitting) return;
@@ -3334,65 +3413,18 @@ export function ChatPage() {
       if (fallback) {
         navigateRef.current(`/chat/${fallback}`, { replace: true });
       } else {
-        navigateRef.current('/chat', { replace: true });
+        navigateRef.current(newChatPath(), { replace: true });
       }
     }
     setHidePrompt(null);
   }, [client, hidePrompt, releaseSessionView, draftApi, sessionId, visibleSessions]);
 
-  // Re-pin the active session's model. The PUT is authoritative — its
-  // `last_llm` echo drives the local update, and a live actor (if any)
-  // is re-pinned server-side to take effect on the session's next turn.
-  // `name === null` clears the pin back to `default-llm`. Only a failure
-  // surfaces a transcript notice; a successful switch is silent.
   const handleSelectModel = useCallback(
     async (name: string | null) => {
-      if (!sessionId) return;
-      const { response, data, error } = await client.PUT(
-        '/v1/chat/sessions/{session_id}/model',
-        {
-          params: { path: { session_id: sessionId } },
-          body: { llm: name },
-        },
-      );
-      if (error || !response.ok) {
-        console.warn('set session model failed', error);
-        setViews((prev) => {
-          const view = prev[sessionId];
-          if (!view) return prev;
-          return {
-            ...prev,
-            [sessionId]: {
-              ...view,
-              transcript: [
-                ...view.transcript,
-                {
-                  key: `model-err-${Date.now()}`,
-                  role: 'system',
-                  text: '',
-                  notice: {
-                    level: 'error',
-                    text: `Couldn't switch model: ${
-                      error ? formatHttpError(error) : `HTTP ${response.status}`
-                    }.`,
-                  },
-                },
-              ],
-            },
-          };
-        });
-        return;
-      }
-      const applied = data?.last_llm ?? null;
-      setViews((prev) => {
-        const view = prev[sessionId] ?? EMPTY_VIEW;
-        return {
-          ...prev,
-          [sessionId]: { ...view, model: applied },
-        };
-      });
+      if (sessionId === undefined) draftApi.setModel(draftKey, name);
+      else await applyModel(sessionId, name);
     },
-    [client, sessionId],
+    [applyModel, sessionId, draftApi, draftKey],
   );
 
   const pendingAskIds = useMemo(() => {
@@ -3407,11 +3439,6 @@ export function ChatPage() {
   }, [views, sessions]);
 
   const lastRow = currentView.transcript.at(-1)?.key;
-  const showWelcome =
-    sessionId !== undefined &&
-    sessionId === newSessionId &&
-    currentView.transcript.length === 0 &&
-    currentView.pendingAsks.length === 0;
 
   return (
     <div className="flex flex-1 overflow-hidden bg-surface min-h-0">
@@ -3423,7 +3450,7 @@ export function ChatPage() {
         pendingIds={pendingAskIds}
         creating={creating}
         loading={sessionsLoading}
-        onNewChat={() => void handleNewChat()}
+        onNewChat={() => handleNewChat()}
         onHide={handleHideSession}
         onTogglePin={handleTogglePin}
         onToggleCronPin={handleToggleCronPin}
@@ -3582,7 +3609,7 @@ export function ChatPage() {
           </button>
         ) : null}
 
-        <div className={`pointer-events-none absolute inset-x-0 z-20 flex justify-center px-6 ${
+        <div className={`pointer-events-none absolute inset-x-0 z-20 flex justify-center px-6 ${resolvingChat ? 'invisible' : ''} ${
           showWelcome ? 'top-1/2 -translate-y-1/2' : 'bottom-0 pb-7'
         }`}>
           <form
@@ -3611,7 +3638,15 @@ export function ChatPage() {
               />
             ) : null}
 
-            <div className="relative rounded-panel bg-surface shadow-composer focus-within:ring-1 focus-within:ring-accent/40 transition-shadow">
+            {showWelcome && createError !== null ? (
+              <p role="alert" className="absolute top-full mt-3 w-full text-center text-sm text-err">
+                Couldn’t start chat. {createError} Your draft is saved. Try sending again.
+              </p>
+            ) : null}
+            <fieldset
+              disabled={showWelcome && creating}
+              className="relative min-w-0 rounded-panel bg-surface shadow-composer focus-within:ring-1 focus-within:ring-accent/40 transition-shadow"
+            >
               {/* Slash-command autocomplete floats directly over the input box.
                   Anchored to the pill (not the form) so the queue panel sitting
                   above the pill can't push it up. */}
@@ -3759,11 +3794,11 @@ export function ChatPage() {
                     </button>
                   )}
                 </div>
-                {sessionId && models.length > 1 ? (
+                {!resolvingChat && models.length > 1 ? (
                   <ModelPicker
                     models={models}
                     defaultName={defaultModelName}
-                    current={currentView.model}
+                    current={showWelcome ? draft.model : currentView.model}
                     onSelect={handleSelectModel}
                   />
                 ) : null}
@@ -3784,7 +3819,7 @@ export function ChatPage() {
                     key="composer-send"
                     type="submit"
                     disabled={
-                      !sessionId ||
+                      resolvingChat ||
                       status.state !== 'connected' ||
                       attachments.some((a) => a.status === 'uploading') ||
                       !hasContent
@@ -3796,14 +3831,14 @@ export function ChatPage() {
                         : 'Send (Enter)'
                     }
                   >
-                    <RiArrowUpLine className="text-xl" />
+                    {showWelcome && creating ? <RiLoader4Line className="text-xl animate-spin" /> : <RiArrowUpLine className="text-xl" />}
                   </button>
                 )}
               </div>
               {sessionId !== undefined && lastRow !== undefined ? (
                 <SessionUsage key={sessionId} client={client} sessionId={sessionId} busy={busy} lastRow={lastRow} />
               ) : null}
-            </div>
+            </fieldset>
           </form>
         </div>
         </div>

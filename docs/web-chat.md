@@ -34,7 +34,9 @@ The chat sidebar (`app/web/src/pages/chat/SessionSidebar.tsx`) is "zone 2" of th
 
 ### New-chat button
 
-A full-width `New chat` button (`RiAddLine`) sits in the sidebar header. Clicking it calls `onNewChat` → `handleNewChat` (`ChatPage.tsx` ~2147), which `POST /v1/chat/sessions`, prepends a synthetic row to `sessions` (newest-first), and navigates to `/chat/<new id>`. The prepend is guarded by a `prev.some(s => s.session_id === data.session_id)` check because the server's `Created` broadcast (a `Frame::SessionUpdated` full patch) also reaches this tab and `applySessionPatch` would otherwise add the row a second time — whichever path runs first wins, the second is a no-op. The button is `disabled` while `creating` is true (a request is in flight) and dims via `disabled:opacity-50`. A sibling action, `New chat here` from a folder's context menu, routes through `onNewChatInFolder` and immediately `PUT`s the new session's folder before navigating.
+The sidebar’s **New chat** button opens a local draft at `/chat?new`. Clicking again returns to the same draft. **New chat here** uses `/chat?new=<folder id>` for an independent draft in each folder. Neither action creates a session or adds a sidebar row.
+
+On the first nonempty send, `sendFirstMessage` calls `POST /v1/chat/sessions` once, applies the folder and selected model, then sends through the existing WebSocket path. The sidebar reconciles the response with any earlier Created broadcast. The session URL replaces the draft URL only if the user is still there. A failed create keeps the local draft for retry. If creation succeeds but the model cannot be applied or the socket is unavailable, the unsent draft moves to that session so a retry reuses it.
 
 ### List ordering: most-recent user message first, with pinned lifted out
 
@@ -66,7 +68,7 @@ The row title renders `session.title` — a short summary of the user's **openin
 
 ### Hiding a conversation
 
-The eye-off button opens `HideSessionModal`. “Hide conversation?” explains that the messages stay saved. Cancel, Escape and backdrop clicks dismiss the dialog while idle. The browser restores focus to the invoking control on cancel. Hide sends `DELETE /v1/chat/sessions/{session_id}`, which only sets the server-side `hidden` flag. On success the client removes the row from the list and releases its WebSocket view. If the active session was the one hidden, it navigates to a fallback session (first remaining, else the anchor) or to `/chat`. A server-side failure (e.g. 404) is surfaced inside the still-open dialog (`HTTP <status>` or the error body) and the row stays visible — the hide is server-authoritative. The local DELETE and a sibling tab's hide converge on the same `applySessionPatch` path: a `SessionUpdated` patch with `hidden: true` filters the row out and (in the frame router, ~763) releases the view and redirects if it was foregrounded.
+The eye-off button opens `HideSessionModal`. “Hide conversation?” explains that the messages stay saved. Cancel, Escape and backdrop clicks dismiss the dialog while idle. The browser restores focus to the invoking control on cancel. Hide sends `DELETE /v1/chat/sessions/{session_id}`, which only sets the server-side `hidden` flag. On success the client removes the row from the list and releases its WebSocket view. If the active session was the one hidden, it navigates to a fallback session (first remaining, else the anchor) or to `/chat?new`. A server-side failure (e.g. 404) is surfaced inside the still-open dialog (`HTTP <status>` or the error body) and the row stays visible — the hide is server-authoritative. The local DELETE and a sibling tab's hide converge on the same `applySessionPatch` path: a `SessionUpdated` patch with `hidden: true` filters the row out and (in the frame router, ~763) releases the view and redirects if it was foregrounded.
 
 ### Archived conversations never render
 
@@ -126,7 +128,7 @@ Invariants worth calling out, since they're easy to misread: (1) the only live u
 
 ## Conversation folders
 
-The chat sidebar (`app/web/src/pages/chat/SessionSidebar.tsx`) organizes conversations into a user-created, two-level folder tree, rendered above a trailing **Uncategorized** bucket and below a lifted **Pinned** block. Folders are server state; per-folder collapse is the only client-local bit. The store lives in `app/web/src/pages/chat/folderStore.tsx`, context menus in `app/web/src/pages/chat/FolderContextMenu.tsx`, and all REST handlers in `app/web/src/pages/ChatPage.tsx` (`handleAssignFolder`, `handleCreateFolder`, `handleRenameFolder`, `handleMoveFolder`, `handleReorderFolders`, `handleDeleteFolder`, `handleNewChatInFolder`).
+The chat sidebar (`app/web/src/pages/chat/SessionSidebar.tsx`) organizes conversations into a user-created, two-level folder tree, rendered above a trailing **Uncategorized** bucket and below a lifted **Pinned** block. Folders are server state; per-folder collapse is the only client-local bit. The store lives in `app/web/src/pages/chat/folderStore.tsx`, context menus in `app/web/src/pages/chat/FolderContextMenu.tsx`, and all REST handlers in `app/web/src/pages/ChatPage.tsx` (`handleAssignFolder`, `handleCreateFolder`, `handleRenameFolder`, `handleMoveFolder`, `handleReorderFolders`, `handleDeleteFolder`, `handleNewChat`).
 
 ### Two-level folder tree
 
@@ -169,7 +171,7 @@ Crucially, **chats are plain `useDraggable`, not sortable** — they are deliber
 
 ### Context menus
 
-Right-clicking a folder header opens `FolderContextMenu` (Rename / New chat here / New subfolder [top-level only] / Delete folder); right-clicking a chat row opens `ChatContextMenu` (Move to folder ▸ submenu / Pin·Unpin / Hide). Both are rendered via a `document.body` `createPortal` so they escape the sidebar's `overflow-auto` clip and position at the raw cursor point (clamped to the viewport), and both dismiss on outside-click or Escape. The chat menu's "Move to folder" submenu lists every folder plus an explicit **Uncategorized** entry (`onMoveToFolder(null)`) and flips to the left if it would clip the right edge. "New chat here" calls `onNewChatInFolder` → `handleNewChatInFolder`, which creates a session (`POST /v1/chat/sessions`), optimistically inserts the row with that `folder_id`, files it (`PUT …/folder`), and navigates to it.
+Right-clicking a folder header opens `FolderContextMenu` (Rename / New chat here / New subfolder [top-level only] / Delete folder); right-clicking a chat row opens `ChatContextMenu` (Move to folder ▸ submenu / Pin·Unpin / Hide). Both are rendered via a `document.body` `createPortal` so they escape the sidebar's `overflow-auto` clip and position at the raw cursor point (clamped to the viewport), and both dismiss on outside-click or Escape. The chat menu's "Move to folder" submenu lists every folder plus an explicit **Uncategorized** entry (`onMoveToFolder(null)`) and flips to the left if it would clip the right edge. “New chat here” opens the folder’s local draft. The first send files the new session through the same folder assignment handler as a drag.
 
 ### Pinned vs. folder interaction
 
@@ -187,7 +189,7 @@ Gotchas / invariants: a stale or unreachable `folder_id` never hides a chat (it 
 
 ## Composer: send, stop, attachments, model
 
-The same form stays mounted across a conversation. Only a newly created chat shows the centered composer and Commands shortcut. After the first message or when opening an existing chat, the composer stays at the bottom with a gradient behind it, even while history loads. Its controls include attachments, an optional per-session model picker and send/stop. Keyboard shortcuts are covered below.
+The same form stays mounted across a conversation. The local New chat draft shows the centered composer and Commands shortcut. After the first message or when opening an existing chat, the composer stays at the bottom with a gradient behind it, even while history loads. Its controls include attachments, an optional per-session model picker and send/stop. Keyboard shortcuts are covered below.
 
 **Session usage.** For a nonempty thread, `SessionUsage` reads `GET /v1/chat/sessions/{session_id}/usage` after the conversation becomes idle. A short debounce combines the final reply with its sync echo. During streaming the previous totals stay visible. Changing conversations cancels the request and clears the panel. The control stays hidden when there are no records or the request fails. The totals cover all recorded model calls in the session, including calls for earlier pages. Cache reads and writes are already part of the input count. Select the summary beneath the composer for exact counts.
 
@@ -260,16 +262,7 @@ would post one conversation's screenshot under another's words.
 - **Every other conversation stays reference-identical**, which is the reported
   bug expressed as data.
 
-**The conversation-less `/chat` surface gets its own bucket** (`NO_SESSION_DRAFT_KEY`,
-the empty string — a matched `/chat/:sessionId` segment can never be empty). That
-route is real and its composer is fully typeable, and the window is not a
-flicker: the rail's own Chat link lands there, so does hiding the last
-conversation, and the bootstrap is one-shot so nothing redirects back. On
-arriving in a conversation that has nothing typed of its own, that draft is
-**adopted** into it — the bootstrap redirect lands under the user's fingers. If
-the arriving conversation does have a draft, the adoption is refused and the
-no-session draft stays put, to be found again at `/chat`. Nothing is destroyed
-by adoption.
+**New chat drafts** use the canonical new-chat URL as their key. Each draft keeps its text, uploaded attachments and optional model in the same store as existing conversations. Moving to an existing chat leaves the new draft alone. The bare `/chat` route reserves the empty key while it resolves the latest visible conversation or the local new-chat page. Its composer stays hidden during this lookup. Only this transient key is eligible for automatic adoption on entry.
 
 **Staged files.** `uploadAttachment` takes the conversation as a *parameter*, not
 something read back when the upload lands: a switch during a big upload must
@@ -672,7 +665,7 @@ Liveness: after `register_ack` the client runs a combined heartbeat/watchdog tim
 
 ### Admin-token auth
 
-The WS authenticates with the dashboard's **admin token**. Bootstrap (`ChatPage.tsx` mount effect, ~558-699) picks an anchor session — URL `sessionId` if it names an existing session, else newest existing, else a freshly created one — and stores only the session id. The admin token from `useAuth()` feeds the WS effect and authorizes attachment-blob fetches via `Authorization: Bearer <adminToken>` (`<img>` can't carry it, so images are fetched and shown via object URL).
+The WS authenticates with the dashboard's **admin token**. Bootstrap (`ChatPage.tsx` mount effect, ~558-699) picks an anchor session — URL `sessionId` if it names an existing session, else newest existing, else the local New chat draft — and stores only the session id. The admin token from `useAuth()` feeds the WS effect and authorizes attachment-blob fetches via `Authorization: Bearer <adminToken>` (`<img>` can't carry it, so images are fetched and shown via object URL).
 
 Browser `WebSocket` cannot set `Authorization`, so `buildWsUrl` passes the admin token as `?token=` on `/v1/channel-ws`. The admin auth middleware validates it and strips the query parameter before request tracing. There is no per-session web channel token, refresh endpoint, or token re-mint path in the web UI.
 
@@ -737,7 +730,7 @@ The chat view shows the **real conversation, not the model's active context**. E
 
 ### Per-session model pin
 
-The header model picker is a per-session pin (`SessionView.model` ↔ `session.state.last_llm`): `null` = follow `default-llm`, a string = a pinned `baybo.json` entry name. The option list and default come from `GET /v1/llm/models` at bootstrap. `model` is seeded from the GET-session detail's `last_llm` on history load. `handleSelectModel` (~2097) persists via `PUT /v1/chat/sessions/{id}/model` with `{ llm: name }` and, on success, sets `view.model` to the server-confirmed `last_llm`; on failure it appends an error notice and leaves the pin unchanged. Persistence is server-authoritative; the live route follows on subsequent turns.
+Before the first send, the composer stores the selected model with the local draft. In an existing chat the model picker controls a per-session pin (`SessionView.model` ↔ `session.state.last_llm`): `null` = follow `default-llm`, a string = a pinned `baybo.json` entry name. The option list and default come from `GET /v1/llm/models` at bootstrap. `model` is seeded from the GET-session detail's `last_llm` on history load. `handleSelectModel` (~2097) persists via `PUT /v1/chat/sessions/{id}/model` with `{ llm: name }` and, on success, sets `view.model` to the server-confirmed `last_llm`; on failure it appends an error notice and leaves the pin unchanged. Persistence is server-authoritative; the live route follows on subsequent turns.
 
 ## Cron inbox & navigation shell
 

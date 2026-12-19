@@ -75,6 +75,7 @@ export type UploadOutcome = { status: 'ready'; blobId: string } | { status: 'err
 export interface SessionDraft {
   text: string;
   attachments: PendingAttachment[];
+  model?: string;
 }
 
 export type DraftMap = Partial<Record<string, SessionDraft>>;
@@ -110,8 +111,8 @@ export const draftKeyFor = (sessionId: string | undefined): string =>
  *  the textarea's source of truth, so treating whitespace as empty would delete
  *  the bucket mid-keystroke and erase the spaces as the user typed them. The
  *  send gate does the trimming (`hasContent`). */
-function isEmptyDraft(draft: SessionDraft): boolean {
-  return draft.text.length === 0 && draft.attachments.length === 0;
+function isEmptyDraft(draft: SessionDraft | StoredDraft): boolean {
+  return draft.text.length === 0 && draft.attachments.length === 0 && draft.model === undefined;
 }
 
 export function draftAt(drafts: DraftMap, key: string): SessionDraft {
@@ -194,12 +195,14 @@ const DRAFT_PERSIST_DEBOUNCE_MS = 400;
  *  belongs to the document that minted it. */
 interface StoredDraft {
   text: string;
+  model?: string;
   attachments: { localId: string; filename: string; mime: string; size: number; blobId: string }[];
 }
 
 function toStored(draft: SessionDraft): StoredDraft {
   return {
     text: draft.text,
+    model: draft.model,
     attachments: draft.attachments.flatMap((a) =>
       a.status === 'ready'
         ? [
@@ -220,6 +223,7 @@ function isStoredDraft(v: unknown): v is StoredDraft {
   if (typeof v !== 'object' || v === null) return false;
   const d = v as Record<string, unknown>;
   if (typeof d.text !== 'string' || !Array.isArray(d.attachments)) return false;
+  if (d.model !== undefined && typeof d.model !== 'string') return false;
   return d.attachments.every((a: unknown) => {
     if (typeof a !== 'object' || a === null) return false;
     const r = a as Record<string, unknown>;
@@ -236,6 +240,7 @@ function isStoredDraft(v: unknown): v is StoredDraft {
 function fromStored(stored: StoredDraft): SessionDraft {
   return {
     text: stored.text,
+    model: stored.model,
     attachments: stored.attachments.map((a) => ({ ...a, status: 'ready' })),
   };
 }
@@ -275,7 +280,7 @@ function persistDraft(key: string, draft: SessionDraft | undefined): void {
   if (!persists(key)) return;
   try {
     const stored = draft === undefined ? undefined : toStored(draft);
-    if (stored === undefined || (stored.text.length === 0 && stored.attachments.length === 0)) {
+    if (stored === undefined || isEmptyDraft(stored)) {
       window.localStorage.removeItem(storageKey(key));
       return;
     }
@@ -291,6 +296,7 @@ function persistDraft(key: string, draft: SessionDraft | undefined): void {
  *  user has moved on still settles the chip it created. */
 export interface DraftApi {
   setText(key: string, text: string): void;
+  setModel(key: string, model: string | null): void;
   stage(key: string, attachment: PendingAttachment): void;
   settle(key: string, localId: string, outcome: UploadOutcome): void;
   drop(key: string, localId: string): void;
@@ -394,6 +400,7 @@ export function DraftProvider({ children }: { children: ReactNode }) {
   const api = useMemo<DraftApi>(
     () => ({
       setText: (key, text) => mutate(key, (d) => (d.text === text ? d : { ...d, text })),
+      setModel: (key, model) => mutate(key, (d) => ({ ...d, model: model ?? undefined })),
 
       stage: (key, attachment) =>
         mutate(key, (d) => ({ ...d, attachments: [...d.attachments, attachment] })),
