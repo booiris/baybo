@@ -187,11 +187,6 @@ impl std::fmt::Display for TurnStatusKind {
 
 // ── Turn ─────────────────────────────────────────────────────────────
 
-/// Default for older public Turn JSON without a trigger.
-fn default_origin() -> TriggerKind {
-    TriggerKind::User
-}
-
 /// One externally-triggered unit of work. Lives within a `Session` and
 /// owns a chain of `Step`s (in `baybo-trace`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,9 +198,6 @@ pub struct Turn {
     /// The owning session's root trigger, recorded as-is at creation.
     /// Not asserted against `input` — a `/compact` turn runs inside a
     /// `User`-trigger session and records `origin = User` honestly.
-    ///
-    /// The public JSON decoder accepts a missing trigger. Stored rows require one.
-    #[serde(default = "default_origin")]
     pub origin: TriggerKind,
     pub input: TurnInput,
     pub status: TurnStatus,
@@ -698,6 +690,13 @@ mod tests {
         assert_eq!(back.origin, j.origin);
         assert_eq!(back.input_kind(), j.input_kind());
         assert_eq!(back.session_id, j.session_id);
+    }
+
+    #[test]
+    fn turn_json_requires_origin() {
+        let mut json = serde_json::to_value(fresh_turn()).unwrap();
+        json.as_object_mut().unwrap().remove("origin");
+        assert!(serde_json::from_value::<Turn>(json).is_err());
     }
 
     #[test]

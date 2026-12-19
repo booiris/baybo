@@ -20,7 +20,6 @@ mod task;
 mod time;
 mod trace;
 mod turn;
-mod turn_migration;
 
 pub use agent_profile::SqliteAgentProfileStore;
 pub use blob::SqliteBlobStore;
@@ -195,46 +194,6 @@ fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> anyhow:
 /// change belongs both in the table's `CREATE` statement (fresh databases) and
 /// here (databases created from this baseline).
 const ADD_COLUMNS: &[AddColumn] = &[
-    AddColumn {
-        table: "turns",
-        column: "origin",
-        definition: "TEXT",
-    },
-    AddColumn {
-        table: "turns",
-        column: "status_detail",
-        definition: "TEXT",
-    },
-    AddColumn {
-        table: "turns",
-        column: "final_result",
-        definition: "TEXT",
-    },
-    AddColumn {
-        table: "turns",
-        column: "result_payload_hash",
-        definition: "BLOB",
-    },
-    AddColumn {
-        table: "turns",
-        column: "emitted_span_ids",
-        definition: "TEXT",
-    },
-    AddColumn {
-        table: "turns",
-        column: "created_subus_ns",
-        definition: "INTEGER NOT NULL DEFAULT 0",
-    },
-    AddColumn {
-        table: "turns",
-        column: "started_subus_ns",
-        definition: "INTEGER NOT NULL DEFAULT 0",
-    },
-    AddColumn {
-        table: "turns",
-        column: "ended_subus_ns",
-        definition: "INTEGER NOT NULL DEFAULT 0",
-    },
     AddColumn {
         table: "sessions",
         column: "token_anchor_model",
@@ -1629,9 +1588,6 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
     payload::migrate_text_hashes_to_blob(conn)?;
     drop_retired_schema_objects(conn)?;
     payload::install_refcount_triggers(conn)?;
-    if !has_column(conn, "turns_read", "result_payload_hash")? {
-        conn.execute("DROP VIEW IF EXISTS turns_read", [])?;
-    }
 
     // Views, indexes, and triggers are installed after migrations so future
     // entries may add columns that these objects reference. `IF NOT EXISTS`
@@ -1784,7 +1740,6 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("failed to create schema indexes and triggers: {e}"))?;
 
-    turn_migration::migrate(conn)?;
     search::rebuild_if_stale(conn)
         .map_err(|e| anyhow::anyhow!("search index rebuild failed: {e}"))?;
 
@@ -2521,17 +2476,8 @@ mod tests {
         let msg_json = serde_json::to_string(&msg.content).expect("serialize message");
 
         let turn_id = TurnId::new();
-        let turn_content = vec![ContentBlock::Text("turn body ".repeat(300))];
-        let turn_json = serde_json::json!({
-            "id": turn_id.to_string(),
-            "session_id": "s-legacy",
-            "origin": "user",
-            "input": {"kind": "user_chat", "content": turn_content},
-            "status": {"status": "completed"},
-            "created_at": "2026-08-01T00:00:00Z",
-            "started_at": "2026-08-01T00:00:00Z",
-            "ended_at": "2026-08-01T00:00:01Z",
-            "final_result": {"kind":"message", "content":[]}
+        let input_json = serde_json::json!({
+            "content": [ContentBlock::Text("turn body ".repeat(300))]
         })
         .to_string();
 
@@ -2591,7 +2537,6 @@ mod tests {
             conn.execute_batch(
                 r#"DROP VIEW IF EXISTS session_messages_read;
                    DROP VIEW IF EXISTS turns_read;
-                   ALTER TABLE turns ALTER COLUMN origin DROP NOT NULL;
                    DROP VIEW IF EXISTS steps_read;
                    DROP VIEW IF EXISTS spans_read;
                    DROP VIEW IF EXISTS span_events_read;
@@ -2621,7 +2566,7 @@ mod tests {
             payload::install_refcount_triggers(&conn).expect("legacy triggers");
 
             let (msg_h, msg_sz, msg_z) = legacy_zstd_entry(&msg_json);
-            let (turn_h, turn_sz, turn_z) = legacy_zstd_entry(&turn_json);
+            let (turn_h, turn_sz, turn_z) = legacy_zstd_entry(&input_json);
             let (step_h, step_sz, step_z) = legacy_zstd_entry(&step_json);
             let (span_h, span_sz, span_z) = legacy_zstd_entry(&span_json);
             let (ev_h, ev_sz, ev_z) = legacy_zstd_entry(&event_json);
@@ -2658,11 +2603,11 @@ mod tests {
             .expect("insert legacy messages");
             conn.execute(
                 "INSERT INTO turns \
-                 (id, session_id, kind, status_kind, created_at, data, data_payload_hash) \
-                 VALUES (?1, 's-legacy', 'user_chat', 'completed', 1, '{}', ?2)",
+                 (id, session_id, origin, kind, status_kind, created_at, data, data_payload_hash) \
+                 VALUES (?1, 's-legacy', 'user', 'user_chat', 'pending', 1, '{}', ?2)",
                 rusqlite::params![turn_id.to_string(), turn_h],
             )
-            .expect("insert legacy turn");
+            .expect("insert turn with a text payload hash");
             conn.execute(
                 "INSERT INTO steps (id, data, data_payload_hash) VALUES (?1, ?2, ?3)",
                 rusqlite::params![step_id.to_string(), step_proj, step_h],
@@ -2763,12 +2708,7 @@ mod tests {
 
         let turns = SqliteTurnStore::new(pool.clone());
         let row = turns.get(&turn_id).await.unwrap().unwrap();
-        let restored = baybo_turn::Turn::from_row(row).unwrap();
-        assert_eq!(
-            serde_json::to_value(&restored).unwrap(),
-            serde_json::to_value(serde_json::from_str::<baybo_turn::Turn>(&turn_json).unwrap())
-                .unwrap()
-        );
+        assert_eq!(row.input, input_json);
 
         let traces = SqliteTraceStore::new(pool.clone());
         assert_eq!(

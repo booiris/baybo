@@ -20,8 +20,8 @@ Turn answers **"what step is this operation at"**, not "what exactly did it do."
 ### Row format
 
 `TurnRow` separates the fields needed to run the state machine from the
-payloads needed to reconstruct a full `Turn`. The public JSON representation of `Turn`
-stays unchanged.
+payloads needed to reconstruct a full `Turn`. Both the SQLite row and the
+public JSON representation require an explicit `origin`.
 
 | SQLite columns | Contents and use |
 | --- | --- |
@@ -39,10 +39,6 @@ Changing status or completing a turn leaves its input untouched.
 `active_child_ids` selects only live descendants one level at a time.
 `wait_until_idle` combines the header with the local execution registry.
 Duplicate delivery still loads the full row to check the original input.
-
-SQLite [converts existing full snapshots](storage.md#turn-snapshots) once,
-including terminal Turns, before the pool opens. All runtime reads use the
-split format and require `origin`. Older binaries cannot read these rows.
 
 ### A Turn is the row; a chat turn is the subset the user sees
 

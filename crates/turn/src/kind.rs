@@ -153,11 +153,9 @@ pub enum TurnOutput {
     /// persisted `session_messages.ordinal` of that reply row, captured from the
     /// store append; it rides the `Completed` lifecycle event so the push
     /// dispatcher reads exactly this reply without a read-after-write poll.
-    /// `None` only when the turn ran with no durable store (ephemeral/test) or
-    /// for a legacy row persisted before this field existed.
+    /// `None` means no reply ordinal was recorded.
     Message {
         content: Vec<ContentBlock>,
-        #[serde(default)]
         ordinal: Option<i64>,
     },
     /// Structured payload (for tool-direct cron jobs, maintenance turns whose

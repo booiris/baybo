@@ -21,7 +21,7 @@ impl SqliteTurnStore {
 const HEADER_COLS: &str = "id, session_id, parent_turn_id, origin, kind, status_kind,
      created_at, started_at, ended_at, created_subus_ns, started_subus_ns, ended_subus_ns";
 
-pub(super) fn encode_body(body: String) -> Result<EncodedText> {
+fn encode_body(body: String) -> Result<EncodedText> {
     EncodedText::prepare(body, "{}".into()).map_err(StorageError::Internal)
 }
 
@@ -29,7 +29,7 @@ pub(super) fn encode_body(body: String) -> Result<EncodedText> {
 // putting per-turn timestamps in the content-addressed payload.
 const NS_PER_US: u32 = 1_000;
 
-pub(super) fn subus_ns(at: DateTime<Utc>) -> u32 {
+fn subus_ns(at: DateTime<Utc>) -> u32 {
     at.timestamp_subsec_nanos() % NS_PER_US
 }
 
@@ -744,15 +744,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_and_get() {
+    async fn split_turn_survives_reopen() {
         let tmpdir = tempfile::tempdir().unwrap();
-        let pool = SqlitePool::open(tmpdir.path().join("test.db"))
-            .await
+        let path = tmpdir.path().join("test.db");
+        let mut turn = test_turn();
+        turn.origin = TriggerKind::Cron;
+        turn.created_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        turn.emitted_span_ids.push(baybo_model::SpanId::new());
+        let _ = turn.start().unwrap();
+        let _ = turn
+            .cancel(
+                baybo_turn::CancelReason::UserStopped,
+                vec![baybo_model::SpanId::new()],
+            )
             .unwrap();
-        let store = SqliteTurnStore::new(pool);
-        let j = test_turn();
-        create(&store, &j).await;
-        assert_eq!(load(&store, &j.id).await.unwrap().id, j.id);
+        {
+            let store = SqliteTurnStore::new(SqlitePool::open(&path).await.unwrap());
+            create(&store, &turn).await;
+        }
+        let store = SqliteTurnStore::new(SqlitePool::open(&path).await.unwrap());
+        let restored = load(&store, &turn.id).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(restored).unwrap(),
+            serde_json::to_value(turn).unwrap()
+        );
     }
 
     #[tokio::test]
