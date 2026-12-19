@@ -30,7 +30,6 @@ rusqlite = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
-hex = { workspace = true }
 zstd = { workspace = true }
 unicode-normalization = { workspace = true }
 tokio = { workspace = true }
@@ -41,6 +40,7 @@ tracing = { workspace = true }
 baybo-session = { workspace = true, features = ["test-support"] }
 baybo-trace = { workspace = true }
 baybo-turn = { workspace = true }
+hex = { workspace = true }
 libc = { workspace = true }
 tempfile = { workspace = true }
 # `test-util` backs `#[tokio::test(start_paused = true)]` in the retry-backoff
