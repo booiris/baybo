@@ -3643,7 +3643,7 @@ export function ChatPage() {
                 </div>
               ) : null}
               {attachments.length > 0 ? (
-                <div className="flex flex-wrap gap-1.5 px-3 pt-2.5">
+                <div className="flex flex-wrap items-start gap-1.5 px-3 pt-2.5">
                   {attachments.map((a) =>
                     a.previewUrl ? (
                       <span key={a.localId} className="relative inline-flex shrink-0">

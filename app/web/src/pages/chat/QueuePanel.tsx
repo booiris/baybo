@@ -207,7 +207,7 @@ function QueuedRow({
           </span>
         ) : null}
         {item.attachments.length > 0 ? (
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap items-start gap-1.5">
             {item.attachments.map((a, i) =>
               a.kind === 'image' ? (
                 <div key={`${a.blob_id}-${i}`} className="max-h-16 overflow-hidden rounded-md">
