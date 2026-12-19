@@ -25,12 +25,32 @@ pub use baybo_store::{TurnRow, TurnStore};
 pub use cancel::CancelReason;
 pub use cancellation_registry::{TurnCancellationGuard, TurnIdle};
 pub use error::TurnError;
-pub use kind::{TurnInput, TurnInputKind, TurnOutput};
+pub use kind::{
+    ContentInput, CronInput, IssueRunInput, ResumeInput, SpawnedInput, TurnInput, TurnInputKind,
+    TurnOutput,
+};
 pub use lifecycle::{TurnLifecycle, TurnLifecycleEvent, TurnPhase, TurnStart};
 
 pub type Result<T> = std::result::Result<T, TurnError>;
 
 // ── TurnStatus ──────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnReason {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancellationDetails {
+    pub reason: CancelReason,
+    /// Spans that completed (or partially completed) before the
+    /// cancel. Reserved for a future prompt-assembly preamble that
+    /// surfaces them to the next turn's LLM; no consumer reads this
+    /// field today.
+    pub partial_artifacts: Vec<SpanId>,
+}
 
 /// Turn lifecycle status.
 ///
@@ -47,20 +67,9 @@ pub type Result<T> = std::result::Result<T, TurnError>;
 pub enum TurnStatus {
     Pending,
     InProgress,
-    Stuck {
-        reason: String,
-    },
-    Cancelled {
-        reason: CancelReason,
-        /// Spans that completed (or partially completed) before the
-        /// cancel. Reserved for a future prompt-assembly preamble that
-        /// surfaces them to the next turn's LLM; no consumer reads this
-        /// field today.
-        partial_artifacts: Vec<SpanId>,
-    },
-    Failed {
-        reason: String,
-    },
+    Stuck(TurnReason),
+    Cancelled(CancellationDetails),
+    Failed(TurnReason),
     Completed,
 }
 
@@ -82,9 +91,9 @@ impl TurnStatus {
         match self {
             TurnStatus::Pending => TurnStatusKind::Pending,
             TurnStatus::InProgress => TurnStatusKind::InProgress,
-            TurnStatus::Stuck { .. } => TurnStatusKind::Stuck,
-            TurnStatus::Cancelled { .. } => TurnStatusKind::Cancelled,
-            TurnStatus::Failed { .. } => TurnStatusKind::Failed,
+            TurnStatus::Stuck(_) => TurnStatusKind::Stuck,
+            TurnStatus::Cancelled(_) => TurnStatusKind::Cancelled,
+            TurnStatus::Failed(_) => TurnStatusKind::Failed,
             TurnStatus::Completed => TurnStatusKind::Completed,
         }
     }
@@ -353,9 +362,9 @@ impl Turn {
     pub fn fail(&mut self, reason: impl Into<String>) -> Result<TurnTransition> {
         let reason = reason.into();
         self.transition(
-            TurnStatus::Failed {
+            TurnStatus::Failed(TurnReason {
                 reason: reason.clone(),
-            },
+            }),
             None,
             Some(reason),
         )
@@ -367,10 +376,10 @@ impl Turn {
         partial_artifacts: Vec<SpanId>,
     ) -> Result<TurnTransition> {
         self.transition(
-            TurnStatus::Cancelled {
+            TurnStatus::Cancelled(CancellationDetails {
                 reason,
                 partial_artifacts,
-            },
+            }),
             None,
             None,
         )
@@ -385,10 +394,10 @@ impl Turn {
         at: DateTime<Utc>,
     ) -> Result<TurnTransition> {
         self.transition_at(
-            TurnStatus::Cancelled {
+            TurnStatus::Cancelled(CancellationDetails {
                 reason,
                 partial_artifacts,
-            },
+            }),
             None,
             None,
             at,
@@ -398,9 +407,9 @@ impl Turn {
     pub fn stuck(&mut self, reason: impl Into<String>) -> Result<TurnTransition> {
         let reason = reason.into();
         self.transition(
-            TurnStatus::Stuck {
+            TurnStatus::Stuck(TurnReason {
                 reason: reason.clone(),
-            },
+            }),
             None,
             Some(reason),
         )
@@ -439,9 +448,9 @@ mod tests {
     use baybo_model::ContentBlock;
 
     fn user_chat_input() -> TurnInput {
-        TurnInput::UserChat {
+        TurnInput::UserChat(ContentInput {
             content: vec![ContentBlock::Text("hi".into())],
-        }
+        })
     }
 
     fn fresh_turn() -> Turn {
@@ -532,9 +541,9 @@ mod tests {
         let j = Turn::new(
             SessionId::from("s"),
             TriggerKind::Cron,
-            TurnInput::Spawned {
+            TurnInput::Spawned(SpawnedInput {
                 initial_prompt: vec![],
-            },
+            }),
             None,
         );
         assert_eq!(j.input_kind(), TurnInputKind::Spawned);
@@ -592,7 +601,7 @@ mod tests {
         let mut j = fresh_turn();
         j.start().unwrap();
         let t = j.fail("timeout").unwrap();
-        assert!(matches!(t.to, TurnStatus::Failed { .. }));
+        assert!(matches!(t.to, TurnStatus::Failed(_)));
         assert!(j.is_terminal());
         assert!(j.ended_at.is_some());
     }
@@ -604,10 +613,10 @@ mod tests {
         let span = SpanId::new();
         j.cancel(CancelReason::UserPreempt, vec![span]).unwrap();
         match &j.status {
-            TurnStatus::Cancelled {
+            TurnStatus::Cancelled(CancellationDetails {
                 reason,
                 partial_artifacts,
-            } => {
+            }) => {
                 assert_eq!(*reason, CancelReason::UserPreempt);
                 assert_eq!(partial_artifacts.as_slice(), &[span]);
             }
@@ -620,7 +629,7 @@ mod tests {
     fn cancel_from_pending() {
         let mut j = fresh_turn();
         j.cancel(CancelReason::ParentDeleted, vec![]).unwrap();
-        assert!(matches!(j.status, TurnStatus::Cancelled { .. }));
+        assert!(matches!(j.status, TurnStatus::Cancelled(_)));
     }
 
     #[test]
@@ -628,7 +637,7 @@ mod tests {
         let mut j = fresh_turn();
         j.start().unwrap();
         j.stuck("hung").unwrap();
-        assert!(matches!(j.status, TurnStatus::Stuck { .. }));
+        assert!(matches!(j.status, TurnStatus::Stuck(_)));
         assert!(j.start().is_err());
         let t = j.recover("watchdog").unwrap();
         assert!(matches!(t.to, TurnStatus::InProgress));
@@ -641,7 +650,7 @@ mod tests {
         j.start().unwrap();
         j.stuck("hung").unwrap();
         j.cancel(CancelReason::ParentCancelled, vec![]).unwrap();
-        assert!(matches!(j.status, TurnStatus::Cancelled { .. }));
+        assert!(matches!(j.status, TurnStatus::Cancelled(_)));
     }
 
     #[test]
@@ -721,12 +730,14 @@ mod tests {
                 assert!(data.get(key).is_none(), "{key} duplicated in data");
             }
             assert!(data.get("content").is_some());
+            let mut expected = serde_json::to_value(&turn.status).unwrap();
+            let fields = expected.as_object_mut().unwrap();
+            assert_eq!(fields.remove("status").unwrap(), row.header.status_kind);
+            assert_eq!(row.status_detail.is_none(), fields.is_empty());
             if let Some(detail) = &row.status_detail {
-                assert!(
-                    serde_json::from_str::<serde_json::Value>(detail)
-                        .unwrap()
-                        .get("status")
-                        .is_none()
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(detail).unwrap(),
+                    expected
                 );
             }
             let loaded = Turn::from_row(row).unwrap();
@@ -753,19 +764,46 @@ mod tests {
     }
 
     #[test]
-    fn row_rejects_conflicting_tags() {
+    fn row_rejects_conflicting_tags_and_positional_fields() {
         let turn = fresh_turn();
-        let mut row = turn.to_row().unwrap();
-        row.input = serde_json::json!({"kind":"compact","content":[]}).to_string();
-        assert!(Turn::from_row(row).is_err());
+        for bad in [
+            r#"{"kind":"compact","content":[]}"#,
+            "[[]]",
+            r#"{"content":[],"content":[]}"#,
+        ] {
+            let mut row = turn.to_row().unwrap();
+            row.input = bad.into();
+            assert!(Turn::from_row(row).is_err());
+        }
+        for bad in [r#"{"status":"pending"}"#, "[]"] {
+            let mut row = turn.to_row().unwrap();
+            row.status_detail = Some(bad.into());
+            assert!(Turn::from_row(row).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_payloads_keep_their_distinct_wire_tags() {
+        for kind in ["user_chat", "cron_notification", "subagent_notification"] {
+            let wire = serde_json::json!({"kind": kind, "content": []});
+            let input: TurnInput = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(input.input_kind()).unwrap(), kind);
+            assert_eq!(serde_json::to_value(input).unwrap(), wire);
+        }
+        for status in ["failed", "stuck"] {
+            let wire = serde_json::json!({"status": status, "reason": "timeout"});
+            let value: TurnStatus = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(value.kind().as_snake_case(), status);
+            assert_eq!(serde_json::to_value(value).unwrap(), wire);
+        }
     }
 
     #[test]
     fn turn_status_round_trips_through_serde() {
-        let s = TurnStatus::Cancelled {
+        let s = TurnStatus::Cancelled(CancellationDetails {
             reason: CancelReason::SystemCrash,
             partial_artifacts: vec![SpanId::new()],
-        };
+        });
         let json = serde_json::to_string(&s).unwrap();
         let back: TurnStatus = serde_json::from_str(&json).unwrap();
         assert_eq!(back.kind(), s.kind());

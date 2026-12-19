@@ -1,5 +1,5 @@
+use super::time::{from_parts, subus_ns};
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::types::Value;
 
 use super::payload::EncodedText;
@@ -23,21 +23,6 @@ const HEADER_COLS: &str = "id, session_id, parent_turn_id, origin, kind, status_
 
 fn encode_body(body: String) -> Result<EncodedText> {
     EncodedText::prepare(body, "{}".into()).map_err(StorageError::Internal)
-}
-
-// Keep exact instants (including recovery's trace timestamps) without
-// putting per-turn timestamps in the content-addressed payload.
-const NS_PER_US: u32 = 1_000;
-
-fn subus_ns(at: DateTime<Utc>) -> u32 {
-    at.timestamp_subsec_nanos() % NS_PER_US
-}
-
-fn turn_time(us: i64, ns: u32) -> anyhow::Result<DateTime<Utc>> {
-    anyhow::ensure!(ns < NS_PER_US, "invalid turn timestamp remainder");
-    super::time::from_us(us)
-        .and_then(|at| at.checked_add_signed(TimeDelta::nanoseconds(ns.into())))
-        .ok_or_else(|| anyhow::anyhow!("turn timestamp out of range"))
 }
 
 /// Shared by recovery, activity and interruption queries. The enum parity
@@ -66,12 +51,12 @@ const HEADER: RowDecoder<TurnHeader> = RowDecoder {
             parent_turn_id: parent_turn_id.map(parse_turn_id).transpose()?,
             kind: row.get("kind")?,
             status_kind: row.get("status_kind")?,
-            created_at: turn_time(created_at, row.get("created_subus_ns")?)?,
+            created_at: from_parts(created_at, row.get("created_subus_ns")?)?,
             started_at: started_at
-                .map(|us| turn_time(us, row.get("started_subus_ns")?))
+                .map(|us| from_parts(us, row.get("started_subus_ns")?))
                 .transpose()?,
             ended_at: ended_at
-                .map(|us| turn_time(us, row.get("ended_subus_ns")?))
+                .map(|us| from_parts(us, row.get("ended_subus_ns")?))
                 .transpose()?,
         })
     },
@@ -525,7 +510,7 @@ mod tests {
     }
     use super::*;
     use baybo_model::{ContentBlock, TriggerKind};
-    use baybo_turn::{Turn, TurnInput, TurnStatus};
+    use baybo_turn::{ContentInput, Turn, TurnInput, TurnStatus};
 
     fn update(turn: &Turn, expected: &str) -> TurnUpdate {
         let row = turn.to_row().unwrap();
@@ -544,9 +529,9 @@ mod tests {
         Turn::new(
             SessionId::from("sess-1"),
             TriggerKind::User,
-            TurnInput::UserChat {
+            TurnInput::UserChat(ContentInput {
                 content: vec![ContentBlock::Text("hi".into())],
-            },
+            }),
             None,
         )
     }
@@ -702,10 +687,7 @@ mod tests {
             complete.is_ok(),
             matches!(winner.status, TurnStatus::Completed)
         );
-        assert_eq!(
-            fail.is_ok(),
-            matches!(winner.status, TurnStatus::Failed { .. })
-        );
+        assert_eq!(fail.is_ok(), matches!(winner.status, TurnStatus::Failed(_)));
         if complete.is_ok() {
             assert_eq!(
                 phase,
@@ -749,7 +731,7 @@ mod tests {
         let path = tmpdir.path().join("test.db");
         let mut turn = test_turn();
         turn.origin = TriggerKind::Cron;
-        turn.created_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        turn.created_at = chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
         turn.emitted_span_ids.push(baybo_model::SpanId::new());
         let _ = turn.start().unwrap();
         let _ = turn
@@ -778,9 +760,9 @@ mod tests {
         let store = std::sync::Arc::new(SqliteTurnStore::new(pool.clone()));
         let lc = TurnLifecycle::new(store.clone());
         let mut parent = test_turn();
-        parent.input = TurnInput::UserChat {
+        parent.input = TurnInput::UserChat(ContentInput {
             content: vec![ContentBlock::Text("compress me ".repeat(2000))],
-        };
+        });
         let mut child = parent.clone();
         child.id = TurnId::new();
         child.session_id = SessionId::from("child");
@@ -855,13 +837,13 @@ mod tests {
             .unwrap();
         let store = SqliteTurnStore::new(pool.clone());
         let mut first = test_turn();
-        first.input = TurnInput::UserChat {
+        first.input = TurnInput::UserChat(ContentInput {
             content: vec![ContentBlock::Text("same content ".repeat(2000))],
-        };
+        });
         let mut second = first.clone();
         second.id = TurnId::new();
         second.session_id = SessionId::from("another");
-        second.created_at += TimeDelta::nanoseconds(1234);
+        second.created_at += chrono::TimeDelta::nanoseconds(1234);
         second.start().unwrap();
         create(&store, &first).await;
         create(&store, &second).await;
@@ -901,9 +883,9 @@ mod tests {
             .unwrap();
         let store = SqliteTurnStore::new(pool.clone());
         let mut turn = test_turn();
-        turn.input = TurnInput::UserChat {
+        turn.input = TurnInput::UserChat(ContentInput {
             content: vec![ContentBlock::Text("first body ".repeat(2_000))],
-        };
+        });
         create(&store, &turn).await;
         let lc =
             baybo_turn::TurnLifecycle::new(std::sync::Arc::new(SqliteTurnStore::new(pool.clone())));
@@ -1060,9 +1042,9 @@ mod tests {
             Turn::new(
                 s.clone(),
                 TriggerKind::User,
-                TurnInput::UserChat {
+                TurnInput::UserChat(ContentInput {
                     content: vec![ContentBlock::Text("hi".into())],
-                },
+                }),
                 None,
             )
         };
@@ -1110,9 +1092,9 @@ mod tests {
             Turn::new(
                 s.clone(),
                 TriggerKind::User,
-                TurnInput::UserChat {
+                TurnInput::UserChat(ContentInput {
                     content: vec![ContentBlock::Text("hi".into())],
-                },
+                }),
                 None,
             )
         };

@@ -11,7 +11,7 @@ use baybo_model::{
 };
 use baybo_session::SessionManager;
 use baybo_subagent::{SpawnedSubagent, SubagentRun};
-use baybo_turn::{CancelReason, TurnInput, TurnLifecycle, TurnOutput, TurnSpec};
+use baybo_turn::{CancelReason, SpawnedInput, TurnInput, TurnLifecycle, TurnOutput, TurnSpec};
 use baybo_workspace::WorkspacePaths;
 use chrono::Utc;
 use futures::{FutureExt, StreamExt};
@@ -598,9 +598,9 @@ async fn run_external_agent_turn(
     let spec = TurnSpec {
         session_id: child_session_id.clone(),
         origin: turn_ctx.trigger_kind,
-        input: TurnInput::Spawned {
+        input: TurnInput::Spawned(SpawnedInput {
             initial_prompt: vec![ContentBlock::Text(request.task.clone())],
-        },
+        }),
         parent_turn_id: Some(turn_ctx.parent_turn_id),
     };
     let (turn_id, _guard) = match turn_ctx.lifecycle.begin_fresh(spec, &request.cancel).await {
@@ -1000,7 +1000,9 @@ mod external_agent_cap_tests {
 #[cfg(test)]
 mod resume_validation_tests {
     use super::*;
-    use baybo_model::{ChannelType, SessionState, SpanId, TriggerSource, TurnId, User};
+    use baybo_model::{
+        ChannelType, CronTrigger, SessionState, SpanId, TriggerSource, TurnId, User,
+    };
     use chrono::Utc;
 
     fn mk_parent(id: &str) -> Session {
@@ -1050,13 +1052,13 @@ mod resume_validation_tests {
 
     fn mk_cron(id: &str, conversation: bool) -> Session {
         let mut s = mk_parent(id);
-        s.trigger = TriggerSource::Cron {
+        s.trigger = TriggerSource::Cron(CronTrigger {
             cron_job_id: "job-1".into(),
             origin_session_id: None,
             conversation,
             job_title: None,
             project_id: None,
-        };
+        });
         s
     }
 

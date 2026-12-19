@@ -586,7 +586,7 @@ async fn subscribe_hydrates_turn_state_snapshot() {
         .start_turn(
             session.id.clone(),
             baybo_model::TriggerKind::User,
-            baybo_turn::TurnInput::UserChat { content: vec![] },
+            baybo_turn::TurnInput::UserChat(baybo_turn::ContentInput { content: vec![] }),
             None,
         )
         .await

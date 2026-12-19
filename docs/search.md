@@ -36,7 +36,6 @@ CREATE VIRTUAL TABLE message_fts USING fts5(
     segmented,
     session_id UNINDEXED,
     ordinal    UNINDEXED,
-    channel    UNINDEXED,
     tokenize   = 'unicode61',
     detail     = 'full'
 );
@@ -65,32 +64,18 @@ removes the failure mode entirely.
 at query time, over its primary-key index — nothing to keep in sync, nothing to drift. In particular
 compaction stamping `superseded_by` touches no FTS row.
 
-**`channel` is the one snapshot**, resolved from `sessions` inside the insert statement. Every
-session's prose is indexed — a chat, a cron fire, a subagent's own run — so scope is the caller's
-choice, and `channel` is the axis to choose on. It is the same axis the chat list scopes with
-(`WHERE json_extract(data,'$.channel') = 'owner'`), and it is what separates a subagent's session
-(`subagent`, from `SUBAGENT_CHANNEL_TAG`) from the conversation that spawned it.
-
-It is a snapshot for one reason: **`channel` is the only scope axis `sessions` does not carry as a
-flat column** — it lives in the `data` blob, so joining for it costs a `json_extract` per row
-(measured: 0.163 ms → 0.367 ms). Everything else is flat and is joined, never stored:
-
-| axis | where | why not a column here |
-|---|---|---|
-| `role`, `created_at`, `superseded_by` | `session_messages` | already joined |
-| `hidden`, `archived`, `pinned`, `folder_id` | `sessions`, flat | **mutable at runtime** — a snapshot drifts the moment a user hides a conversation, and the fingerprint only rebuilds on a segmenter change |
-| `lineage_kind`, `trigger_kind` | `sessions`, flat | free in the same join; `lineage_kind='subagent'` is also redundant with `channel='subagent'` (33 sessions, both) |
-
-Being a snapshot, `channel` is the one thing here that can drift: **a future migration that rewrites
-`sessions.channel` must bump `SEGMENTER_FINGERPRINT`** so the rebuild re-snapshots it. The one-time
-owner collapse in `init_db` is already covered — the rebuild runs after it.
+**Search resolves channel scope from `sessions.channel` at query time.** The same
+join supplies visibility and trigger information. A channel change takes effect
+immediately for both message and title searches. The message query uses a left
+join so a message without a session row remains searchable without a channel
+filter. Its returned channel is the empty string.
 
 ## The segmenter
 
 ```rust
 /// Bump on any change to `segment`'s output shape, `is_unigram_script`'s ranges,
 /// or the shape of either index table (`message_fts`, `session_title_fts`).
-const SEGMENTER_FINGERPRINT: &str = "unigram-u61-v3";
+const SEGMENTER_FINGERPRINT: &str = "unigram-u61-v4";
 
 /// Applied at BOTH the ingest seam and the query seam. NFD Hangul decomposes to
 /// conjoining jamo (U+1100..), which is in no range below, so `segment` no-ops and
@@ -233,8 +218,8 @@ the migration mechanism, for rows **and columns**: on a fresh database the stamp
 initial build takes the same path. `mod.rs`'s `ALTER TABLE`-only migration list needs no entry.
 
 **Bump the fingerprint for any index-side change** — the segmenter, `is_unigram_script`'s ranges,
-`is_searchable`, either table's columns (adding `session_title_fts` is what took it to `v3`), or a
-migration that rewrites `sessions.channel` or `sessions.title`. **One fingerprint owns both tables.**
+`is_searchable`, either table’s columns (v4 removes the message channel snapshot), or a
+migration that rewrites `sessions.title`. **One fingerprint owns both tables.**
 They share the segmenter, so a segmenter change must rebuild both; and a second stamp would let one
 table be rebuilt against a pipeline the other was never rebuilt for, which is the half-stale state
 the stamp exists to rule out. A rebuild of the title table is one row per titled session, so riding
@@ -310,13 +295,13 @@ conversation takes effect on the next query, with no reindex and no fingerprint 
 `include_cron_workspaces` is the axis the other three do not cover, and it exists because the corpus
 is wider than any client's list. A cron fire that is **not a conversation of its own** — a one-shot's
 private workspace, or any fire from before recurring fires became conversations — is dropped by
-`/v1/chat/sessions` (`is_private_cron_session`) and 404s on the REST attach path. Its prose is still
+`/v1/chat/sessions` (`TriggerSource::is_private_cron_session`) and 404s on the REST attach path. Its prose is still
 indexed (`MessageSource::Cron` is searchable), so without this flag search returns conversations no
 client can list, and the phone can then subscribe to and even post into them — the read path
 (`load_scoped_chat_session`) and the device channel's `Subscribe` both scope by channel **only**.
 A *recurring* fire is a real conversation and is never affected.
 
-The predicate mirrors `is_private_cron_session` in SQL:
+The predicate mirrors `TriggerSource::is_private_cron_session` in SQL:
 
 ```sql
 AND (?6 OR NOT (COALESCE(s.trigger_kind, '') = 'cron'
@@ -388,10 +373,8 @@ CREATE VIRTUAL TABLE session_title_fts USING fts5(
 Same `normalize()` + `segment()` on the way in, same `build_match()` on the way out, so a title
 gets exactly the semantics a message does: Han substring, Latin word-plus-prefix. Like
 `message_fts` it carries its own segmented text and is owned by `rebuild_if_stale`, not `init_db`'s
-`execute_batch`, for the same reasons. Unlike `message_fts` there is **no channel snapshot**: a title
-lives *on* the `sessions` row, so every scope axis is joined live, `channel` included (`sessions` has
-a flat `channel` column that `save` writes, so the join needs no `json_extract`). The query is an
-inner join — a title row without its session has nothing to return.
+`execute_batch`, for the same reasons. The title query reads the same session columns as the message
+query using an inner join — a title row without its session has nothing to return.
 
 **A title is mutable, so it is reindexed, not snapshotted.** Messages are append-only, so indexing
 them once at insert is enough. A title is renamed by the user and filled in by the auto-titler after

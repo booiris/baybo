@@ -1529,7 +1529,7 @@ mod tests {
     /// still do their job there, so trimming by hand would be a slow leak.
     #[test]
     fn a_card_s_run_loses_the_background_knobs_and_nothing_else() {
-        use baybo_model::TriggerSource;
+        use baybo_model::{IssueTrigger, TriggerSource};
 
         let tool = SpawnSubagentTool::from_config(SpawnSubagentToolConfig {
             spawner: unwired_spawner(),
@@ -1581,11 +1581,11 @@ mod tests {
         }
         assert!(nested["properties"].get("prompt").is_some());
         let chat = names(&TriggerSource::User);
-        let run = names(&TriggerSource::Issue {
+        let run = names(&TriggerSource::Issue(IssueTrigger {
             project_id: baybo_model::ProjectId::generate(),
             issue_id: baybo_model::IssueId::generate(),
             number: 1,
-        });
+        }));
         assert!(!chat.is_empty(), "the schema must have properties at all");
 
         let missing: Vec<&String> = chat.iter().filter(|p| !run.contains(p)).collect();

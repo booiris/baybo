@@ -47,7 +47,7 @@ pub struct CronTriggerEvent {
     pub project_id: Option<baybo_model::ProjectId>,
     /// The session that originally registered the cron job (if any).
     /// Symmetric to `create_spawned_session` lineage: lets the
-    /// downstream actor stamp `TriggerSource::Cron { origin_session_id }`
+    /// downstream actor set [`baybo_model::CronTrigger::origin_session_id`]
     /// on the produced session so trace queries can walk back to
     /// "what user action created this cron job" — and, for a one-shot, so
     /// the fire's result can be delivered back into that conversation.

@@ -115,13 +115,18 @@ impl SessionStore for MemorySessionStore {
         let mut data = self.data.lock();
         let mut to_store = session.clone();
         // Flat columns are owned by targeted setters; preserve them across
-        // stale full-blob saves.
+        // stale actor saves.
         if let Some(existing) = data.get(&session.id) {
             to_store.hidden = existing.hidden;
             to_store.pinned = existing.pinned;
             to_store.archived = existing.archived;
             to_store.folder_id = existing.folder_id.clone();
             to_store.title = existing.title.clone();
+            to_store.state.last_llm = existing.state.last_llm.clone();
+            to_store.state.last_model = existing.state.last_model.clone();
+            to_store.state.last_effort = existing.state.last_effort.clone();
+            to_store.state.agent_id = existing.state.agent_id.clone();
+            to_store.state.agent_framework = existing.state.agent_framework;
         }
         data.insert(session.id.clone(), to_store);
         Ok(())

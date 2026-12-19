@@ -7,7 +7,7 @@ use crate::cancellation_registry::{TurnCancellationGuard, TurnCancellationRegist
 use crate::{
     CancelReason, Turn, TurnError, TurnIdle, TurnInputKind, TurnOutput, TurnSpec, TurnStatusKind,
 };
-use crate::{TurnStatus, store::TurnState};
+use crate::{CancellationDetails, TurnReason, TurnStatus, store::TurnState};
 use baybo_model::{SessionId, SpanId, TurnId};
 use baybo_store::{StorageError, TurnStore};
 use chrono::Utc;
@@ -250,9 +250,9 @@ impl TurnLifecycle {
     pub async fn fail(&self, turn_id: &TurnId, reason: impl Into<String>) -> Result<()> {
         self.apply(
             self.load_state(turn_id).await?,
-            TurnStatus::Failed {
+            TurnStatus::Failed(TurnReason {
                 reason: reason.into(),
-            },
+            }),
             None,
             Some(TurnPhase::Failed),
         )
@@ -302,10 +302,10 @@ impl TurnLifecycle {
         } else {
             self.cancellation.cancel(&turn.id, reason, artifacts)
         };
-        let target = TurnStatus::Cancelled {
+        let target = TurnStatus::Cancelled(CancellationDetails {
             reason,
             partial_artifacts: artifacts,
-        };
+        });
         while !turn.status.is_terminal() {
             if self
                 .commit(
@@ -354,7 +354,7 @@ impl TurnLifecycle {
         let reason = reason.into();
         self.apply(
             self.load_state(turn_id).await?,
-            TurnStatus::Stuck { reason },
+            TurnStatus::Stuck(TurnReason { reason }),
             None,
             None,
         )
@@ -637,14 +637,14 @@ impl TurnLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TurnInput;
     use crate::test_support::MemoryTurnStore;
+    use crate::{ContentInput, SpawnedInput, TurnInput};
     use baybo_model::{ContentBlock, TriggerKind};
 
     fn user_chat_input() -> TurnInput {
-        TurnInput::UserChat {
+        TurnInput::UserChat(ContentInput {
             content: vec![ContentBlock::Text("hi".into())],
-        }
+        })
     }
 
     fn dummy_output() -> crate::TurnOutput {
@@ -714,10 +714,10 @@ mod tests {
         assert_eq!(winner.started_at, started);
         assert_eq!(
             winner.status,
-            TurnStatus::Cancelled {
+            TurnStatus::Cancelled(CancellationDetails {
                 reason: CancelReason::UserStopped,
                 partial_artifacts: vec![artifact],
-            }
+            })
         );
         assert_eq!(events.try_recv().unwrap().phase, TurnPhase::Started);
         assert_eq!(events.try_recv().unwrap().phase, TurnPhase::Cancelled);
@@ -825,9 +825,9 @@ mod tests {
                 .start_turn(
                     SessionId::from(format!("child-of-{trigger:?}")),
                     trigger,
-                    TurnInput::Spawned {
+                    TurnInput::Spawned(SpawnedInput {
                         initial_prompt: vec![ContentBlock::Text("task".into())],
-                    },
+                    }),
                     None,
                 )
                 .await
@@ -847,9 +847,9 @@ mod tests {
             .start_turn(
                 SessionId::from("cron-session"),
                 TriggerKind::Cron,
-                TurnInput::UserChat {
+                TurnInput::UserChat(ContentInput {
                     content: vec![ContentBlock::Text("hi".into())],
-                },
+                }),
                 None,
             )
             .await
@@ -940,10 +940,10 @@ mod tests {
             .unwrap();
         let loaded = lc.get(&turn.id).await.unwrap().unwrap();
         match loaded.status {
-            TurnStatus::Cancelled {
+            TurnStatus::Cancelled(CancellationDetails {
                 reason,
                 partial_artifacts,
-            } => {
+            }) => {
                 assert_eq!(reason, CancelReason::UserPreempt);
                 assert_eq!(partial_artifacts, vec![span]);
             }

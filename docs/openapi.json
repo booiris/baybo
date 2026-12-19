@@ -1349,7 +1349,7 @@
           {
             "name": "include_cron",
             "in": "query",
-            "description": "Include **every** cron-triggered session, not just the ones that are\nconversations in their own right. Defaults to false.\n\nA recurring fire opens a real conversation (`TriggerSource::Cron\n{ conversation: true }`) and is listed like any other. What this flag\nadmits is the rest: one-shot fire sessions — private workspaces whose\nresult is reported into the conversation that scheduled them — and\nhistorical fires from before that distinction existed. An operator\nescape hatch, not a chat-sidebar affordance.",
+            "description": "Include private cron workspaces, including one-shot fires and older\nfires without a conversation. Defaults to false. Recurring fires that\nopen a conversation are included by default.",
             "required": false,
             "schema": {
               "type": "boolean"

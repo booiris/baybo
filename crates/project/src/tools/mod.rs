@@ -113,7 +113,7 @@ fn source_key(ctx: &ToolContext, suffix: Option<&str>) -> Option<String> {
 fn filed_from(ctx: &ToolContext) -> Option<IssueId> {
     ctx.session_trigger
         .issue()
-        .map(|(_, issue_id, _)| issue_id.clone())
+        .map(|issue| issue.issue_id.clone())
 }
 
 fn status_schema(description: &str) -> Value {

@@ -51,8 +51,7 @@ use baybo_model::human_ask::AskStepSummary;
 use baybo_model::{
     AgentBinding, AgentFramework, ApprovalDecision, ChannelType, ChatMessage, ContentBlock,
     ControlEvent, ControlEventKind, FolderId, FolderSummary, LineageKind, Role, Session, SessionId,
-    TOOL_DENIED_INFIX, TOOL_DENIED_PREFIX, TOOL_RESULT_ERROR_PREFIX, ThinkingContent,
-    TriggerSource, User,
+    TOOL_DENIED_INFIX, TOOL_DENIED_PREFIX, TOOL_RESULT_ERROR_PREFIX, ThinkingContent, User,
 };
 use baybo_session::SessionError;
 use baybo_session::search::{
@@ -114,15 +113,9 @@ pub struct ListSessionsQuery {
     /// Include hidden sessions in the response. Defaults to false.
     #[serde(default)]
     pub include_hidden: bool,
-    /// Include **every** cron-triggered session, not just the ones that are
-    /// conversations in their own right. Defaults to false.
-    ///
-    /// A recurring fire opens a real conversation (`TriggerSource::Cron
-    /// { conversation: true }`) and is listed like any other. What this flag
-    /// admits is the rest: one-shot fire sessions — private workspaces whose
-    /// result is reported into the conversation that scheduled them — and
-    /// historical fires from before that distinction existed. An operator
-    /// escape hatch, not a chat-sidebar affordance.
+    /// Include private cron workspaces, including one-shot fires and older
+    /// fires without a conversation. Defaults to false. Recurring fires that
+    /// open a conversation are included by default.
     #[serde(default)]
     pub include_cron: bool,
 }
@@ -1089,7 +1082,7 @@ async fn list_sessions(
         .into_iter()
         .filter(|s| query.include_hidden || !s.hidden)
         .filter(|s| !s.trigger.is_issue_session())
-        .filter(|s| query.include_cron || !is_private_cron_session(s))
+        .filter(|s| query.include_cron || !s.trigger.is_private_cron_session())
         .collect();
     // One grouped scan for every per-session aggregate the sidebar
     // needs (first-line previews, second-line tail windows, unread
@@ -1148,7 +1141,7 @@ async fn list_sessions(
 }
 
 /// The cron job this row groups under, or `None` for anything that is not a
-/// listed cron fire. Keyed off [`TriggerSource::is_cron_conversation`], not the
+/// listed cron fire. Keyed off [`baybo_model::TriggerSource::is_cron_conversation`], not the
 /// bare trigger kind: a one-shot's private workspace is not a conversation and
 /// must never surface a group (it is not in the list at all — this keeps the two
 /// facts from drifting apart).
@@ -3234,7 +3227,7 @@ async fn load_readable_subagent_session(
     if root.lineage.is_some() {
         return Err(not_found());
     }
-    if root.channel != chat_list_channel(authed) || is_private_cron_session(&root) {
+    if root.channel != chat_list_channel(authed) || root.trigger.is_private_cron_session() {
         return Err(not_found());
     }
     Ok((sid, child))
@@ -3256,7 +3249,7 @@ async fn load_readable_parent_session(
     authed: Option<&AuthedClient>,
 ) -> Result<(SessionId, Session)> {
     match load_scoped_chat_session(state, session_id, authed).await {
-        Ok((sid, session)) if !is_private_cron_session(&session) => Ok((sid, session)),
+        Ok((sid, session)) if !session.trigger.is_private_cron_session() => Ok((sid, session)),
         _ => load_readable_subagent_session(state, session_id, authed).await,
     }
 }
@@ -3322,22 +3315,13 @@ pub(crate) fn broadcast_session_list_stale(state: &AdminState, channel: &Channel
     }
 }
 
-/// Whether a cron fire owns no conversation the user can read or continue.
-///
-/// This covers one-shot private workspaces and historical fires from before
-/// recurring fires became conversations. A recurring fire's session *is* its
-/// notification, so it is listed and replyable like any other conversation.
-pub(crate) fn is_private_cron_session(session: &Session) -> bool {
-    matches!(session.trigger, TriggerSource::Cron { .. }) && !session.trigger.is_cron_conversation()
-}
-
 /// Whether a session belongs outside the global chat surface.
 ///
 /// Private cron workspaces have no conversation of their own. An issue
 /// session is reached through its card and transcript, never through the
 /// global chat list.
 pub(crate) fn is_excluded_from_global_chat(session: &Session) -> bool {
-    session.trigger.is_issue_session() || is_private_cron_session(session)
+    session.trigger.is_issue_session() || session.trigger.is_private_cron_session()
 }
 
 async fn transcript_attachments(

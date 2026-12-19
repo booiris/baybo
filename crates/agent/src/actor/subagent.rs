@@ -188,7 +188,7 @@ mod tests {
     use baybo_channels::OutgoingMessage;
     use baybo_model::{ChannelType, MessageMetadata, TriggerKind};
     use baybo_turn::test_support::MemoryTurnStore;
-    use baybo_turn::{TurnInput, TurnOutput};
+    use baybo_turn::{SpawnedInput, TurnInput, TurnOutput};
     use std::time::Duration;
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
@@ -256,9 +256,9 @@ mod tests {
             .start_turn(
                 SessionId::from(CHILD_SESSION),
                 TriggerKind::User,
-                TurnInput::Spawned {
+                TurnInput::Spawned(SpawnedInput {
                     initial_prompt: vec![ContentBlock::Text("task".into())],
-                },
+                }),
                 None,
             )
             .await

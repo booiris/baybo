@@ -3728,8 +3728,8 @@ mod tests {
         pool.interact_write("test.session_row", move |conn| {
             conn.execute(
                 "INSERT INTO sessions \
-                     (id, root_session_id, trigger_kind, created_at, last_active, data) \
-                 VALUES (?1, ?2, 'issue', 0, 0, ?3)",
+                     (id, root_session_id, trigger_kind, channel, created_at, last_active, data) \
+                 VALUES (?1, ?2, 'issue', 'tui', 0, 0, ?3)",
                 rusqlite::params![id, root, trigger],
             )?;
             Ok(())

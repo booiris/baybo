@@ -13,7 +13,7 @@ The `TurnStore` trait and `TurnRow` live in `baybo-store`. This crate owns
 `baybo-storage` treats the JSON payload as opaque and depends on
 `baybo-turn` only in tests.
 
-Turn answers **"what step is this operation at"**, not "what exactly did it do." Detailed input/output is recorded by `trace`. Each turn carries its own `final_result` for the final contractual value, but progress messages emitted mid-turn live in the trace tree — `Turn.emitted_span_ids` is an index, not a copy. Spans completed before a cancel are tracked separately on `TurnStatus::Cancelled { reason, partial_artifacts }`, not as a top-level `Turn` field.
+Turn answers **"what step is this operation at"**, not "what exactly did it do." Detailed input/output is recorded by `trace`. Each turn carries its own `final_result` for the final contractual value, but progress messages emitted mid-turn live in the trace tree — `Turn.emitted_span_ids` is an index, not a copy. Spans completed before a cancel are tracked separately on `TurnStatus::Cancelled(CancellationDetails)`, not as a top-level `Turn` field.
 
 ## Design Decisions
 
@@ -31,6 +31,13 @@ public JSON representation require an explicit `origin`.
 | `status_kind`, `status_detail` | Conditional write guard and optional JSON fields such as cancellation reason and partial artifacts |
 | `final_result`, `result_payload_hash` | Output on completion, including any reply ordinal |
 | `emitted_span_ids` | Optional progress index preserved across transitions |
+
+The row codec in `store/fields.rs` borrows the domain payload on write and
+uses the header tag to decode it directly on read. User chat, cron notifications
+and subagent notifications share `ContentInput`. Stuck and failed turns share
+`TurnReason`. Each variant keeps its own tag, even when the payloads have
+identical fields. Round-trip tests compare the stored fields with the public
+Serde representation after removing its tag. Nested tags in cron payloads survive.
 
 Input and output use [independent compression and deduplication](storage.md#large-json-payloads-use-online-zstd-storage).
 Changing status or completing a turn leaves its input untouched.
@@ -116,7 +123,7 @@ Every transition is validated strictly. Illegal transitions return errors, never
 
 ### Cancelled is independent of Failed
 
-`Cancelled` carries a `reason: CancelReason` (`UserPreempt`, `SystemCrash`, `SubagentTimeout`, `ParentCancelled`, `ParentDeleted`, `OperatorCancel`, `BudgetExhausted`, `UserStopped`) and `partial_artifacts: Vec<SpanId>` — the spans that completed (or partially completed) before the cancel. Both fields are nested **inside** the `TurnStatus::Cancelled { reason, partial_artifacts }` variant; the top-level `Turn` exposes `emitted_span_ids` for general progress indexing. The field is reserved for a future prompt-assembly preamble that would surface those spans to the next turn's LLM; no consumer reads it today, and every production cancel path currently passes an empty list. Content lives only in the trace; the field is indices.
+`Cancelled` carries a `reason: CancelReason` (`UserPreempt`, `SystemCrash`, `SubagentTimeout`, `ParentCancelled`, `ParentDeleted`, `OperatorCancel`, `BudgetExhausted`, `UserStopped`) and `partial_artifacts: Vec<SpanId>` — the spans that completed (or partially completed) before the cancel. Both fields are nested **inside** the `TurnStatus::Cancelled(CancellationDetails)` variant; the top-level `Turn` exposes `emitted_span_ids` for general progress indexing. The field is reserved for a future prompt-assembly preamble that would surface those spans to the next turn's LLM; no consumer reads it today, and every production cancel path currently passes an empty list. Content lives only in the trace; the field is indices.
 
 `SystemCrash` is used when Baybo owns the cleanup after execution disappeared:
 the boot recovery sweep rolls turns left non-terminal by a prior process death to
@@ -133,7 +140,7 @@ A turn is described along two independent axes, each with one source of truth �
 pub enum TurnInputKind { UserChat, Cron, CronNotification, Compact, Spawned, SubagentNotification, IssueRun, Resume, AskSettlement }
 ```
 
-- **input kind** (`TurnInputKind`) — `Turn::input_kind()`, projected from `TurnInput`. `TurnInput` is a strongly typed payload enum whose variants line up 1:1 with `TurnInputKind`. `UserChat`, `Cron`, `Spawned`, `SubagentNotification`, `IssueRun`, `Resume` and `AskSettlement` are chat turns; `Compact` (a foreground maintenance command, no reply) and `CronNotification` (the delivery of a one-shot cron fire's result into the conversation that scheduled it) are not — see the subset table above. `CronNotification` still opens a real turn: its `Completed { reply_ordinal }` edge is what drives the push dispatcher off the row it just appended, exactly as a user turn does. `Resume { resumed_turn_id }` is the continuation of a turn whose asks were answered after its actor was gone, and the payload-free `AskSettlement` is a door's prelude that puts results for a session's unapplied asks on the transcript before the door's own turn (see [`human-ask.md`](human-ask.md#answering-a-dead-ask-the-resume-turn)); the link to the resumed turn rides the payload, not `parent_turn_id`.
+- **input kind** (`TurnInputKind`) — `Turn::input_kind()`, projected from `TurnInput`. `TurnInput` is a strongly typed payload enum whose variants line up 1:1 with `TurnInputKind`. `UserChat`, `Cron`, `Spawned`, `SubagentNotification`, `IssueRun`, `Resume` and `AskSettlement` are chat turns; `Compact` (a foreground maintenance command, no reply) and `CronNotification` (the delivery of a one-shot cron fire's result into the conversation that scheduled it) are not — see the subset table above. `CronNotification` still opens a real turn: its `Completed { reply_ordinal }` edge is what drives the push dispatcher off the row it just appended, exactly as a user turn does. `Resume(ResumeInput { resumed_turn_id })` is the continuation of a turn whose asks were answered after its actor was gone, and the payload-free `AskSettlement` is a door's prelude that puts results for a session's unapplied asks on the transcript before the door's own turn (see [`human-ask.md`](human-ask.md#answering-a-dead-ask-the-resume-turn)); the link to the resumed turn rides the payload, not `parent_turn_id`.
 - **origin** (`baybo_model::TriggerKind`, stored on `Turn.origin`) — the owning session's root trigger, recorded **as-is** at creation. It is *not* asserted against the payload: `/compact` can run inside a `User`-trigger session while carrying a `Compact` input. Subagent turns record their session's inherited root (`TriggerSource` has no spawned variant, so `session.trigger.kind()` never yields `TriggerKind::Spawned`).
 
 ### Kind-level predicates
@@ -273,7 +280,7 @@ repair because it has both turn and trace stores:
 If a competing terminal write won, recovery leaves it intact, sends no
 second event and excludes it from `RecoverySummary::turns_cancelled`.
 
-`TurnStatus::Cancelled.partial_artifacts` remains the resume hook for spans that
+`CancellationDetails::partial_artifacts` remains the resume hook for spans that
 completed before cancellation; content itself lives in trace.
 
 ### Turn hierarchy
@@ -311,7 +318,7 @@ stopped jobs. See [background notifications](../background-notifications.md).
 
 ## Constraints
 
-- `input` / `final_result` / `TurnStatus::Cancelled.partial_artifacts` store sanitized JSON / span-id lists only — sensitive values must already be placeholders
+- `input` / `final_result` / `CancellationDetails::partial_artifacts` store sanitized JSON / span-id lists only — sensitive values must already be placeholders
 - `Turn.origin` is supplied by the caller via `TurnSpec.origin`; it is not validated against the payload. Only `input_kind` is projected from `input`
 - Does not depend on `trace`, `llm`, `tools`, or `agent`. Depends only on `baybo-model` (IDs) and `baybo-store` (the `TurnStore` trait + its row DTO).
 - The in-memory `TurnStore` fake in `test_support` is gated behind the `test-support` feature so it never ships in release builds. Downstream test crates pull it in via `baybo-turn = { workspace = true, features = ["test-support"] }`.
@@ -321,7 +328,7 @@ stopped jobs. See [background notifications](../background-notifications.md).
 | Module    | Role                                                                                                      |
 | --------- | --------------------------------------------------------------------------------------------------------- |
 | `agent`   | Consumes `TurnLifecycle` to drive turns through the agent loop; holds the scope guard through settlement |
-| `trace`   | Provides `SpanId`; `TurnStatus::Cancelled.partial_artifacts` references trace spans; recovery coordinates with the trace scan    |
+| `trace`   | Provides `SpanId`; `CancellationDetails::partial_artifacts` references trace spans; recovery coordinates with the trace scan    |
 | `store`   | Owns the `TurnStore` trait + its `TurnRow` DTO and `StorageError`; this crate converts `Turn` ↔ rows |
 | `storage` | Provides the sqlite implementation of `TurnStore` (from `baybo-store`) over the `turns` table, shuttling rows; depends on `baybo-turn` only as a dev-dependency |
 | `session` | `Session.trigger.kind()` is recorded as `Turn.origin`; `Lineage` consumes `parent_turn_id`                       |

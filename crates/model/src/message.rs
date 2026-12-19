@@ -843,8 +843,8 @@ impl ChatMessage {
 
     /// `true` when this row's prose belongs in the full-text index: everything
     /// a human authored or an agent said, across every session — a subagent's
-    /// own run and a cron fire's are as searchable as a chat. Scope is the
-    /// caller's turn, off `message_fts.channel`; see `docs/search.md`.
+    /// own run and a cron fire's are as searchable as a chat. Search scopes by
+    /// `sessions.channel` at query time. See `docs/search.md`.
     ///
     /// What stays out is text nobody composed as a turn: the system prompt and
     /// skill reminders and `<system-reminder>` blocks

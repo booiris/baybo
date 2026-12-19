@@ -24,7 +24,7 @@ use baybo_integration_tests::{AgentTestHarness, AgentTestHarnessBuilder, Session
 use baybo_llm::{LlmResponse, StreamEvent, TokenUsage, ToolCallInfo};
 use baybo_model::human_ask::{AskId, AskResolution};
 use baybo_model::{
-    ApprovalDecision, ChannelType, ChatMessage, ContentBlock, Session, TriggerSource,
+    ApprovalDecision, ChannelType, ChatMessage, ContentBlock, IssueTrigger, Session, TriggerSource,
 };
 use baybo_storage::Store;
 use baybo_tools::{Tool, ToolConcurrency, ToolContext, ToolManifest, ToolOutput};
@@ -316,7 +316,7 @@ async fn a_released_parked_turn_is_resumed_by_its_answer() {
         .expect("raising turn");
     assert!(matches!(
         original.status,
-        baybo_turn::TurnStatus::Cancelled { .. }
+        baybo_turn::TurnStatus::Cancelled(_)
     ));
     assert!(
         transcript(&harness)
@@ -709,7 +709,7 @@ async fn an_answer_claimed_before_a_crash_is_redriven_by_the_next_boot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_question_survives_a_restart_and_its_answer_resumes_the_turn() {
     use baybo_model::human_ask::{AskKind, QuestionAnswer};
-    use baybo_turn::{CancelReason, TurnStatus};
+    use baybo_turn::{CancelReason, CancellationDetails, TurnStatus};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join(DB_FILE);
@@ -770,10 +770,10 @@ async fn a_question_survives_a_restart_and_its_answer_resumes_the_turn() {
         assert!(
             matches!(
                 old_turn.status,
-                TurnStatus::Cancelled {
+                TurnStatus::Cancelled(CancellationDetails {
                     reason: CancelReason::ParentCancelled,
                     ..
-                }
+                })
             ),
             "shutdown returned with {:?}",
             old_turn.status
@@ -1075,11 +1075,11 @@ async fn a_second_client_answering_before_the_prelude_wins_over_the_new_message(
 }
 
 fn issue_trigger() -> TriggerSource {
-    TriggerSource::Issue {
+    TriggerSource::Issue(IssueTrigger {
         project_id: baybo_model::ProjectId::generate(),
         issue_id: baybo_model::IssueId::generate(),
         number: 1,
-    }
+    })
 }
 
 /// An issue run is nobody's live chat: its LLM calls do not stream.

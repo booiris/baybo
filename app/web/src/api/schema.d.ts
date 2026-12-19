@@ -5165,15 +5165,9 @@ export interface operations {
                 /** @description Include hidden sessions in the response. Defaults to false. */
                 include_hidden?: boolean;
                 /**
-                 * @description Include **every** cron-triggered session, not just the ones that are
-                 *     conversations in their own right. Defaults to false.
-                 *
-                 *     A recurring fire opens a real conversation (`TriggerSource::Cron
-                 *     { conversation: true }`) and is listed like any other. What this flag
-                 *     admits is the rest: one-shot fire sessions — private workspaces whose
-                 *     result is reported into the conversation that scheduled them — and
-                 *     historical fires from before that distinction existed. An operator
-                 *     escape hatch, not a chat-sidebar affordance.
+                 * @description Include private cron workspaces, including one-shot fires and older
+                 *     fires without a conversation. Defaults to false. Recurring fires that
+                 *     open a conversation are included by default.
                  */
                 include_cron?: boolean;
             };

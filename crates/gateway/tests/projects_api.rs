@@ -1623,11 +1623,11 @@ async fn issue_session(
                 channel: channel.clone(),
             },
             channel,
-            baybo_model::TriggerSource::Issue {
+            baybo_model::TriggerSource::Issue(baybo_model::IssueTrigger {
                 project_id: project,
                 issue_id: issue.id,
                 number,
-            },
+            }),
             None,
         )
         .await

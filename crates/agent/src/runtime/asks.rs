@@ -53,7 +53,7 @@ pub(crate) fn resume_message(session: &Session, req: &ResumeRequest) -> Option<A
 mod tests {
     use super::*;
     use baybo_model::human_ask::AskId;
-    use baybo_model::{ChannelType, SessionId, TriggerSource, User};
+    use baybo_model::{ChannelType, IssueTrigger, SessionId, TriggerSource, User};
     use baybo_session::SessionManager;
     use baybo_session::test_support::{MemorySessionFolderStore, MemorySessionStore};
     use std::sync::Arc;
@@ -92,11 +92,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_issue_session_resumes_through_its_run_instead() {
-        let trigger = TriggerSource::Issue {
+        let trigger = TriggerSource::Issue(IssueTrigger {
             project_id: baybo_model::ProjectId::generate(),
             issue_id: baybo_model::IssueId::generate(),
             number: 1,
-        };
+        });
         assert!(resume_message(&session(trigger).await, &request()).is_none());
     }
 

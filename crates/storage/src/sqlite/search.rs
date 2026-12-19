@@ -19,7 +19,7 @@ use unicode_normalization::UnicodeNormalization;
 /// Query-side work (prefix widening, a future query splitter) never reads this
 /// and must never bump it — that is the whole point of keeping language handling
 /// off the index side.
-pub(crate) const SEGMENTER_FINGERPRINT: &str = "unigram-u61-v3";
+pub(crate) const SEGMENTER_FINGERPRINT: &str = "unigram-u61-v4";
 
 pub(crate) const FINGERPRINT_KEY: &str = "segmenter_fingerprint";
 
@@ -173,9 +173,6 @@ pub(crate) fn index_row(
     index_segmented(tx, session_id, ordinal, &segment(&prose))
 }
 
-/// Insert an already-segmented row. The compaction path segments up front (it
-/// cannot carry `ChatMessage` into the pool closure) but must still write the
-/// row through the one statement that knows how to resolve the channel.
 pub(crate) fn index_segmented(
     tx: &rusqlite::Connection,
     session_id: &str,
@@ -189,18 +186,8 @@ pub(crate) fn index_segmented(
     Ok(())
 }
 
-/// The channel is read back out of `sessions` in the same statement rather than
-/// bound by the caller: every write path already knows the `session_id` and none
-/// of them carries the `Session`, and a subquery over the primary key costs less
-/// than threading the channel through three call sites. A session with no row yet
-/// (only tests) indexes as the empty channel rather than failing the append.
-const INSERT_FTS_ROW: &str = r#"
-    INSERT INTO message_fts (segmented, session_id, ordinal, channel)
-    VALUES (
-        ?1, ?2, ?3,
-        COALESCE((SELECT json_extract(data, '$.channel') FROM sessions WHERE id = ?2), '')
-    )
-"#;
+const INSERT_FTS_ROW: &str =
+    "INSERT INTO message_fts (segmented, session_id, ordinal) VALUES (?1, ?2, ?3)";
 
 /// The index's schema. Recreated, not `CREATE ... IF NOT EXISTS`-ed, so that a
 /// column added here actually reaches an existing database — `IF NOT EXISTS`
@@ -211,15 +198,11 @@ const CREATE_FTS_TABLE: &str = r#"
         segmented,
         session_id UNINDEXED,
         ordinal    UNINDEXED,
-        channel    UNINDEXED,
         tokenize   = 'unicode61',
         detail     = 'full'
     )
 "#;
 
-/// One row per titled session. Like `message_fts` it carries its own segmented
-/// text, and unlike it there is no channel snapshot: a title always has a
-/// `sessions` row (it lives there), so every scope axis is joined live.
 const CREATE_TITLE_FTS_TABLE: &str = r#"
     CREATE VIRTUAL TABLE session_title_fts USING fts5(
         segmented,
@@ -456,14 +439,6 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
                 // primary key, and `r.created_at` is a flat column, so ordering
                 // by it decodes no content.
                 //
-                // `channel` is a snapshot on the fts row because it is the one
-                // scope axis `sessions` does not carry as a flat column (it lives
-                // in the `data` blob, so joining for it means `json_extract` per
-                // row). `hidden`/`archived` ARE flat and, unlike `channel`, are
-                // mutable at runtime — snapshotting them would drift the moment a
-                // user hides a conversation, and the fingerprint only rebuilds on
-                // a segmenter change. So they are joined, never stored.
-                //
                 // LEFT JOIN, not JOIN: a message whose session row is missing
                 // must stay findable. Session rows are never deleted (see
                 // CLAUDE.md), so this cannot happen — and an INNER JOIN would
@@ -495,7 +470,7 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
                     "SELECT f.session_id, f.ordinal, f.channel, m.role, m.content, m.source, \
                             m.platform_msg_id, m.created_at, m.superseded_by, f.score \
                      FROM ( \
-                         SELECT x.session_id, x.ordinal, x.channel, r.created_at, \
+                         SELECT x.session_id, x.ordinal, COALESCE(s.channel, '') AS channel, r.created_at, \
                                 bm25(message_fts) AS score \
                          FROM message_fts x \
                          JOIN session_messages r \
@@ -503,7 +478,7 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
                          LEFT JOIN sessions s ON s.id = x.session_id \
                          WHERE message_fts MATCH ?1 \
                            AND r.compaction_inserted = 0 \
-                           AND (?2 IS NULL OR x.channel = ?2) \
+                           AND (?2 IS NULL OR s.channel = ?2) \
                            AND (?3 IS NULL OR x.session_id = ?3) \
                            {SESSION_FLAGS_PREDICATE} \
                          ORDER BY r.created_at DESC, x.session_id, x.ordinal DESC \
@@ -547,7 +522,7 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
                 // without its session has nothing to return. `s.channel` is the
                 // flat column `save` writes, so no `json_extract` and no snapshot.
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT x.session_id, COALESCE(s.channel, '') AS channel, s.title, s.last_active, \
+                    "SELECT x.session_id, s.channel, s.title, s.last_active, \
                             bm25(session_title_fts) AS score \
                      FROM session_title_fts x \
                      JOIN sessions s ON s.id = x.session_id \
@@ -569,7 +544,6 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
                     limit
                 ];
                 TITLE_HIT.complete(stmt.query(params)?)
-
             })
             .await
     }
@@ -920,6 +894,21 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id.as_str(), "sub-1");
+
+        sessions.save(&mk("chat-1", "telegram")).await.unwrap();
+        assert!(
+            store
+                .search_messages("检索", &scope(&owner), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let hits = store
+            .search_messages("检索", &scope(&ChannelType::telegram()), 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].channel, ChannelType::telegram());
     }
 
     /// "Find it in *this* chat" — and the session filter composes with the
@@ -1058,7 +1047,7 @@ mod tests {
     /// RECURRING fire is a real conversation and must stay findable.
     #[tokio::test]
     async fn cron_workspaces_drop_out_but_recurring_fires_stay() {
-        use baybo_model::{ChannelType, Session, SessionState, TriggerSource, User};
+        use baybo_model::{ChannelType, CronTrigger, Session, SessionState, TriggerSource, User};
 
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = super::super::SqlitePool::open(tmpdir.path().join("test.db"))
@@ -1101,12 +1090,14 @@ mod tests {
                 .unwrap();
         };
 
-        let cron = |conversation: bool| TriggerSource::Cron {
-            cron_job_id: "job-1".into(),
-            origin_session_id: None,
-            conversation,
-            job_title: None,
-            project_id: None,
+        let cron = |conversation: bool| {
+            TriggerSource::Cron(CronTrigger {
+                cron_job_id: "job-1".into(),
+                origin_session_id: None,
+                conversation,
+                job_title: None,
+                project_id: None,
+            })
         };
         mk("workspace", cron(false), "共同的检索词 一次性").await;
         mk("recurring", cron(true), "共同的检索词 周期性").await;
@@ -1480,17 +1471,17 @@ mod tests {
             .await
             .unwrap();
 
-        // Roll the table back to a prior shape: no `channel` column.
+        // The v3 index stored a channel snapshot.
         pool.interact_write("test.downgrade_schema", |conn| {
             conn.execute("DROP TABLE message_fts", [])?;
             conn.execute(
                 "CREATE VIRTUAL TABLE message_fts USING fts5(\
-                     segmented, session_id UNINDEXED, ordinal UNINDEXED, \
+                     segmented, session_id UNINDEXED, ordinal UNINDEXED, channel UNINDEXED, \
                      tokenize = 'unicode61', detail = 'full')",
                 [],
             )?;
             conn.execute(
-                "UPDATE search_meta SET value = 'unigram-u61-v1' WHERE key = ?1",
+                "UPDATE search_meta SET value = 'unigram-u61-v3' WHERE key = ?1",
                 [FINGERPRINT_KEY],
             )?;
             Ok(())
@@ -1755,15 +1746,17 @@ mod tests {
     /// resurfaces what the user hid or a conversation no client can open.
     #[tokio::test]
     async fn title_search_honours_every_scope_axis() {
-        use baybo_model::{ChannelType, TriggerSource};
+        use baybo_model::{ChannelType, CronTrigger, TriggerSource};
 
         let (_dir, pool, sessions) = title_fixture().await;
-        let cron = |conversation: bool| TriggerSource::Cron {
-            cron_job_id: "job-1".into(),
-            origin_session_id: None,
-            conversation,
-            job_title: None,
-            project_id: None,
+        let cron = |conversation: bool| {
+            TriggerSource::Cron(CronTrigger {
+                cron_job_id: "job-1".into(),
+                origin_session_id: None,
+                conversation,
+                job_title: None,
+                project_id: None,
+            })
         };
         for (id, channel, trigger) in [
             ("plain", "owner", TriggerSource::User),

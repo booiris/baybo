@@ -1,3 +1,5 @@
+mod data;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::OptionalExtension;
@@ -5,7 +7,7 @@ use rusqlite::OptionalExtension;
 use super::{SqlitePool, row::RowDecoder};
 use baybo_model::{
     AgentFramework, AgentProfileId, ChatMessage, ControlEvent, ControlEventKind, FolderId,
-    LineageKind, LlmEntryName, Session, SessionId,
+    LineageKind, LlmEntryName, Session, SessionId, TriggerKind,
 };
 use baybo_store::StorageError;
 use baybo_store::session::{
@@ -23,14 +25,20 @@ impl SqliteSessionStore {
     }
 }
 
-/// SQL string for the `lineage_kind` column, matched by both
-/// `lineage_kind_str` (write side) and `list_lineage_children`
-/// (read side). Keeping it here as a named constant prevents drift
-/// when a new variant lands.
-pub(super) const LINEAGE_KIND_SUBAGENT: &str = "subagent";
+const LINEAGE_KIND_SUBAGENT: &str = "subagent";
 
-pub(super) const SESSION_LIST_COLUMNS: &str = "data, hidden, last_llm, pinned, id, folder_id, \
-     archived, title, last_model, last_effort, agent_id, agent_framework";
+fn lineage_kind(tag: &str) -> Option<LineageKind> {
+    match tag {
+        LINEAGE_KIND_SUBAGENT => Some(LineageKind::Subagent),
+        _ => None,
+    }
+}
+
+pub(super) const SESSION_COLUMNS: &str = "id, root_session_id, channel, trigger_kind,
+    parent_session_id, parent_turn_id, parent_span_id, lineage_kind,
+    created_at, created_subus_ns, last_active, last_active_subus_ns,
+    hidden, last_llm, pinned, folder_id, archived, title, last_model, last_effort,
+    agent_id, agent_framework, data";
 
 /// The last `limit` active rows of each listed session, ascending.
 ///
@@ -202,36 +210,13 @@ enum OnCorruptBinding {
 const SESSION: RowDecoder<Session> = RowDecoder {
     table: "sessions",
     key: "id",
-    decode: |row| decode_session_row(row, OnCorruptBinding::Fail),
+    decode: |row| data::decode(row, OnCorruptBinding::Fail),
 };
 
 const LISTED_SESSION: RowDecoder<Session> = RowDecoder {
-    decode: |row| decode_session_row(row, OnCorruptBinding::Degrade),
+    decode: |row| data::decode(row, OnCorruptBinding::Degrade),
     ..SESSION
 };
-
-fn decode_session_row(
-    row: &rusqlite::Row<'_>,
-    on_corrupt: OnCorruptBinding,
-) -> anyhow::Result<Session> {
-    let mut session: Session = serde_json::from_str(&row.get::<_, String>("data")?)?;
-    session.hidden = row.get("hidden")?;
-    session.state.last_llm = row
-        .get::<_, Option<String>>("last_llm")?
-        .map(LlmEntryName::from);
-    session.state.last_model = row.get("last_model")?;
-    session.state.last_effort = row.get("last_effort")?;
-    session.pinned = row.get("pinned")?;
-    session.folder_id = row
-        .get::<_, Option<String>>("folder_id")?
-        .map(FolderId::from);
-    session.archived = row.get("archived")?;
-    session.title = row.get("title")?;
-    session.state.agent_id = decode_agent_id(&row.get("agent_id")?, &session.id, on_corrupt)?;
-    session.state.agent_framework =
-        decode_agent_framework(&row.get("agent_framework")?, &session.id, on_corrupt)?;
-    Ok(session)
-}
 
 /// The parse failure both decoders raise under [`OnCorruptBinding::Fail`].
 fn corrupt_binding(column: &str, raw: &str) -> serde_json::Error {
@@ -287,24 +272,11 @@ fn decode_agent_framework(
     }
 }
 
-/// The `sessions.trigger_kind` column's spelling of a trigger kind.
-fn trigger_kind_column(kind: baybo_model::TriggerKind) -> &'static str {
-    match kind {
-        baybo_model::TriggerKind::User => "user",
-        baybo_model::TriggerKind::Cron => "cron",
-        baybo_model::TriggerKind::Spawned => "spawned",
-        baybo_model::TriggerKind::Issue => "issue",
-    }
-}
-
 #[async_trait]
 impl SessionStore for SqliteSessionStore {
     async fn get(&self, session_id: &SessionId) -> Result<Option<Session>> {
         let sid = session_id.as_str().to_string();
-        // Same projection and decode as the list reads (`decode_session_row`
-        // patches the flat columns over the JSON blob), so the two can never
-        // disagree about which columns are authoritative.
-        let sql = format!("SELECT {SESSION_LIST_COLUMNS} FROM sessions WHERE id = ?1");
+        let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1");
         self.pool
             .interact("sessions.get", move |conn| {
                 SESSION.optional(conn.prepare(&sql)?.query([sid])?)
@@ -313,89 +285,69 @@ impl SessionStore for SqliteSessionStore {
     }
 
     async fn save(&self, session: &Session) -> Result<()> {
-        let data = serde_json::to_string(session)
+        let (trigger_kind, data) = data::encode(session)
             .map_err(|e| StorageError::Storage(format!("serialize session: {e}")))?;
-        let trigger_kind = trigger_kind_column(session.trigger.kind());
-        let parent_session = session
-            .lineage
-            .as_ref()
-            .map(|l| l.parent_session_id.as_str().to_string());
-        let parent_turn = session
-            .lineage
-            .as_ref()
-            .map(|l| l.parent_turn_id.to_string());
-        let parent_span = session
-            .lineage
-            .as_ref()
-            .and_then(|l| l.parent_span_id.as_ref().map(|s| s.to_string()));
-        let lineage_kind = lineage_kind_str(session).map(|s| s.to_string());
-        let hidden_flag: i64 = if session.hidden { 1 } else { 0 };
-        let pinned_flag: i64 = if session.pinned { 1 } else { 0 };
-        let archived_flag: i64 = if session.archived { 1 } else { 0 };
-        let id = session.id.as_str().to_string();
-        let root_id = session.root_session_id.as_str().to_string();
-        let trigger_kind = trigger_kind.to_string();
-        let channel = session.channel.as_str().to_string();
-        let created_us = super::time::to_us(session.created_at);
-        let last_active_us = super::time::to_us(session.last_active);
+        let id = session.id.as_str().to_owned();
+        let root_id = session.root_session_id.as_str().to_owned();
+        let channel = session.channel.as_str().to_owned();
+        let parent = session.lineage.clone();
+        let lineage_kind = lineage_kind_str(session);
+        let created = session.created_at;
+        let active = session.last_active;
+        let (hidden, pinned, archived) = (session.hidden, session.pinned, session.archived);
         let agent_id = session
             .state
             .agent_id
             .as_ref()
-            .map(|id| id.as_str().to_string());
-        let agent_framework = session
-            .state
-            .agent_framework
-            .map(|f| f.as_str().to_string());
-        // Upsert in place (NOT `INSERT OR REPLACE`, which delete+reinserts
-        // the row). The DO UPDATE clause omits the flat columns owned by
-        // targeted setters (`hidden`, `last_llm`, `pinned`, `folder_id`,
-        // `archived`, `title`, `read_cursor`) so a stale in-memory `Session`
-        // (e.g. a background-subagent persist after the user hid, pinned or
-        // archived the conversation) cannot clobber them. `hidden` / `pinned` /
-        // `archived` are seeded only on a brand-new row (`?10`–`?12`); `get`
-        // reads all flat columns as authoritative over the JSON blob.
-        //
-        // `agent_id` / `agent_framework` (`?15`/`?16`) follow the same
-        // INSERT-seeding rule for a stronger reason: there is no setter for
-        // them anywhere, so omitting them from DO UPDATE is what makes the
-        // binding structurally write-once rather than write-once by
-        // convention.
+            .map(|id| id.as_str().to_owned());
+        let framework = session.state.agent_framework.map(|f| f.as_str());
+
+        // A stale actor must never change a binding or undo a targeted setter.
         self.pool
             .interact_write("sessions.save", move |conn| {
                 conn.execute(
-                    "INSERT INTO sessions \
-                     (id, root_session_id, trigger_kind, parent_session_id, parent_turn_id, \
-                      parent_span_id, lineage_kind, created_at, last_active, \
-                      hidden, pinned, archived, channel, data, agent_id, agent_framework) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?14, ?13, ?15, ?16) \
-                     ON CONFLICT(id) DO UPDATE SET \
-                       root_session_id = excluded.root_session_id, \
-                       trigger_kind = excluded.trigger_kind, \
-                       parent_session_id = excluded.parent_session_id, \
-                       parent_turn_id = excluded.parent_turn_id, \
-                       parent_span_id = excluded.parent_span_id, \
-                       lineage_kind = excluded.lineage_kind, \
-                       created_at = excluded.created_at, \
-                       last_active = excluded.last_active, \
-                       data = excluded.data",
+                    r#"INSERT INTO sessions
+                       (id, root_session_id, channel, trigger_kind,
+                        parent_session_id, parent_turn_id, parent_span_id, lineage_kind,
+                        created_at, created_subus_ns, last_active, last_active_subus_ns,
+                        hidden, pinned, archived, agent_id, agent_framework, data)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                               ?13, ?14, ?15, ?16, ?17, ?18)
+                       ON CONFLICT(id) DO UPDATE SET
+                         root_session_id = excluded.root_session_id,
+                         channel = excluded.channel,
+                         trigger_kind = excluded.trigger_kind,
+                         parent_session_id = excluded.parent_session_id,
+                         parent_turn_id = excluded.parent_turn_id,
+                         parent_span_id = excluded.parent_span_id,
+                         lineage_kind = excluded.lineage_kind,
+                         created_at = excluded.created_at,
+                         created_subus_ns = excluded.created_subus_ns,
+                         last_active = excluded.last_active,
+                         last_active_subus_ns = excluded.last_active_subus_ns,
+                         data = excluded.data"#,
                     rusqlite::params![
                         id,
                         root_id,
-                        trigger_kind,
-                        parent_session,
-                        parent_turn,
-                        parent_span,
-                        lineage_kind,
-                        created_us,
-                        last_active_us,
-                        hidden_flag,
-                        pinned_flag,
-                        archived_flag,
-                        data,
                         channel,
+                        trigger_kind,
+                        parent.as_ref().map(|l| l.parent_session_id.as_str()),
+                        parent.as_ref().map(|l| l.parent_turn_id.to_string()),
+                        parent
+                            .as_ref()
+                            .and_then(|l| l.parent_span_id)
+                            .map(|id| id.to_string()),
+                        lineage_kind,
+                        super::time::to_us(created),
+                        super::time::subus_ns(created),
+                        super::time::to_us(active),
+                        super::time::subus_ns(active),
+                        hidden,
+                        pinned,
+                        archived,
                         agent_id,
-                        agent_framework,
+                        framework,
+                        data,
                     ],
                 )?;
                 Ok(())
@@ -406,11 +358,6 @@ impl SessionStore for SqliteSessionStore {
     async fn set_hidden(&self, session_id: &SessionId, hidden: bool) -> Result<bool> {
         let sid = session_id.as_str().to_string();
         let flag: i64 = if hidden { 1 } else { 0 };
-        // Targeted UPDATE on the flat column only — the JSON `data`
-        // blob is left alone so a concurrent `touch` (which goes
-        // through load + save) can't lose this write. `get` patches
-        // `Session.hidden` from the column on read, so observers see
-        // the up-to-date value regardless of blob staleness.
         let affected = self
             .pool
             .interact_write("sessions.set_hidden", move |conn| {
@@ -429,11 +376,6 @@ impl SessionStore for SqliteSessionStore {
         llm: Option<&LlmEntryName>,
     ) -> Result<bool> {
         let sid = session_id.as_str().to_string();
-        // Targeted UPDATE on the flat column only — like `set_hidden`,
-        // the JSON `data` blob is left alone so a concurrent `touch`
-        // (load + full save) can't lose this write. `get` patches
-        // `Session.state.last_llm` from the column on read. `NULL`
-        // clears the pin back to `default-llm`.
         let value: Option<String> = llm.map(|n| n.as_str().to_string());
         let affected = self
             .pool
@@ -449,10 +391,6 @@ impl SessionStore for SqliteSessionStore {
 
     async fn set_last_model(&self, session_id: &SessionId, model: Option<&str>) -> Result<bool> {
         let sid = session_id.as_str().to_string();
-        // Sibling of `set_last_llm`: targeted UPDATE on the flat `last_model`
-        // column only, JSON blob left alone. `get` patches
-        // `Session.state.last_model` from it. `NULL` clears the model pick
-        // back to the entry's default model.
         let value: Option<String> = model.map(str::to_string);
         let affected = self
             .pool
@@ -468,9 +406,6 @@ impl SessionStore for SqliteSessionStore {
 
     async fn set_last_effort(&self, session_id: &SessionId, effort: Option<&str>) -> Result<bool> {
         let sid = session_id.as_str().to_string();
-        // Sibling of `set_last_model`: targeted UPDATE on the flat
-        // `last_effort` column only. `NULL` clears the pick back to the
-        // entry's default effort.
         let value: Option<String> = effort.map(str::to_string);
         let affected = self
             .pool
@@ -487,10 +422,6 @@ impl SessionStore for SqliteSessionStore {
     async fn set_pinned(&self, session_id: &SessionId, pinned: bool) -> Result<bool> {
         let sid = session_id.as_str().to_string();
         let flag: i64 = if pinned { 1 } else { 0 };
-        // Targeted UPDATE on the flat column only — like `set_hidden`,
-        // the JSON `data` blob is left alone so a concurrent `touch`
-        // (load + full save) can't lose this write. `get` patches
-        // `Session.pinned` from the column on read.
         let affected = self
             .pool
             .interact_write("sessions.set_pinned", move |conn| {
@@ -506,10 +437,6 @@ impl SessionStore for SqliteSessionStore {
     async fn set_archived(&self, session_id: &SessionId, archived: bool) -> Result<bool> {
         let sid = session_id.as_str().to_string();
         let flag: i64 = if archived { 1 } else { 0 };
-        // Targeted UPDATE on the flat column only — like `set_hidden`,
-        // the JSON `data` blob is left alone so a concurrent `touch`
-        // (load + full save) can't lose this write. `get` patches
-        // `Session.archived` from the column on read.
         let affected = self
             .pool
             .interact_write("sessions.set_archived", move |conn| {
@@ -528,11 +455,6 @@ impl SessionStore for SqliteSessionStore {
         folder_id: Option<&FolderId>,
     ) -> Result<bool> {
         let sid = session_id.as_str().to_string();
-        // Targeted UPDATE on the flat column only — like `set_hidden` /
-        // `set_pinned`, the JSON `data` blob is left alone so a concurrent
-        // `touch` (load + full save) can't lose this write. `get` patches
-        // `Session.folder_id` from the column on read. `NULL` clears the
-        // assignment back to uncategorized.
         let value: Option<String> = folder_id.map(|f| f.as_str().to_string());
         let affected = self
             .pool
@@ -551,7 +473,7 @@ impl SessionStore for SqliteSessionStore {
         // Targeted, max-wins UPDATE on the flat column only — the `CASE`
         // guards against a reordered/stale marker regressing the cursor (a
         // background tab PUTting an older read position must not undo a newer
-        // one). The JSON `data` blob is untouched, like `set_pinned`.
+        // one).
         let affected = self
             .pool
             .interact_write("sessions.set_read_cursor", move |conn| {
@@ -626,16 +548,10 @@ impl SessionStore for SqliteSessionStore {
     }
 
     async fn list_all(&self) -> Result<Vec<Session>> {
-        // Project the flat `hidden` column — `set_hidden` writes there
-        // directly without rewriting the JSON `data` blob, so trusting
-        // only the blob would read stale values. `id` rides along purely
-        // so a row whose `data` blob fails to deserialize (e.g. one
-        // written by an older build whose lineage kind this build doesn't
-        // know) can be named in the skip warning.
         self.pool
             .interact("sessions.list_all", move |conn| {
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT {SESSION_LIST_COLUMNS} FROM sessions ORDER BY last_active DESC"
+                    "SELECT {SESSION_COLUMNS} FROM sessions ORDER BY last_active DESC"
                 ))?;
                 LISTED_SESSION.list(stmt.query([])?)
             })
@@ -650,7 +566,7 @@ impl SessionStore for SqliteSessionStore {
         self.pool
             .interact("sessions.list_by_channel", move |conn| {
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT {SESSION_LIST_COLUMNS} FROM sessions \
+                    "SELECT {SESSION_COLUMNS} FROM sessions \
                      WHERE channel = ?1 \
                      ORDER BY last_active DESC"
                 ))?;
@@ -665,16 +581,15 @@ impl SessionStore for SqliteSessionStore {
         // a cron fire's session is ever owed a report, and with no index
         // behind this the kind check is what keeps every other session's
         // blob from being parsed at each gateway start.
-        let cron = trigger_kind_column(baybo_model::TriggerKind::Cron);
         let rows = self
             .pool
             .interact("sessions.list_awaiting_cron_reports", move |conn| {
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT {SESSION_LIST_COLUMNS} FROM sessions \
+                    "SELECT {SESSION_COLUMNS} FROM sessions \
                      WHERE trigger_kind = ?1 \
                        AND CASE WHEN json_valid(data) THEN json_array_length(data, '$.state.cron_report_awaited') > 0 ELSE 1 END"
                 ))?;
-                LISTED_SESSION.list(stmt.query(rusqlite::params![cron])?)
+                LISTED_SESSION.list(stmt.query(rusqlite::params![TriggerKind::Cron.as_str()])?)
             })
             .await?;
 
@@ -706,15 +621,9 @@ impl SessionStore for SqliteSessionStore {
 
                 let mut children = Vec::new();
                 for (id, kind_tag) in rows {
-                    // The variant is payload-free, so the kind tag alone
-                    // reconstructs the `LineageKind` — no JSON decode needed.
-                    // An unrecognised tag is skipped rather than erroring the whole
-                    // listing.
-                    let kind = match kind_tag.as_str() {
-                        LINEAGE_KIND_SUBAGENT => LineageKind::Subagent,
-                        _ => continue,
-                    };
-                    children.push((SessionId::from(id), kind));
+                    if let Some(kind) = lineage_kind(&kind_tag) {
+                        children.push((SessionId::from(id), kind));
+                    }
                 }
                 Ok(children)
             })
@@ -742,7 +651,7 @@ impl SessionStore for SqliteSessionStore {
                 // turn's fan-out mints siblings inside the same microsecond,
                 // and a timestamp-only cursor would either skip or repeat them.
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT {SESSION_LIST_COLUMNS} FROM sessions \
+                    "SELECT {SESSION_COLUMNS} FROM sessions \
                       WHERE parent_session_id = ?1 AND lineage_kind IS NOT NULL \
                         AND (?2 IS NULL \
                              OR created_at < ?2 \
@@ -1767,19 +1676,15 @@ impl SessionStore for SqliteSessionStore {
     async fn touch_last_active(&self, session_id: &SessionId, now: DateTime<Utc>) -> Result<bool> {
         let sid = session_id.as_str().to_string();
         let now_us = super::time::to_us(now);
-        // The blob's embedded copy is patched in the same statement so
-        // read paths that decode `data` (get / list_*) stay coherent
-        // without selecting the column separately. The bound TEXT value
-        // lands as a JSON string — the same shape serde writes.
-        let now_json = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let remainder = super::time::subus_ns(now);
         let affected = self
             .pool
             .interact_write("sessions.touch_last_active", move |conn| {
                 Ok(conn.execute(
                     "UPDATE sessions \
-                     SET last_active = ?2, data = json_set(data, '$.last_active', ?3) \
+                     SET last_active = ?2, last_active_subus_ns = ?3 \
                      WHERE id = ?1",
-                    rusqlite::params![sid, now_us, now_json],
+                    rusqlite::params![sid, now_us, remainder],
                 )?)
             })
             .await?;
@@ -1861,7 +1766,7 @@ impl SqliteSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use baybo_model::{ChannelType, SessionState, TriggerSource, User};
+    use baybo_model::{ChannelType, CronTrigger, IssueTrigger, SessionState, TriggerSource, User};
 
     fn make_root_session(id: &str) -> Session {
         let id = SessionId::from(id);
@@ -1884,6 +1789,44 @@ mod tests {
             archived: false,
             folder_id: None,
             title: None,
+        }
+    }
+
+    #[test]
+    fn stored_trigger_matches_wire_fields_without_the_tag() {
+        let project_id = baybo_model::ProjectId::parse("01JCONTRACT").unwrap();
+        let mut session = make_root_session("trigger");
+        for trigger in [
+            TriggerSource::User,
+            TriggerSource::Cron(CronTrigger {
+                cron_job_id: "job".into(),
+                origin_session_id: None,
+                conversation: false,
+                job_title: None,
+                project_id: None,
+            }),
+            TriggerSource::Cron(CronTrigger {
+                cron_job_id: "job".into(),
+                origin_session_id: Some(SessionId::from("origin")),
+                conversation: true,
+                job_title: Some("title".into()),
+                project_id: Some(project_id.clone()),
+            }),
+            TriggerSource::Issue(IssueTrigger {
+                project_id,
+                issue_id: baybo_model::IssueId::generate(),
+                number: 42,
+            }),
+        ] {
+            session.trigger = trigger;
+            let (kind, json) = data::encode(&session).unwrap();
+            let mut expected = serde_json::to_value(&session.trigger).unwrap();
+            assert_eq!(
+                expected.as_object_mut().unwrap().remove("kind").unwrap(),
+                kind
+            );
+            let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(data["trigger"], expected);
         }
     }
 
@@ -2090,21 +2033,21 @@ mod tests {
 
         let project_id = baybo_model::ProjectId::parse("01JCONTRACT").unwrap();
         let mut on_a_card = make_root_session("issue-1");
-        on_a_card.trigger = TriggerSource::Issue {
+        on_a_card.trigger = TriggerSource::Issue(IssueTrigger {
             project_id: project_id.clone(),
             issue_id: baybo_model::IssueId::generate(),
             number: 7,
-        };
+        });
         store.save(&on_a_card).await.unwrap();
 
         let mut swept = make_root_session("cron-1");
-        swept.trigger = TriggerSource::Cron {
+        swept.trigger = TriggerSource::Cron(CronTrigger {
             cron_job_id: "j1".to_owned(),
             origin_session_id: None,
             conversation: false,
             job_title: None,
             project_id: Some(project_id.clone()),
-        };
+        });
         store.save(&swept).await.unwrap();
 
         store.save(&make_root_session("chat-1")).await.unwrap();
@@ -2257,38 +2200,19 @@ mod tests {
         let good = make_root_session("good-1");
         store.save(&good).await.unwrap();
 
-        // Hand-write such a row straight into the table — the current
-        // `save` path can't construct one.
-        let bad_blob = r#"{
-            "id": "bad-lineage",
-            "user": {"id": "u1", "name": null, "channel": "tui"},
-            "channel": "tui",
-            "created_at": "2024-01-01T00:00:00Z",
-            "last_active": "2024-01-01T00:00:00Z",
-            "state": {},
-            "root_session_id": "good-1",
-            "trigger": {"kind": "user"},
-            "lineage": {"parent_session_id": "good-1", "parent_turn_id": "turn-x", "kind": "unknown_kind"}
-        }"#;
-        assert!(
-            serde_json::from_str::<Session>(bad_blob).is_err(),
-            "the unknown-lineage-kind blob must not deserialize"
-        );
+        let bad = make_root_session("bad-lineage");
+        store.save(&bad).await.unwrap();
         exec(
             &store.pool,
-            "INSERT INTO sessions \
-             (id, root_session_id, trigger_kind, created_at, last_active, data) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            vec![
-                text_value("bad-lineage"),
-                text_value("good-1"),
-                text_value("user"),
-                rusqlite::types::Value::Integer(super::super::time::to_us(Utc::now())),
-                rusqlite::types::Value::Integer(super::super::time::to_us(Utc::now())),
-                text_value(bad_blob),
-            ],
+            "UPDATE sessions SET lineage_kind = 'unknown', parent_session_id = 'good-1',
+             parent_turn_id = ?1 WHERE id = 'bad-lineage'",
+            vec![text_value(&baybo_model::TurnId::new().to_string())],
         )
         .await;
+        assert!(matches!(
+            store.get(&bad.id).await,
+            Err(StorageError::Corrupt { .. })
+        ));
 
         let listed = store.list_all().await.unwrap();
         let ids: Vec<&str> = listed.iter().map(|s| s.id.as_str()).collect();
@@ -2371,13 +2295,13 @@ mod tests {
 
         let cron_fire = |id: &str| {
             let mut session = make_root_session(id);
-            session.trigger = TriggerSource::Cron {
+            session.trigger = TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-1".into(),
                 origin_session_id: None,
                 conversation: true,
                 job_title: None,
                 project_id: None,
-            };
+            });
             session
         };
 
@@ -2407,11 +2331,6 @@ mod tests {
 
     #[tokio::test]
     async fn list_by_channel_reflects_hidden_column() {
-        // `list_by_channel` must project the flat `hidden` column the
-        // same way `list_all` does — `set_hidden` writes only that
-        // column without rewriting the JSON `data` blob, so trusting
-        // the deserialised `Session.hidden` alone would read stale
-        // values.
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = SqlitePool::open(tmpdir.path().join("test.db"))
             .await
@@ -2429,16 +2348,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn touch_last_active_keeps_column_and_blob_coherent() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let pool = SqlitePool::open(tmpdir.path().join("test.db"))
-            .await
-            .unwrap();
-        let store = SqliteSessionStore::new(pool.clone());
+    async fn touch_preserves_exact_time_without_writing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::open(dir.path().join("test.db")).await.unwrap();
+        let store = SqliteSessionStore::new(pool);
         let s = make_root_session("touch-me");
         store.save(&s).await.unwrap();
-
-        let later = s.last_active + chrono::Duration::hours(3);
+        exec(
+            &store.pool,
+            "CREATE TRIGGER reject_data_write BEFORE UPDATE OF data ON sessions
+             BEGIN SELECT RAISE(ABORT, 'unexpected session rewrite'); END",
+            vec![],
+        )
+        .await;
+        let later = DateTime::from_timestamp(2_000_000_000, 123_456_789).unwrap();
         assert!(store.touch_last_active(&s.id, later).await.unwrap());
         assert!(
             !store
@@ -2446,29 +2369,76 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert_eq!(store.get(&s.id).await.unwrap().unwrap().last_active, later);
+        assert_eq!(store.list_all().await.unwrap()[0].last_active, later);
+    }
 
-        // The blob must still decode, and both the decoded field and the
-        // flat ordering column must carry the new timestamp — a stale
-        // blob would resurface the old time on the next `get` + `save`.
-        // Compared at µs precision: the schema-wide timestamp invariant
-        // (`sqlite::time`) truncates sub-microsecond digits.
-        let later_us = super::super::time::from_us(super::super::time::to_us(later)).unwrap();
-        let loaded = store.get(&s.id).await.unwrap().unwrap();
-        assert_eq!(loaded.last_active, later_us);
-        let column_us = pool
-            .interact("test.read_last_active", {
-                let sid = s.id.as_str().to_string();
-                move |conn| {
-                    Ok(conn.query_row(
-                        "SELECT last_active FROM sessions WHERE id = ?1",
-                        rusqlite::params![sid],
-                        |row| row.get::<_, i64>(0),
-                    )?)
-                }
+    #[tokio::test]
+    async fn session_columns_and_payload_round_trip_without_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let store = SqliteSessionStore::new(SqlitePool::open(&path).await.unwrap());
+        let mut s = make_root_session("child");
+        s.channel = ChannelType::owner();
+        s.created_at = DateTime::from_timestamp(1_700_000_000, 987_654_321).unwrap();
+        s.last_active = s.created_at + chrono::Duration::nanoseconds(17);
+        s.root_session_id = SessionId::from("root");
+        s.lineage = Some(baybo_model::Lineage {
+            parent_session_id: SessionId::from("parent"),
+            parent_turn_id: baybo_model::TurnId::new(),
+            parent_span_id: Some(baybo_model::SpanId::new()),
+            kind: LineageKind::Subagent,
+        });
+        s.state.agent_id = Some(AgentProfileId::parse("01JAGENT").unwrap());
+        s.state.agent_framework = Some(AgentFramework::Baybo);
+        s.state.tool_allowlist = Some(vec![]);
+        s.state.subagent_type = Some("review".into());
+        s.state.extra.insert("x".into(), serde_json::json!([1, 2]));
+        s.state
+            .approved_resources
+            .push(baybo_model::ApprovedResource::ExecCommand {
+                command: "cargo".into(),
+            });
+        store.save(&s).await.unwrap();
+        store.set_title(&s.id, Some("Title")).await.unwrap();
+        store
+            .set_last_llm(&s.id, Some(&LlmEntryName::from("provider")))
+            .await
+            .unwrap();
+        store.set_last_model(&s.id, Some("model")).await.unwrap();
+        store.set_last_effort(&s.id, Some("high")).await.unwrap();
+        store
+            .set_folder(&s.id, Some(&FolderId::from("folder")))
+            .await
+            .unwrap();
+        s.title = Some("Title".into());
+        s.state.last_llm = Some(LlmEntryName::from("provider"));
+        s.state.last_model = Some("model".into());
+        s.state.last_effort = Some("high".into());
+        s.folder_id = Some(FolderId::from("folder"));
+        store.save(&s).await.unwrap();
+        let raw = store
+            .pool
+            .interact("test.data", |conn| {
+                Ok(conn.query_row("SELECT data FROM sessions", [], |r| r.get::<_, String>(0))?)
             })
             .await
             .unwrap();
-        assert_eq!(column_us, super::super::time::to_us(later));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+            serde_json::json!({
+                "user": s.user, "trigger": {},
+                "state": {"tool_allowlist": [], "subagent_type":"review", "extra":{"x":[1,2]},
+                    "approved_resources":s.state.approved_resources}
+            })
+        );
+        drop(store);
+        let reopened = SqliteSessionStore::new(SqlitePool::open(&path).await.unwrap());
+        let session = reopened.get(&s.id).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(session).unwrap(),
+            serde_json::to_value(s).unwrap()
+        );
     }
 
     #[tokio::test]
@@ -2499,11 +2469,6 @@ mod tests {
 
     #[tokio::test]
     async fn save_does_not_clobber_last_llm_set_by_set_last_llm() {
-        // The exact race flagged in review: a concurrent full-blob `save`
-        // — e.g. `touch` firing on the next inbound message, carrying a
-        // stale in-memory `Session` with last_llm=None — must NOT wipe a
-        // pin set via the targeted `set_last_llm`. Same flat-column guard
-        // as `hidden`.
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = SqlitePool::open(tmpdir.path().join("test.db"))
             .await
@@ -2511,7 +2476,7 @@ mod tests {
         let store = SqliteSessionStore::new(pool);
 
         let s = make_root_session("pin-then-save");
-        store.save(&s).await.unwrap(); // blob carries last_llm=None
+        store.save(&s).await.unwrap();
         assert!(
             store
                 .set_last_llm(&s.id, Some(&baybo_model::LlmEntryName::from("claude-opus")))
@@ -2519,8 +2484,6 @@ mod tests {
                 .unwrap()
         );
 
-        // Re-save the stale in-memory copy (still last_llm=None) — the
-        // `touch` / background-actor persist path.
         store.save(&s).await.unwrap();
 
         let loaded = store.get(&s.id).await.unwrap().expect("row present");
@@ -2726,10 +2689,6 @@ mod tests {
     }
     #[tokio::test]
     async fn save_does_not_clobber_pinned_set_by_set_pinned() {
-        // Same race the `hidden` / `last_llm` guards defend against: a
-        // concurrent full-blob `save` (a `touch` on the next inbound
-        // message, carrying a stale in-memory `Session` with pinned=false)
-        // must NOT wipe a pin set via the targeted `set_pinned`.
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = SqlitePool::open(tmpdir.path().join("test.db"))
             .await
@@ -2757,9 +2716,6 @@ mod tests {
 
     #[tokio::test]
     async fn list_by_channel_reflects_pinned_column() {
-        // `list_by_channel` / `list_all` must project the flat `pinned`
-        // column the same way `get` does, so a listed `Session` carries
-        // the authoritative flag rather than the (stale) blob value.
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = SqlitePool::open(tmpdir.path().join("test.db"))
             .await
@@ -2781,9 +2737,6 @@ mod tests {
 
     #[tokio::test]
     async fn list_by_channel_reflects_last_llm_column() {
-        // `list_by_channel` / `list_all` must project the flat `last_llm`
-        // column the same way `get` does, so a listed `Session` carries
-        // the authoritative pin rather than the (stale) blob value.
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = SqlitePool::open(tmpdir.path().join("test.db"))
             .await
@@ -2811,11 +2764,6 @@ mod tests {
 
     #[tokio::test]
     async fn save_does_not_clobber_archived_set_by_set_archived() {
-        // Same race the `hidden` / `pinned` guards defend against: a
-        // concurrent full-blob `save` (a `touch` on the next inbound
-        // message, carrying a stale in-memory `Session` with
-        // archived=false) must NOT wipe a flag set via the targeted
-        // `set_archived`.
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = SqlitePool::open(tmpdir.path().join("test.db"))
             .await
@@ -2851,9 +2799,6 @@ mod tests {
 
     #[tokio::test]
     async fn list_by_channel_reflects_archived_column() {
-        // `list_by_channel` / `list_all` must project the flat `archived`
-        // column the same way `get` does, so a listed `Session` carries
-        // the authoritative flag rather than the (stale) blob value.
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = SqlitePool::open(tmpdir.path().join("test.db"))
             .await
@@ -2909,10 +2854,6 @@ mod tests {
 
     #[tokio::test]
     async fn save_does_not_clobber_folder_id_set_by_set_folder() {
-        // Same race the `pinned` / `hidden` guards defend against: a
-        // concurrent full-blob `save` carrying a stale in-memory `Session`
-        // (folder_id = None) must NOT wipe an assignment set via the
-        // targeted `set_folder`.
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = SqlitePool::open(tmpdir.path().join("test.db"))
             .await

@@ -847,11 +847,11 @@ mod tests {
             .create_session_with_trigger(
                 user,
                 ChannelType::tui(),
-                baybo_model::TriggerSource::Issue {
+                baybo_model::TriggerSource::Issue(baybo_model::IssueTrigger {
                     project_id: baybo_model::ProjectId::generate(),
                     issue_id: baybo_model::IssueId::generate(),
                     number: 1,
-                },
+                }),
             )
             .await
             .expect("create");

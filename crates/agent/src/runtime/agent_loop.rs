@@ -516,19 +516,19 @@ pub trait InterjectionSource: Send {
 /// added.
 fn memory_recall_query(input: &TurnInput) -> Option<Vec<ContentBlock>> {
     match input {
-        TurnInput::UserChat { content } => Some(content.clone()),
-        TurnInput::Cron { action_payload } => Some(cron_prompt_blocks(action_payload)),
+        TurnInput::UserChat(chat) => Some(chat.content.clone()),
+        TurnInput::Cron(cron) => Some(cron_prompt_blocks(&cron.action_payload)),
         // An issue run recalls: the brief is the assignee's instruction,
         // and prior work on the same repository is exactly the context
         // that keeps a second run from repeating the first.
-        TurnInput::IssueRun { brief, .. } => Some(brief.clone()),
+        TurnInput::IssueRun(run) => Some(run.brief.clone()),
         // A resume continues a turn that already recalled; its "input" is an
         // answer to an ask, not a fresh user instruction.
         TurnInput::Compact
-        | TurnInput::Spawned { .. }
-        | TurnInput::SubagentNotification { .. }
-        | TurnInput::CronNotification { .. }
-        | TurnInput::Resume { .. }
+        | TurnInput::Spawned(_)
+        | TurnInput::SubagentNotification(_)
+        | TurnInput::CronNotification(_)
+        | TurnInput::Resume(_)
         | TurnInput::AskSettlement => None,
     }
 }

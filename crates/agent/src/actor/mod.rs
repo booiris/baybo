@@ -23,7 +23,7 @@ use baybo_model::{
     PendingCronResult,
 };
 use baybo_session::SessionMessageAppendOutcome;
-use baybo_turn::TurnInput;
+use baybo_turn::{ContentInput, CronInput, IssueRunInput, SpawnedInput, TurnInput};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -726,12 +726,12 @@ impl AgentActor {
         files: Vec<baybo_model::MediaBlock>,
         checkout: &str,
     ) -> anyhow::Result<()> {
-        let turn_input = TurnInput::IssueRun {
+        let turn_input = TurnInput::IssueRun(IssueRunInput {
             run_id: run_id.clone(),
             // The turn records the brief as written; the context gets the
             // framed spelling of the same thing. Same ordering either way.
             brief: baybo_model::prose_with_media(brief.to_string(), &files),
-        };
+        });
         let mut transcript = self
             .volatile
             .settle_unapplied_asks(&mut self.durable.session)
@@ -766,12 +766,12 @@ impl AgentActor {
         delivery: CronDelivery,
         builtin: Option<BuiltinFireContext>,
     ) -> anyhow::Result<()> {
-        let turn_input = TurnInput::Cron {
+        let turn_input = TurnInput::Cron(CronInput {
             action_payload: serde_json::json!({
                 "cron_job_id": job_id,
                 "prompt": prompt,
             }),
-        };
+        });
         let prompt_context = builtin.map(|ctx| ctx.prompt_context);
         let mut transcript = self
             .volatile
@@ -870,9 +870,9 @@ impl AgentActor {
             baybo_turn::TurnSpec {
                 session_id: self.durable.session.id.clone(),
                 origin: self.durable.session.trigger.kind(),
-                input: TurnInput::CronNotification {
+                input: TurnInput::CronNotification(ContentInput {
                     content: content.clone(),
-                },
+                }),
                 parent_turn_id: None,
             },
             |_turn_id| async move {
@@ -998,9 +998,9 @@ impl AgentActor {
             baybo_turn::TurnSpec {
                 session_id: session_id.clone(),
                 origin,
-                input: TurnInput::CronNotification {
+                input: TurnInput::CronNotification(ContentInput {
                     content: content.clone(),
-                },
+                }),
                 parent_turn_id: None,
             },
             |_turn_id| async {
@@ -1287,7 +1287,7 @@ impl AgentActor {
         // message sent during a `/skill` turn is served as the next turn.
         let response = self
             .run_agent_loop(
-                TurnInput::UserChat { content },
+                TurnInput::UserChat(ContentInput { content }),
                 None,
                 Some(response_tx),
                 None,
@@ -1347,7 +1347,7 @@ impl AgentActor {
 
         let result = self
             .run_agent_loop(
-                TurnInput::UserChat { content: combined },
+                TurnInput::UserChat(ContentInput { content: combined }),
                 None,
                 Some(response_tx),
                 Some(&mut interjections),
@@ -1579,9 +1579,9 @@ impl AgentActor {
             .await?;
         let response = self
             .run_agent_loop(
-                TurnInput::Spawned {
+                TurnInput::Spawned(SpawnedInput {
                     initial_prompt: content,
-                },
+                }),
                 Some(parent_turn_id),
                 Some(response_tx),
                 None,
