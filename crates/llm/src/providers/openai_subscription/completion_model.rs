@@ -643,7 +643,8 @@ fn convert_message(message: &Message) -> Result<Vec<Value>, String> {
                         for content in reasoning.content.iter() {
                             if let rig::completion::message::ReasoningContent::Redacted { data } =
                                 content
-                                && let Ok(item) = serde_json::from_str::<Value>(data)
+                                && let Some(item) =
+                                    crate::parse_openai_subscription_reasoning_item(data)
                             {
                                 out.push(item);
                             }

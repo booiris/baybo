@@ -69,6 +69,14 @@ fn stamp_signature(signature: &mut Option<String>, model: &str) {
     }
 }
 
+/// Whether `signature` carries Baybo's Gemini provenance stamp. Used by
+/// non-Gemini wire adapters so Gemini thought signatures are never replayed
+/// to providers (e.g. Anthropic) that validate signatures against their own
+/// format.
+pub(crate) fn is_stamped_signature(signature: &str) -> bool {
+    signature.starts_with(SIGNATURE_STAMP_PREFIX)
+}
+
 /// The raw signature, when `stamped` was issued by `model`. Unstamped
 /// signatures predate provenance and count as foreign.
 fn own_signature<'a>(stamped: &'a str, model: &str) -> Option<&'a str> {
