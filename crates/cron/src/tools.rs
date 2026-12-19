@@ -182,6 +182,7 @@ fn preflight_schema() -> Value {
         "properties": {
             "command": {"type":"string", "description":"Bash command, e.g. bash scripts/check.sh. Do not include secrets."},
             "workdir": {"type":["string","null"], "description":"Working directory relative to work/ (default work/)."},
+            "secret_env": {"type":"array","items":{"type":"string"},"description":"User Vault names to inject as environment variables on each run. Discover names with SecretList or SecretCheck. Never pass values. Include all required names when replacing a check, or [] for none."},
             "timeout_seconds": {"type":"integer","minimum":1,"maximum":CronPreflight::MAX_TIMEOUT_SECONDS,"default":CronPreflight::default_timeout()}
         },
         "required":["command"]
@@ -190,10 +191,18 @@ fn preflight_schema() -> Value {
 
 fn preflight_approval(params: &Value) -> Option<PreExecuteAsk> {
     let check: CronPreflight = serde_json::from_value(params.get("preflight")?.clone()).ok()?;
+    let mut accesses = vec![ResourceAccess::ExecCommand {
+        command: check.command,
+    }];
+    if !check.secret_env.is_empty() {
+        accesses.push(ResourceAccess::Env {
+            vars: check.secret_env,
+        });
+    }
     Some(PreExecuteAsk {
-        description: Some("Allow this recurring Bash preflight to run directly on the gateway host without a sandbox? Referenced scripts are read afresh each time. Exit 10 suppresses the run.".into()),
+        description: Some("Allow this recurring Bash preflight to run directly on the gateway host without a sandbox? Each run reloads referenced scripts and grants them access to the listed Vault secrets. Exit 10 suppresses the run.".into()),
         params_preview: Some(params["preflight"].to_string()),
-        accesses: vec![ResourceAccess::ExecCommand { command: check.command }],
+        accesses,
         cacheable: false,
     })
 }
@@ -933,13 +942,23 @@ mod tests {
         let id = &created["id"];
         let edit = update_tool(Arc::clone(&scheduler));
         assert!(!edit.reveal_secret_params());
-        let params = json!({"id":id,"preflight":{"command":"exit 10"}});
-        assert!(
-            !edit
-                .pre_execute_ask(&params, &ctx, PreExecuteCheck::Evaluate)
-                .await
-                .unwrap()
-                .cacheable
+        let params =
+            json!({"id":id,"preflight":{"command":"exit 10","secret_env":["WATCH_TOKEN"]}});
+        let ask = edit
+            .pre_execute_ask(&params, &ctx, PreExecuteCheck::Evaluate)
+            .await
+            .unwrap();
+        assert!(!ask.cacheable);
+        assert_eq!(
+            ask.accesses,
+            vec![
+                ResourceAccess::ExecCommand {
+                    command: "exit 10".into()
+                },
+                ResourceAccess::Env {
+                    vars: vec!["WATCH_TOKEN".into()]
+                },
+            ]
         );
         update(&scheduler, params).await.unwrap();
         let unchanged = update(
@@ -949,6 +968,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(unchanged["preflight"]["command"], "exit 10");
+        assert_eq!(unchanged["preflight"]["secret_env"], json!(["WATCH_TOKEN"]));
         assert!(
             update(
                 &scheduler,

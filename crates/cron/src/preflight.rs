@@ -1,11 +1,13 @@
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use baybo_model::{CronPreflight, PreflightDecision, PreflightResult, wrap_tool_output};
-use baybo_process::ProcessManager;
-use baybo_security::{InjectionDetector, LeakDetector};
+use baybo_process::{PROCESS_TOKEN_ENV, ProcessManager};
+use baybo_security::{InjectionDetector, LeakDetector, UserSecretManager};
+use baybo_tools::SecretAccess;
 use baybo_tools::builtin::{LivePermissionMode, PermissionMode};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -14,6 +16,8 @@ use crate::{CronError, Result};
 
 const SKIP_EXIT: i32 = 10;
 const OUTPUT_LIMIT: usize = 8192;
+const BASH_ENV: &str = "BASH_ENV";
+const PWD: &str = "PWD";
 static LEAKS: std::sync::LazyLock<LeakDetector> =
     std::sync::LazyLock::new(LeakDetector::with_default_rules);
 
@@ -33,6 +37,25 @@ pub(crate) fn validate(check: &CronPreflight) -> Result<()> {
     {
         if sensitive(&LEAKS, field) {
             return Err(invalid("do not embed credentials in a preflight"));
+        }
+    }
+    let mut seen = HashSet::new();
+    for name in &check.secret_env {
+        if UserSecretManager::validate_name(name).is_err() || sensitive(&LEAKS, name) {
+            return Err(invalid("secret_env accepts only user secret names"));
+        }
+        if matches!(
+            name.as_str(),
+            BASH_ENV | PWD | PROCESS_TOKEN_ENV | "ENV" | "SHELLOPTS" | "BASHOPTS"
+        ) || name.starts_with("LD_")
+            || name.starts_with("DYLD_")
+        {
+            return Err(invalid(
+                "secret_env contains a reserved environment variable",
+            ));
+        }
+        if !seen.insert(name) {
+            return Err(invalid("secret_env names must be unique"));
         }
     }
     if !(1..=CronPreflight::MAX_TIMEOUT_SECONDS).contains(&check.timeout_seconds) {
@@ -59,6 +82,7 @@ pub struct PreflightRunner {
     work_root: PathBuf,
     permission: Arc<LivePermissionMode>,
     detector: Arc<LeakDetector>,
+    secrets: Arc<dyn SecretAccess>,
 }
 
 impl PreflightRunner {
@@ -67,12 +91,14 @@ impl PreflightRunner {
         work_root: PathBuf,
         permission: Arc<LivePermissionMode>,
         detector: Arc<LeakDetector>,
+        secrets: Arc<dyn SecretAccess>,
     ) -> Self {
         Self {
             process_manager,
             work_root,
             permission,
             detector,
+            secrets,
         }
     }
 
@@ -86,16 +112,13 @@ impl PreflightRunner {
         let (decision, exit_code, output) =
             match tokio::time::timeout(timeout, self.execute(check)).await {
                 Err(_) => (PreflightDecision::Timeout, None, None),
+                Ok(Err(PreflightDecision::Unavailable)) => (
+                    PreflightDecision::Unavailable,
+                    None,
+                    Some("Could not resolve preflight secret_env from the user vault".into()),
+                ),
                 Ok(Err(reason)) => (reason, None, None),
-                Ok(Ok((code, stdout, stderr))) => match code {
-                    SKIP_EXIT => (PreflightDecision::Skip, Some(code), None),
-                    0 => (PreflightDecision::Run, Some(code), self.sanitize(stdout)),
-                    _ => (
-                        PreflightDecision::Error,
-                        Some(code),
-                        self.sanitize(if stderr.is_empty() { stdout } else { stderr }),
-                    ),
-                },
+                Ok(Ok((decision, code, output))) => (decision, Some(code), output),
             };
         PreflightResult {
             decision,
@@ -108,8 +131,8 @@ impl PreflightRunner {
     async fn execute(
         &self,
         check: &CronPreflight,
-    ) -> std::result::Result<(i32, Vec<u8>, Vec<u8>), PreflightDecision> {
-        use PreflightDecision::{Denied, Error, InvalidWorkdir};
+    ) -> std::result::Result<(PreflightDecision, i32, Option<String>), PreflightDecision> {
+        use PreflightDecision::{Denied, Error, InvalidWorkdir, Run, Skip, Unavailable};
         if self.permission.get() == PermissionMode::Manual {
             return Err(Denied);
         }
@@ -125,12 +148,30 @@ impl PreflightRunner {
             return Err(InvalidWorkdir);
         }
 
+        let env = if check.secret_env.is_empty() {
+            Vec::new()
+        } else {
+            let env = self
+                .secrets
+                .resolve_env(&check.secret_env)
+                .await
+                .map_err(|_| Unavailable)?;
+            if env
+                .iter()
+                .any(|(_, value)| value.is_empty() || value.contains('\0'))
+            {
+                return Err(Unavailable);
+            }
+            tracing::info!(secrets = ?check.secret_env, "injecting cron preflight secrets");
+            env
+        };
         let mut command = Command::new("/bin/bash");
         command
             .args(["--noprofile", "--norc", "-c", &check.command])
             .current_dir(&cwd)
-            .env("PWD", &cwd)
-            .env_remove("BASH_ENV")
+            .envs(env.iter().map(|(name, value)| (name, value)))
+            .env(PWD, &cwd)
+            .env_remove(BASH_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -142,15 +183,27 @@ impl PreflightRunner {
         let stderr = child.take_stderr().ok_or(Error)?;
         let (status, stdout, stderr) = tokio::join!(child.wait(), capture(stdout), capture(stderr));
         let code = status.map_err(|_| Error)?.code().ok_or(Error)?;
-        Ok((code, stdout.map_err(|_| Error)?, stderr.map_err(|_| Error)?))
+        let stdout = stdout.map_err(|_| Error)?;
+        let stderr = stderr.map_err(|_| Error)?;
+        let (decision, bytes) = match code {
+            SKIP_EXIT => return Ok((Skip, code, None)),
+            0 => (Run, stdout),
+            _ => (Error, if stderr.is_empty() { stdout } else { stderr }),
+        };
+        Ok((decision, code, self.sanitize(bytes, &env)))
     }
 
-    fn sanitize(&self, bytes: Vec<u8>) -> Option<String> {
+    fn sanitize(&self, bytes: Vec<u8>, env: &[(String, String)]) -> Option<String> {
         if bytes.is_empty() {
             return None;
         }
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        if sensitive(&LEAKS, &text) || sensitive(&self.detector, &text) {
+        // Capture keeps an extra OUTPUT_LIMIT bytes. A longer value may
+        // straddle even that boundary, so match its first display window.
+        let echoed = env
+            .iter()
+            .any(|(_, value)| text.contains(&value[..value.floor_char_boundary(OUTPUT_LIMIT)]));
+        if echoed || sensitive(&LEAKS, &text) || sensitive(&self.detector, &text) {
             return Some("[sensitive output withheld]".into());
         }
         if text.len() > OUTPUT_LIMIT {
@@ -210,6 +263,30 @@ mod tests {
             command: command.into(),
             workdir: None,
             timeout_seconds: CronPreflight::default_timeout(),
+            secret_env: vec![],
+        }
+    }
+
+    #[test]
+    fn secret_env_accepts_only_distinct_user_names() {
+        for names in [
+            vec![""],
+            vec!["1BAD"],
+            vec!["mcp.service.token"],
+            vec!["KEY=value"],
+            vec!["AKIAIOSFODNN7EXAMPLE"],
+            vec![BASH_ENV],
+            vec![PWD],
+            vec![PROCESS_TOKEN_ENV],
+            vec!["LD_PRELOAD"],
+            vec!["DYLD_INSERT_LIBRARIES"],
+            vec!["TOKEN", "TOKEN"],
+        ] {
+            let check = CronPreflight {
+                secret_env: names.iter().map(|name| name.to_string()).collect(),
+                ..check("true")
+            };
+            assert!(validate(&check).is_err(), "{names:?}");
         }
     }
 
@@ -256,6 +333,7 @@ mod tests {
             work.canonicalize().unwrap(),
             permission.clone(),
             Arc::new(LeakDetector::with_default_rules()),
+            Arc::new(baybo_tools::test_support::StubSecrets),
         );
         let script = CronPreflight {
             workdir: Some("scripts".into()),
@@ -287,6 +365,19 @@ mod tests {
             .run(&check("printf '%100000s' x; printf '%100000s' y >&2"))
             .await;
         assert_eq!(large.output.unwrap().len(), OUTPUT_LIMIT);
+        let boundary = runner
+            .run(&CronPreflight {
+                secret_env: vec!["WATCH_TOKEN".into()],
+                ..check(&format!(
+                    r#"printf '%{}s%s' x "$WATCH_TOKEN""#,
+                    OUTPUT_LIMIT - 4
+                ))
+            })
+            .await;
+        assert_eq!(
+            boundary.output.as_deref(),
+            Some("[sensitive output withheld]")
+        );
         std::os::unix::fs::symlink("/", work.join("escape")).unwrap();
         let bad = CronPreflight {
             workdir: Some("escape".into()),

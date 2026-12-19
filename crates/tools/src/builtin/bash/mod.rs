@@ -4785,48 +4785,7 @@ mod tests {
         (fake, dyn_handle)
     }
 
-    /// Minimal `SecretAccess` for bash tests: resolves each name to
-    /// `VAL_<name>`, redacts those known values to `[REDACTED]`, and stands in
-    /// for the leak detector by rewriting a single sentinel token.
-    struct StubSecrets;
-
-    /// What [`StubSecrets::sanitize`] treats as a detector hit, so tests can
-    /// prove the detector pass runs without depending on real rule patterns.
-    const STUB_DETECTED_SECRET: &str = "SENTINEL_LEAKED_SECRET";
-
-    #[async_trait::async_trait]
-    impl crate::SecretAccess for StubSecrets {
-        async fn resolve_env(&self, names: &[String]) -> crate::Result<Vec<(String, String)>> {
-            Ok(names
-                .iter()
-                .map(|n| (n.clone(), format!("VAL_{n}")))
-                .collect())
-        }
-        async fn redact(&self, text: &str, values: &[String]) -> crate::Result<String> {
-            let mut out = text.to_string();
-            for v in values {
-                out = out.replace(v, "[REDACTED]");
-            }
-            Ok(out)
-        }
-        async fn sanitize(&self, text: &str) -> crate::Result<String> {
-            Ok(text.replace(STUB_DETECTED_SECRET, "[SANITIZED]"))
-        }
-        async fn add(
-            &self,
-            _name: &str,
-            _value: &[u8],
-            _overwrite: bool,
-        ) -> crate::Result<baybo_security::AddOutcome> {
-            unreachable!("bash never adds secrets")
-        }
-        async fn list_names(&self) -> crate::Result<Vec<String>> {
-            unreachable!("bash never lists secrets")
-        }
-        async fn exists(&self, _names: &[String]) -> crate::Result<Vec<(String, bool)>> {
-            unreachable!("bash never checks secrets")
-        }
-    }
+    use crate::test_support::{STUB_DETECTED_SECRET, StubSecrets};
 
     #[tokio::test]
     async fn secret_env_injects_into_child_and_redacts_output() {

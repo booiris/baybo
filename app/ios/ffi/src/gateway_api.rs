@@ -3291,13 +3291,18 @@ mod tests {
             command: "bash check.sh".into(),
             workdir: None,
             timeout_seconds: 15,
+            secret_env: vec!["WATCH_TOKEN".into()],
         };
         let client = RecordingClient::new(r#"{"decision":"skip","duration_ms":11,"exit_code":10}"#);
         let result = test_cron_preflight(&client, check.clone()).await.unwrap();
         assert_eq!(result.exit_code, Some(10));
         assert_eq!(client.only_call().path, "/v1/cron/preflight/test");
+        assert_eq!(
+            serde_json::from_str::<CronPreflight>(&client.only_call().body).unwrap(),
+            check
+        );
         let client = RecordingClient::new(
-            r#"{"id":"j","prompt":"go","schedule":{"kind":"cron","expr":"0 9 * * *"},"timezone":"UTC","status":"enabled","preflight":{"command":"bash check.sh"}}"#,
+            r#"{"id":"j","prompt":"go","schedule":{"kind":"cron","expr":"0 9 * * *"},"timezone":"UTC","status":"enabled","preflight":{"command":"bash check.sh","secret_env":["WATCH_TOKEN"]}}"#,
         );
         set_cron_preflight(&client, "j".into(), Some(check.clone()))
             .await

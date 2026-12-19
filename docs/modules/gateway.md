@@ -789,7 +789,7 @@ GET    /v1/background-jobs              long-running background job list
 
 GET    /v1/cron                         ?deleted=  live jobs; deleted=true serves the recycle bin
 POST   /v1/cron                         { schedule, user_id, channel?, text, timezone, origin_session_id?, preflight? }
-POST   /v1/cron/preflight/test          { command, workdir?, timeout_seconds? } → runs Bash on the gateway host and returns the result
+POST   /v1/cron/preflight/test          { command, workdir?, timeout_seconds?, secret_env? } → runs Bash on the gateway host with the named user secrets and returns the result
 GET    /v1/cron/:id                     resolves a job live or deleted
 PATCH  /v1/cron/:id                     { title?, prompt?, schedule?, timezone?, preflight? } partial edit → 200 the edited job
 DELETE /v1/cron/:id                     move to the recycle bin: stops firing, leaves the list, row survives

@@ -2650,6 +2650,8 @@ export interface components {
         CronPreflight: {
             /** @description Bash command or script invocation. Exit 10 skips this scheduled slot. */
             command: string;
+            /** @description User Vault names to inject as environment variables for this check only. */
+            secret_env?: string[];
             /** Format: int64 */
             timeout_seconds?: number;
             /** @description Relative to the workspace work directory. */
