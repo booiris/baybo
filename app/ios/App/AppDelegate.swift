@@ -85,10 +85,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
     /// The composer field's Paste, for a clipboard it cannot use.
     ///
-    /// UIKit asks the FIRST RESPONDER whether it can paste and, only if it says
-    /// no, walks up the chain looking for someone who can. A SwiftUI `TextField`
-    /// says no exactly when the clipboard holds no text — i.e. for the copied
-    /// screenshot this exists to catch — and the walk then ends here.
+    /// The focused editor normally handles image providers itself. Keep this
+    /// fallback for commands UIKit routes past the editor.
     ///
     /// **Never delegate `paste:` to `super`.** `UIResponder`'s default answers
     /// YES for any action the class merely IMPLEMENTS, so a blanket `super` call

@@ -16,13 +16,24 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     static let messageHandlerName = "baybo"
 
     private weak var store: (any TranscriptTarget)?			
-    weak var webView: WKWebView?
+    weak var webView: WKWebView? {
+        didSet {
+            if hasComposer, let webView {
+                keyboardMotion = TranscriptKeyboardMotion(scroll: webView.scrollView)
+            } else {
+                keyboardMotion = nil
+            }
+        }
+    }
+    private var keyboardMotion: TranscriptKeyboardMotion?
+    private weak var positionedComposerAnchor: UIView?
     private(set) var ready = false
     /// Calls buffered until the page posts `ready`. Readable (like `ready`) so a
     /// test can see what the bridge decided to send without standing up a
     /// WKWebView — which is the only way to observe a push that has no other
     /// effect on the Swift side.
     private(set) var pending: [String] = []
+    private var turnScript: String?
     /// Which conversation the mounted page is rendering. Held here rather than
     /// read off `store` because `store` is weak: the LRU can evict and
     /// deallocate a session's store while its transcript is still the page in
@@ -38,6 +49,7 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     private var lastBottomInset = Int.min
     // Geometry can precede the incoming onAppear or outlive the outgoing one.
     private var composerTops: [ObjectIdentifier: CGFloat] = [:]
+    private let composerAnchors = NSMapTable<AnyObject, UIView>.weakToWeakObjects()
     private let hasComposer: Bool
     /// Mirror of the web transcript's `showJump` state — drives the native
     /// glass jump-to-latest button above the composer.
@@ -66,9 +78,7 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     /// spawn must not retract the header entry); `resetOutline` clears it when
     /// the webview changes conversation.
     @Published private(set) var subagentsPresent = false
-    /// `false` until the transcript has settled its first layout (`shown`), so
-    /// the webview can fade in rather than pop its content in as the chat
-    /// screen slides on. Re-armed on every fresh page load (`ready`).
+    /// The chat uncovers the shared webview once its own session posts `shown`.
     @Published private(set) var contentVisible = false
     /// A `restoreReadingPosition` on this page has finished (parked, or the
     /// row could not be found). What a staged replacement waits for before it
@@ -108,20 +118,21 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
         if store === newStore {
             newStore.attachBridge(self)
         } else {
+            keyboardMotion?.reset()
             collapseHtmlPreview()
             // A DIFFERENT store for the same conversation (the LRU evicted this
             // session's store and re-opening minted a fresh one) keeps the very
             // same React tree — `<Transcript>` is keyed on `sessionId`, so `init`
             // re-renders nothing and the outline effect never re-fires. Clearing
             // the index there would blank it with nothing left to re-post it.
-            let sameSession = store?.sessionId == newStore.sessionId
+            let sameSession = shownSessionId == newStore.sessionId
             if let old = store {
                 call("flushPersist", "")
                 old.detachBridge(self)
             }
             store = newStore
-            // Hiding here can pause WebKit rAF and strand the `shown` callback.
-            contentVisible = true
+            positionedComposerAnchor = nil
+            if !sameSession { contentVisible = false }
             deliverInit()
             newStore.attachBridge(self)
             lastBottomInset = Int.min
@@ -273,6 +284,7 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     /// callers, and it must stay visible at each call site.
     private func reloadDocument() {
         guard let webView, let url = TranscriptSchemeHandler.indexURL else { return }
+        keyboardMotion?.reset()
         ready = false
         // Buffered calls target a document about to be destroyed — and one of
         // them may be an `init` carrying state the new document must rebuild
@@ -286,6 +298,8 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
         composerTops.removeValue(forKey: ObjectIdentifier(leaving))
         // SwiftUI can run the next screen's `onAppear` before this `onDisappear`.
         guard store === leaving else { return }
+        positionedComposerAnchor = nil
+        keyboardMotion?.reset()
         collapseHtmlPreview()
         call("flushPersist", "")
         store?.detachBridge(self)
@@ -295,6 +309,17 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
 
     func pushFrame(_ frameJson: String) {
         call("pushFrame", jsonLiteral(frameJson))
+    }
+
+    // One WebKit task lets React retire the streamed answer and append the
+    // next user bubbles before the browser measures or paints an intermediate tail.
+    func pushReply(_ frameJson: String, advancingQueue advance: () -> Void) {
+        turnScript = ""
+        pushFrame(frameJson)
+        advance()
+        let script = turnScript
+        turnScript = nil
+        if let script, !script.isEmpty { deliver(script) }
     }
 
     func setConnEpoch(_ epoch: Int) {
@@ -309,7 +334,14 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     }
 
     func userSent(msgId: String, text: String, attachments: [AttachmentRef]) {
+        userSent(msgId: msgId, text: text, attachments: attachments, automatic: false)
+    }
+
+    func userSent(msgId: String, text: String, attachments: [AttachmentRef], automatic: Bool) {
+        // The previous document's bottom is no longer a keyboard animation target.
+        keyboardMotion?.reset()
         let payload: [String: Any] = [
+            "automatic": automatic,
             "msgId": msgId,
             "text": text,
             "attachments": attachments.map { ref in
@@ -398,11 +430,26 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
 
     /// The composer's top edge in `.global` (window) coordinates. Fires once
     /// per keyboard/composer settle, at the animation START (SwiftUI geometry
-    /// jumps to the target); the web side animates its padding to match the
-    /// keyboard's slide (the webview's own frame never moves).
-    func setComposerTop(_ minYInWindow: CGFloat, for target: any TranscriptTarget) {
+    /// jumps to the target). The page commits its spacer height and the native
+    /// scroll layer presents the keyboard motion.
+    func setComposerTop(_ minYInWindow: CGFloat, for target: any TranscriptTarget, tracksKeyboard: Bool = true) {
+        // SwiftUI also measures the dock before its screen enters the window.
+        // Only two positions of the same mounted dock describe real motion.
+        if target === store && !tracksKeyboard { keyboardMotion?.reset() }
+        if target === store, let anchor = composerAnchors.object(forKey: target),
+           let window = webView?.window, anchor.window === window, !anchor.bounds.isEmpty {
+            if tracksKeyboard, positionedComposerAnchor === anchor, contentVisible,
+               let old = composerTops[ObjectIdentifier(target)] {
+                keyboardMotion?.move(from: old, to: minYInWindow, with: anchor)
+            }
+            positionedComposerAnchor = anchor
+        }
         composerTops[ObjectIdentifier(target)] = minYInWindow
         pushBottomInset()
+    }
+
+    func setComposerAnchor(_ view: UIView, for target: any TranscriptTarget) {
+        composerAnchors.setObject(view, forKey: target)
     }
 
     func inheritComposerGeometry(from other: TranscriptBridge) {
@@ -574,6 +621,14 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     private func call(_ method: String, _ argumentLiteral: String) {
         guard !crashBudget.parked else { return }
         let js = "window.baybo && window.baybo.\(method)(\(argumentLiteral));"
+        if turnScript != nil {
+            turnScript?.append(js)
+        } else {
+            deliver(js)
+        }
+    }
+
+    private func deliver(_ js: String) {
         guard ready, webView != nil else {
             pending.append(js)
             return
@@ -654,20 +709,34 @@ extension TranscriptBridge: WKScriptMessageHandler {
     }
 
     private func handle(type: String, body: [String: Any]) {
+        if let store, WebMediaDispatch.handle(type: type, body: body, target: store) { return }
         switch type {
         case "ready":
             NSLog("baybo: transcript bridge ready (session=%@)", store?.sessionId ?? "?")
             WebLifecycleLog.note(.transcript, "ready")
+            #if DEBUG
+                // Freeze the actual animation halfway through for the pixel assertion.
+                if ProcessInfo.processInfo.arguments.contains("-baybo-hold-copy-pill") {
+                    evaluate("""
+                        (() => {
+                            const style = document.createElement("style");
+                            style.textContent = ".copy-toast { animation-duration: 2s; animation-delay: -1s; animation-play-state: paused; }";
+                            document.head.appendChild(style);
+                        })();
+                        """)
+                }
+            #endif
             ready = true
             deliverInit()
             flushPending()
             (store as? ChatStore)?.publishQuestionPresentation()
+            (store as? ChatStore)?.publishDeferred()
             // Fresh pages reset CSS vars, so replay inset past the dedup.
             lastBottomInset = Int.min
             pushBottomInset()
             jumpVisible = false
             resetOutline()
-            contentVisible = store?.listed == false
+            contentVisible = !hasComposer && store?.listed == false
             // Queued durability confirms first, then the outbox replay: the
             // confirm retires ids the replay must not re-seed, and neither may
             // sit in `pending` where a rebuild/crash reload would destroy the
@@ -688,7 +757,7 @@ extension TranscriptBridge: WKScriptMessageHandler {
             WebLifecycleLog.note(.transcript, "reading position settled")
             readingPositionSettled = true
         case "shown":
-            // The transcript settled its first layout — fade the webview in.
+            guard let sessionId = body["sessionId"] as? String, sessionId == store?.sessionId else { return }
             // Deliberately NOT a crash-reload budget re-arm: a page can paint
             // and still re-explode moments later (the white-flash loop), so
             // surviving is proven by time between deaths, not by a paint.
@@ -727,82 +796,6 @@ extension TranscriptBridge: WKScriptMessageHandler {
             let before = (body["beforeOrdinal"] as? NSNumber)?.int64Value
             let limit = (body["limit"] as? NSNumber)?.uint32Value ?? 50
             store?.fetchHistory(beforeOrdinal: before, limit: limit)
-        case "requestBlob":
-            if let id = (body["id"] as? NSNumber)?.intValue,
-                let blobId = body["blobId"] as? String
-            {
-                store?.requestBlob(id: id, blobId: blobId)
-            }
-        case "queryFileState":
-            if let blobId = body["blobId"] as? String {
-                store?.queryFileState(blobId: blobId)
-            }
-        case "downloadFile":
-            if let blobId = body["blobId"] as? String {
-                store?.downloadFile(blobId: blobId)
-            }
-        case "previewFile":
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.previewFile(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "shareFile":
-            // A long-press on a downloaded file / audio / video card — raise
-            // the system share sheet on the materialised file.
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.shareFile(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "viewImage":
-            // A tap on an image bubble — decode the cached blob and present the
-            // full-screen zoomable viewer (images only; files use previewFile).
-            // Name + mime ride along so the viewer's share sheet can hand over the
-            // file under its real name.
-            if let blobId = body["blobId"] as? String {
-                store?.viewImage(
-                    blobId: blobId,
-                    filename: body["filename"] as? String ?? "",
-                    mimeType: body["mimeType"] as? String ?? "")
-            }
-        case "audioToggle":
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.audioToggle(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "audioSeek":
-            if let blobId = body["blobId"] as? String,
-                let position = (body["position"] as? NSNumber)?.doubleValue
-            {
-                store?.audioSeek(blobId: blobId, position: position)
-            }
-        case "queryAudioState":
-            if let blobId = body["blobId"] as? String {
-                store?.queryAudioState(blobId: blobId)
-            }
-        case "playVideo":
-            // A tap on a downloaded video tile — materialise and present the
-            // native full-screen player.
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.playVideo(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "requestVideoPoster":
-            if let id = (body["id"] as? NSNumber)?.intValue,
-                let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.requestVideoPoster(
-                    id: id, blobId: blobId, filename: filename, mimeType: mimeType)
-            }
         case "retry":
             // The failed-bubble dot was tapped. The webview carries the payload
             // (so retry survives an eviction/relaunch that rebuilt the bubble);
@@ -814,6 +807,7 @@ extension TranscriptBridge: WKScriptMessageHandler {
                     msgId: msgId, text: text, attachments: parseAttachments(body["attachments"]))
             }
         case "jumpVisible":
+            guard let sessionId = body["sessionId"] as? String, sessionId == store?.sessionId else { return }
             jumpVisible = (body["visible"] as? Bool) ?? false
         case "outline":
             outlineHasMoreOlder = (body["hasMoreOlder"] as? Bool) ?? false
@@ -843,10 +837,6 @@ extension TranscriptBridge: WKScriptMessageHandler {
             if (body["present"] as? Bool) ?? false {
                 subagentsPresent = true
             }
-        case "runState":
-            // The transcript's turn is/ isn't in flight — drives the composer's
-            // send↔stop button on the store this webview currently targets.
-            store?.setAgentRunning((body["running"] as? Bool) ?? false)
         case "htmlPreviewMaximized":
             htmlPreviewMaximized = (body["maximized"] as? Bool) ?? false
         case "openUrl":

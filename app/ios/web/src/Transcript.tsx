@@ -20,7 +20,6 @@ import {
   postMarkRead,
   postOutline,
   postOutlineHere,
-  postRunState,
   postSubagents,
   postSyncRequest,
   resendOutline,
@@ -43,12 +42,12 @@ import { useLongPress } from "./gestures";
 import { MarkdownBody, StreamingMarkdownBody } from "./Markdown";
 import {
   anchorShift,
-  captureAnchor,
+  stackedAnchorReader,
   holdPlaceAcrossWidth,
   type ScrollAnchor,
 } from "./resizeAnchor";
 import { advanceFromLive, advanceFromSync, type CursorState } from "./transcript/cursor";
-import { compactionStatusText, WorkBlockView } from "./WorkBlock";
+import { compactionStatusText, segmentWorkSteps, WorkBlockView } from "./WorkBlock";
 import {
   uid,
   type ChatMsg,
@@ -68,10 +67,10 @@ import {
 // WorkStep. A `tool` step keeps its `call_id` so a later live `ToolCompleted`
 // still pairs by id; `status` defaults to "running" until the call finished
 // within the buffered turn.
-/// The server's RFC3339 step stamp as epoch ms. `undefined` for a gateway that
+/// The server's RFC3339 timestamp as epoch ms. `undefined` for a gateway that
 /// predates `at`, and for anything unparseable — a NaN here would poison every
 /// duration derived from it.
-function parseStepAt(at: string | null | undefined): number | undefined {
+function parseIsoMs(at: string | null | undefined): number | undefined {
   if (at === null || at === undefined || at === "") return undefined;
   const ms = Date.parse(at);
   return Number.isNaN(ms) ? undefined : ms;
@@ -88,10 +87,10 @@ export function wireStepToWork(s: WireWorkStepFrame): WorkStep {
       summary: s.summary || undefined,
       approval: s.approval || undefined,
       ask: s.ask,
-      at: parseStepAt(s.at),
+      at: parseIsoMs(s.at),
     };
   }
-  return { kind: s.kind, text: s.text ?? "", at: parseStepAt(s.at) };
+  return { kind: s.kind, text: s.text ?? "", at: parseIsoMs(s.at) };
 }
 
 /// Map a REST `ChatWorkStep` (the `work` transcript row's step — snake_case
@@ -112,10 +111,10 @@ export function restStepToWork(s: NonNullable<TranscriptRowItem["steps"]>[number
       summary: s.tool_summary || undefined,
       approval: s.approval || undefined,
       ask: s.ask,
-      at: parseStepAt(s.at),
+      at: parseIsoMs(s.at),
     };
   }
-  return { kind: s.kind, text: s.text ?? "", at: parseStepAt(s.at) };
+  return { kind: s.kind, text: s.text ?? "", at: parseIsoMs(s.at) };
 }
 
 /// Translate one full-fidelity transcript row (`ChatTranscriptItem`, carried
@@ -131,6 +130,8 @@ const MAX_IMAGE_DIMS = 512;
 export function transcriptItemToRow(item: TranscriptRowItem): Row | null {
   if (item.kind === "work") {
     const steps = (item.steps ?? []).map(restStepToWork);
+    const startedAt = parseIsoMs(item.work_started_at);
+    const endedAt = parseIsoMs(item.work_ended_at);
     return {
       id: item.id,
       role: "work",
@@ -141,11 +142,10 @@ export function transcriptItemToRow(item: TranscriptRowItem): Row | null {
       // Server-anchored turn start — so a reopened/reconciled block's live ticker
       // is `now − true start`, not `now − localOpen` (the latter inflates across
       // app-close / re-entry into an absurd "Worked 7h").
-      startedAt: item.work_started_at ? Date.parse(item.work_started_at) : undefined,
-      elapsedMs:
-        item.work_started_at && item.work_ended_at
-          ? Math.max(0, Date.parse(item.work_ended_at) - Date.parse(item.work_started_at))
-          : undefined,
+      startedAt,
+      elapsedMs: startedAt !== undefined && endedAt !== undefined && endedAt >= startedAt
+        ? endedAt - startedAt
+        : undefined,
     };
   }
   if (item.kind === "notice") {
@@ -211,16 +211,7 @@ const SAFETY_TICK_MS = 180_000;
 /// lands.
 const SYNC_RETRY_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000];
 
-/// Hard ceiling on the optimistic post-send run-state window (`awaitingReply`).
-/// A real turn clears it far sooner — via its first output or its terminal frame
-/// — so this only fires when BOTH were missed (a disconnect that hid the turn's
-/// output and its close), un-sticking the composer's stop button.
-///
-/// It is NOT above every pre-first-token latency: a compaction blocks the turn
-/// on a full-transcript summarizer call that routinely outlasts this. What keeps
-/// the window alive there is the `status` frame — it opens the work block, and
-/// `running` reads `workLive` too. Raising the number instead would just make a
-/// genuinely lost turn hold the composer hostage for twice as long.
+/// Release the reserved row if both the turn's output and close were missed.
 const AWAITING_MAX_MS = 30_000;
 
 /// Floor of the scroll-up paging band (px from the top). The band is really one
@@ -248,19 +239,14 @@ const CV_REFRESH_DEBOUNCE_MS = 250;
 /// anchors hold (and the message index jumps to).
 const ROW_ID_ATTR = "data-row-id";
 
-/// How close to the bottom of the chat log (px) still counts as "following" the
-/// newest edge. Within this band incoming rows / stream deltas keep the log
-/// pinned to the bottom; above it (reading history) they leave the viewport
-/// alone. Roughly one short bubble, so only genuinely-at-the-edge follows.
-const FOLLOW_BOTTOM_THRESHOLD_PX = 96;
+// scrollTop is fractional; scrollHeight and clientHeight are rounded.
+const BOTTOM_TOLERANCE_PX = 1;
+const JUMP_BUTTON_DISTANCE_PX = 96;
 
-/// How long after a lifted finger an off-edge scroll reading still counts as
-/// the READER moving (momentum coast) rather than the EDGE moving (late
-/// reflow under a pin, which onScroll answers by re-pinning). A flick can
-/// coast for a couple of seconds after touchend; only touches on the
-/// transcript document itself stamp the clock, so a cold open — whose taps
-/// all land on native chrome — is never inside the grace.
+/// A flick can coast for a couple of seconds after the drag ends. A tap
+/// dismissing the keyboard leaves follow enabled when the field refocuses.
 const TOUCH_COAST_GRACE_MS = 3000;
+const TOUCH_DRAG_SLOP_PX = 2;
 
 /// Cap on the jump-to-latest smooth glide. Browsers finish a smooth scroll well
 /// inside this, so hitting the cap means the glide was cancelled (a finger
@@ -287,8 +273,8 @@ const JUMP_SETTLE_MS = 400;
 /// an async scroll node that stays asleep until the first touch — a cold-start
 /// drag then reads as dead ("tap once to scroll") and an uncaptured drag
 /// rubber-bands the whole webview instead of moving history. The main-frame
-/// scroller is always live. `.chat-log` is `min-height:100dvh` with no overflow,
-/// so every scroll-position op targets `document.scrollingElement`.
+/// scroller is always live, so every scroll-position op targets
+/// `document.scrollingElement`.
 function scrollEl(): HTMLElement | null {
   return document.scrollingElement as HTMLElement | null;
 }
@@ -303,16 +289,6 @@ function maxScrollTop(el: HTMLElement): number {
 /// reply can be several screens of paragraphs, and a fold rewraps all of them.
 const ROW_PART_SELECTOR =
   "p, li, pre, blockquote, h1, h2, h3, h4, h5, h6, tr, figure, .katex-display";
-
-/// The topmost row still on screen, and how far below the viewport's top edge it
-/// sat — what a REPLACE or a width change has to put back under a reader parked
-/// in history. Every row carries `data-row-id` for exactly this (and for the
-/// message index's jump), and a REPLACE reuses a surviving row's key, so the
-/// handle is still findable in the rebuilt thread. `null` when no row is on
-/// screen to hold onto.
-function captureRowAnchor(): ScrollAnchor | null {
-  return captureAnchor(document, ROW_ID_ATTR, 0, ROW_PART_SELECTOR);
-}
 
 /// Put an anchored row back under the pixel it was captured at. False when the
 /// row is gone, which each caller answers in its own way.
@@ -704,8 +680,10 @@ export function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
   const kb = workStepKeys(b);
   const aLastTool = lastToolIndex(a);
   const bLastTool = lastToolIndex(b);
-  // Non-prose identity is a plain set, exactly as before.
-  const seenOther = new Set(ka.filter((_, i) => a[i].kind !== "prose"));
+  const otherIndex = new Map<string, number>();
+  ka.forEach((key, i) => {
+    if (a[i].kind !== "prose" && !otherIndex.has(key)) otherIndex.set(key, i);
+  });
   // Prose matches by CONSUMING one of a's copies, so one paragraph can never
   // satisfy two of b's steps — a set would let a's single copy swallow both the
   // anchored and the unanchored occurrence and silently delete a paragraph.
@@ -713,24 +691,37 @@ export function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
   a.forEach((s, i) => {
     if (s.kind === "prose") freeProse.push(i);
   });
-  const takeProse = (pred: (i: number) => boolean): boolean => {
+  const takeProse = (pred: (i: number) => boolean): number => {
     const at = freeProse.findIndex(pred);
-    if (at === -1) return false;
-    freeProse.splice(at, 1);
-    return true;
+    if (at === -1) return -1;
+    const [matched] = freeProse.splice(at, 1);
+    return matched;
   };
 
   const out = [...a];
+  const backfillStamp = (idx: number, step: WorkStep) => {
+    if (out[idx].at === undefined && step.at !== undefined) {
+      out[idx] = { ...out[idx], at: step.at };
+    }
+  };
   b.forEach((s, i) => {
     if (s.kind !== "prose") {
-      if (seenOther.has(kb[i])) return;
-      seenOther.add(kb[i]);
+      const existing = otherIndex.get(kb[i]);
+      if (existing !== undefined) {
+        backfillStamp(existing, s);
+        return;
+      }
+      otherIndex.set(kb[i], out.length);
       out.push(s);
       return;
     }
     const same = (j: number) => (a[j] as { text?: string }).text === s.text;
     // Same paragraph, same anchor: the ordinary case.
-    if (takeProse((j) => same(j) && ka[j] === kb[i])) return;
+    const exact = takeProse((j) => same(j) && ka[j] === kb[i]);
+    if (exact !== -1) {
+      backfillStamp(exact, s);
+      return;
+    }
     // One side may hold a paragraph UNANCHORED — folded before its tool call
     // landed — while the other already anchored it. Same paragraph, two keys.
     if (i > bLastTool) {
@@ -738,9 +729,19 @@ export function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
       // nothing new yet, i.e. b is still a prefix of a's timeline; once b has
       // moved past a, a repeat of the same text is a LATER paragraph and
       // matching it would delete one.
-      if (out.length === a.length && takeProse(same)) return;
-    } else if (takeProse((j) => same(j) && j > aLastTool)) {
-      return;
+      if (out.length === a.length) {
+        const matched = takeProse(same);
+        if (matched !== -1) {
+          backfillStamp(matched, s);
+          return;
+        }
+      }
+    } else {
+      const matched = takeProse((j) => same(j) && j > aLastTool);
+      if (matched !== -1) {
+        backfillStamp(matched, s);
+        return;
+      }
     }
     out.push(s);
   });
@@ -811,6 +812,42 @@ export function freezeActiveWork(rows: Row[]): Row[] {
   );
 }
 
+// A message sent while the agent is busy may miss its last tool boundary.
+// Keep those bubbles visible below the ongoing reply without cutting its work.
+function pendingStart(rows: Row[]): number {
+  let i = rows.length;
+  while (i > 0) {
+    const row = rows[i - 1];
+    if (row.role !== "user" || row.pendingPlacement !== true) break;
+    i--;
+  }
+  return i;
+}
+
+function updateBeforePending(rows: Row[], update: (current: Row[]) => Row[]): Row[] {
+  const at = pendingStart(rows);
+  if (at === rows.length) return update(rows);
+  return [...update(rows.slice(0, at)), ...rows.slice(at)];
+}
+
+function settlePending(rows: Row[], reply?: ChatMsg): Row[] {
+  const at = pendingStart(rows);
+  if (at === rows.length) return reply ? [...rows, reply] : rows;
+  const next = rows.slice(0, at);
+  const later: ChatMsg[] = [];
+  for (const row of rows.slice(at)) {
+    if (row.role !== "user") continue;
+    const settled = { ...row, pendingPlacement: undefined };
+    if (reply?.ordinal !== undefined && row.ordinal !== undefined && row.ordinal < reply.ordinal) {
+      next.push(settled);
+    } else {
+      later.push(settled);
+    }
+  }
+  if (reply) next.push(reply);
+  return [...next, ...later];
+}
+
 /// Apply `mutate` to the tail work block, opening one if the turn doesn't have
 /// an open block yet (the web chat's ensureWork). The pure core of
 /// `withOpenWork`.
@@ -849,6 +886,60 @@ export function openWorkIn(rows: Row[], mutate: (row: WorkRow) => WorkRow): Row[
   // can't linger as a second live "Working" card beside this one.
   const fresh: WorkRow = { id: uid(), role: "work", steps: [], active: true, startedAt: Date.now() };
   return [...freezeActiveWork(rows), mutate(fresh)];
+}
+
+// An interjection can separate a tool's start and its completion by several rows.
+export function rewriteToolStepIn(
+  rows: Row[],
+  mutate: (step: Extract<WorkStep, { kind: "tool" }>) => WorkStep,
+): Row[] {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.role !== "work") continue;
+    for (let j = row.steps.length - 1; j >= 0; j--) {
+      const step = row.steps[j];
+      if (step.kind !== "tool") continue;
+      const updated = mutate(step);
+      if (updated === step) continue;
+      const next = rows.slice();
+      const steps = row.steps.slice();
+      steps[j] = updated;
+      next[i] = { ...row, steps };
+      return next;
+    }
+  }
+  return rows;
+}
+
+export function completeToolIn(rows: Row[], frame: Extract<WireFrame, { kind: "tool_completed" }>): Row[] {
+  const updated = rewriteToolStepIn(rows, (step) =>
+    step.callId === frame.call_id
+      ? {
+          ...step,
+          status: frame.status,
+          summary: frame.summary || undefined,
+          awaitingApproval: undefined,
+          approval: frame.approval ?? step.approval,
+          ask: frame.ask ?? step.ask,
+        }
+      : step,
+  );
+  if (updated !== rows) return updated;
+  // The start may have preceded the subscription.
+  return openWorkIn(rows, (work) => ({
+    ...work,
+    steps: [
+      ...work.steps,
+      {
+        kind: "tool",
+        callId: frame.call_id,
+        label: frame.summary || frame.call_id,
+        status: frame.status,
+        approval: frame.approval || undefined,
+        ask: frame.ask,
+      },
+    ],
+  }));
 }
 
 /// A tool-authored mid-turn aside (the wire's `mid_turn` flag — the SERVER
@@ -900,16 +991,49 @@ export function severTerminalNoticeIn(rows: Row[], text: string, durableId: stri
 /// block isn't remounted mid-stream. Cancellation is a property of the whole
 /// turn, so either side carrying it cancels the card — that is how a `/stop`ped
 /// live block gets its label: only the reconstruction knows.
+function firstStampedStepAt(steps: WorkStep[]): number | undefined {
+  for (const s of steps) {
+    if (s.at !== undefined) return s.at;
+  }
+  return undefined;
+}
+
+function stripOutOfBoundsStamps(
+  steps: WorkStep[],
+  floor: number | undefined,
+  ceiling: number | undefined,
+): WorkStep[] {
+  if (floor === undefined && ceiling === undefined) return steps;
+  const next = steps.map((s) =>
+    s.at !== undefined &&
+    ((floor !== undefined && s.at < floor) || (ceiling !== undefined && s.at > ceiling))
+      ? { ...s, at: undefined }
+      : s,
+  );
+  return next.every((s, idx) => s === steps[idx]) ? steps : next;
+}
+
 export function reconcileWork(base: WorkRow, recon: WorkRow): WorkRow {
+  // An active turn's cut-off reconstruction (`turnComplete === false`) only
+  // spans up to the latest persisted tool row (`self.last − started`). Stamping
+  // that partial number onto a live block freezes `closeWork` at the first tool
+  // call's timestamp instead of turn end, and survives `keepAnchor` to disguise
+  // an anchor-less restored ladder as already timed.
+  const partialWhileActive = base.active && recon.turnComplete === false;
+  const reconStamped = recon.steps.some((s) => s.at !== undefined);
+  const reconCeiling =
+    recon.turnComplete !== false && recon.startedAt !== undefined && recon.elapsedMs !== undefined
+      ? recon.startedAt + recon.elapsedMs
+      : undefined;
+  const baseSteps = reconStamped
+    ? stripOutOfBoundsStamps(base.steps, recon.startedAt, reconCeiling)
+    : base.steps;
   return {
     ...base,
-    steps: mergeWorkSteps(base.steps, recon.steps),
+    steps: mergeWorkSteps(baseSteps, recon.steps),
     cancelled: (base.cancelled ?? false) || (recon.cancelled ?? false),
     startedAt: recon.startedAt ?? base.startedAt,
-    // Carry the server's authoritative duration even while active (the live
-    // ticker ignores it until the block closes) so the frozen "Worked Xs" is the
-    // server's number regardless of who closes the block first.
-    elapsedMs: recon.elapsedMs ?? base.elapsedMs,
+    elapsedMs: partialWhileActive ? undefined : (recon.elapsedMs ?? base.elapsedMs),
     turnComplete: recon.turnComplete ?? base.turnComplete,
   };
 }
@@ -923,10 +1047,9 @@ export function reconcileWork(base: WorkRow, recon: WorkRow): WorkRow {
 /// row and is closed by the answer. Neither half's duration is the turn's.
 ///
 /// Span the pair: start at the FIRST half's start (the true turn start), end at
-/// the SECOND half's end (`startedAt + elapsedMs`). A restored half has no
-/// `startedAt` (stripped), so fall back to a half's own duration — an
-/// undercount, but the mirror only holds a split written before this joined at
-/// the seam.
+/// the SECOND half's end (`startedAt + elapsedMs`). A restored half whose
+/// `startedAt` was stripped falls back to its earliest stamped step before the
+/// newer half's start, so `segmentWorkSteps` keeps both bounds.
 ///
 /// Completeness follows the NEWER half: the pair is whole once the half
 /// carrying the turn's end is in, and stays cut off — joinable again — until
@@ -938,19 +1061,22 @@ export function joinWorkHalves(first: WorkRow, second: WorkRow): WorkRow {
     second.startedAt !== undefined && second.elapsedMs !== undefined
       ? second.startedAt + second.elapsedMs
       : undefined;
+  const active = first.active || second.active;
+  const startedAt = first.startedAt ?? firstStampedStepAt(first.steps) ?? second.startedAt;
   const spanned =
-    first.startedAt !== undefined && secondEnd !== undefined
-      ? Math.max(0, secondEnd - first.startedAt)
+    startedAt !== undefined && secondEnd !== undefined
+      ? Math.max(0, secondEnd - startedAt)
       : undefined;
+  const partialWhileActive = active && (secondEnd === undefined || second.turnComplete === false);
   return {
     ...first,
     steps: mergeWorkSteps(first.steps, second.steps),
     // A half still live keeps the card live; anchored to the turn's true start,
     // so the ticker reads the whole turn rather than restarting at the seam.
-    active: first.active || second.active,
+    active,
     cancelled: (first.cancelled ?? false) || (second.cancelled ?? false),
-    startedAt: first.startedAt,
-    elapsedMs: spanned ?? first.elapsedMs ?? second.elapsedMs,
+    startedAt,
+    elapsedMs: partialWhileActive ? undefined : (spanned ?? first.elapsedMs ?? second.elapsedMs),
     turnComplete: second.turnComplete ?? first.turnComplete,
   };
 }
@@ -1079,9 +1205,16 @@ function blocksAboveTheirAnswer(pageRows: Row[]): Set<string> {
 /// weighed against the answer of the turn it belongs to. Only ordinal-carrying
 /// evidence may cross an answer this way.
 function lastBeforeNotices(rows: Row[]): number {
-  let j = rows.length - 1;
+  let j = pendingStart(rows) - 1;
   while (j >= 0 && rows[j].role === "notice") j--;
   return j;
+}
+
+function hasLiveWork(rows: Row[]): boolean {
+  const at = lastBeforeNotices(rows);
+  if (at < 0) return false;
+  const row = rows[at];
+  return row.role === "work" && row.active;
 }
 
 /// Index of the last row that is neither an answer nor a notice — i.e. the row
@@ -1386,22 +1519,14 @@ export function applySyncReplace(
   // `rowsAboveFloor`'s rule at the other edge: a REPLACE is authoritative
   // between the page's oldest and newest ordinals, and silent outside them.
   const ceiling = page.reduce((hi, r) => Math.max(hi, rowCoverageOrdinal(r) ?? hi), -Infinity);
-  const keptLive = prev.filter((r) => {
+  // Keep arrival order across both predicates. A stale page can predate
+  // an entire subsequent turn, including its still-unstamped user messages.
+  const kept = prev.filter((r) => {
+    if (pageIds.has(r.id)) return false;
+    if (r.role === "user" && unconfirmedSends.has(r.id)) return true;
     const ordinal = rowCoverageOrdinal(r);
-    return ordinal !== null && ordinal > ceiling && !pageIds.has(r.id);
+    return ordinal !== null && ordinal > ceiling;
   });
-  const keptLiveIds = new Set(keptLive.map((r) => r.id));
-  // A row can hold BOTH a membership and a stamped above-ceiling ordinal only
-  // through a call-site ordering slip (the confirm handler retires before it
-  // stamps) — but keeping the two sets exclusive HERE makes a slip render as
-  // one bubble instead of two with duplicate keys.
-  const keptSends = prev.filter(
-    (r) =>
-      r.role === "user" &&
-      unconfirmedSends.has(r.id) &&
-      !pageIds.has(r.id) &&
-      !keptLiveIds.has(r.id),
-  );
   let rows = page;
   let carried: Row[] = openWork;
   const live = openWork[0];
@@ -1415,12 +1540,12 @@ export function applySyncReplace(
           steps: mergeWorkSteps(tail.steps, live.steps),
           active: true,
           startedAt: tail.startedAt ?? live.startedAt,
+          elapsedMs: undefined,
         },
       ];
       carried = [];
     } else if (
-      keptLive.length === 0 &&
-      keptSends.length === 0 &&
+      kept.length === 0 &&
       rows.slice(tailRunStart(rows) + 1).some((r) => r.role === "assistant")
     ) {
       // The page ends on an ANSWER, not on this turn's open half: as far as the
@@ -1436,8 +1561,8 @@ export function applySyncReplace(
       // so it cannot spin "Working" forever behind a settled reply.
       //
       // Only when nothing on screen outranks the page: a row the page predates
-      // (`keptLive` / `keptSends` — an owed send is how a LATER turn announces
-      // itself) proves the block belongs to that later turn, and it keeps its
+      // (an owed send is how a later turn announces itself) proves the
+      // block belongs to that later turn, and it keeps its
       // own live card at the tail.
       //
       // And only against POSITIVE evidence of the same turn — adjacency is not
@@ -1471,7 +1596,7 @@ export function applySyncReplace(
       }
     }
   }
-  return [...rows, ...keptLive, ...keptSends, ...carried];
+  return [...rows, ...updateBeforePending(kept, (current) => [...current, ...carried])];
 }
 
 /// Restored rows re-enter with live-turn state INTACT: a work block that was
@@ -1522,14 +1647,25 @@ export function clearAwaitingApproval(step: WorkStep): WorkStep {
 /// whose newest page holds a turn the gateway cannot time either (a cancelled or
 /// crashed turn has no `work_ended_at`), which costs a round trip and, since the
 /// rows are no longer in doubt, nothing on screen.
+function isClosedWorkUntimed(r: WorkRow): boolean {
+  if (r.active || !Array.isArray(r.steps) || r.steps.length === 0) return false;
+  if (r.elapsedMs === undefined) return true;
+  const workEndedAt = r.startedAt !== undefined ? r.startedAt + r.elapsedMs : undefined;
+  const segments = segmentWorkSteps(r.steps, r.startedAt, workEndedAt);
+  // A single-segment block falls back to `wholeBlockMs = r.elapsedMs` in
+  // `WorkBlockView`; a multi-segment ladder withholds `wholeBlockMs` and needs
+  // valid bounds on every machinery run.
+  if (segments.length <= 1) return false;
+  return segments.some(
+    (seg) =>
+      seg.kind === "machinery" &&
+      (seg.startedAt === undefined || seg.endedAt === undefined || seg.endedAt < seg.startedAt),
+  );
+}
+
 export function hasUntimedWork(rows: Row[] | undefined): boolean {
   return (rows ?? []).slice(-SYNC_BASELINE_LIMIT).some(
-    (r) =>
-      r.role === "work" &&
-      !r.active &&
-      r.elapsedMs === undefined &&
-      Array.isArray(r.steps) &&
-      r.steps.length > 0,
+    (r) => r.role === "work" && isClosedWorkUntimed(r),
   );
 }
 
@@ -1610,7 +1746,11 @@ export function sanitizeRestoredRows(rows: Row[] | undefined): Row[] {
         if (target && target.role === "work") {
           out[at] = { ...target, steps: mergeWorkSteps(target.steps, r.steps), active: target.active || r.active };
         } else {
-          out.push({ ...r, startedAt: keepAnchor(r.startedAt, r.active) });
+          out.push({
+            ...r,
+            startedAt: keepAnchor(r.startedAt, r.active),
+            elapsedMs: keepAnchor(r.elapsedMs, r.active),
+          });
         }
       }
     } else if (r.role === "user" || r.role === "assistant" || r.role === "notice") {
@@ -1620,7 +1760,43 @@ export function sanitizeRestoredRows(rows: Row[] | undefined): Row[] {
       out.push(r.role === "user" && r.sendState === "sending" ? { ...r, sendState: undefined } : r);
     }
   }
-  return out;
+  return healAnchorlessClosedWork(out);
+}
+
+/// Re-anchor a closed multi-run work block whose `startedAt` was stripped by a
+/// mid-turn restore and never re-delivered by a difference sync (or sits above
+/// `SYNC_BASELINE_LIMIT`, out of reach of a baseline rebuild). Only fires when
+/// both the turn's opening `user` row and closing `assistant` row flank it with
+/// timestamps enclosing its steps — the exact `[work_started_at, work_ended_at]`
+/// pair `reconstruct_transcript` uses on the gateway.
+function healAnchorlessClosedWork(rows: Row[]): Row[] {
+  const healed = rows.map((r, i) => {
+    if (r.role !== "work" || r.active || r.startedAt !== undefined || !isClosedWorkUntimed(r)) {
+      return r;
+    }
+    const prev = i > 0 ? rows[i - 1] : undefined;
+    const next = i + 1 < rows.length ? rows[i + 1] : undefined;
+    const turnStart = prev?.role === "user" ? parseIsoMs(prev.createdAt) : undefined;
+    const turnEnd = next?.role === "assistant" ? parseIsoMs(next.createdAt) : undefined;
+    if (turnStart === undefined || turnEnd === undefined || turnEnd < turnStart) return r;
+    const firstStep = firstStampedStepAt(r.steps);
+    let lastStep: number | undefined;
+    for (const s of r.steps) {
+      if (s.at !== undefined) lastStep = lastStep === undefined ? s.at : Math.max(lastStep, s.at);
+    }
+    if (
+      (firstStep !== undefined && turnStart > firstStep) ||
+      (lastStep !== undefined && turnEnd < lastStep)
+    ) {
+      return r;
+    }
+    return {
+      ...r,
+      startedAt: turnStart,
+      elapsedMs: turnEnd - turnStart,
+    };
+  });
+  return healed.every((r, idx) => r === rows[idx]) ? rows : healed;
 }
 
 /// How many of a restored mirror's rows the FIRST commit paints. Everything
@@ -1710,7 +1886,6 @@ export function formatTimestampShort(iso: string): string {
 
 
 
-const COPY_TOAST_MS = 1300;
 /// How long the landing ring stays mounted. Matches the `jump-ring` keyframes in
 /// styles.css (820ms, `forwards`) plus a little slack, and it exists so the ring
 /// UNMOUNTS: its row is exempted from `content-visibility` while the ring is in
@@ -1766,8 +1941,6 @@ const MessageRow = memo(function MessageRow({
   const [copyId, setCopyId] = useState(0);
   const [toastBelow, setToastBelow] = useState(false);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
-  const copyTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => clearTimeout(copyTimer.current), []);
   const copy = useCallback(() => {
     if (m.role !== "user" || !m.content) return;
     copyText(m.content);
@@ -1778,8 +1951,6 @@ const MessageRow = memo(function MessageRow({
     const inset = log ? parseFloat(getComputedStyle(log).paddingTop) || 0 : 0;
     setToastBelow(el !== null && el.getBoundingClientRect().top - inset < TOAST_HEADER_CLEARANCE_PX);
     setCopyId((n) => n + 1);
-    clearTimeout(copyTimer.current);
-    copyTimer.current = window.setTimeout(() => setCopyId(0), COPY_TOAST_MS);
   }, [m.role, m.content]);
   const longPress = useLongPress(copy);
 
@@ -1890,6 +2061,9 @@ const MessageRow = memo(function MessageRow({
           {copyId !== 0 && (
             <span
               key={copyId}
+              onAnimationEnd={(event) => {
+                if (event.target === event.currentTarget) setCopyId(0);
+              }}
               className={`copy-toast${toastBelow ? " copy-toast-below" : ""}`}
               aria-hidden="true"
             >
@@ -1956,22 +2130,21 @@ export function Transcript({
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+  const [deferred, setDeferred] = useState<{ id: string; text: string }[]>([]);
   const [questions, setQuestions] = useState<QuestionPresentation | null>(null);
   const [streaming, setStreaming] = useState("");
-  const [turnActive, setTurnActive] = useState(false);
+  const [turnActive, setTurnActiveState] = useState(false);
   // Latest turn-active value readable synchronously from the sync-apply
   // callbacks (a rebase/baseline REPLACE must not wipe a live streaming reply).
   const turnActiveRef = useRef(false);
-  useEffect(() => {
-    turnActiveRef.current = turnActive;
-  }, [turnActive]);
-  // Optimistic "a send is in flight, awaiting the turn to start" — mirrors the
-  // web chat's `awaitingReply`. It bridges the gap between a user send and the
-  // server's first `turn_state{active}` so the composer's stop button appears
-  // the instant the user sends, and — until interjection ships — typing can't
-  // flip it back to a send button mid-turn. Cleared the moment the server speaks
-  // about the turn (turn_state / subscribe_state / an assistant reply / a
-  // terminal notice) or the send fails, so it can never strand the stop button.
+  const setTurnActive = useCallback((active: boolean) => {
+    turnActiveRef.current = active;
+    setTurnActiveState(active);
+  }, []);
+  const [restoredPending] = useState(() => restored?.messages.some((r) => r.role === "user" && r.pendingPlacement === true) ?? false);
+  const hasInterjections = useRef(restoredPending);
+  const placementSync = useRef<"idle" | "due" | "fetching">("idle");
+  // Reserve space for the turn indicator before the first output arrives.
   const [awaitingReply, setAwaitingReply] = useState(false);
   // The full streamed answer so far. State updates are coalesced through one
   // rAF per frame burst — every push crosses the bridge as its own JS task, so
@@ -2019,6 +2192,15 @@ export function Transcript({
   // reusing every row's DOM (a block keeps its `w<ordinal>` key across the
   // REPLACE, so it re-times in place rather than remounting).
   const [restoredUntimedWork] = useState(() => hasUntimedWork(restored?.messages));
+  // Armed only when this mount restored an ACTIVE work block (whose `startedAt`
+  // `keepAnchor` just stripped). If that turn finished while we were away and a
+  // prior mid-turn sync had already pushed `lastOrdinal` past its `ToolUse`
+  // rows, the mount's difference sync carries only `ToolResult` / the final
+  // reply — no `work` item — leaving the closed block untimed. One baseline pull
+  // after that difference settles re-delivers the server's `w<ordinal>` timing.
+  const retimeClosedRestorePending = useRef(
+    !restoredUntimedWork && (restored?.messages ?? []).some((r) => r.role === "work" && r.active),
+  );
   // The sync cursor + its rebase-dirty flag (see transcript/cursor.ts, which
   // owns the advance rule). `cursor: null` = no baseline yet — the next sync
   // omits `since_ordinal` and REPLACEs on the newest page.
@@ -2104,6 +2286,8 @@ export function Transcript({
   // page lands or the connection turns over (see onScroll).
   const pagingFailedRef = useRef(false);
   const logRef = useRef<HTMLDivElement>(null);
+  const captureRowAnchor = useMemo(() => stackedAnchorReader(ROW_ID_ATTR, ROW_PART_SELECTOR), []);
+  const composerSpaceRef = useRef<HTMLDivElement>(null);
   // Set just before a scroll-up PREPEND so the layout effect can re-anchor the
   // viewport (prepending above the top would otherwise jump the scroll
   // position).
@@ -2118,15 +2302,16 @@ export function Transcript({
   // reader who scrolled up into history isn't yanked back down.
   const followRef = useRef(true);
   // True while a finger is down on the transcript. The programmatic pin-to-
-  // newest writes below (stream deltas, ResizeObserver, the keyboard-slide rAF
-  // loop) fight the drag on the main-frame scroller — a write landing mid-drag
-  // slams scrollTop back to the bottom every frame. Suspend them while touching.
+  // newest writes below (stream deltas and resizes) fight the drag on the
+  // main-frame scroller. Suspend them while touching.
   const userTouchingRef = useRef(false);
-  // When the last finger lifted — the coast-grace clock (TOUCH_COAST_GRACE_MS).
+  // When the last drag ended — the coast-grace clock (TOUCH_COAST_GRACE_MS).
   // -Infinity, NOT 0: performance.now() is near zero on a fresh page, and a 0
   // start would read the whole first grace-window of a cold open as "a finger
   // just lifted" — exactly the window the drift re-pin exists to protect.
-  const lastTouchEndAt = useRef(Number.NEGATIVE_INFINITY);
+  const lastDragEndAt = useRef(Number.NEGATIVE_INFINITY);
+  const touchStartY = useRef<number | undefined>(undefined);
+  const draggedVertically = useRef(false);
   // Document scrollTop captured at touchstart, so touchend can tell a deliberate
   // upward DRAG (must stay put) from a pure HOLD at the bottom during streaming
   // (content grew below with pins suspended → catch up on lift). Without this,
@@ -2139,9 +2324,15 @@ export function Transcript({
   // eats taps on work blocks / buttons whenever `followRef` is set but the
   // scroll isn't exactly at the bottom.
   const touchStartScrollHeight = useRef(0);
-  // Drives the jump-to-latest button — a render concern, unlike followRef
-  // (a ref precisely so scrolling doesn't re-render).
-  const [showJump, setShowJump] = useState(false);
+  // Only the native composer draws this button. Crossing its threshold can
+  // notify it directly without rendering the transcript.
+  const jumpVisible = useRef<boolean | null>(null);
+  const reportJump = useCallback((visible: boolean) => {
+    if (jumpVisible.current === visible) return;
+    jumpVisible.current = visible;
+    postJumpVisible(visible, sessionId);
+  }, [sessionId]);
+  useLayoutEffect(() => { reportJump(false); }, [reportJump]);
   // True while the jump-to-latest smooth glide is in flight. The glide fires
   // scroll events that still read as "off the edge"; onScroll holds the
   // follow/button state while this is set so the button doesn't flicker back.
@@ -2162,12 +2353,11 @@ export function Transcript({
       glidingRef.current = false;
       const el = scrollEl();
       if (!el) return;
-      const follow =
-        el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_BOTTOM_THRESHOLD_PX;
-      followRef.current = follow;
-      setShowJump(!follow);
+      const distance = maxScrollTop(el) - el.scrollTop;
+      followRef.current = distance <= BOTTOM_TOLERANCE_PX;
+      reportJump(distance > JUMP_BUTTON_DISTANCE_PX);
     }, GLIDE_SETTLE_CAP_MS);
-  }, []);
+  }, [reportJump]);
   // Which row the jump ring is blooming around, and the replay nonce that lets
   // it bloom again on a repeat jump to the same row (see MessageRow's `flash`).
   const [flash, setFlash] = useState({ id: "", nonce: 0 });
@@ -2256,10 +2446,15 @@ export function Transcript({
   // layout hidden until that measurement can participate in the newest pin.
   useLayoutEffect(() => {
     if (!layoutReady) return;
-    const el = scrollEl();
-    if (el && followRef.current) el.scrollTop = maxScrollTop(el);
-    revealTranscript();
-  }, [layoutReady]);
+    return revealTranscript(sessionId, () => {
+      const el = scrollEl();
+      if (!el || !followRef.current || userTouchingRef.current) return true;
+      const bottom = maxScrollTop(el);
+      if (Math.abs(el.scrollTop - bottom) < 1) return true;
+      el.scrollTop = bottom;
+      return false;
+    });
+  }, [layoutReady, sessionId]);
 
   // While pinned to the newest edge, keep it in view as content lands (rows,
   // stream deltas, the turn indicator) — pre-paint, so a bubble never paints
@@ -2276,7 +2471,8 @@ export function Transcript({
       !replaceAnchor.current &&
       !userTouchingRef.current
     ) {
-      el.scrollTop = maxScrollTop(el);
+      const bottom = maxScrollTop(el);
+      if (el.scrollTop !== bottom) el.scrollTop = bottom;
     }
   }, [messages, streaming, turnActive]);
 
@@ -2317,7 +2513,7 @@ export function Transcript({
       const log = logRef.current;
       const el = scrollEl();
       if (!log || !el) return;
-      const before = followRef.current ? null : captureRowAnchor();
+      const before = followRef.current ? null : captureRowAnchor(logRef.current);
       for (const row of log.querySelectorAll<HTMLElement>(STAMPED_ROW_SELECTOR)) {
         delete row.dataset.cv;
       }
@@ -2327,54 +2523,62 @@ export function Transcript({
       }
       stampFreshRows();
     }, CV_REFRESH_DEBOUNCE_MS);
-  }, [stampFreshRows]);
+  }, [stampFreshRows, captureRowAnchor]);
 
-  // `.chat-log` now grows with its content (min-height, no inner scroll), so a
-  // ResizeObserver on it fires on the late async growth the one-shot mount pin
-  // races — webfont swap (font-display:swap reflow) and bridge-loaded images —
-  // as well as the keyboard padding slide. While pinned, hold the newest edge
-  // through all of it (this is what keeps the first keyboard raise from snapping
-  // up an un-repinned drift). Pin the DOCUMENT, not the observed box.
-  //
-  // It also fires when the thread's WIDTH changes — a foldable closing or
-  // opening, Split View, a rotation — and every row rewraps. The pin covers a
-  // reader at the newest edge; one parked in history gets the row they were on
-  // put back under the same pixel, from a place captured BEFORE the reflow (see
-  // `holdPlaceAcrossWidth` for why it cannot be read here).
+  // The spacer receives the final composer height. WebKit lays it out once
+  // while the native scroll layer animates the resulting offset change.
   useEffect(() => {
     const box = logRef.current;
-    if (!box) return;
-    return holdPlaceAcrossWidth(
+    const space = composerSpaceRef.current;
+    if (!box || !space) return;
+
+    const pinAfterResize = () => {
+      const el = scrollEl();
+      if (!el) return;
+      const bottom = maxScrollTop(el);
+      // A short draft can become non-scrollable without another scroll event
+      // to clear a latched jump button.
+      if (bottom <= BOTTOM_TOLERANCE_PX) {
+        followRef.current = true;
+        reportJump(false);
+      } else if (!followRef.current) {
+        reportJump(bottom - el.scrollTop > JUMP_BUTTON_DISTANCE_PX);
+      }
+      if (followRef.current && !userTouchingRef.current && el.scrollTop !== bottom) {
+        el.scrollTop = bottom;
+      }
+    };
+    const spacerObserver = new ResizeObserver(pinAfterResize);
+    spacerObserver.observe(space);
+    // A height-only window resize can move the bottom without resizing either sibling.
+    window.addEventListener("resize", pinAfterResize);
+    const stopHoldingPlace = holdPlaceAcrossWidth(
       box,
       window,
-      () => (followRef.current ? null : captureRowAnchor()),
+      () => (followRef.current ? null : captureRowAnchor(logRef.current)),
       ({ widthChanged, before }) => {
         if (widthChanged) scheduleCvRefresh();
-        const el = scrollEl();
-        if (!el) return;
-        // A resize that leaves nothing below the fold — an empty/short draft, or
-        // the prewarm 0→full-size grow when a reused draft first paints — clears a
-        // jump button latched by a transient off-edge scroll during that resize:
-        // onScroll is the only recompute of follow/showJump, and a non-scrollable
-        // thread emits no further scroll event to correct it. Nothing to scroll ⇒
-        // always following, button hidden.
-        if (el.scrollHeight - el.clientHeight <= FOLLOW_BOTTOM_THRESHOLD_PX) {
-          followRef.current = true;
-          setShowJump(false);
-          return;
+        pinAfterResize();
+        if (widthChanged && before !== null && !followRef.current && !userTouchingRef.current) {
+          restoreRowAnchor(before);
         }
-        if (userTouchingRef.current) return;
-        if (followRef.current) el.scrollTop = maxScrollTop(el);
-        else if (widthChanged && before !== null) restoreRowAnchor(before);
       },
     );
-  }, [scheduleCvRefresh]);
+    return () => {
+      spacerObserver.disconnect();
+      window.removeEventListener("resize", pinAfterResize);
+      stopHoldingPlace();
+    };
+  }, [scheduleCvRefresh, reportJump, captureRowAnchor]);
 
   // Track finger-down (on the document — the whole page is the scroller now) so
   // the pin-to-newest writes yield to a drag. Passive — never blocks the scroll.
   useEffect(() => {
-    const down = () => {
+    const down = (event: TouchEvent) => {
       userTouchingRef.current = true;
+      touchStartY.current = event.touches.length > 0 ? event.touches[0].clientY : undefined;
+      draggedVertically.current = false;
+      lastDragEndAt.current = Number.NEGATIVE_INFINITY;
       // Any touch at all disarms a pending jump re-seat. Checking
       // `userTouchingRef` at the deadline is not enough: it is already false
       // during momentum scrolling and after any drag that ended inside the
@@ -2385,9 +2589,16 @@ export function Transcript({
       touchStartScrollTop.current = el?.scrollTop ?? 0;
       touchStartScrollHeight.current = el?.scrollHeight ?? 0;
     };
+    const move = (event: TouchEvent) => {
+      if (event.touches.length > 0 && touchStartY.current !== undefined &&
+          Math.abs(event.touches[0].clientY - touchStartY.current) > TOUCH_DRAG_SLOP_PX) {
+        draggedVertically.current = true;
+        glidingRef.current = false;
+        clearTimeout(glideTimer.current);
+      }
+    };
     const up = () => {
       userTouchingRef.current = false;
-      lastTouchEndAt.current = performance.now();
       const el = scrollEl();
       if (!el) return;
       // Catch up to the newest edge on lift ONLY for a hold at the bottom where
@@ -2395,15 +2606,20 @@ export function Transcript({
       // upward drag (must stay put), and NOT for a plain tap (re-pinning it
       // scrolls inside the touchend handler, so WebKit cancels the tap's
       // synthetic click — taps on work blocks / buttons then need several tries).
-      const draggedUp = el.scrollTop < touchStartScrollTop.current - 2;
+      const draggedUp = el.scrollTop < touchStartScrollTop.current - BOTTOM_TOLERANCE_PX;
       const grew = el.scrollHeight - touchStartScrollHeight.current > 1;
+      if (draggedVertically.current || (draggedUp && el.scrollHeight === touchStartScrollHeight.current)) {
+        lastDragEndAt.current = performance.now();
+      }
       if (followRef.current && !draggedUp && grew) el.scrollTop = maxScrollTop(el);
     };
     window.addEventListener("touchstart", down, { passive: true });
+    window.addEventListener("touchmove", move, { passive: true });
     window.addEventListener("touchend", up, { passive: true });
     window.addEventListener("touchcancel", up, { passive: true });
     return () => {
       window.removeEventListener("touchstart", down);
+      window.removeEventListener("touchmove", move);
       window.removeEventListener("touchend", up);
       window.removeEventListener("touchcancel", up);
     };
@@ -2479,7 +2695,7 @@ export function Transcript({
     const ops = rowOps.current;
     if (ops.length === 0) return;
     rowOps.current = [];
-    setMessages((rows) => ops.reduce((acc, op) => op(acc), rows));
+    setMessages((rows) => updateBeforePending(rows, (current) => ops.reduce((acc, op) => op(acc), current)));
   }, []);
   const enqueueRowOp = useCallback(
     (op: (rows: Row[]) => Row[]) => {
@@ -2533,9 +2749,9 @@ export function Transcript({
     requestAnimationFrame(() => {
       const el = scrollEl();
       if (!el) return;
-      setShowJump(el.scrollHeight - el.scrollTop - el.clientHeight > FOLLOW_BOTTOM_THRESHOLD_PX);
+      reportJump(maxScrollTop(el) - el.scrollTop > JUMP_BUTTON_DISTANCE_PX);
     });
-  }, []);
+  }, [reportJump]);
 
   const promptId = questions?.prompt?.ask_id;
   const activeQuestion = questions?.prompt?.active;
@@ -2544,10 +2760,10 @@ export function Transcript({
     const switchingTabs = promptId !== undefined && previousPromptId.current === promptId;
     previousPromptId.current = promptId;
     const log = logRef.current;
+    const space = composerSpaceRef.current;
     const prompt = log?.querySelector<HTMLElement>(".inline-question");
-    if (!log || !prompt || (!switchingTabs && !followRef.current)) return;
-    const style = getComputedStyle(log);
-    const available = window.innerHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+    if (!log || !space || !prompt || (!switchingTabs && !followRef.current)) return;
+    const available = window.innerHeight - parseFloat(getComputedStyle(log).paddingTop) - space.offsetHeight;
     if (switchingTabs || prompt.offsetHeight > available) {
       handleWorkToggle(true);
       prompt.scrollIntoView({ block: "start" });
@@ -2578,8 +2794,6 @@ export function Transcript({
   // (red retry dot) state. Guarded on "sending" so a late failure can't stomp a
   // bubble the echo already delivered.
   const markFailed = useCallback((msgId: string) => {
-    // The send never reached the gateway, so no turn will start — leave the
-    // optimistic awaiting window so the stop button doesn't strand.
     setAwaitingReply(false);
     setMessages((rows) =>
       rows.map((r) =>
@@ -2654,19 +2868,9 @@ export function Transcript({
     [withOpenWork],
   );
 
-  // Rewrite the tail work block's tool steps IN PLACE. Unlike `withOpenWork`
-  // this never OPENS a block: an approval frame is not a work frame, and
-  // `ask_resolved` is broadcast connection-wide (it carries no session), so
-  // a session with no block open would otherwise sprout an empty "Working" card
-  // every time some other conversation answered a prompt.
   const rewriteToolSteps = useCallback(
-    (mutate: (step: WorkStep) => WorkStep) => {
-      enqueueRowOp((rows) => {
-        const last = rows[rows.length - 1];
-        if (!last || last.role !== "work") return rows;
-        const steps = last.steps.map((s) => (s.kind === "tool" ? mutate(s) : s));
-        return [...rows.slice(0, -1), { ...last, steps }];
-      });
+    (mutate: Parameters<typeof rewriteToolStepIn>[1]) => {
+      enqueueRowOp((rows) => rewriteToolStepIn(rows, mutate));
     },
     [enqueueRowOp],
   );
@@ -2678,7 +2882,7 @@ export function Transcript({
   const markStepAwaitingApproval = useCallback(
     (toolCallId: string, promptId: string) => {
       rewriteToolSteps((s) =>
-        s.kind === "tool" && s.callId === toolCallId ? { ...s, awaitingApproval: promptId } : s,
+        s.callId === toolCallId ? { ...s, awaitingApproval: promptId } : s,
       );
     },
     [rewriteToolSteps],
@@ -2692,7 +2896,7 @@ export function Transcript({
   const resolveStepApproval = useCallback(
     (promptId: string, decision: string | undefined) => {
       rewriteToolSteps((s) =>
-        s.kind === "tool" && s.awaitingApproval === promptId
+        s.awaitingApproval === promptId
           ? { ...s, awaitingApproval: undefined, approval: decision ?? s.approval }
           : s,
       );
@@ -2795,7 +2999,7 @@ export function Transcript({
       // stale, and clearing there deletes a paragraph mid-read.
       if (answer.kind === "recovered") setStreamingText(answer.text);
       else if (answer.kind === "superseded") setStreamingText("");
-      setMessages((rows) => {
+      setMessages((prev) => updateBeforePending(prev, (rows) => {
         // The tail is read PAST any trailing notice run, exactly as `openWorkIn`
         // reads it: a terminal notice keeps its own row, and asking `rows[len-1]`
         // instead would see the notice, miss both the block to rebuild and the
@@ -2834,9 +3038,9 @@ export function Transcript({
         return openBlock
           ? [...freezeActiveWork(rows.slice(0, at)), rebuilt, ...rows.slice(at + 1)]
           : [...freezeActiveWork(rows), rebuilt];
-      });
+      }));
     },
-    [closeWork, setStreamingText, flushRowOps],
+    [closeWork, setStreamingText, flushRowOps, setTurnActive],
   );
 
   // Fire a backward-history (scroll-up) request through native. The API result
@@ -2980,7 +3184,11 @@ export function Transcript({
   const runSync = useCallback(() => {
     if (syncInFlight.current) return;
     const cursor = cursorRef.current.cursor;
-    const since = syncSince(cursor, messagesRef.current);
+    // A final reply advances the cursor past interjections the turn consumed.
+    // Only a fresh newest page can place those sends relative to that reply.
+    const placement = placementSync.current !== "idle" || hasInterjections.current;
+    if (placement) placementSync.current = "fetching";
+    const since = placement ? null : syncSince(cursor, messagesRef.current);
     // WHY this baseline is going out, which the reply cannot tell us — the frame
     // carries only `since_ordinal: null`, and the two reasons want opposite
     // things from the rebuild. `syncSince` refusing a NON-null cursor means a
@@ -2990,8 +3198,8 @@ export function Transcript({
     // `restoredUntimedWork` demotion — says nothing against the rows on screen;
     // we just have no watermark, or want one block re-timed. Read once per pull:
     // `syncInFlight` keeps one request outstanding at a time.
-    baselineIsRepair.current = since === null && cursor !== null;
-    const limit = since === null ? SYNC_BASELINE_LIMIT : SYNC_MERGE_LIMIT;
+    baselineIsRepair.current = !placement && since === null && cursor !== null;
+    const limit = since === null && !placement ? SYNC_BASELINE_LIMIT : SYNC_MERGE_LIMIT;
     setSyncInFlight(true);
     try {
       postSyncRequest(since, limit);
@@ -3053,6 +3261,7 @@ export function Transcript({
       flushRowOps();
       setSyncInFlight(false);
       const replace = frame.rebased || frame.since_ordinal === null;
+      if (replace) retimeClosedRestorePending.current = false;
       const pageRows = frame.rows
         .map(transcriptItemToRow)
         .filter((r): r is Row => r !== null);
@@ -3169,7 +3378,7 @@ export function Transcript({
         // reuses every surviving row's key, so the row they were reading is
         // still on screen and the anchor effect puts it back under the same
         // pixel — and only if the rebuild dropped it do they land at the bottom.
-        if (!followRef.current) replaceAnchor.current = captureRowAnchor();
+        if (!followRef.current) replaceAnchor.current = captureRowAnchor(logRef.current);
         setMessages((prev) => {
           const rebuilt = applySyncReplace(prev, folded, unconfirmedSends.current);
           if (keepFloor === null) return rebuilt;
@@ -3218,8 +3427,27 @@ export function Transcript({
       advanceCursorFromSync(frame.next_cursor, frame.rebased);
       markReadIfAdvanced();
     },
-    [advanceCursorFromSync, clearStreaming, markReadIfAdvanced, setSyncInFlight, runSync, flushRowOps],
+    [advanceCursorFromSync, captureRowAnchor, clearStreaming, markReadIfAdvanced, setSyncInFlight, runSync, flushRowOps],
   );
+
+  useEffect(() => {
+    if (syncing || !retimeClosedRestorePending.current) return;
+    if (!hasUntimedWork(messages)) return;
+    retimeClosedRestorePending.current = false;
+    cursorRef.current = { cursor: null, rebaseDirty: false };
+    runSync();
+  }, [messages, syncing, runSync]);
+
+  const finishInterjections = (hasReply: boolean) => {
+    if (!hasInterjections.current) return;
+    hasInterjections.current = false;
+    if (!hasReply) {
+      flushRowOps();
+      setMessages((rows) => settlePending(rows));
+    }
+    placementSync.current = "due";
+    runSync();
+  };
 
   const handleFrame = (frameJson: string) => {
     let frame: WireFrame;
@@ -3295,6 +3523,7 @@ export function Transcript({
           setTurnActive(false);
           recordEndedTurn(activeTurnStart.current);
           activeTurnStart.current = null;
+          finishInterjections(true);
           if (cursorRef.current.rebaseDirty) runSync();
         }
         if (ordinal !== null) renderedOrdinals.current.add(ordinal);
@@ -3302,20 +3531,16 @@ export function Transcript({
         // the settled row appends BELOW the finished block, in one commit with
         // the cleared streaming reply.
         flushRowOps();
-        setMessages((m) => [
-          ...m,
-          {
-            id: frame.platform_msg_id || (ordinal !== null ? `m${ordinal}` : uid()),
-            role,
-            ordinal: ordinal ?? undefined,
-            content: frame.content,
-            attachments: frame.attachments,
-            // The wire `Message` frame carries no time field, so arrival is the
-            // best clock we have; a later reconstruction overwrites it with the
-            // server's `created_at`.
-            createdAt: new Date().toISOString(),
-          },
-        ]);
+        const message: ChatMsg = {
+          id: frame.platform_msg_id || (ordinal !== null ? `m${ordinal}` : uid()),
+          role,
+          ordinal: ordinal ?? undefined,
+          content: frame.content,
+          attachments: frame.attachments,
+          createdAt: new Date().toISOString(),
+        };
+        if (role === "assistant") setMessages((rows) => settlePending(rows, message));
+        else appendUser(message);
         break;
       }
       case "answer_delta":
@@ -3349,36 +3574,10 @@ export function Transcript({
         break;
       case "tool_completed":
         foldStreamingIntoProse();
-        withOpenWork((w) => {
-          const steps = [...w.steps];
-          for (let i = steps.length - 1; i >= 0; i -= 1) {
-            const s = steps[i];
-            if (s.kind === "tool" && s.callId === frame.call_id && s.status === "running") {
-              steps[i] = {
-                ...s,
-                status: frame.status,
-                summary: frame.summary || undefined,
-                // The call is done, so nothing is waiting on the user any more —
-                // a backstop for an `ask_resolved` this page missed.
-                awaitingApproval: undefined,
-                approval: frame.approval || s.approval,
-                ask: frame.ask ?? s.ask,
-              };
-              return { ...w, steps };
-            }
-          }
-          // No matching start (e.g. it opened before this page loaded) —
-          // record the completion on its own.
-          steps.push({
-            kind: "tool",
-            callId: frame.call_id,
-            label: frame.summary || frame.call_id,
-            status: frame.status,
-            approval: frame.approval || undefined,
-            ask: frame.ask,
-          });
-          return { ...w, steps };
-        });
+        enqueueRowOp((rows) => completeToolIn(rows, frame));
+        break;
+      case "chat_deferred":
+        if (frame.session_id === sessionId) setDeferred(frame.rows);
         break;
       case "chat_questions":
         if (frame.session_id === sessionId) setQuestions(frame);
@@ -3396,13 +3595,13 @@ export function Transcript({
         resolveStepApproval(frame.ask_id, frame.decision);
         break;
       case "turn_state":
+        // An inactive edge can precede its reply. Only a new turn proves
+        // that a reply-less predecessor can no longer take these messages.
+        if (frame.active && !turnActiveRef.current) finishInterjections(false);
         setTurnActive(frame.active);
         if (frame.active) {
           activeTurnStart.current = frame.started_at ? Date.parse(frame.started_at) : null;
         } else {
-          // Turn ended — end the optimistic run-state window (its work block /
-          // streaming, if any, close alongside). Kept on the ACTIVE branch so a
-          // slow first token doesn't briefly drop the stop button.
           setAwaitingReply(false);
           closeWork();
           recordEndedTurn(activeTurnStart.current);
@@ -3421,15 +3620,10 @@ export function Transcript({
         if (frame.turn.active && frame.turn.started_at) {
           activeTurnStart.current = Date.parse(frame.turn.started_at);
         }
-        // Do NOT clear the optimistic window here: a `subscribe_state` arrives on
-        // every (re)connect, and the send-then-connect path (a first message on a
-        // fresh session) delivers `turn.active:false` in the gap AFTER our send
-        // but BEFORE the turn starts — clearing here would drop the stop button
-        // back to send until the first output (the "stop appears late" bug). A
-        // real turn is reflected by applySubscribeState rebuilding the work block
-        // / streaming reply; a genuinely idle window self-expires (see the
-        // `awaitingReply` timeout) and is cleared by the turn's terminal frame.
+        // An idle snapshot can race a fresh send before its first turn starts.
+        // Keep the space reserved until output, a terminal frame or timeout.
         applySubscribeState(frame.turn, frame.work_steps ?? [], frame.pending_approvals ?? []);
+        if (!frame.turn.active) finishInterjections(false);
         break;
       case "gap":
         // Server-declared loss on this connection — run the one forward-recovery
@@ -3438,12 +3632,7 @@ export function Transcript({
         runSync();
         break;
       case "status":
-        // A compaction blocks the turn on a full-transcript summarizer call, so
-        // without a line here the thread just sits silent for however long that
-        // takes. Folding it into the work block (rather than minting a row) also
-        // keeps `workLive` true across the pause, which is what stops the
-        // `awaitingReply` backstop from flipping the composer back to send
-        // mid-turn.
+        // Compaction can outlast the optimistic window. Show its progress in the work block.
         foldStreamingIntoProse();
         pushWorkStep({ kind: "status", text: compactionStatusText(t, frame.phase) });
         if (frame.phase === "compacted") {
@@ -3466,6 +3655,7 @@ export function Transcript({
           // block, and pull the durable indicator in via one sync.
           setAwaitingReply(false);
           enqueueRowOp((rows) => freezeActiveWork(rows));
+          finishInterjections(false);
           runSync();
         } else if (frame.mid_turn ?? true) {
           // A tool-authored aside — the server's fold-eligibility declaration.
@@ -3473,20 +3663,20 @@ export function Transcript({
           // means an older gateway that predates it (the new gateway always
           // serializes `mid_turn`): fall back to this legacy fold-if-active
           // heuristic rather than severing, which would freeze the live block
-          // on every tool aside and drop the stop affordance mid-turn.
+          // on every tool aside.
           setAwaitingReply(false);
           foldMidTurnNotice(frame.level, frame.text);
         } else {
-          // A terminal notice (a turn failure, a server rejection) means no
-          // reply is coming — end the optimistic window so the stop button
-          // can't strand, freeze the block, and keep the notice a visible row.
           setAwaitingReply(false);
           severTerminalNotice(frame.text, frame.durable_id ?? null);
+          finishInterjections(false);
         }
         break;
       case "sync_page":
         clearSyncRetry();
+        if (placementSync.current === "fetching" && frame.since_ordinal === null) placementSync.current = "idle";
         applySyncPage(frame);
+        if (placementSync.current === "due") runSync();
         break;
       case "sync_failed":
         // The native chatFetchSync API call failed — unwind the in-flight
@@ -3495,10 +3685,9 @@ export function Transcript({
         log("warn", `sync fetch failed: ${frame.error}`);
         // A thread with rows keeps showing them and waits for the next edge;
         // an empty one has nothing on screen, so say so and keep retrying.
-        if (messagesRef.current.length === 0) {
-          setSyncFailed(true);
-          scheduleSyncRetry();
-        }
+        const empty = messagesRef.current.length === 0;
+        if (empty) setSyncFailed(true);
+        if (empty || placementSync.current !== "idle") scheduleSyncRetry();
         break;
       case "history_page": {
         // Backward paging (scroll-up) only — the reset-rebuild REPLACE is gone
@@ -3533,12 +3722,24 @@ export function Transcript({
     }
   };
 
+  const appendUser = (message: ChatMsg, automatic = false) => {
+    const working = turnActiveRef.current || hasLiveWork(messagesRef.current);
+    const pending = !automatic && working && message.ordinal === undefined;
+    if (pending) hasInterjections.current = true;
+    setMessages((rows) => {
+      if (holdsUserSend(rows, message.id)) return rows;
+      return pending
+        ? [...rows, { ...message, pendingPlacement: true }]
+        : [...freezeActiveWork(settlePending(rows)), message];
+    });
+  };
+
   // Native sent a user message: append the optimistic bubble, seed echo-dedup,
-  // snap follow to the newest edge (an own send always returns there).
+  // return to the newest edge only on an explicit send.
   //
   // Also the outbox's re-seed path, which runs on every mount edge — so a
   // bubble this thread already holds returns before ANY of that. Not just the
-  // append: `awaitingReply` below would raise the composer's stop button on a
+  // append: `awaitingReply` below would reserve space for a reply on a
   // send that failed days ago and is merely awaiting its red dot. A live send
   // mints a fresh uuid and can never take this exit.
   //
@@ -3559,59 +3760,32 @@ export function Transcript({
     // below it — applied after, `openWorkIn` would see the bubble as the tail
     // and mint a second block.
     flushRowOps();
+    // Replace the placeholder in the same commit as its bubble. Clearing a long
+    // deferred batch up front can collapse the whole scroll range between sends.
+    setDeferred((rows) => rows.length > 0 ? rows.filter((row) => row.id !== payload.msgId) : rows);
     unconfirmedSends.current.add(payload.msgId);
     if (holdsUserSend(messagesRef.current, payload.msgId)) return;
     sentIds.current.add(payload.msgId);
-    followRef.current = true;
-    // Optimistically enter the "awaiting reply" window so the composer's stop
-    // button appears immediately, before the first `turn_state` lands.
+    if (payload.automatic !== true) followRef.current = true;
     setAwaitingReply(true);
-    setMessages((rows) => {
-      if (holdsUserSend(rows, payload.msgId)) return rows;
-      return [
-        ...rows,
-        {
-          id: payload.msgId,
-          role: "user",
-          content: payload.text,
-          attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
-          sendState: "sending",
-          createdAt: new Date().toISOString(),
-        },
-      ];
-    });
+    appendUser({
+      id: payload.msgId,
+      role: "user",
+      content: payload.text,
+      attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
+      sendState: "sending",
+      createdAt: new Date().toISOString(),
+    }, payload.automatic);
   };
 
-  // Native chrome (composer + ridden keyboard) covering the webview's bottom.
-  // Arrives once per keyboard/composer settle, at the ANIMATION START (SwiftUI
-  // geometry callbacks jump to the target value); the CSS transition on
-  // padding-bottom (.inset-animated) then tracks the keyboard's slide. While
-  // the padding animates, scrollHeight moves every frame — re-pin through the
-  // transition so the newest edge rides the keyboard instead of snapping.
-  // Only the first resolved inset needs a React commit to reveal the page;
-  // subsequent keyboard/composer updates stay imperative.
-  const insetAnimated = useRef(false);
-  const pinDeadline = useRef(0);
   const handleBottomInset = () => {
-    if (!layoutReady) setLayoutReady(true);
-    const box = logRef.current; // carries the .inset-animated padding transition
-    const el = scrollEl(); // the actual (document) scroller
-    if (!box || !el) return;
-    if (!insetAnimated.current) {
-      // First (launch) inset: apply without sliding, then arm the transition.
-      insetAnimated.current = true;
-      if (followRef.current) el.scrollTop = maxScrollTop(el);
-      requestAnimationFrame(() => box.classList.add("inset-animated"));
-      return;
+    const el = scrollEl();
+    if (el && followRef.current && !userTouchingRef.current && maxScrollTop(el) - el.scrollTop <= BOTTOM_TOLERANCE_PX) {
+      // A completed return gesture has no momentum left to protect. The next
+      // off-edge scroll can be the keyboard enlarging the spacer.
+      lastDragEndAt.current = Number.NEGATIVE_INFINITY;
     }
-    const already = pinDeadline.current > performance.now();
-    pinDeadline.current = performance.now() + 350;
-    if (already) return; // a pin loop is running; it picked up the new deadline
-    const step = () => {
-      if (followRef.current && !userTouchingRef.current) el.scrollTop = maxScrollTop(el);
-      if (performance.now() < pinDeadline.current) requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
+    if (!layoutReady) setLayoutReady(true);
   };
 
   // Native (re)connected. Any paging request in flight belongs to the old
@@ -3704,7 +3878,11 @@ export function Transcript({
     const onScroll = () => {
       const el = scrollEl();
       if (!el) return;
-      const follow = el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_BOTTOM_THRESHOLD_PX;
+      const bottom = maxScrollTop(el);
+      const top = el.scrollTop;
+      const distance = bottom - top;
+      const follow = distance <= BOTTOM_TOLERANCE_PX;
+      const coasting = performance.now() - lastDragEndAt.current < TOUCH_COAST_GRACE_MS;
       if (glidingRef.current) {
         // Mid-glide positions still read "off the edge" — hold the state
         // jumpToLatest pinned until the glide lands in the follow band.
@@ -3714,11 +3892,17 @@ export function Transcript({
         }
       } else if (follow) {
         followRef.current = true;
-        setShowJump(false);
+        if (!userTouchingRef.current) lastDragEndAt.current = Number.NEGATIVE_INFINITY;
+        reportJump(false);
+      } else if (userTouchingRef.current && followRef.current && !draggedVertically.current &&
+                 top >= Math.min(touchStartScrollTop.current, bottom) - BOTTOM_TOLERANCE_PX) {
+        // A tap that dismisses the keyboard changes the document's inset
+        // under a stationary finger. Keep its follow intent through the tap.
+        return;
       } else if (
         userTouchingRef.current ||
         !followRef.current ||
-        performance.now() - lastTouchEndAt.current < TOUCH_COAST_GRACE_MS
+        coasting
       ) {
         // Off the edge under a finger (a drag leaving the bottom), already not
         // following (momentum from that drag, an outline jump parked in
@@ -3727,7 +3911,7 @@ export function Transcript({
         // touchend must still read as the reader leaving, not as drift. The
         // reader left; respect it.
         followRef.current = false;
-        setShowJump(true);
+        reportJump(distance > JUMP_BUTTON_DISTANCE_PX);
       } else {
         // Off-edge reading under a FOLLOWING reader with no finger down: the
         // EDGE moved, not the reader — late reflow under a pin (the drained
@@ -3736,7 +3920,7 @@ export function Transcript({
         // on cold open and left the thread parked short of the bottom, with
         // every later growth compounding the gap. Re-pin instead: content can
         // never scroll the reader away — only fingers and explicit jumps do.
-        el.scrollTop = maxScrollTop(el);
+        el.scrollTop = bottom;
       }
       // Only a reader who has left the newest edge is asking for history —
       // under a pin the band would page a short thread at every open. And
@@ -3746,14 +3930,14 @@ export function Transcript({
       if (
         !followRef.current &&
         !pagingFailedRef.current &&
-        el.scrollTop <= Math.max(SCROLL_TOP_THRESHOLD_PX, el.clientHeight)
+        top <= Math.max(SCROLL_TOP_THRESHOLD_PX, el.clientHeight)
       ) {
         loadOlder();
       }
     };
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
-  }, [loadOlder]);
+  }, [loadOlder, reportJump]);
 
   // Bridge events call the LATEST handlers through this ref (assigned each
   // render), so the subscription registers once without re-subscribing per
@@ -3832,7 +4016,7 @@ export function Transcript({
     const el = scrollEl();
     if (!el) return;
     armPinGlide();
-    setShowJump(false);
+    reportJump(false);
     el.scrollTo({ top: maxScrollTop(el), behavior: "smooth" });
   }
 
@@ -3997,8 +4181,8 @@ export function Transcript({
     clearTimeout(glideTimer.current);
     glidingRef.current = false;
     // Synchronously, BEFORE any scroll write: the mount pin, the follow layout
-    // effect, the ResizeObserver, the touchend catch-up and the keyboard rAF
-    // loop all slam scrollTop to the bottom while this is true.
+    // effect, the resize observers and the touchend catch-up all pin to the
+    // bottom while this is true.
     followRef.current = false;
     setFlash((f) => ({ id: rowId, nonce: f.nonce + 1 }));
     clearTimeout(flashTimer.current);
@@ -4065,55 +4249,17 @@ export function Transcript({
     postSubagents(hasSubagents);
   }, [hasSubagents]);
 
-  // The button itself is native (a liquid-glass circle above the composer) —
-  // mirror the visibility over the bridge; taps come back via the
-  // `jumpToLatest` transcript event above.
-  useEffect(() => {
-    postJumpVisible(showJump);
-  }, [showJump]);
-
   // While the turn's work block is live it already signals activity; the bare
   // "Working" pending line only covers the gap before the first frame lands.
   // Read past a trailing notice run, as every other live-frame tail reader does:
-  // a terminal notice landing beside a live block would otherwise read as "no
-  // block live" and paint the pending box a second time below it. NOT past an
-  // answer — `closeWork` freezes `rows[len-1]`, so a block this called live
-  // across its own bubble would be one nothing can ever close, and `running`
-  // would strand the composer on the stop button for the rest of the session.
-  const lastRow = messages[lastBeforeNotices(messages)];
-  const workLive = lastRow !== undefined && lastRow.role === "work" && lastRow.active;
+  // an answer between the tail and a work block always ends that block.
+  const workLive = hasLiveWork(messages);
 
-  // Mirror the turn's run state to native so the composer's send button flips to
-  // a stop affordance while a turn runs. Derived from SELF-CORRECTING signals
-  // only — an active work block, a streaming reply, or the optimistic post-send
-  // window — deliberately NOT the raw `turnActive` latch. That latch strands true
-  // when its closing `turn_state{active:false}` is lost (an offscreen buffer
-  // overflow drops it, and a `sync_page` carries no turn state to re-derive it),
-  // which would freeze the composer on the stop button and block every send.
-  // On mount this posts `false`, resetting a native store that carried a stale
-  // run state across a session switch; the flushed/live frames re-raise it.
-  const running = awaitingReply || workLive || streaming.length > 0;
-  useEffect(() => {
-    postRunState(running);
-  }, [running]);
-
-  // Hand the optimistic post-send window off to the real run signals the instant
-  // the turn produces output (a work block or a streamed reply). Doing it here —
-  // NOT in `applySyncPage` — is deliberate: a session-open / reconnect sync is
-  // async, so its `sync_page` often lands just AFTER a send and would clear the
-  // just-set window mid-flight, dropping the stop button back to send until the
-  // first output (the "stop appears late" bug). `workLive`/`streaming` are also
-  // what a buffer-overflow recovery sync clears, so once output has started the
-  // window is no longer load-bearing and dropping it here can't strand it.
+  // A sync page can race a new send. Wait for actual output to take over the slot.
   useEffect(() => {
     if (workLive || streaming.length > 0) setAwaitingReply(false);
   }, [workLive, streaming]);
 
-  // Race-free backstop: the optimistic window self-expires so a missed turn-end
-  // (a disconnect that hid both the send's output and the turn's close) can't
-  // strand the stop button. Deliberately not tied to any sync/subscribe frame —
-  // those race a fresh send — and long enough that a live turn always clears it
-  // first via output or its terminal frame.
   useEffect(() => {
     if (!awaitingReply) return;
     const id = window.setTimeout(() => setAwaitingReply(false), AWAITING_MAX_MS);
@@ -4134,6 +4280,7 @@ export function Transcript({
       }),
     [messages],
   );
+  const pendingAt = pendingStart(renderRows);
   const defaultExpandedWorkIds = useMemo(
     () => (expandUnansweredTail ? unansweredTailWorkIds(renderRows) : undefined),
     [expandUnansweredTail, renderRows],
@@ -4144,9 +4291,42 @@ export function Transcript({
     [renderRows, compactionPoints],
   );
 
+  const pendingQuestionCallId = questions?.tool_call_id;
+  const historyRows = useMemo(() => renderRows.map((m) => {
+    const row =
+      m.role === "work" ? (
+        <WorkBlockView
+          key={m.id}
+          row={m}
+          pendingQuestionCallId={pendingQuestionCallId}
+          defaultExpanded={defaultExpandedWorkIds?.has(m.id)}
+          onToggle={handleWorkToggle}
+        />
+      ) : (
+        <MessageRow
+          key={m.id}
+          m={m}
+          connEpoch={connEpoch}
+          flash={m.id === flash.id ? flash.nonce : 0}
+          onRetry={retryMessage}
+        />
+      );
+    const seamAt = dividerBeforeId.get(m.id);
+    if (seamAt === undefined) return row;
+    return (
+      <Fragment key={`${m.id}-seam`}>
+        <CompactionDivider label={t("chat.preCompaction")} at={seamAt} />
+        {row}
+      </Fragment>
+    );
+  }), [
+    renderRows, pendingQuestionCallId, defaultExpandedWorkIds, handleWorkToggle,
+    connEpoch, flash, retryMessage, dividerBeforeId, t,
+  ]);
+
   return (
     <ImageDimsContext.Provider value={imageDimsStore}>
-      <div className="chat-log" ref={logRef} data-question-pending={!!questions?.prompt}>
+      <div className="chat-log" ref={logRef}>
         {(loadingOlder || hasMoreOlder) && (
           <div className="older-slot">
             {loadingOlder ? (
@@ -4160,39 +4340,19 @@ export function Transcript({
             )}
           </div>
         )}
-        {renderRows.map((m) => {
-          const row =
-            m.role === "work" ? (
-              <WorkBlockView
-                key={m.id}
-                row={m}
-                pendingQuestionCallId={questions?.tool_call_id}
-                defaultExpanded={defaultExpandedWorkIds?.has(m.id)}
-                onToggle={handleWorkToggle}
-              />
-            ) : (
-              <MessageRow
-                key={m.id}
-                m={m}
-                connEpoch={connEpoch}
-                flash={m.id === flash.id ? flash.nonce : 0}
-                onRetry={retryMessage}
-              />
-            );
-          const seamAt = dividerBeforeId.get(m.id);
-          if (seamAt === undefined) return row;
-          return (
-            <Fragment key={`${m.id}-seam`}>
-              <CompactionDivider label={t("chat.preCompaction")} at={seamAt} />
-              {row}
-            </Fragment>
-          );
-        })}
+        {pendingAt === historyRows.length ? historyRows : historyRows.slice(0, pendingAt)}
         {streaming && (
           <div className="msg assistant streaming">
             <StreamingMarkdownBody text={streaming} />
           </div>
         )}
+        {pendingAt < historyRows.length && historyRows.slice(pendingAt)}
+        {deferred.map((row) => (
+          <div className="msg-group user" key={row.id}>
+            <div className="bubble user deferred">{row.text}</div>
+            <span className="msg-time">{t("chat.deferred")}</span>
+          </div>
+        ))}
         {questions?.prompt && (
           <InlineQuestion key={questions.prompt.ask_id} prompt={questions.prompt} sessionId={questions.session_id} />
         )}
@@ -4202,9 +4362,7 @@ export function Transcript({
           // a 43px row into the log a beat AFTER the bubble had settled, and the
           // follow pin teleported the thread up for it: a second, unprompted
           // lurch. `awaitingReply` is set in the same batch as the optimistic
-          // bubble, so the box rides the send's own motion instead. Its lifetime
-          // is the stop button's — a send that fails, or never starts a turn,
-          // retires both.
+          // bubble, so the box rides the send's own motion instead.
           <div className={`work-pending${turnActive ? "" : " reserved"}`}>
             <span className="work-spin">✻</span>
             {t("chat.working")}
@@ -4235,6 +4393,7 @@ export function Transcript({
           </button>
         )}
       </div>
+      <div ref={composerSpaceRef} className="composer-space" aria-hidden="true" />
     </ImageDimsContext.Provider>
   );
 }

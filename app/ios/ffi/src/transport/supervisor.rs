@@ -14,7 +14,6 @@ use tokio::task::AbortHandle;
 
 use super::AskReply;
 use crate::api::FrameSink;
-use crate::core::WireAttachment;
 
 use super::pump::{LegActivity, PumpCtx, pump};
 use super::{
@@ -46,9 +45,7 @@ pub(super) enum OutboundCmd {
     /// A user message to send.
     Send {
         session_id: String,
-        text: String,
-        msg_id: String,
-        attachments: Vec<WireAttachment>,
+        messages: Vec<OutboundMessage>,
     },
     /// The user's answer to a pending human prompt. Fire-and-forget:
     /// the gateway answers by resolving the gate and broadcasting
@@ -75,9 +72,7 @@ pub(super) enum Msg {
     },
     Send {
         session_id: String,
-        text: String,
-        msg_id: String,
-        attachments: Vec<WireAttachment>,
+        messages: Vec<OutboundMessage>,
         reply: Reply,
     },
     ReplyToAsk {
@@ -303,11 +298,9 @@ impl Supervisor {
             } => self.open(session_id, sink, message, reply).await,
             Msg::Send {
                 session_id,
-                text,
-                msg_id,
-                attachments,
+                messages,
                 reply,
-            } => self.send_user_message(session_id, text, msg_id, attachments, reply),
+            } => self.send_user_message(session_id, messages, reply),
             Msg::ReplyToAsk {
                 ask_id,
                 answer,
@@ -492,9 +485,7 @@ impl Supervisor {
     fn send_user_message(
         &mut self,
         session_id: String,
-        text: String,
-        msg_id: String,
-        attachments: Vec<WireAttachment>,
+        messages: Vec<OutboundMessage>,
         reply: Reply,
     ) {
         let Leg::Live {
@@ -518,9 +509,7 @@ impl Supervisor {
         let sent = outbound_tx
             .send(OutboundCmd::Send {
                 session_id,
-                text,
-                msg_id,
-                attachments,
+                messages,
             })
             .is_ok();
         self.last_command = Instant::now();
@@ -1220,9 +1209,7 @@ fn enqueue_open(
     if let Some(message) = message {
         cmds.push(OutboundCmd::Send {
             session_id: session_id.to_string(),
-            text: message.text.clone(),
-            msg_id: message.msg_id.clone(),
-            attachments: message.attachments.clone(),
+            messages: vec![message.clone()],
         });
     }
     for cmd in cmds {

@@ -497,30 +497,37 @@ without touching `app/ios` at all.
   `staged-` so a by-label query can't confuse a strip tile with a transcript
   card when this flag runs beside `-baybo-demo-attachments`.
 
-- **`-baybo-demo-paste`** (DEBUG, with `-baybo-open-chat`) swaps the composer's
-  clipboard for `DemoPasteboard` — one PNG, statelessly served, so every read
-  yields it again. It exists because the Paste row is *conditional*: it appears
-  only when `UIPasteboard.general` holds an image, and a UI test cannot seed the
-  real board. Unlike `-baybo-demo-compose`, which fakes the RESULT, this one
-  fakes only the clipboard and leaves the whole staging path real — so it is the
-  one end-to-end staging witness the UI tier has (both pickers being out of
-  process), covering the row's paint, the taller 3-row panel, and the fact that
-  the row is not one-shot. It also drives the OTHER entry point,
-  `testLongPressPasteReachesTheResponderChain` — the only case that can see
-  UIKit walk past the text field to `AppDelegate`, which the unit tier cannot
-  (it asks the delegate directly and stays green even if nothing reaches it).
-  That case empties `UIPasteboard.general` first, and that is load-bearing: the
-  walk only continues when the FIELD declines, and Simulator.app syncs the host
-  Mac's clipboard by default, so a developer's last copy would otherwise let the
-  field take the paste. It passed on a virgin device and failed on the same
-  device an hour later before that line existed. See
-  [attachments.md](attachments.md) § Paste is a third source.
+- **`-baybo-demo-log-history`** (DEBUG) seeds a scrollable history on enabling
+  an empty connection console for the follow-latest test. The lifecycle test
+  starts with an empty console and checks both background and foreground logs.
+
+- **`-baybo-hold-copy-pill`** (DEBUG) pauses the copy confirmation halfway
+  through its animation so a slow screenshot can measure the painted pixels.
+  The test still triggers the confirmation with a real long press.
+
+- **`-baybo-demo-paste`** (DEBUG, with `-baybo-open-chat`) supplies a repeatable
+  image for the attachment panel's Paste row, avoiding the cross-app permission
+  alert. The system menu and keyboard tests instead put a local-only PNG on
+  the simulator pasteboard so UIKit can deliver a real image provider.
+  See [attachments.md](attachments.md#keyboard-suggestions-and-the-system-paste-command).
 
 - **`-baybo-demo-keyboard`** raises the keyboard 2s in and drops it at 5s (record
   with `simctl io recordVideo`, extract frames with ffmpeg); the software
   keyboard only appears with Simulator.app running and hardware keyboard
   disconnected.
 
+- **`-baybo-demo-queue`** (DEBUG, with `-baybo-open-chat`) opens an active
+  conversation with five parked messages, including a long one.
+  Set `BAYBO_DEMO_QUEUE_SINGLE` to preview a single custom message.
+  Add `-baybo-demo-queue-confirm` on the simulator to preview the first
+  message's inline removal confirmation.
+  `InterjectionUITests` drags a preview row, moves it back via the position
+  picker, edits, keeps and confirms removal, searches the list, and checks
+  that removing the last item preserves the focused draft. The demo
+  has no gateway, so the paper plane is disabled. `InterjectionQueueTests`
+  covers both final-frame orders, duplicate replies, manual sends during a
+  pause, failed stop requests, hidden sessions and Gap recovery with a fake
+  client. `ChatStoreOutboxSweepTests` checks retry order for a 12-message batch.
 - **`-baybo-demo-question`** (DEBUG, with `-baybo-open-chat`) opens a sample
   question in the chat transcript. Set `BAYBO_DEMO_QUESTIONS` to the JSON
   questions array to test another prompt. `QuestionTextUITests` uses this to

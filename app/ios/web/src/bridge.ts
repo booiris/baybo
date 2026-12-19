@@ -40,6 +40,7 @@ export type UserSentPayload = {
   msgId: string;
   text: string;
   attachments: WireAttachment[];
+  automatic?: boolean;
 };
 
 type BlobResultPayload = {
@@ -190,9 +191,8 @@ export function postToNative(message: Record<string, unknown>): void {
 /// Cross-session retarget veil. `concealForRetarget` hides `#root` with a
 /// SYNCHRONOUS DOM write from inside the init evaluation, so the outgoing
 /// conversation vanishes on the very next frame instead of lingering under
-/// the incoming one's async keyed commit. The incoming tree reveals from its
-/// layout effect once its inset is known, so the reveal and the new
-/// content's first visible paint are the same frame. The timeout is a failsafe only
+/// the incoming one's async keyed commit. The incoming tree reveals once its
+/// inset and native scroll position have settled. The timeout is a failsafe only
 /// (a mount that throws must not leave the page permanently blank); the
 /// class lives on <html> so a React remount can't clobber it. The independent
 /// inset gate survives that timeout until native supplies the geometry.
@@ -214,10 +214,36 @@ function revealAfterRetarget(): void {
   document.documentElement.classList.remove(RETARGET_VEIL_CLASS);
 }
 
-export function revealTranscript(): void {
-  document.documentElement.classList.remove(AWAITING_INSET_CLASS);
-  revealAfterRetarget();
-  postSafe({ type: "shown" });
+export function revealTranscript(sessionId: string | undefined, align: () => boolean): (() => void) | undefined {
+  const html = document.documentElement;
+  const current = () => sessionId === undefined || initPayload?.sessionId === sessionId;
+  const reveal = () => {
+    html.classList.remove(AWAITING_INSET_CLASS);
+    revealAfterRetarget();
+    postSafe({ type: "shown", sessionId: sessionId ?? initPayload?.sessionId });
+  };
+  if (!current()) return;
+  align();
+  if (!html.classList.contains(RETARGET_VEIL_CLASS)) {
+    reveal();
+    return;
+  }
+
+  // A reused WKWebView can replay the outgoing native offset *after* the
+  // incoming DOM has pinned. Keep the first paint covered across that commit.
+  let lastFrameAligned = false;
+  const settle = () => {
+    if (!current()) return;
+    const aligned = align();
+    if ((lastFrameAligned && aligned) || !html.classList.contains(RETARGET_VEIL_CLASS)) {
+      reveal();
+      return;
+    }
+    lastFrameAligned = aligned;
+    frame = requestAnimationFrame(settle);
+  };
+  let frame = requestAnimationFrame(settle);
+  return () => cancelAnimationFrame(frame);
 }
 
 export function bindNativeTarget(targetId: string): () => void {
@@ -285,8 +311,9 @@ export function postMarkRead(ordinal: number): void {
 // The jump-to-latest button is native (liquid glass, above the composer) —
 // the transcript mirrors its visibility state over; taps come back through
 // the `jumpToLatest` transcript event.
-export function postJumpVisible(visible: boolean): void {
-  postSafe({ type: "jumpVisible", visible });
+export function postJumpVisible(visible: boolean, sessionId?: string): void {
+  if (sessionId !== undefined && initPayload !== null && initPayload.sessionId !== sessionId) return;
+  postSafe({ type: "jumpVisible", visible, sessionId });
 }
 
 /// The message-index sheet is native, but only the web tree knows which of the
@@ -370,15 +397,6 @@ export function postSubagents(present: boolean): void {
   postSafe({ type: "subagents", present });
 }
 
-/// The composer's send button is native and flips to a stop affordance while a
-/// turn is in flight. The webview is the single source of truth for turn state
-/// (SubscribeState reconstruction, the finalization-race handling), so it mirrors
-/// the run state over; a `/stop` tap comes back as an ordinary chat send native
-/// side. Fire-and-forget; native dedups.
-export function postRunState(running: boolean): void {
-  postSafe({ type: "runState", running });
-}
-
 /// An iframe expanded over the transcript needs native chrome out of its way.
 /// Only the trusted main frame can reach the native handler; the sandboxed
 /// preview subframe is rejected by TranscriptBridge's main-frame gate.
@@ -407,8 +425,16 @@ export function copyText(text: string): void {
 /// — images take this path; non-image files take `previewFile` (QuickLook). Name
 /// + mime ride along so the viewer's share sheet can hand over the file under its
 /// real name (an agent image usually carries no name; the mime derives one).
-export function viewImage(blobId: string, filename: string, mimeType: string): void {
-  postSafe({ type: "viewImage", blobId, filename, mimeType });
+export function viewImage(images: WireAttachment[], selected: number): void {
+  postSafe({
+    type: "viewImage",
+    selected,
+    images: images.map(({ blob_id, filename, mime_type }) => ({
+      blobId: blob_id,
+      filename: filename ?? "",
+      mimeType: mime_type,
+    })),
+  });
 }
 
 // History fetches are fire-and-forget from Web's perspective: native calls the
@@ -662,8 +688,7 @@ export type TranscriptEvents = {
   /// retiring the id alone would leave the row with no keep predicate at all.
   sendConfirmed(msgId: string, ordinal: number | null): void;
   /// Native chrome covering the webview's bottom edge (composer + ridden
-  /// keyboard), in CSS px. Streams per layout tick through keyboard
-  /// animations.
+  /// keyboard), in CSS px. SwiftUI reports the target as its layout changes.
   bottomInset(px: number): void;
   /// The native jump-to-latest button was tapped — run the glide.
   jumpToLatest(): void;
@@ -790,14 +815,7 @@ window.baybo = {
     // nothing remounts, and nobody would ever subscribe again.
     if (initPayload !== null && initPayload.sessionId !== payload.sessionId) {
       events = null;
-      // The keyed swap to the new conversation commits ASYNCHRONOUSLY, and
-      // this webview stays visible through the transition (hiding it native-
-      // side pauses WebKit rAF — see TranscriptBridge.retarget) — so the
-      // OUTGOING session's pixels sit on screen until the new tree paints:
-      // the stale leftover on a long→short switch. This write is synchronous
-      // inside the init evaluation, so the very next frame is blank paper;
-      // the new tree's mount reveals in the same frame its content paints
-      // (`revealTranscript` from Transcript's layout effect).
+      // Suppress outgoing DOM paint while React mounts the incoming tree.
       concealForRetarget();
     }
     blobPending.clear();
@@ -863,8 +881,9 @@ window.baybo = {
   },
   setBottomInset(px, sessionId) {
     if (initPayload?.sessionId !== sessionId) return;
-    applyBottomInset(px);
+    // Let the transcript read its current position before the scroll range changes.
     dispatch({ kind: "bottomInset", px });
+    applyBottomInset(px);
   },
   jumpToLatest() {
     dispatch({ kind: "jumpToLatest" });

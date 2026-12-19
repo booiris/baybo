@@ -397,7 +397,11 @@ final class AppStore: ObservableObject {
         // merge, which needs no fixture at all.
         SessionIndex.shared.onSessionsRemoved = { [weak self] sessionIds in
             for sessionId in sessionIds {
-                self?.chatStores[sessionId]?.discardDraft()
+                if let store = self?.chatStores[sessionId] {
+                    store.sessionWasHidden()
+                } else {
+                    InterjectionQueue(outbox: OutboxStore(sessionId: sessionId)).sessionWasHidden()
+                }
             }
         }
         // The chat list's live unread/recency source: connection-global
@@ -496,6 +500,21 @@ final class AppStore: ObservableObject {
             // row (demo-1, oldest) springs to the top ~2s in. Start with nothing
             // pinned so it lands at the very top, not below demo-3.
             let demoPin = args.contains("-baybo-demo-pin")
+            if args.contains("-baybo-test-list-transcripts") {
+                for (session, count) in [("demo-3", 8), ("demo-5", 65)] {
+                    let rows: [[String: Any]] = (1...count).map { ordinal in
+                        ["id": "\(session)-\(ordinal)", "role": ordinal.isMultiple(of: 2) ? "assistant" : "user",
+                         "ordinal": ordinal, "content": "\(session) row \(ordinal)\n\n" +
+                            String(repeating: "A sample message with enough text to wrap inside the transcript. ", count: 2)]
+                    }
+                    let mirror: [String: Any] = ["messages": rows, "lastOrdinal": count,
+                                                 "oldestOrdinal": 1, "hasMoreOlder": false]
+                    if let data = try? JSONSerialization.data(withJSONObject: mirror),
+                       let json = String(data: data, encoding: .utf8) {
+                        TranscriptStore.write(sessionId: session, stateJson: json)
+                    }
+                }
+            }
             for i in 1...rowCount {
                 SessionIndex.shared.recordUserSend(
                     sessionId: "demo-\(i)",
@@ -710,7 +729,7 @@ final class AppStore: ObservableObject {
     /// listed for redelivery. Idempotent and cheap on the common path; only the
     /// active server namespace is inspected.
     private func resumeStrandedSends() {
-        for sessionId in OutboxStore.pendingSessionIds(in: SessionIndex.supportDirectory()) {
+        for sessionId in OutboxStore.recoverableSessionIds(in: SessionIndex.supportDirectory()) {
             chatStore(for: sessionId).resumePersistedSends()
         }
     }
@@ -1883,7 +1902,8 @@ final class AppStore: ObservableObject {
         // Least→most recently used: evict from the front (Array iterates a value
         // snapshot, so removing inside the loop is safe).
         for sessionId in chatStoreLRU where overflow > 0 {
-            guard let store = chatStores[sessionId], isEvictable(sessionId, store) else { continue }
+            guard let store = chatStores[sessionId], !store.needsLiveQueue,
+                  isEvictable(sessionId, store) else { continue }
             await evictStore(sessionId, store)
             overflow -= 1
         }

@@ -169,6 +169,7 @@ export type WireApprovalCard = {
 /// variants the transcript renders and tolerate the rest.
 export type WireFrame =
   | QuestionPresentation
+  | { kind: "chat_deferred"; session_id: string; rows: { id: string; text: string }[] }
   | ({ kind: "message" } & WireMessage)
   | { kind: "answer_delta"; text: string }
   // The model's thinking trace, streamed like answer_delta but folded into the
@@ -319,6 +320,8 @@ export type ChatMsg = {
   // when the server echoes the message back. On restore a stale "sending" is
   // stripped (the leg is gone), but "failed" persists so the retry dot survives.
   sendState?: "sending" | "failed";
+  // The echo proves delivery, but only a durable row tells which turn took it.
+  pendingPlacement?: boolean;
   // A `role:"notice"` row that stands in for the gateway's `/stop`
   // acknowledgement: rendered as a compact "Stopped" indicator instead of the
   // raw multi-line notice text (which reads oddly as a bubble). `content` is

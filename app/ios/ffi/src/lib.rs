@@ -35,7 +35,7 @@ use crate::core::WireAttachment;
 pub use api::{
     ApnsEnvironment, ApprovalDecision, AttachmentKind, AttachmentRef, BayboError, BlobProgress,
     BlobServeOutcome, CarrierLabel, CarrierSink, CarrierStatus, ChatSearchGroup, ChatSearchHit,
-    ChatSearchResults, ChatSessionSummary, ChatSubagentList, ChatSubagentStatus,
+    ChatSearchResults, ChatSendItem, ChatSessionSummary, ChatSubagentList, ChatSubagentStatus,
     ChatSubagentSummary, ClientConfig, ConnectionLogEntry, ConnectionLogStage, CronJobStatus,
     CronJobSummary, DeckCardInfo, DeckLayoutEntryInput, DeckSink, DeckSnapshotInfo, DeckView,
     FrameSink, HiredBy, IssueApprovalDecision, IssueAttachmentInfo, IssueAttachmentInput,
@@ -1125,6 +1125,31 @@ impl BayboClient {
                 }
                 ActiveLeg::Direct => {
                     transport::send(&this.direct, session_id, text, msg_id, attachments).await
+                }
+            }
+        })
+        .await
+    }
+
+    /// Send deferred rows as one turn unless a command or a wire limit prevents batching.
+    pub async fn chat_send_batch(
+        self: Arc<Self>,
+        session_id: String,
+        messages: Vec<ChatSendItem>,
+    ) -> Result<(), BayboError> {
+        runtime::run(async move {
+            let messages = messages
+                .into_iter()
+                .map(|m| transport::OutboundMessage {
+                    text: m.text,
+                    msg_id: m.msg_id,
+                    attachments: m.attachments.into_iter().map(Into::into).collect(),
+                })
+                .collect();
+            match active_leg()? {
+                ActiveLeg::Relay => transport::send_batch(&self.relay, session_id, messages).await,
+                ActiveLeg::Direct => {
+                    transport::send_batch(&self.direct, session_id, messages).await
                 }
             }
         })

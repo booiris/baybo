@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render } from "@testing-library/react";
+import { Profiler } from "react";
 import { I18nextProvider } from "react-i18next";
 
 import i18n from "./i18n";
@@ -266,7 +267,7 @@ async function pushFrame(frame: Record<string, unknown>): Promise<void> {
 /// would read as drift and get pinned right back.
 async function scrollTo(top: number): Promise<void> {
   await act(async () => {
-    window.dispatchEvent(new Event("touchstart"));
+    window.dispatchEvent(new TouchEvent("touchstart"));
     document.documentElement.scrollTop = top;
     window.dispatchEvent(new Event("touchend"));
   });
@@ -297,8 +298,89 @@ afterEach(() => {
 });
 
 describe("scroll-up paging holds the viewport", () => {
+  it("preserves a reader's position across an automatic send and a shrinking queue", async () => {
+    await open(60, 999);
+    await scrollTo(maxScroll() - VIEW * 2);
+    const before = rowAtViewportTop();
+    await pushFrame({ kind: "message", role: "assistant", content: "done" });
+    await act(async () => {
+      window.baybo.userSent({ msgId: "queued", text: "next", attachments: [], automatic: true });
+    });
+    await settle();
+    expect(rowIds()).toContain("queued");
+    expect(rowAtViewportTop()).toBe(before);
+    await act(async () => {
+      window.baybo.userSent({ msgId: "typed", text: "now", attachments: [] });
+    });
+    await settle();
+    expect(scrollTop).toBe(maxScroll());
+  });
+
+  it("keeps following automatic sends when already at the bottom", async () => {
+    await open(60, 999);
+    await act(async () => {
+      window.baybo.userSent({ msgId: "queued", text: "next", attachments: [], automatic: true });
+    });
+    await settle();
+    expect(scrollTop).toBe(maxScroll());
+  });
+
   it("opens a restored thread on its newest rows", async () => {
     await open(60, 999);
+    expect(scrollTop).toBe(maxScroll());
+  });
+
+  it("keeps deliberate small drags parked while the jump button is still hidden", async () => {
+    await open(60, 999);
+    for (const gap of [2, 24, 95, 17, 16, 4]) {
+      const parked = maxScroll() - gap;
+      await scrollTo(parked);
+      act(() => window.dispatchEvent(new Event("resize")));
+      expect(scrollTop).toBe(parked);
+    }
+    expect(posts().some((p) => p.type === "jumpVisible" && p.visible === true)).toBe(false);
+  });
+
+  it("reports native jump button transitions without committing a transcript render", async () => {
+    const commits = vi.fn();
+    render(
+      <I18nextProvider i18n={i18n}>
+        <Profiler id="transcript" onRender={commits}>
+          <Transcript restored={mirror(60, 999)} initialConnEpoch={0} />
+        </Profiler>
+      </I18nextProvider>,
+    );
+    await settle();
+    commits.mockClear();
+    for (const gap of [130, 180, 90, 0]) await scrollTo(maxScroll() - gap);
+    expect(posts().filter((post) => post.type === "jumpVisible").map((post) => post.visible))
+      .toEqual([false, true, false]);
+    expect(commits).not.toHaveBeenCalled();
+  });
+
+  it("lets momentum stop short of the end and resumes following only on reaching it", async () => {
+    await open(60, 999);
+    const bottom = maxScroll();
+    await scrollTo(bottom - 60);
+    act(() => {
+      window.dispatchEvent(new TouchEvent("touchstart", { touches: [{ clientY: 200 } as Touch] }));
+      window.dispatchEvent(new TouchEvent("touchmove", { touches: [{ clientY: 160 } as Touch] }));
+      document.documentElement.scrollTop = bottom - 20;
+      window.dispatchEvent(new Event("touchend"));
+    });
+    act(() => {
+      document.documentElement.scrollTop = bottom - 9;
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(scrollTop).toBe(bottom - 9);
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 1000, content: "One more reply" });
+    expect(maxScroll()).toBeGreaterThan(bottom);
+    expect(scrollTop).toBe(bottom - 9);
+
+    await scrollTo(maxScroll());
+    const previousEnd = scrollTop;
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 1001, content: "Another reply" });
+    expect(scrollTop).toBeGreaterThan(previousEnd);
     expect(scrollTop).toBe(maxScroll());
   });
 
@@ -349,7 +431,7 @@ describe("scroll-up paging holds the viewport", () => {
   it("holds through a finger that stays down for the whole round trip", async () => {
     await open(60, 999);
     act(() => {
-      window.dispatchEvent(new Event("touchstart"));
+      window.dispatchEvent(new TouchEvent("touchstart"));
     });
     await scrollTo(0);
     await pushFrame({
@@ -424,7 +506,7 @@ describe("the post-send working indicator", () => {
       window.baybo.sendFailed("pm-1");
     });
     await settle();
-    // No turn is coming, so the box must go with the stop button — a reserved
+    // No turn is coming, so the box must go away — a reserved
     // slot left behind would hold 43px of dead paper for the rest of the thread.
     expect(pending()).toEqual({ total: 0, reserved: 0 });
   });
@@ -1036,7 +1118,7 @@ describe("scroll-up paging without the jolt", () => {
       expect(rowIds()).toHaveLength(40);
 
       act(() => {
-        window.dispatchEvent(new Event("touchstart"));
+        window.dispatchEvent(new TouchEvent("touchstart"));
         document.documentElement.scrollTop = 0;
         // Same position, before React has committed the first page.
         window.dispatchEvent(new Event("scroll"));
@@ -1312,4 +1394,48 @@ describe("a replaced page puts the reader back", () => {
     expect(document.documentElement.scrollTop).toBe(atNewest);
     expect(document.querySelector(".bubble.notice")).toBeNull();
   });
+});
+
+it("promotes a deferred batch without an empty or duplicated frame", async () => {
+  const snapshots: string[][] = [];
+  render(
+    <I18nextProvider i18n={i18n}>
+      <Profiler id="queue" onRender={() => {
+        snapshots.push(Array.from(document.querySelectorAll(".bubble.user"), (bubble) => bubble.textContent));
+      }}>
+        <Transcript sessionId="first" restored={null} initialConnEpoch={0} />
+      </Profiler>
+    </I18nextProvider>,
+  );
+  await settle();
+  const rows = [{ id: "first-send", text: "a".repeat(4000) }, { id: "second-send", text: "b".repeat(3000) }];
+  await pushFrame({ kind: "chat_deferred", session_id: "first", rows });
+  snapshots.length = 0;
+  await pushFrame({ kind: "message", role: "assistant", content: "done" });
+  for (const row of rows) {
+    await act(async () => {
+      window.baybo.userSent({ msgId: row.id, text: row.text, attachments: [], automatic: true });
+    });
+    await settle();
+  }
+  expect(document.querySelectorAll(".bubble.deferred")).toHaveLength(0);
+  expect(snapshots.length).toBeGreaterThan(1);
+  for (const snapshot of snapshots) expect(snapshot).toEqual(rows.map((row) => row.text));
+});
+
+it("shows deferred interjections only under their own reply and removes them on cancellation", async () => {
+  render(
+    <I18nextProvider i18n={i18n}>
+      <Transcript sessionId="first" restored={null} initialConnEpoch={0} />
+    </I18nextProvider>,
+  );
+  await settle();
+  const update = { kind: "chat_deferred", session_id: "first", rows: [{ id: "q", text: "Wait here" }] };
+  await pushFrame({ ...update, session_id: "second" });
+  expect(document.querySelector(".bubble.deferred")).toBeNull();
+  await pushFrame({ kind: "answer_delta", text: "Working" });
+  await pushFrame(update);
+  expect(document.querySelector(".streaming + .msg-group .bubble.deferred")?.textContent).toBe("Wait here");
+  await pushFrame({ ...update, rows: [] });
+  expect(document.querySelector(".bubble.deferred")).toBeNull();
 });
