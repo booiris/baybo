@@ -17,12 +17,13 @@ use baybo_store::{
 /// Bundles all store implementations into a single container
 /// for dependency injection by the assembly layer.
 ///
-/// Each field is an `Arc<dyn XxxStore>` so the whole struct is cheap to
+/// Each public field is an `Arc<dyn XxxStore>` so the whole struct is cheap to
 /// clone and hand to multiple consumers (manager graph, gateway server,
 /// CLI helpers) without forcing each caller to maintain its own bag of
 /// store fields.
 #[derive(Clone)]
 pub struct Store {
+    event_pool: sqlite::SqlitePool,
     pub session: std::sync::Arc<dyn SessionStore>,
     pub message_search: std::sync::Arc<dyn MessageSearchStore>,
     pub session_folder: std::sync::Arc<dyn SessionFolderStore>,
@@ -97,6 +98,7 @@ impl Store {
             project: std::sync::Arc::new(sqlite::SqliteProjectStore::new(pool.clone())),
             blob: std::sync::Arc::new(blob),
             human_ask: std::sync::Arc::new(sqlite::SqliteHumanAskStore::new(pool.clone())),
+            event_pool: pool,
         })
     }
 }

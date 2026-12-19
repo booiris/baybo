@@ -7,6 +7,7 @@ mod cost;
 mod cron;
 mod deck;
 mod device;
+mod event_log;
 mod human_ask;
 mod payload;
 mod project;
@@ -1470,7 +1471,30 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 -- The project-wide activity feed, derived from this same
                 -- table rather than stored a second time.
                 CREATE INDEX IF NOT EXISTS idx_issue_events_feed
-                    ON issue_events(project_id, created_at DESC);",
+                    ON issue_events(project_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS event_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
+                    producer TEXT NOT NULL CHECK (length(trim(producer)) > 0),
+                    dedup_key TEXT NOT NULL CHECK (length(trim(dedup_key)) > 0),
+                    kind TEXT NOT NULL CHECK (length(trim(kind)) > 0),
+                    schema_version INTEGER NOT NULL CHECK (schema_version > 0),
+                    subject_kind TEXT NOT NULL CHECK (length(trim(subject_kind)) > 0),
+                    subject_id TEXT NOT NULL CHECK (length(trim(subject_id)) > 0),
+                    cause_id TEXT,
+                    occurred_at INTEGER NOT NULL,
+                    payload TEXT NOT NULL CHECK (json_valid(payload)),
+                    UNIQUE (scope, producer, dedup_key)
+                );
+                CREATE TABLE IF NOT EXISTS event_checkpoints (
+                    scope TEXT NOT NULL,
+                    consumer TEXT NOT NULL CHECK (length(trim(consumer)) > 0),
+                    subscription_version INTEGER NOT NULL CHECK (subscription_version > 0),
+                    position INTEGER NOT NULL CHECK (position > 0),
+                    PRIMARY KEY (scope, consumer, subscription_version)
+                );",
     )
     .map_err(|e| anyhow::anyhow!("failed to initialize sqlite schema: {e}"))?;
 
@@ -1541,6 +1565,15 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 s.data_payload_hash
            FROM llm_tool_sets s
            LEFT JOIN content_payloads cp ON cp.hash = s.data_payload_hash;
+
+         CREATE INDEX IF NOT EXISTS idx_event_log_scope
+             ON event_log(scope, seq);
+         CREATE INDEX IF NOT EXISTS idx_event_log_subject
+             ON event_log(scope, subject_kind, subject_id, seq);
+         CREATE TRIGGER IF NOT EXISTS event_log_no_update BEFORE UPDATE ON event_log
+             BEGIN SELECT RAISE(ABORT, 'event_log is append-only'); END;
+         CREATE TRIGGER IF NOT EXISTS event_log_no_delete BEFORE DELETE ON event_log
+             BEGIN SELECT RAISE(ABORT, 'event_log is append-only'); END;
 
          CREATE INDEX IF NOT EXISTS idx_sessions_folder
              ON sessions(folder_id) WHERE folder_id IS NOT NULL;

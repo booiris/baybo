@@ -18,6 +18,7 @@ pub mod cron;
 pub mod deck;
 pub mod device;
 pub mod error;
+pub mod event_log;
 pub mod human_ask;
 pub mod message_search;
 pub mod project;

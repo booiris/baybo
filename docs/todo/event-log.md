@@ -1,6 +1,7 @@
 # Shared business Event Log
 
-**Design only.** Baybo has domain ledgers and live broadcasts today. This
+**Status.** The [SQLite log and scoped readers](../modules/storage.md#business-event-log)
+are implemented. Domain adoption remains planned. This
 proposal applies the [persistence decision rule](../architecture.md#business-events-and-current-state)
 to a single workspace's SQLite database. [Personal Agent](personal-agent.md)
 is the first planned consumer. The [Work proposal](work.md#执行协议) describes

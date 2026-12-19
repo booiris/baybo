@@ -3,6 +3,7 @@ pub mod approval;
 mod control_event;
 mod cost;
 mod cron;
+pub mod event_log;
 mod external_agent;
 mod fingerprint;
 mod folder;
@@ -43,8 +44,8 @@ pub use fingerprint::FileFingerprint;
 pub use folder::{FolderId, FolderSummary, MAX_FOLDER_NAME_LEN};
 pub use governance::{ArtifactSource, TrustLevel};
 pub use ids::{
-    BackgroundGroupName, BackgroundHandle, CohortKey, CostRecordId, ParallelGroup, SessionId,
-    SpanId, StepId, TaskId, ToolSetHash, ToolSetHashParseError, TurnId,
+    BackgroundGroupName, BackgroundHandle, CohortKey, CostRecordId, EventId, ParallelGroup,
+    SessionId, SpanId, StepId, TaskId, ToolSetHash, ToolSetHashParseError, TurnId,
 };
 pub use llm_entry_name::LlmEntryName;
 pub use llm_pin::LlmPin;

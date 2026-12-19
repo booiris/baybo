@@ -358,7 +358,7 @@ session, message, turn, step, or span.
 
 The current `CREATE TABLE` batch is the schema baseline; it already contains
 every live column. `init_db` still runs on every open and remains the migration
-runner, but `ADD_COLUMNS` is intentionally empty at this baseline.
+runner. `ADD_COLUMNS` covers additive upgrades such as session token anchors.
 
 A future additive column must be declared in two places: its table's `CREATE`
 statement for fresh databases and `ADD_COLUMNS` for databases created from this
@@ -391,6 +391,111 @@ original row in the same transaction; callers receive `Inserted` versus
 `comment_consequences_applied = 0`; the project manager marks it 1 after the
 comment's uncancel / mention / wake consequences finish. Non-client events are
 complete at insertion and store 1.
+
+### Business event log
+
+The [shared log](../todo/event-log.md) records facts that need ordered recovery
+or independent readers. The domain still owns its current state, authorization
+and conditional writes. This layer has a test producer. Production coverage
+starts when each domain adopts the append operation. There is no backfill.
+
+`event_log.seq` orders committed events within one workspace database. Start
+at zero and use the returned positions. Other scopes and duplicate inserts
+can leave gaps. Neither `occurred_at` (Unix µs) nor the ULID `event_id` orders
+the feed. Use the ID for causes and downstream idempotency. The scope and
+subject indexes support ordered scans. Update and delete triggers guard
+history. `event_checkpoints` stores the independent acknowledgement of each
+`(scope, consumer, subscription_version)`. Facts alone cannot tell which
+readers processed them. Both tables are additive in `init_db` for fresh and
+existing files. No existing column changes.
+
+#### Publishing inside a domain write
+
+In a sibling SQLite adapter use
+[`super::event_log::append_in_tx`](../../crates/storage/src/sqlite/event_log.rs).
+The signature is internal to `sqlite`.
+
+```rust
+pub(super) fn append_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    proposed_id: baybo_model::EventId,
+    fact: &baybo_model::event_log::EventFact,
+) -> anyhow::Result<baybo_model::event_log::EventRef>
+```
+
+1. Fix the proposed ID, scoped producer key, occurrence time and inputs before
+   `interact_write`, which may retry on BUSY. Use a stable producer namespace
+   and one deduplication key per logical fact. Serialize a typed, sanitized
+   projection with `serde_json::to_value`. Payloads must round-trip through
+   the JSON reader without loss. Keep credentials, read tokens,
+   transcripts, prompts, tool output and trace data out of the envelope.
+   Use scoped references and recheck access when resolving them.
+2. Win the domain condition inside the transaction. If it loses, publish
+   nothing. On success use `let saved = super::event_log::append_in_tx(&tx, id, &fact)?;`
+   alongside the other domain writes. Propagate any error so the entire
+   transaction rolls back. Only the caller commits. A wake can follow commit.
+3. The unique key is `(scope, producer, dedup_key)`. Repeating the same fact
+   returns the original ID and position even with a fresh proposed ID. Use
+   `saved.id` for dependent events. A different kind, schema version, subject,
+   cause, time at µs precision or JSON value yields `StorageError::Conflict`.
+   Reuse the original time on retries. The domain condition remains responsible
+   for preventing duplicate domain effects.
+
+The [test producer `decide`](../../crates/storage/src/sqlite/event_log/tests.rs)
+shows a conditional update, append and a fallible follow-up write. Run
+`cargo nextest run -p baybo-storage sqlite::event_log` for the file-backed examples.
+
+#### Reading and acknowledging
+
+Assembly authorizes a scope and hands out only the resulting
+[`baybo_store::event_log`](../../crates/store/src/event_log.rs) port.
+`Store::event_subscription(scope, consumer, version)` binds a live reader.
+Use a nonempty consumer and positive subscription version. A new key starts
+at zero. To activate a live rule later, persist the activation boundary in
+the owning domain and explicitly filter earlier facts. Recheck current
+permissions and domain state before acting.
+
+`pending(limit)` returns the checkpoint and a page from one read snapshot.
+Visit every record in order. `event.decode::<T>(producer, kind, schema_version)`
+returns `None` for an unrelated producer or kind. A required unsupported
+version or invalid payload returns an error keyed by position. Stop there
+and leave that record pending. Other subscriptions can continue. A damaged
+envelope fails the read instead of silently dropping a record.
+
+After each deliberate skip or durable effect, call
+`acknowledge(expected, event.reference.position)`, starting with the page's
+checkpoint. A single immediate transaction checks the old position and
+accepts only the next event in scope. On success use its position as the next
+expected value. On false reload the page. Recovery is at least once, so
+deduplicate effects by event ID and destination before acknowledging.
+A volatile mailbox send cannot satisfy that contract.
+
+#### Read-only replay by subject
+
+`Store::event_replay(scope)` binds a separate query-only port. Capture the
+scoped head once to exclude later writes. Omit the subject filter with
+`None` to read the whole scope. Both ports require a page size from 1 through
+`MAX_EVENT_PAGE`. History reads apply the exact subject pair before limiting,
+order by ascending position in `(after, through]` and end on an empty page.
+
+```rust
+use baybo_model::event_log::{EventPosition, EventSubject};
+
+let history = store.event_replay(authorized_scope);
+let subject = EventSubject { kind: "request".into(), id: "r1".into() };
+let through = history.head().await?;
+let mut after = EventPosition::default();
+loop {
+    let page = history.read(after, through, Some(&subject), 64).await?;
+    let Some(last) = page.last() else { break };
+    after = last.reference.position;
+    report.extend(page);
+}
+```
+
+Replay has no checkpoint, handler or dispatch path. Keep projections pure.
+Only online recovery resumes unfinished work or invokes tools, models or
+notifications.
 
 ### Deletable tables hard-delete except `cron_jobs`, `deck_cards`, `projects`, `issues` and a project's agents
 

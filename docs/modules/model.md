@@ -10,6 +10,7 @@ Contents:
 - **Session types**: `Session`, `User`, `ChannelType`, `SessionState`, `TriggerSource`, `TriggerKind`, `Lineage`, `LineageKind`, `BackgroundCompressionPayload`, `BackgroundNotificationState`, `BackgroundNotificationGroup`, `BackgroundNotificationDelivery`, `MAX_SESSION_TITLE_LEN`
 - **Memory types**: `MessageSource::RecalledMemory` (the framed recall-injection marker) + the `ChatMessage::recalled_memory` constructor
 - **Task types** (`task`): `Task`, `TaskStatus`, the `TASK_CREATE_TOOL_NAME` / `TASK_GET_TOOL_NAME` / `TASK_LIST_TOOL_NAME` / `TASK_UPDATE_TOOL_NAME` consts, and `TASK_MUTATING_TOOL_NAMES`
+- **[Business events](storage.md#business-event-log)** (`event_log`) carry a scoped, versioned `EventFact` about an `EventSubject`. `EventRef` pairs the stable `EventId` with the database-local `EventPosition`.
 - **Control events**: `ControlEvent`, `ControlEventKind`
 - **Folder types**: `FolderId`, `FolderSummary`, `MAX_FOLDER_NAME_LEN`
 - **Agent-profile types**: `AgentProfileId`, `AgentFramework`, `BUILTIN_AGENT_PROFILE_ID`, `MAX_AGENT_PROFILE_NAME_CHARS`
