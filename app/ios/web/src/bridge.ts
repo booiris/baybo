@@ -3,7 +3,7 @@
 // back through `window.webkit.messageHandlers.baybo.postMessage`. In a plain
 // dev browser (no window.webkit) outbound posts degrade to console.log stubs.
 
-import type { OutlineEntry, PersistedState, WireAttachment } from "./types";
+import type { OutlineEntry, PersistedState, ToolCallDetail, WireAttachment } from "./types";
 import {
   HTML_PREVIEW_COLLAPSE_EVENT,
   HTML_PREVIEW_DRAG_BEGIN_EVENT,
@@ -161,6 +161,7 @@ declare global {
     webkit?: {
       messageHandlers?: {
         baybo?: { postMessage(message: unknown): void };
+        toolCallDetail?: { postMessage(message: unknown): Promise<string> };
         /// The deck shell's handler (src/deck/bridge.ts) — declared here
         /// because a global interface may only be declared once per shape.
         deck?: { postMessage(message: unknown): void };
@@ -172,6 +173,20 @@ declare global {
 const native = window.webkit?.messageHandlers?.baybo;
 
 export const hasNativeBridge = native !== undefined;
+
+export async function fetchToolCall(
+  sessionId: string, callId: string, messageOrdinal: number, resultOrdinal?: number,
+): Promise<ToolCallDetail> {
+  const handler = window.webkit?.messageHandlers?.toolCallDetail;
+  if (!handler) throw new Error("No tool lookup");
+  const json = await handler.postMessage({ sessionId, callId, messageOrdinal, resultOrdinal: resultOrdinal ?? null });
+  const detail: ToolCallDetail = JSON.parse(json);
+  if (detail.call_id !== callId || detail.input === undefined || typeof detail.tool !== "string" ||
+    (resultOrdinal !== undefined && typeof detail.result?.output !== "string")) {
+    throw new Error("Invalid tool detail");
+  }
+  return detail;
+}
 
 let nativeTargetId: string | null = null;
 

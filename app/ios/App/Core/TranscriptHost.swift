@@ -13,6 +13,10 @@ final class TranscriptHost {
 
         let config = WKWebViewConfiguration()
         config.userContentController.add(bridge, name: TranscriptBridge.messageHandlerName)
+        if store.toolCallLookup != nil {
+            config.userContentController.addScriptMessageHandler(
+                bridge, contentWorld: .page, name: TranscriptBridge.toolHandlerName)
+        }
         // Vite module scripts fail CORS from a file origin.
         config.setURLSchemeHandler(
             TranscriptSchemeHandler(dynamicRoute: .htmlPreview),
@@ -42,6 +46,8 @@ final class TranscriptHost {
         webView.stopLoading()
         webView.configuration.userContentController
             .removeScriptMessageHandler(forName: TranscriptBridge.messageHandlerName)
+        webView.configuration.userContentController
+            .removeScriptMessageHandler(forName: TranscriptBridge.toolHandlerName, contentWorld: .page)
         webView.removeFromSuperview()
     }
 }

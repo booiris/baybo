@@ -8,6 +8,18 @@ use crate::binding::NOT_BOUND_MSG;
 use crate::direct::INVALID_TOKEN_CODE;
 use crate::transport::{NOT_CONNECTED_MSG, SESSION_CLOSED_MSG};
 
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum ToolCallSource {
+    Chat {
+        session_id: String,
+    },
+    ProjectRun {
+        project_id: String,
+        number: i64,
+        attempt: i64,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ConnectionLogStage {
     Lifecycle,
