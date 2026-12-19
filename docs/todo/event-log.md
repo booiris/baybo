@@ -3,7 +3,7 @@
 **Design only.** Baybo has domain ledgers and live broadcasts today. This
 proposal applies the [persistence decision rule](../architecture.md#business-events-and-current-state)
 to a single workspace's SQLite database. [Personal Agent](personal-agent.md)
-is the first planned consumer. The [Work proposal](work.md#执行协议) describes
+is the first planned consumer. The [Work proposal](work.md#execution-protocol) describes
 how that consumer claims input and reconciles a worker Turn. All event names
 and schema names below are proposals.
 

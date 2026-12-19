@@ -411,8 +411,8 @@ signature, not a call-site convention — and renders it as a delimited block:
 
 ```
 <recent_conversations agent="baybo" memory="/…/personas/baybo/memory">
-- 晚饭吃什么 (2 new messages, last on 2026-07-31): /…/logs/sessions/94133c….jsonl
-- 压缩 background compression (13 new messages, 1150 earlier, last on 2026-08-01): /…/a4e1eb…@1150.jsonl
+- What’s for dinner? (2 new messages, last on 2026-07-31): /…/logs/sessions/94133c….jsonl
+- Background compression (13 new messages, 1150 earlier, last on 2026-08-01): /…/a4e1eb…@1150.jsonl
 </recent_conversations>
 ```
 

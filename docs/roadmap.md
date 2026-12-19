@@ -14,11 +14,11 @@ recorded.
 - **Work across turns** — *design*. Personal Agent will track commitments
   across waits and restarts. Project, Cron and Chat retain their own state
   and execution rules. See the [design](todo/work.md) and the
-  [implementation plan](todo/work.md#实现拆分) in Chinese.
+  [implementation plan](todo/work.md#implementation-plan).
 - **Personal Agent** — *design*. A gateway service accepts requests while
   independent workers run, follows subscribed events and schedules, and brings
   results and decisions back to one owner conversation. See the
-  [design proposal in Chinese](todo/personal-agent.md).
+  [design proposal](todo/personal-agent.md).
 - **Multi-agent chat entry point** — *in progress*. Sessions already bind to an agent
   profile (persona, skills, memory partition, LLM pin all land per-agent); what's
   missing is the chat-side surface itself: the web new-chat agent picker, a session
