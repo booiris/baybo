@@ -1,3 +1,4 @@
+import { entryModelIds } from '../../api/llm';
 import type { AdminClient } from '../../api/client';
 import type { components } from '../../api/schema';
 import type { Agent, Issue, IssueRun, IssueStatus, Project, RunLog } from './boardModel';
@@ -588,10 +589,7 @@ export async function fetchModelPool(
       value: {
         entries: data.items.map((entry) => ({
           name: entry.name,
-          // The entry's own model first, then its candidates, de-duped: an
-          // entry that lists its default in `model_list` too must not draw
-          // the same row twice.
-          models: [...new Set([entry.model, ...(entry.model_list ?? []).map((one) => one.model)])],
+          models: entryModelIds(entry),
           // Always present — an entry whose provider takes no effort sends
           // an empty list, and empty is the meaningful answer: no ladder.
           efforts: entry.available_efforts,
