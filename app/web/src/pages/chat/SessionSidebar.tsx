@@ -949,7 +949,7 @@ export function SessionSidebar({
           type="button"
           onClick={onNewChat}
           disabled={creating}
-          className="w-full flex items-center gap-2 px-2.5 h-[38px] bg-surface text-ink border border-line rounded-xl text-sm hover:bg-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          className="w-full flex items-center justify-center gap-2 pl-3 pr-11 h-[38px] bg-surface text-ink border border-line rounded-xl text-sm hover:bg-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         >
           <RiAddLine className="text-lg" />
           New chat
