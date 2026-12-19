@@ -328,7 +328,7 @@ The indexed time columns retain their Unix microsecond units.
 remaining 0–999 nanoseconds so that a recovered turn can end at the exact
 instant recorded by its last trace. Existing databases gain these columns
 with zero defaults and an updated `turns_read` view. Rows with NULL `origin`
-retain their prior full or compact JSON until the next successful transition.
+retain their full Turn snapshot until the next successful transition.
 The upgrade then preserves the original input tag and timestamp precision.
 No history scan is needed at startup.
 

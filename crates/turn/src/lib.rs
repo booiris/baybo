@@ -762,6 +762,8 @@ mod tests {
         row.input = serde_json::json!({"kind":"compact","content":[]}).to_string();
         assert!(Turn::from_row(row.clone()).is_err());
         row.header.origin = None;
+        row.input = r#"{"origin":"user","input":{"content":[]}}"#.into();
+        assert!(Turn::from_row(row.clone()).is_err());
         row.input = serde_json::to_string(&turn).unwrap();
         let mut stale = row.clone();
         stale.header.status_kind = "in_progress".into();

@@ -40,14 +40,12 @@ Changing status or completing a turn leaves its input untouched.
 `wait_until_idle` combines the header with the local execution registry.
 Duplicate delivery still loads the full row to check the original input.
 
-A NULL `origin` column marks either previous representation of `data`.
-For a full snapshot the reader verifies identity and status, takes the
-input kind and timestamps from the snapshot, and defaults a missing
-origin to `User`. For a compact snapshot it reads the origin and payloads
-from JSON and the tags and timestamps from columns. Both formats keep
-working until the next successful transition upgrades the row in the
-same transaction. Reads leave history untouched. Older binaries cannot
-read the split format.
+A NULL `origin` column identifies a legacy full Turn snapshot in `data`.
+The reader verifies identity and status against the columns, takes the input
+kind and timestamps from the snapshot and defaults a missing origin to
+`User`. The next successful transition upgrades the row in the same
+transaction. Reads leave history untouched. Older binaries cannot read the
+split format.
 
 ### A Turn is the row; a chat turn is the subset the user sees
 

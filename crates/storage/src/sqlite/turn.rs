@@ -782,6 +782,7 @@ mod tests {
         let path = tmpdir.path().join("legacy.db");
         let mut turn = test_turn();
         turn.created_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        turn.emitted_span_ids.push(baybo_model::SpanId::new());
         let snapshot = serde_json::to_string(&turn).unwrap();
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
@@ -850,6 +851,7 @@ mod tests {
         let back = Turn::from_row(saved).unwrap();
         assert_eq!(back.created_at, turn.created_at);
         assert_eq!(back.started_at, started_at);
+        assert_eq!(back.emitted_span_ids, turn.emitted_span_ids);
         assert_eq!(back.input, turn.input);
     }
 
@@ -928,40 +930,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-    }
-
-    #[tokio::test]
-    async fn compact_snapshot_preserves_its_input_and_span_index_on_upgrade() {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = SqlitePool::open(dir.path().join("turns.db")).await.unwrap();
-        let store = std::sync::Arc::new(SqliteTurnStore::new(pool));
-        let lc = baybo_turn::TurnLifecycle::new(store.clone());
-        let mut turn = test_turn();
-        turn.start().unwrap();
-        turn.stuck("waiting").unwrap();
-        let span = baybo_model::SpanId::new();
-        let mut old = turn.to_row().unwrap();
-        old.header.origin = None;
-        old.status_detail = None;
-        old.input = serde_json::json!({
-            "origin": "cron",
-            "input": {"content": [{"Text": "hi"}]},
-            "status": {"reason": "waiting"},
-            "emitted_span_ids": [span],
-        })
-        .to_string();
-        store.create(&old).await.unwrap();
-        let before = lc.get(&turn.id).await.unwrap().unwrap();
-        assert_eq!(before.status, turn.status);
-        lc.recover(&turn.id, "resume").await.unwrap();
-        let row = store.get(&turn.id).await.unwrap().unwrap();
-        assert_eq!(row.header.origin.as_deref(), Some("cron"));
-        assert!(row.status_detail.is_none());
-        let after = Turn::from_row(row).unwrap();
-        assert_eq!(after.started_at, before.started_at);
-        assert_eq!(after.status, TurnStatus::InProgress);
-        assert_eq!(after.input, turn.input);
-        assert_eq!(after.emitted_span_ids, [span]);
     }
 
     #[tokio::test]

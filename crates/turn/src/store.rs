@@ -1,25 +1,13 @@
-//! The Turn domain owns the wire tags and both legacy snapshot formats.
+//! The Turn domain owns the wire tags and the legacy Turn snapshot format.
 use crate::{Result, Turn, TurnError, TurnInputKind, TurnOutput, TurnStatus, TurnStatusKind};
-use baybo_model::{SessionId, SpanId, TriggerKind, TurnId};
+use baybo_model::{SessionId, TurnId};
 use baybo_store::turn::{TurnHeader, TurnRow, TurnUpdate, TurnUpgrade};
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 const INPUT_TAG: &str = "kind";
 const STATUS_TAG: &str = "status";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TurnFields {
-    origin: TriggerKind,
-    input: Map<String, Value>,
-    #[serde(default)]
-    status: Map<String, Value>,
-    final_result: Option<TurnOutput>,
-    #[serde(default)]
-    emitted_span_ids: Vec<SpanId>,
-}
 
 // Reuse the wire enums' tags, including for variants with no payload.
 fn split_tag(value: &impl Serialize, tag: &str) -> Result<(String, Map<String, Value>)> {
@@ -31,11 +19,8 @@ fn split_tag(value: &impl Serialize, tag: &str) -> Result<(String, Map<String, V
     Err(TurnError::Storage(format!("missing turn {tag} tag")))
 }
 
-fn with_tag<T: DeserializeOwned>(
-    mut fields: Map<String, Value>,
-    tag: &str,
-    kind: String,
-) -> Result<T> {
+fn with_tag<T: DeserializeOwned>(json: &str, tag: &str, kind: String) -> Result<T> {
+    let mut fields: Map<String, Value> = serde_json::from_str(json).map_err(decode_error)?;
     if fields.insert(tag.into(), Value::String(kind)).is_some() {
         return Err(TurnError::Storage(format!("duplicate turn {tag} tag")));
     }
@@ -112,51 +97,39 @@ impl Turn {
 
     pub fn from_row(row: TurnRow) -> Result<Turn> {
         let h = row.header;
-        let body = if let Some(origin) = h.origin {
-            TurnFields {
-                origin: tag(origin)?,
-                input: serde_json::from_str(&row.input).map_err(decode_error)?,
-                status: serde_json::from_str(row.status_detail.as_deref().unwrap_or("{}"))
-                    .map_err(decode_error)?,
-                final_result: row
-                    .final_result
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()
-                    .map_err(decode_error)?,
-                emitted_span_ids: serde_json::from_str(
-                    row.emitted_span_ids.as_deref().unwrap_or("[]"),
-                )
-                .map_err(decode_error)?,
+        let Some(origin) = h.origin else {
+            let turn: Turn = serde_json::from_str(&row.input).map_err(decode_error)?;
+            if turn.id != h.id
+                || turn.session_id != h.session_id
+                || turn.parent_turn_id != h.parent_turn_id
+                || turn.status.kind().as_snake_case() != h.status_kind
+            {
+                return Err(TurnError::Storage(format!(
+                    "inconsistent turn row {}",
+                    h.id
+                )));
             }
-        } else {
-            match serde_json::from_str::<TurnFields>(&row.input) {
-                Ok(data) => data,
-                Err(_) => {
-                    let turn: Turn = serde_json::from_str(&row.input).map_err(decode_error)?;
-                    if turn.id != h.id
-                        || turn.session_id != h.session_id
-                        || turn.parent_turn_id != h.parent_turn_id
-                        || turn.status.kind().as_snake_case() != h.status_kind
-                    {
-                        return Err(TurnError::Storage(format!(
-                            "inconsistent turn row {}",
-                            h.id
-                        )));
-                    }
-                    return Ok(turn);
-                }
-            }
+            return Ok(turn);
         };
         Ok(Self {
             id: h.id,
             session_id: h.session_id,
             parent_turn_id: h.parent_turn_id,
-            origin: body.origin,
-            input: with_tag(body.input, INPUT_TAG, h.kind)?,
-            status: with_tag(body.status, STATUS_TAG, h.status_kind)?,
-            final_result: body.final_result,
-            emitted_span_ids: body.emitted_span_ids,
+            origin: tag(origin)?,
+            input: with_tag(&row.input, INPUT_TAG, h.kind)?,
+            status: with_tag(
+                row.status_detail.as_deref().unwrap_or("{}"),
+                STATUS_TAG,
+                h.status_kind,
+            )?,
+            final_result: row
+                .final_result
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(decode_error)?,
+            emitted_span_ids: serde_json::from_str(row.emitted_span_ids.as_deref().unwrap_or("[]"))
+                .map_err(decode_error)?,
             created_at: h.created_at,
             started_at: h.started_at,
             ended_at: h.ended_at,
