@@ -235,6 +235,7 @@ async fn tool_call(
         sink,
         &Frame::ToolStarted {
             message_ordinal: Some(7),
+            tool_input: None,
             session_id: sid.clone(),
             user_id: String::new(),
             call_id: call_id.to_string(),
@@ -246,6 +247,7 @@ async fn tool_call(
     send(
         sink,
         &Frame::ToolCompleted {
+            result_ordinal: Some(8),
             session_id: sid.clone(),
             user_id: String::new(),
             call_id: call_id.to_string(),

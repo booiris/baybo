@@ -1722,7 +1722,7 @@ async fn run_session_id(
     tag = "projects",
     params(("project_id" = String, Path), ("number" = i64, Path), ("attempt" = i64, Path), ("call_id" = String, Path), ToolCallQuery),
     responses(
-        (status = 200, description = "Sanitized tool input from the run conversation", body = ChatToolCall),
+        (status = 200, description = "Tool input and requested result from the run conversation", body = ChatToolCall),
         (status = 401, description = "Unauthorized", body = ErrorBody),
         (status = 404, description = "Run or call not found", body = ErrorBody),
     )
@@ -1733,7 +1733,7 @@ async fn issue_run_tool_call(
     Query(query): Query<ToolCallQuery>,
 ) -> Result<Json<ChatToolCall>> {
     let sid = run_session_id(&state, &project_id, number, attempt).await?;
-    tool_call_detail(&state, &sid, query.message_ordinal, &call_id).await
+    tool_call_detail(&state, &sid, query, &call_id).await
 }
 
 /// Query for `GET /projects/{project_id}/feed`.

@@ -102,6 +102,9 @@ export type RestWorkStep = {
   /// frames carry, so a reconstructed step has a real identity (see
   /// `workStepKey`). Absent on a row persisted before the gateway sent it.
   call_id?: string;
+  message_ordinal?: number;
+  result_ordinal?: number;
+  tool_input?: unknown;
   tool?: string;
   tool_label?: string;
   tool_status?: string;

@@ -130,7 +130,7 @@ export function MarkdownCodeBlock({ code, language }: { code: string; language?:
   return <CodeBlock code={shown} language={language} />;
 }
 
-export function CodeBlock({ code: shown, language }: { code: string; language?: string | null }) {
+export function CodeBlock({ code: shown, language, caption }: { caption?: string; code: string; language?: string | null }) {
   const streamingText = useContext(MarkdownStreamingContext);
   const highlighted = useMemo(
     () => (streamingText ? null : highlightCode(shown, language)),
@@ -156,7 +156,7 @@ export function CodeBlock({ code: shown, language }: { code: string; language?: 
     });
   }, [shown]);
 
-  const label = language?.trim() ?? '';
+  const label = caption ?? language?.trim() ?? '';
   return (
     <div className="md-code-block group/code">
       {label === '' ? null : <span className="md-code-language">{label}</span>}

@@ -940,8 +940,8 @@ async fn tool_call_emits_started_and_completed_progress() {
     assert!(
         outs.iter().any(|o| matches!(
             &o.event,
-            AgentEvent::ToolStarted { call_id, tool, message_ordinal: Some(_), .. }
-                if call_id == "call-1" && tool == "echo_tool"
+            AgentEvent::ToolStarted { call_id, tool, message_ordinal: Some(_), tool_input: Some(input), .. }
+                if call_id == "call-1" && tool == "echo_tool" && input["q"] == "ping"
         )),
         "expected a ToolStarted for the echo_tool call, got {outs:?}"
     );
@@ -952,6 +952,23 @@ async fn tool_call_emits_started_and_completed_progress() {
                 if call_id == "call-1" && *status == ToolStatus::Ok && summary == "3 lines"
         )),
         "expected a ToolCompleted(Ok, \"3 lines\") for the echo_tool call, got {outs:?}"
+    );
+
+    let ordinal = outs
+        .iter()
+        .find_map(|o| match &o.event {
+            AgentEvent::ToolCompleted { result_ordinal, .. } => Some(*result_ordinal),
+            _ => None,
+        })
+        .unwrap();
+    let row = harness
+        .session_manager
+        .display_message_at(&harness.session.id, ordinal)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(row.content.as_slice(), [ContentBlock::ToolResult { tool_use_id, meta: Some(meta), .. }] if tool_use_id == "call-1" && meta.elapsed_ms.is_some())
     );
 
     harness.shutdown().await;

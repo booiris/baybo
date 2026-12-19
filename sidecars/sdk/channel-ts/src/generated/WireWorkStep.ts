@@ -23,7 +23,7 @@ call_id?: string,
 /**
  * Persisted assistant message containing this tool call.
  */
-message_ordinal?: bigint, 
+message_ordinal?: bigint, tool_input?: unknown, result_ordinal?: bigint, 
 /**
  * Tool name, set when `kind == Tool`.
  */

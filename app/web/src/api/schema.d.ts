@@ -2211,7 +2211,13 @@ export interface components {
         ChatToolCall: {
             call_id: string;
             input: unknown;
+            result?: null | components["schemas"]["ChatToolResult"];
             tool: string;
+        };
+        ChatToolResult: {
+            /** Format: int64 */
+            elapsed_ms?: number | null;
+            output: string;
         };
         /**
          * @description One transcript row, flattened from `ChatMessage` into a shape the
@@ -2367,10 +2373,13 @@ export interface components {
             kind: components["schemas"]["WorkStepKind"];
             /** Format: int64 */
             message_ordinal?: number | null;
+            /** Format: int64 */
+            result_ordinal?: number | null;
             /** @description Reasoning trace or mid-turn narration body. Empty for `tool` steps. */
             text?: string;
             /** @description Tool name, set when `kind == Tool`. */
             tool?: string | null;
+            tool_input?: unknown;
             /**
              * @description Short, best-effort label for the call (a path / command / url
              *     pulled from the call input), absent the live `progress_label`.
@@ -5813,6 +5822,8 @@ export interface operations {
             query: {
                 /** @description Ordinal of the assistant row that declared this call. */
                 message_ordinal: number;
+                /** @description Include the matching persisted tool result when available. */
+                result_ordinal?: number | null;
             };
             header?: never;
             path: {
@@ -5823,7 +5834,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Sanitized tool input from the active transcript */
+            /** @description Tool input and requested result from the transcript */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -8885,6 +8896,8 @@ export interface operations {
             query: {
                 /** @description Ordinal of the assistant row that declared this call. */
                 message_ordinal: number;
+                /** @description Include the matching persisted tool result when available. */
+                result_ordinal?: number | null;
             };
             header?: never;
             path: {
@@ -8897,7 +8910,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Sanitized tool input from the run conversation */
+            /** @description Tool input and requested result from the run conversation */
             200: {
                 headers: {
                     [name: string]: unknown;

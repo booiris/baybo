@@ -808,6 +808,7 @@ mod tests {
             sid,
             AgentEvent::ToolStarted {
                 message_ordinal: Some(7),
+                tool_input: None,
                 call_id: "c1".into(),
                 tool: "edit".into(),
                 label: None,

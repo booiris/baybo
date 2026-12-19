@@ -576,6 +576,10 @@ pub struct ChatWorkStep {
     pub call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_ordinal: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_input: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_ordinal: Option<i64>,
     /// Tool name, set when `kind == Tool`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
@@ -632,6 +636,8 @@ impl ChatWorkStep {
             text,
             call_id: None,
             message_ordinal: None,
+            tool_input: None,
+            result_ordinal: None,
             tool: None,
             tool_label: None,
             tool_status: None,
@@ -648,6 +654,8 @@ impl ChatWorkStep {
             text,
             call_id: None,
             message_ordinal: None,
+            tool_input: None,
+            result_ordinal: None,
             tool: None,
             tool_label: None,
             tool_status: None,
@@ -664,6 +672,8 @@ impl ChatWorkStep {
             text,
             call_id: None,
             message_ordinal: None,
+            tool_input: None,
+            result_ordinal: None,
             tool: None,
             tool_label: None,
             tool_status: None,
@@ -674,14 +684,16 @@ impl ChatWorkStep {
         }
     }
 
-    fn tool(ordinal: i64, call_id: String, tool: String, tool_label: Option<String>) -> Self {
+    fn tool(ordinal: i64, call_id: String, tool: String, input: &serde_json::Value) -> Self {
         Self {
             kind: WorkStepKind::Tool,
             text: String::new(),
             call_id: Some(call_id),
             message_ordinal: Some(ordinal),
+            tool_input: baybo_model::inline_tool_input(input),
+            result_ordinal: None,
+            tool_label: tool_label(&tool, input),
             tool: Some(tool),
-            tool_label,
             tool_status: None,
             tool_summary: None,
             approval: None,
@@ -707,6 +719,8 @@ impl From<WireWorkStep> for ChatWorkStep {
                 text: String::new(),
                 call_id: step.call_id,
                 message_ordinal: step.message_ordinal,
+                tool_input: step.tool_input,
+                result_ordinal: step.result_ordinal,
                 tool: step.tool,
                 tool_label: step.label,
                 tool_status: step.status,
@@ -1883,7 +1897,9 @@ async fn lookup_session_message(
 #[derive(Deserialize, IntoParams)]
 pub(super) struct ToolCallQuery {
     /// Ordinal of the assistant row that declared this call.
-    pub(super) message_ordinal: i64,
+    message_ordinal: i64,
+    /// Include the matching persisted tool result when available.
+    result_ordinal: Option<i64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -1891,6 +1907,15 @@ pub(super) struct ChatToolCall {
     call_id: String,
     tool: String,
     input: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<ChatToolResult>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ChatToolResult {
+    output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_ms: Option<u64>,
 }
 
 #[utoipa::path(
@@ -1899,7 +1924,7 @@ pub(super) struct ChatToolCall {
     tag = "chat",
     params(("session_id" = String, Path), ("call_id" = String, Path), ToolCallQuery),
     responses(
-        (status = 200, description = "Sanitized tool input from the active transcript", body = ChatToolCall),
+        (status = 200, description = "Tool input and requested result from the transcript", body = ChatToolCall),
         (status = 401, description = "Unauthorized", body = ErrorBody),
         (status = 404, description = "Session or call not found", body = ErrorBody),
     )
@@ -1912,19 +1937,19 @@ async fn get_tool_call(
 ) -> Result<Json<ChatToolCall>> {
     let (sid, _) =
         load_scoped_chat_session(&state, &session_id, authed.as_ref().map(|ext| &ext.0)).await?;
-    tool_call_detail(&state, &sid, query.message_ordinal, &call_id).await
+    tool_call_detail(&state, &sid, query, &call_id).await
 }
 
 // The agent persists the sanitized assistant message before emitting ToolStarted.
 pub(super) async fn tool_call_detail(
     state: &AdminState,
     sid: &SessionId,
-    ordinal: i64,
+    query: ToolCallQuery,
     call_id: &str,
 ) -> Result<Json<ChatToolCall>> {
     let message = state
         .session_manager
-        .display_message_at(sid, ordinal)
+        .display_message_at(sid, query.message_ordinal)
         .await
         .map_err(|e| GatewayError::Internal(format!("load tool call: {e}")))?;
     if let Some(message) = message.filter(|m| m.role == Role::Assistant) {
@@ -1934,7 +1959,15 @@ pub(super) async fn tool_call_detail(
             } = block
                 && id == call_id
             {
+                let result = match query.result_ordinal {
+                    Some(ordinal) if ordinal > query.message_ordinal => {
+                        Some(tool_result_detail(state, sid, ordinal, call_id).await?)
+                    }
+                    Some(_) => return Err(GatewayError::NotFound("tool result".into())),
+                    None => None,
+                };
                 return Ok(Json(ChatToolCall {
+                    result,
                     call_id: id,
                     tool: name,
                     input,
@@ -1943,6 +1976,47 @@ pub(super) async fn tool_call_detail(
         }
     }
     Err(GatewayError::NotFound("tool call".into()))
+}
+
+async fn tool_result_detail(
+    state: &AdminState,
+    sid: &SessionId,
+    ordinal: i64,
+    call_id: &str,
+) -> Result<ChatToolResult> {
+    let message = state
+        .session_manager
+        .display_message_at(sid, ordinal)
+        .await
+        .map_err(|e| GatewayError::Internal(format!("load tool result: {e}")))?;
+    if let Some(message) = message.filter(|m| m.role == Role::Tool) {
+        for block in message.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                meta,
+            } = block
+                && tool_use_id == call_id
+            {
+                let meta = meta.unwrap_or_default();
+                let full = match meta.spill {
+                    Some(spill) => {
+                        baybo_context::prompts::tool_output::read_spill(
+                            &state.workspace_paths.tool_spills_dir(),
+                            &spill,
+                        )
+                        .await
+                    }
+                    None => None,
+                };
+                return Ok(ChatToolResult {
+                    output: full.unwrap_or_else(|| strip_tool_output_envelope(&content).to_owned()),
+                    elapsed_ms: meta.elapsed_ms,
+                });
+            }
+        }
+    }
+    Err(GatewayError::NotFound("tool result".into()))
 }
 
 /// Request body for `PUT /v1/chat/sessions/{session_id}/model`.
@@ -3667,13 +3741,8 @@ fn reconstruct_transcript_with_attachments(
                                 work.pending_ask_inputs.insert(id.clone(), ask_input);
                             }
                             work.steps.push(
-                                ChatWorkStep::tool(
-                                    ordinal,
-                                    id.clone(),
-                                    name.clone(),
-                                    tool_label(name, input),
-                                )
-                                .stamped(created_at),
+                                ChatWorkStep::tool(ordinal, id.clone(), name.clone(), input)
+                                    .stamped(created_at),
                             );
                         }
                         _ => {}
@@ -3762,6 +3831,7 @@ fn reconstruct_transcript_with_attachments(
                         && let Some(&idx) = work.pending_tools.get(tool_use_id)
                         && let Some(step) = work.steps.get_mut(idx)
                     {
+                        step.result_ordinal = Some(ordinal);
                         let approval = meta.as_ref().and_then(|m| m.approval);
                         // A recorded `Deny` outranks the text sniff: a tool that
                         // prompted MID-CALL folds the refusal into its own error
@@ -4056,16 +4126,20 @@ fn tool_result_status(content: &str) -> String {
 /// around untrusted tool results before they enter the transcript. Returns
 /// the input unchanged when it isn't wrapped.
 fn strip_tool_output_envelope(content: &str) -> &str {
-    let Some(rest) = content.trim_start().strip_prefix("<tool_output") else {
+    let Some(rest) = content
+        .trim_start()
+        .strip_prefix(baybo_model::TOOL_OUTPUT_OPEN_PREFIX)
+    else {
         return content;
     };
     let Some((_, body)) = rest.split_once('>') else {
         return content;
     };
-    match body.rfind("</tool_output") {
-        Some(close) => body[..close].trim(),
-        None => body.trim(),
-    }
+    let body = body
+        .rsplit_once(baybo_model::TOOL_OUTPUT_CLOSE_PREFIX)
+        .map_or(body, |(text, _)| text);
+    let body = body.strip_prefix('\n').unwrap_or(body);
+    body.strip_suffix('\n').unwrap_or(body)
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -4468,6 +4542,11 @@ mod tests {
         assert!(matches!(work.steps[2].kind, WorkStepKind::Tool));
         assert_eq!(work.steps[2].tool.as_deref(), Some("Write"));
         assert_eq!(work.steps[2].message_ordinal, Some(3));
+        assert_eq!(
+            work.steps[2].tool_input,
+            Some(serde_json::json!({"path":"/tmp/x"}))
+        );
+        assert_eq!(work.steps[2].result_ordinal, Some(4));
         assert_eq!(work.steps[2].tool_label.as_deref(), Some("/tmp/x"));
         assert_eq!(work.steps[2].tool_status.as_deref(), Some("error"));
         assert_eq!(work.steps[2].tool_summary.as_deref(), Some("Error: nope"));
@@ -4772,7 +4851,12 @@ mod tests {
         let tail = vec![(2, ts(2), ChatMessage::user(vec![text("explain b-trees")]))];
         let in_flight = vec![
             ChatWorkStep::reasoning("weighing the options".into()),
-            ChatWorkStep::tool(1, "c1".into(), "Bash".into(), Some("ls".into())),
+            ChatWorkStep::tool(
+                1,
+                "c1".into(),
+                "Bash".into(),
+                &serde_json::json!({"command":"ls"}),
+            ),
         ];
         let items = reconstruct_transcript(tail, Vec::new(), Some(ts(9)), in_flight);
 
@@ -4828,7 +4912,13 @@ mod tests {
         // this turn's landed before its answer row was written.
         let in_flight = vec![
             ChatWorkStep::reasoning("weighing the options".into()).stamped(ts(3)),
-            ChatWorkStep::tool(1, "c1".into(), "Bash".into(), Some("ls".into())).stamped(ts(4)),
+            ChatWorkStep::tool(
+                1,
+                "c1".into(),
+                "Bash".into(),
+                &serde_json::json!({"command":"ls"}),
+            )
+            .stamped(ts(4)),
         ];
         let items = reconstruct_transcript(tail, Vec::new(), Some(ts(1)), in_flight);
 

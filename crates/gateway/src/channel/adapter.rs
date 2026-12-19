@@ -460,11 +460,13 @@ async fn agent_output_to_frame(
         },
         AgentEvent::ToolStarted {
             message_ordinal,
+            tool_input,
             call_id,
             tool,
             label,
         } => Frame::ToolStarted {
             message_ordinal,
+            tool_input,
             session_id,
             user_id,
             call_id,
@@ -472,6 +474,7 @@ async fn agent_output_to_frame(
             label,
         },
         AgentEvent::ToolCompleted {
+            result_ordinal,
             call_id,
             status,
             summary,
@@ -484,6 +487,7 @@ async fn agent_output_to_frame(
                 ToolStatus::Denied => "denied",
             };
             Frame::ToolCompleted {
+                result_ordinal: Some(result_ordinal),
                 session_id,
                 user_id,
                 call_id,

@@ -401,6 +401,12 @@ pub struct WireWorkStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub message_ordinal: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional, type = "unknown"))]
+    pub tool_input: Option<baybo_model::ToolInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub result_ordinal: Option<i64>,
     /// Tool name, set when `kind == Tool`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
@@ -445,6 +451,8 @@ impl WireWorkStep {
     pub fn reasoning(text: String) -> Self {
         Self {
             message_ordinal: None,
+            tool_input: None,
+            result_ordinal: None,
             kind: WireWorkStepKind::Reasoning,
             text,
             call_id: None,
@@ -462,6 +470,8 @@ impl WireWorkStep {
     pub fn prose(text: String) -> Self {
         Self {
             message_ordinal: None,
+            tool_input: None,
+            result_ordinal: None,
             kind: WireWorkStepKind::Prose,
             text,
             call_id: None,
@@ -479,6 +489,8 @@ impl WireWorkStep {
     pub fn status(text: String) -> Self {
         Self {
             message_ordinal: None,
+            tool_input: None,
+            result_ordinal: None,
             kind: WireWorkStepKind::Status,
             text,
             call_id: None,
@@ -508,6 +520,8 @@ impl WireWorkStep {
     pub fn tool(call_id: Option<String>, tool: Option<String>, label: Option<String>) -> Self {
         Self {
             message_ordinal: None,
+            tool_input: None,
+            result_ordinal: None,
             kind: WireWorkStepKind::Tool,
             text: String::new(),
             call_id,
@@ -751,6 +765,9 @@ pub enum Frame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts-export", ts(optional))]
         message_ordinal: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-export", ts(optional, type = "unknown"))]
+        tool_input: Option<baybo_model::ToolInput>,
         #[cfg_attr(feature = "ts-export", ts(type = "string"))]
         session_id: SessionId,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -768,6 +785,9 @@ pub enum Frame {
     /// `approval` is the decision the call's approval prompt returned
     /// (absent when it never prompted) so clients can label the step.
     ToolCompleted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-export", ts(optional))]
+        result_ordinal: Option<i64>,
         #[cfg_attr(feature = "ts-export", ts(type = "string"))]
         session_id: SessionId,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1830,6 +1850,7 @@ mod tests {
             }],
         };
         let completed = Frame::ToolCompleted {
+            result_ordinal: Some(8),
             session_id: "s1".into(),
             user_id: String::new(),
             call_id: "tc1".into(),

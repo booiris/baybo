@@ -170,6 +170,7 @@ struct DispatchedToolCall {
 
 /// A tool call that has its outcome, ready to be put on the transcript.
 struct FinishedCall<'a> {
+    elapsed_ms: Option<u64>,
     tool_use_id: &'a str,
     dispatch: &'a DispatchedToolCall,
     executed: ExecutedTool,
@@ -1522,6 +1523,7 @@ impl AgentLoop {
                     CallWork::Run(PreExecuteGate::Ask)
                 };
                 BatchCall {
+                    elapsed_ms: None,
                     id: info.id.clone(),
                     dispatch,
                     work,
@@ -1559,6 +1561,7 @@ impl AgentLoop {
         cron_report: Option<&crate::runtime::cron_report_turn::CronReportTurn>,
     ) -> anyhow::Result<()> {
         let FinishedCall {
+            elapsed_ms,
             tool_use_id,
             dispatch,
             executed,
@@ -1578,15 +1581,6 @@ impl AgentLoop {
             (None, default_summary)
         };
         let call_approval = executed.approval;
-        self.emit_tool_completed(
-            delta_tx,
-            session,
-            tool_use_id.to_string(),
-            (status, raw_summary),
-            call_approval,
-            ask,
-        )
-        .await;
 
         // Count a grouped job into its barrier cohort so the turn-end seal
         // knows the member total. Only a job actually handed to the
@@ -1647,7 +1641,7 @@ impl AgentLoop {
         // injection detector in `baybo-security` while the cap + spill +
         // envelope framing live in `baybo-context`; the loop bridges the
         // two by feeding the scan's rule names into the wrapper.
-        let capped = self.context_manager.cap_tool_output(raw_result_text).await;
+        let (capped, spill) = self.context_manager.cap_tool_output(raw_result_text).await;
         let warnings = self.security_gateway.detect_injection(&capped);
         let warning_rules: Vec<&str> = warnings.iter().map(|w| w.rule_name.as_str()).collect();
         let wrapped = baybo_model::wrap_tool_output(&dispatch.name, &capped, &warning_rules);
@@ -1659,7 +1653,7 @@ impl AgentLoop {
         // fingerprint it left there (so hydration can rebuild it; `get`
         // returns `None` for a failed/virtual read), and any call that
         // raised an approval prompt stamps the decision (so reloads can
-        // label the work step). Both `None` collapses to a plain
+        // label the work step). Absent metadata collapses to a plain
         // `tool_result`.
         //
         // `Edit`/`Write` and not just `Read`: both re-anchor the tracker to
@@ -1703,15 +1697,25 @@ impl AgentLoop {
         {
             self.note_no_progress(&verdict);
         }
-        let meta =
-            (read_fingerprint.is_some() || write_fingerprint.is_some() || call_approval.is_some())
-                .then_some(baybo_model::ToolResultMeta {
-                    read_fingerprint,
-                    write_fingerprint,
-                    approval: call_approval,
-                });
+        let meta = baybo_model::ToolResultMeta {
+            elapsed_ms,
+            spill,
+            read_fingerprint,
+            write_fingerprint,
+            approval: call_approval,
+        };
+        let meta = (meta != Default::default()).then_some(meta);
         let tool_msg = ChatMessage::tool_result_with_meta(tool_use_id.to_string(), wrapped, meta);
-        self.context_manager.append(&tool_msg).await?;
+        let result_ordinal = self.context_manager.append(&tool_msg).await?;
+        self.emit_tool_completed(
+            delta_tx,
+            session,
+            tool_use_id.to_string(),
+            (status, raw_summary, result_ordinal),
+            call_approval,
+            ask,
+        )
+        .await;
         Ok(())
     }
 
@@ -2586,12 +2590,13 @@ impl AgentLoop {
         &self,
         delta_tx: Option<&mpsc::Sender<AgentOutput>>,
         session: &Session,
-        call_id: String,
-        tool: String,
-        raw_label: Option<String>,
+        call: &BatchCall,
         message_ordinal: Option<i64>,
     ) {
         let Some(tx) = delta_tx else { return };
+        let raw_label = self
+            .tool_registry
+            .progress_label(&call.dispatch.name, &call.dispatch.arguments);
         let label = match raw_label {
             Some(l) => self
                 .security_gateway
@@ -2607,8 +2612,9 @@ impl AgentLoop {
                 channel: session.channel.clone(),
                 event: AgentEvent::ToolStarted {
                     message_ordinal,
-                    call_id,
-                    tool,
+                    tool_input: baybo_model::inline_tool_input(&call.dispatch.arguments),
+                    call_id: call.id.clone(),
+                    tool: call.dispatch.name.clone(),
                     label,
                 },
             })
@@ -2624,12 +2630,12 @@ impl AgentLoop {
         delta_tx: Option<&mpsc::Sender<AgentOutput>>,
         session: &Session,
         call_id: String,
-        completion: (ToolStatus, String),
+        completion: (ToolStatus, String, i64),
         approval: Option<ApprovalDecision>,
         ask: Option<baybo_model::human_ask::AskStepSummary>,
     ) {
         let Some(tx) = delta_tx else { return };
-        let (status, raw_summary) = completion;
+        let (status, raw_summary, result_ordinal) = completion;
         let summary = self
             .security_gateway
             .sanitize_stream_fragment(&raw_summary)
@@ -2641,6 +2647,7 @@ impl AgentLoop {
                 user_id: session.user.id.clone(),
                 channel: session.channel.clone(),
                 event: AgentEvent::ToolCompleted {
+                    result_ordinal,
                     call_id,
                     status,
                     summary,

@@ -2268,11 +2268,24 @@
               "type": "integer",
               "format": "int64"
             }
+          },
+          {
+            "name": "result_ordinal",
+            "in": "query",
+            "description": "Include the matching persisted tool result when available.",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Sanitized tool input from the active transcript",
+            "description": "Tool input and requested result from the transcript",
             "content": {
               "application/json": {
                 "schema": {
@@ -6426,11 +6439,24 @@
               "type": "integer",
               "format": "int64"
             }
+          },
+          {
+            "name": "result_ordinal",
+            "in": "query",
+            "description": "Include the matching persisted tool result when available.",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Sanitized tool input from the run conversation",
+            "description": "Tool input and requested result from the run conversation",
             "content": {
               "application/json": {
                 "schema": {
@@ -8849,7 +8875,36 @@
             "type": "string"
           },
           "input": {},
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChatToolResult"
+              }
+            ]
+          },
           "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "ChatToolResult": {
+        "type": "object",
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "elapsed_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "output": {
             "type": "string"
           }
         }
@@ -9002,6 +9057,13 @@
             ],
             "format": "int64"
           },
+          "result_ordinal": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "text": {
             "type": "string",
             "description": "Reasoning trace or mid-turn narration body. Empty for `tool` steps."
@@ -9013,6 +9075,7 @@
             ],
             "description": "Tool name, set when `kind == Tool`."
           },
+          "tool_input": {},
           "tool_label": {
             "type": [
               "string",
