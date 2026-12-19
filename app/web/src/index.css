@@ -594,3 +594,53 @@ ol.md-list > li::before {
 .chat-prose.timeline-prose {
   font-size: var(--text-card);
 }
+
+.tool-detail > * + *, .tool-detail section > * + * {
+  border-top: 1px solid color-mix(in srgb, var(--color-ink) 10%, transparent);
+}
+
+.tool-detail .md-code-block {
+  margin: 0;
+  padding: 0.55rem 2.25rem 0.55rem 2.75rem;
+}
+
+.tool-detail .md-code-block pre {
+  max-height: 9rem;
+  overflow: auto;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--color-ink);
+}
+
+.tool-detail section pre { max-height: 14rem; }
+
+.tool-detail .md-code-block pre code {
+  width: auto;
+  padding: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tool-detail .md-code-language {
+  text-transform: uppercase;
+  line-height: 1rem;
+}
+
+.tool-detail .md-code-copy {
+  top: 0.25rem;
+  right: 0.25rem;
+  border: none;
+  background: transparent;
+  color: var(--color-ink-soft);
+  box-shadow: none;
+}
+
+.tool-detail .md-code-copy:hover {
+  background: color-mix(in srgb, var(--color-ink) 7%, transparent);
+  color: var(--color-ink);
+}
+
+.tool-detail .tool-stderr pre, .tool-detail .tool-stderr .md-code-language {
+  color: var(--color-err);
+}

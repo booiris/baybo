@@ -456,6 +456,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/chat/sessions/{session_id}/tool-calls/{call_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_tool_call"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/chat/sessions/{session_id}/unhide": {
         parameters: {
             query?: never;
@@ -1266,6 +1282,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["retry_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project_id}/issues/{number}/runs/{attempt}/tool-calls/{call_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["issue_run_tool_call"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2176,6 +2208,17 @@ export interface components {
              */
             rows: components["schemas"]["ChatTranscriptItem"][];
         };
+        ChatToolCall: {
+            call_id: string;
+            input: unknown;
+            result?: null | components["schemas"]["ChatToolResult"];
+            tool: string;
+        };
+        ChatToolResult: {
+            /** Format: int64 */
+            elapsed_ms?: number | null;
+            output: string;
+        };
         /**
          * @description One transcript row, flattened from `ChatMessage` into a shape the
          *     web client can render without re-implementing the content-block
@@ -2328,10 +2371,15 @@ export interface components {
              */
             call_id?: string | null;
             kind: components["schemas"]["WorkStepKind"];
+            /** Format: int64 */
+            message_ordinal?: number | null;
+            /** Format: int64 */
+            result_ordinal?: number | null;
             /** @description Reasoning trace or mid-turn narration body. Empty for `tool` steps. */
             text?: string;
             /** @description Tool name, set when `kind == Tool`. */
             tool?: string | null;
+            tool_input?: unknown;
             /**
              * @description Short, best-effort label for the call (a path / command / url
              *     pulled from the call input), absent the live `progress_label`.
@@ -5769,6 +5817,52 @@ export interface operations {
             };
         };
     };
+    get_tool_call: {
+        parameters: {
+            query: {
+                /** @description Ordinal of the assistant row that declared this call. */
+                message_ordinal: number;
+                /** @description Include the matching persisted tool result when available. */
+                result_ordinal?: number | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                call_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tool input and requested result from the transcript */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatToolCall"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Session or call not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     unhide_session: {
         parameters: {
             query?: never;
@@ -8788,6 +8882,54 @@ export interface operations {
             };
             /** @description A run is already in flight, or the project is archived */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    issue_run_tool_call: {
+        parameters: {
+            query: {
+                /** @description Ordinal of the assistant row that declared this call. */
+                message_ordinal: number;
+                /** @description Include the matching persisted tool result when available. */
+                result_ordinal?: number | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                number: number;
+                attempt: number;
+                call_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tool input and requested result from the run conversation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatToolCall"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Run or call not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

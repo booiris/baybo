@@ -851,6 +851,109 @@ async fn chat_sync_redelivers_control_events_anchored_at_cursor() {
 }
 
 #[tokio::test]
+async fn chat_tool_call_detail_is_scoped_and_available_before_completion() {
+    let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
+    boot::install_channels(
+        &tg.deps.channel_registry,
+        &ChannelsConfig::default(),
+        &tg.deps.ask_channels,
+    )
+    .unwrap();
+    let router = build_router(build_admin_state(&tg));
+    let session = seed_tool_turn_session(&tg, &router).await;
+    let other = post(&router, "/v1/chat/sessions", Body::empty(), StatusCode::OK).await;
+    let input =
+        json!({"command": format!("echo '{}'\n  echo done\n", "x".repeat(120)), "timeout": 12});
+    let ordinal = tg
+        .deps
+        .session_manager
+        .append_session_message(
+            &SessionId::from(session.as_str()),
+            &ChatMessage::assistant(vec![ContentBlock::ToolUse {
+                id: "running".into(),
+                name: "Bash".into(),
+                input: input.clone(),
+                signature: Some("private".into()),
+            }]),
+        )
+        .await
+        .unwrap();
+    let path = |sid: &str, id: &str, ordinal: i64| {
+        format!("/v1/chat/sessions/{sid}/tool-calls/{id}?message_ordinal={ordinal}")
+    };
+    let detail = get(&router, &path(&session, "running", ordinal), StatusCode::OK).await;
+    assert_eq!(
+        detail,
+        json!({"call_id":"running","tool":"Bash","input":input})
+    );
+    get(
+        &router,
+        &path(&session, "running", 1),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    get(
+        &router,
+        &path(&session, "running", i64::MAX),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let old = get(&router, &path(&session, "c1", 1), StatusCode::OK).await;
+    assert_eq!(old["input"]["command"], "echo hi");
+    let with_result = format!("{}&result_ordinal=2", path(&session, "c1", 1));
+    let detail = get(&router, &with_result, StatusCode::OK).await;
+    assert_eq!(detail["result"]["output"], "hi");
+    let wrong = format!("{}&result_ordinal=3", path(&session, "c1", 1));
+    get(&router, &wrong, StatusCode::NOT_FOUND).await;
+    use sha2::{Digest, Sha256};
+    let body = "    first\nsecond\n";
+    let full = body.repeat(4096);
+    let sha256 = Sha256::digest(full.as_bytes()).into();
+    let result = ChatMessage::tool_result_with_meta(
+        "running".into(),
+        baybo_model::wrap_tool_output("Bash", body, &[]),
+        Some(baybo_model::ToolResultMeta {
+            elapsed_ms: Some(32),
+            spill: Some(baybo_model::ToolOutputSpill {
+                sha256,
+                bytes: full.len() as u64,
+            }),
+            ..Default::default()
+        }),
+    );
+    let result_ordinal = tg
+        .deps
+        .session_manager
+        .append_session_message(&SessionId::from(session.as_str()), &result)
+        .await
+        .unwrap();
+    let url = format!(
+        "{}&result_ordinal={result_ordinal}",
+        path(&session, "running", ordinal)
+    );
+    let detail = get(&router, &url, StatusCode::OK).await;
+    assert_eq!(detail["result"], json!({"output":body, "elapsed_ms":32}));
+    let dir = tg.deps.workspace_paths.tool_spills_dir();
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    tokio::fs::write(dir.join(format!("{}.txt", hex::encode(sha256))), &full)
+        .await
+        .unwrap();
+    let detail = get(&router, &url, StatusCode::OK).await;
+    assert_eq!(detail["result"]["output"], full);
+    let wrong_call = format!(
+        "{}&result_ordinal={result_ordinal}",
+        path(&session, "c1", 1)
+    );
+    get(&router, &wrong_call, StatusCode::NOT_FOUND).await;
+    get(
+        &router,
+        &path(other["session_id"].as_str().unwrap(), "running", ordinal),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn chat_message_point_lookup_probes_durability() {
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let http_config = ChannelsConfig::default();
@@ -1848,7 +1951,7 @@ async fn get(router: &axum::Router, uri: &str, expected: StatusCode) -> Value {
         "GET {uri} expected {expected:?} got {:?}",
         response.status(),
     );
-    let bytes = body::to_bytes(response.into_body(), 64 * 1024)
+    let bytes = body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body bytes");
     serde_json::from_slice(&bytes).expect("response is json")

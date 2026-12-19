@@ -38,6 +38,7 @@ pub(super) struct BatchTurn<'a> {
 }
 
 pub(super) struct BatchCall {
+    pub(super) elapsed_ms: Option<u64>,
     pub(super) id: String,
     pub(super) dispatch: DispatchedToolCall,
     pub(super) work: CallWork,
@@ -57,23 +58,15 @@ impl AgentLoop {
         session: &mut Session,
         turn: BatchTurn<'_>,
         step: &StepHandle,
-        llm_span: Option<SpanId>,
+        origin: Option<(SpanId, i64)>,
         mut calls: Vec<BatchCall>,
         turn_attachments: &mut Vec<ContentBlock>,
     ) -> anyhow::Result<usize> {
+        let (llm_span, message_ordinal) = origin.unzip();
         for call in &calls {
             if llm_span.is_some() || matches!(call.work, CallWork::Run(_)) {
-                let label = self
-                    .tool_registry
-                    .progress_label(&call.dispatch.name, &call.dispatch.arguments);
-                self.emit_tool_started(
-                    turn.delta_tx,
-                    session,
-                    call.id.clone(),
-                    call.dispatch.name.clone(),
-                    label,
-                )
-                .await;
+                self.emit_tool_started(turn.delta_tx, session, call, message_ordinal)
+                    .await;
             }
         }
 
@@ -93,6 +86,7 @@ impl AgentLoop {
         let agent: &AgentLoop = self;
         let mut pending = FuturesUnordered::new();
         for BatchCall {
+            elapsed_ms,
             id,
             dispatch,
             work,
@@ -134,6 +128,7 @@ impl AgentLoop {
                 let _running = agent.running_calls.start();
                 tracing::debug!(tool = %dispatch.name, "executing tool call");
                 let tokens = &turn.cancellation.tokens;
+                let start = tokio::time::Instant::now();
                 let executed = agent
                     .tool_executor
                     .execute(
@@ -164,6 +159,7 @@ impl AgentLoop {
                         gate,
                     )
                     .await;
+                *elapsed_ms = u64::try_from(start.elapsed().as_millis()).ok();
                 *work = CallWork::Ready(executed);
                 Ok(())
             });
@@ -207,6 +203,7 @@ impl AgentLoop {
         let mut appended = 0;
         let mut llm_visible_images = Vec::new();
         for BatchCall {
+            elapsed_ms,
             id,
             dispatch,
             work,
@@ -230,6 +227,7 @@ impl AgentLoop {
                     turn.delta_tx,
                     turn.turn_id,
                     FinishedCall {
+                        elapsed_ms,
                         tool_use_id: &id,
                         dispatch: &dispatch,
                         executed,
@@ -242,23 +240,24 @@ impl AgentLoop {
                 )
                 .await?;
             } else {
-                self.emit_tool_completed(
-                    turn.delta_tx,
-                    session,
-                    id.clone(),
-                    (ToolStatus::Error, "cancelled".to_string()),
-                    None,
-                    None,
-                )
-                .await;
                 let wrapped = baybo_model::wrap_tool_output(
                     &dispatch.name,
                     baybo_context::prompts::cancelled_turn::TOOL_RESULT_BODY,
                     &[],
                 );
-                self.context_manager
-                    .append(&ChatMessage::tool_result_with_meta(id, wrapped, None))
+                let ordinal = self
+                    .context_manager
+                    .append(&ChatMessage::tool_result(id.clone(), wrapped))
                     .await?;
+                self.emit_tool_completed(
+                    turn.delta_tx,
+                    session,
+                    id,
+                    (ToolStatus::Error, "cancelled".to_string(), ordinal),
+                    None,
+                    None,
+                )
+                .await;
             }
             appended += 1;
             for ask in asks {

@@ -1434,6 +1434,8 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 CREATE INDEX IF NOT EXISTS idx_issue_runs_unsettled
                     ON issue_runs(created_at) WHERE settled_at IS NULL;
                 -- The per-issue execution log, newest attempt first.
+                CREATE INDEX IF NOT EXISTS idx_issue_runs_attempt
+                    ON issue_runs(issue_id, attempt);
                 CREATE INDEX IF NOT EXISTS idx_issue_runs_log
                     ON issue_runs(issue_id, created_at DESC);
                 -- The issue timeline: comments and system events in one

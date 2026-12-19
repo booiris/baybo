@@ -7,7 +7,35 @@
 //! cannot depend on this crate. Detection and secret sanitization stay in
 //! `baybo-security`.
 
+use baybo_model::ToolOutputSpill;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+
+pub(crate) fn spill_path(dir: &Path, spill: &ToolOutputSpill) -> PathBuf {
+    dir.join(format!("{}.txt", hex::encode(spill.sha256)))
+}
+
+/// Only follow the digest recorded at write time. Tool text can contain forged paths.
+pub async fn read_spill(dir: &Path, spill: &ToolOutputSpill) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let path = spill_path(dir, spill);
+    let meta = tokio::fs::symlink_metadata(&path).await.ok()?;
+    if !meta.is_file() || meta.len() != spill.bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await
+        .ok()?
+        .take(spill.bytes)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    if bytes.len() as u64 != spill.bytes || Sha256::digest(&bytes)[..] != spill.sha256 {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
 
 /// Truncate `content` to at most [`baybo_model::MAX_TOOL_OUTPUT_BYTES`] at a UTF-8 char
 /// boundary, appending a notice when truncation happened. When `spill_path`
@@ -48,14 +76,14 @@ pub fn cap_tool_output(content: String, spill_path: Option<&Path>) -> String {
 
 /// Write `bytes` to `<dir>/<sha256-hex>.txt`, creating `dir` if missing.
 /// Content-addressed so identical spills dedupe automatically. Returns the
-/// absolute path on success; errors are logged and turn into `None` so the
+/// digest and size on success; errors are logged and turn into `None` so the
 /// caller falls back to the plain truncation notice.
-pub(crate) async fn spill_tool_output(dir: &Path, bytes: &[u8]) -> Option<PathBuf> {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let hex = hex::encode(hasher.finalize());
-    let path = dir.join(format!("{hex}.txt"));
+pub(crate) async fn spill_tool_output(dir: &Path, bytes: &[u8]) -> Option<ToolOutputSpill> {
+    let spill = ToolOutputSpill {
+        sha256: Sha256::digest(bytes).into(),
+        bytes: bytes.len() as u64,
+    };
+    let path = spill_path(dir, &spill);
 
     if let Err(e) = tokio::fs::create_dir_all(dir).await {
         tracing::warn!(
@@ -68,7 +96,7 @@ pub(crate) async fn spill_tool_output(dir: &Path, bytes: &[u8]) -> Option<PathBu
     // Idempotent write: if the same content has already been spilled (same
     // sha256), reuse the existing file rather than rewriting it.
     match tokio::fs::metadata(&path).await {
-        Ok(meta) if meta.is_file() => return Some(path),
+        Ok(meta) if meta.is_file() => return Some(spill),
         _ => {}
     }
     if let Err(e) = tokio::fs::write(&path, bytes).await {
@@ -79,7 +107,7 @@ pub(crate) async fn spill_tool_output(dir: &Path, bytes: &[u8]) -> Option<PathBu
         );
         return None;
     }
-    Some(path)
+    Some(spill)
 }
 
 #[cfg(test)]
@@ -128,7 +156,7 @@ mod tests {
         let p1 = spill_tool_output(dir.path(), &bytes)
             .await
             .expect("spill path");
-        let written = tokio::fs::read(&p1).await.expect("read spill");
+        let written = read_spill(dir.path(), &p1).await.expect("read spill");
         assert_eq!(
             written.len(),
             bytes.len(),
@@ -140,6 +168,10 @@ mod tests {
             .await
             .expect("spill path");
         assert_eq!(p1, p2);
+        tokio::fs::write(spill_path(dir.path(), &p1), vec![b'y'; bytes.len()])
+            .await
+            .unwrap();
+        assert!(read_spill(dir.path(), &p1).await.is_none());
 
         let mut entries = tokio::fs::read_dir(dir.path()).await.expect("read dir");
         let mut count = 0;

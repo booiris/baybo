@@ -15,6 +15,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { ToolCallHeader, ToolSourceContext, type ToolSource } from './chat/ToolCallDetail';
 import { uuid } from '../uuid';
 import ReactMarkdown, { type Components, type Options } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -114,6 +115,9 @@ export interface WorkStep {
    *  of severing the block (see `foldNoticeIntoActiveWork`). */
   noticeLevel?: 'info' | 'warn' | 'error';
   toolCallId?: string;
+  messageOrdinal?: number;
+  toolInput?: unknown;
+  resultOrdinal?: number;
   tool?: string;
   toolLabel?: string | null;
   toolStatus?: 'running' | 'ok' | 'error' | 'denied';
@@ -3476,6 +3480,7 @@ export function ChatPage() {
             <WelcomeEmpty slashCommands={slashCommands} onPick={handleComposerChange} />
           ) : (
             <ThreadView
+              toolSource={sessionId !== undefined ? { client, sessionId } : undefined}
               rows={currentView.transcript}
               turn={currentView.turn}
               pendingAsks={currentView.pendingAsks}
@@ -3924,6 +3929,8 @@ export function routeInboundFrame(
               frame.tool,
               frame.label ?? null,
               view.turn?.active ?? null,
+              frame.message_ordinal,
+              frame.tool_input,
             ),
             awaitingReply: false,
           },
@@ -3947,6 +3954,7 @@ export function routeInboundFrame(
               approvalFromWire(frame.approval),
               view.turn?.active ?? null,
               frame.ask,
+              frame.result_ordinal,
             ),
           },
         };
@@ -4585,6 +4593,8 @@ export function pushToolStartedStep(
   tool: string,
   label: string | null,
   turnActive: boolean | null,
+  messageOrdinal?: number,
+  toolInput?: unknown,
 ): TranscriptRow[] {
   const { rows, idx } = ensureWork(prev, turnActive);
   const block = rows[idx];
@@ -4595,7 +4605,7 @@ export function pushToolStartedStep(
     ...block,
     steps: [
       ...steps,
-      { key: `tool-${callId}`, kind: 'tool', toolCallId: callId, tool, toolLabel: label, toolStatus: 'running', at: Date.now() },
+      { key: `tool-${callId}`, kind: 'tool', toolCallId: callId, messageOrdinal, toolInput, tool, toolLabel: label, toolStatus: 'running', at: Date.now() },
     ],
   };
   return next;
@@ -4646,6 +4656,7 @@ export function applyToolCompletedStep(
   approval: WorkStep['approval'],
   turnActive: boolean | null,
   ask?: AskStepSummary,
+  resultOrdinal?: number,
 ): TranscriptRow[] {
   const toolStatus: WorkStep['toolStatus'] =
     status === 'error' ? 'error' : status === 'denied' ? 'denied' : 'ok';
@@ -4658,6 +4669,7 @@ export function applyToolCompletedStep(
     const nextSteps = steps.slice();
     nextSteps[sIdx] = {
       ...nextSteps[sIdx],
+      resultOrdinal: resultOrdinal ?? nextSteps[sIdx].resultOrdinal,
       toolStatus,
       toolSummary: summary,
       approval: approval ?? nextSteps[sIdx].approval,
@@ -4673,6 +4685,7 @@ export function applyToolCompletedStep(
       key: `tool-${callId}`,
       kind: 'tool',
       toolCallId: callId,
+      resultOrdinal,
       tool: 'tool',
       toolStatus,
       toolSummary: summary,
@@ -5174,6 +5187,9 @@ export function transcriptItemToRow(sessionId: string, item: ApiTranscriptItem):
         // page boundary can fold its two reconstructed halves back into one
         // without doubling or dropping tool steps (see `mergeWorkSteps`).
         toolCallId: s.call_id ?? undefined,
+        messageOrdinal: s.message_ordinal ?? undefined,
+        toolInput: s.tool_input,
+        resultOrdinal: s.result_ordinal ?? undefined,
         tool: s.tool ?? undefined,
         toolLabel: s.tool_label ?? null,
         // Backend sends `ok` / `error` / `denied` (or null when the result
@@ -5304,6 +5320,26 @@ function workStepKeys(steps: WorkStep[]): string[] {
   return keys;
 }
 
+// An approval replay or a completion without its start can lack the declaring
+// ordinal. Keep the address learned from the other copy of this turn.
+function fillToolDetails(steps: WorkStep[], other: WorkStep[]): WorkStep[] {
+  if (!steps.some((s) => s.kind === 'tool' && (s.messageOrdinal === undefined || s.resultOrdinal === undefined || s.toolInput === undefined))) return steps;
+  const known = new Map<string, WorkStep>();
+  for (const s of other) {
+    if (s.toolCallId !== undefined) known.set(s.toolCallId, s);
+  }
+  return steps.map((s) => {
+    if (s.toolCallId === undefined) return s;
+    const prior = known.get(s.toolCallId);
+    if (!prior || (s.messageOrdinal !== undefined && prior.messageOrdinal !== undefined && s.messageOrdinal !== prior.messageOrdinal)) return s;
+    const messageOrdinal = s.messageOrdinal ?? prior.messageOrdinal;
+    const resultOrdinal = s.resultOrdinal ?? prior.resultOrdinal;
+    const toolInput = s.toolInput === undefined ? prior.toolInput : s.toolInput;
+    if (messageOrdinal === s.messageOrdinal && resultOrdinal === s.resultOrdinal && toolInput === s.toolInput) return s;
+    return { ...s, messageOrdinal, resultOrdinal, toolInput };
+  });
+}
+
 /** Concatenate two blocks' steps WITHOUT duplicating shared ones — so the
  *  disjoint halves of a page-torn turn append cleanly, while two overlapping
  *  representations of one span (a live block beside its reconstruction, or a
@@ -5353,7 +5389,7 @@ function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
     }
     out.push(s);
   });
-  return out;
+  return fillToolDetails(out, b);
 }
 
 /** Fuse two representations of ONE work span — a live/already-rendered block
@@ -5844,6 +5880,9 @@ function workStepFromWire(step: WireWorkStep, i: number): WorkStep {
       key: `tool-${step.call_id ?? `snap-${i}`}`,
       kind: 'tool',
       toolCallId: step.call_id,
+      messageOrdinal: step.message_ordinal,
+      toolInput: step.tool_input,
+      resultOrdinal: step.result_ordinal,
       tool: step.tool ?? 'tool',
       toolLabel: step.label ?? null,
       toolStatus:
@@ -5899,7 +5938,7 @@ function replaceOpenWorkSteps(prev: TranscriptRow[], steps: WorkStep[]): Transcr
     const row = prev[i];
     if (row.kind !== 'work' || !row.workActive) continue;
     const next = prev.slice();
-    next[i] = { ...row, steps };
+    next[i] = { ...row, steps: fillToolDetails(steps, row.steps ?? []) };
     return next;
   }
   return prev;
@@ -6545,6 +6584,7 @@ const NO_PENDING_ASKS: readonly PendingAsk[] = [];
 /// `children` the composer-side chrome (deferred bubbles, the working
 /// indicator, an approval or question card). A read-only reader passes neither.
 export function ThreadView({
+  toolSource,
   rows,
   turn,
   pendingAsks = NO_PENDING_ASKS,
@@ -6557,6 +6597,7 @@ export function ThreadView({
   head,
   children,
 }: {
+  toolSource?: ToolSource;
   rows: TranscriptRow[];
   /// Server-authoritative turn state, read only to tell a cancelled turn from
   /// a finished one. `null` where nothing has said yet.
@@ -6578,7 +6619,7 @@ export function ThreadView({
   head?: ReactNode;
   children?: ReactNode;
 }) {
-  return (
+  const thread = (
     <div ref={contentRef} className="flex flex-col gap-3 w-full max-w-4xl mx-auto">
       {head}
       {rows.flatMap((row, i, arr) => {
@@ -6652,6 +6693,7 @@ export function ThreadView({
       {children}
     </div>
   );
+  return <ToolSourceContext.Provider value={toolSource}>{thread}</ToolSourceContext.Provider>;
 }
 
 function MessageBubble({
@@ -7036,37 +7078,35 @@ export function WorkStepView({
             : step.approval === 'deny'
               ? 'denied'
               : null;
+  const preview = step.toolLabel?.trim();
   return (
-    <div className="flex flex-col gap-0.5 font-mono text-xs">
-      <div className="flex items-center gap-1.5 flex-wrap">
-        <span className="text-info shrink-0">⏺</span>
-        <span className="font-bold text-ink break-words [overflow-wrap:anywhere]">{step.tool}</span>
-        {step.toolLabel ? (
-          <span className="text-ink-soft break-words [overflow-wrap:anywhere]">({step.toolLabel})</span>
-        ) : null}
-        {/* A call parked on a pending ask is NOT running — no spinner, or it
-            would read as work in progress while waiting on the human. */}
-        {step.toolStatus === 'running' && pendingAsk === undefined ? (
-          <RiLoader4Line className="text-ink-soft animate-spin" title="Running…" />
-        ) : null}
-        {badgeLabel ? (
-          <span
-            className={`rounded border px-1 ${
-              pendingAsk !== undefined ? 'border-ink text-ink' : 'border-line text-ink-soft'
-            }`}
-          >
-            {badgeLabel}
-          </span>
-        ) : null}
-      </div>
-      {step.ask ? (
-        <AskStepSummaryView summary={step.ask} />
-      ) : step.toolSummary ? (
-        <div className={`flex items-start gap-1.5 pl-1 ${statusColor}`}>
-          <span className="select-none shrink-0">⎿</span>
-          <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{step.toolSummary}</span>
-        </div>
-      ) : null}
+    <div className="flex min-w-0 flex-col gap-0.5 font-sans text-[13px]">
+      <ToolCallHeader tool={step.tool} input={step.toolInput} callId={step.toolCallId} ordinal={step.messageOrdinal} resultOrdinal={step.resultOrdinal}>
+        <span className={`flex min-w-0 flex-1 items-center gap-2 ${statusColor}`}>
+          <span className="max-w-[60%] shrink-0 truncate group-hover/tool:text-ink">{step.tool}</span>
+          {preview !== undefined && preview !== '' && (
+            <>
+              <span aria-hidden className="size-0.5 shrink-0 rounded-full bg-current opacity-60" />
+              <span className="min-w-0 truncate" title={preview}>{preview}</span>
+            </>
+          )}
+          {/* A call parked on a pending ask is NOT running — no spinner, or it
+              would read as work in progress while waiting on the human. */}
+          {step.toolStatus === 'running' && pendingAsk === undefined ? (
+            <RiLoader4Line className="shrink-0 text-ink-soft animate-spin" title="Running…" />
+          ) : null}
+          {badgeLabel ? (
+            <span
+              className={`shrink-0 rounded border px-1 text-xs ${
+                pendingAsk !== undefined ? 'border-ink text-ink' : 'border-line text-ink-soft'
+              }`}
+            >
+              {badgeLabel}
+            </span>
+          ) : null}
+        </span>
+      </ToolCallHeader>
+      {step.ask ? <AskStepSummaryView summary={step.ask} /> : null}
     </div>
   );
 }
@@ -7267,12 +7307,10 @@ function WorkMachineryRun({
     <div
       className={`${
         compact ? 'w-fit max-w-4xl' : 'w-full max-w-4xl'
-      } rounded-md overflow-hidden border-2 transition-all duration-300 ease-out ${
+      } rounded-xl overflow-hidden border transition-all duration-300 ease-out ${
         boxed
-          ? 'border-black bg-white shadow-brutal-sm'
-          : // Collapsed: pull left by the 2px transparent border so the
-            // `Worked Xs ›` line sits flush with the answer bubble's edge.
-            'border-transparent bg-transparent shadow-none -ml-0.5'
+          ? 'border-ink/15 bg-surface'
+          : 'border-transparent bg-transparent -ml-px'
       }`}
     >
       <button
@@ -7280,10 +7318,10 @@ function WorkMachineryRun({
         onClick={() => {
           if (toggleable) setExpanded((e) => !e);
         }}
-        className={`w-full flex items-center gap-2 py-2 font-mono text-xs text-left border-b-2 transition-all duration-300 ease-out ${
+        className={`w-full flex items-center gap-2 py-2 font-mono text-xs text-left border-b transition-all duration-300 ease-out ${
           boxed ? 'px-3' : 'px-0'
         } ${
-          panelOpen ? 'border-black bg-canvas' : 'border-transparent bg-transparent'
+          panelOpen ? 'border-ink/10 bg-ink/3' : 'border-transparent bg-transparent'
         } ${toggleable ? 'cursor-pointer' : 'cursor-default'}`}
       >
         {live ? (

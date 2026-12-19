@@ -126,8 +126,12 @@ export async function copyText(text: string): Promise<boolean> {
 }
 
 export function MarkdownCodeBlock({ code, language }: { code: string; language?: string | null }) {
-  const streamingText = useContext(MarkdownStreamingContext);
   const shown = code.endsWith('\n') ? code.slice(0, -1) : code;
+  return <CodeBlock code={shown} language={language} />;
+}
+
+export function CodeBlock({ code: shown, language, caption }: { caption?: string; code: string; language?: string | null }) {
+  const streamingText = useContext(MarkdownStreamingContext);
   const highlighted = useMemo(
     () => (streamingText ? null : highlightCode(shown, language)),
     [shown, language, streamingText],
@@ -152,7 +156,7 @@ export function MarkdownCodeBlock({ code, language }: { code: string; language?:
     });
   }, [shown]);
 
-  const label = language?.trim() ?? '';
+  const label = caption ?? language?.trim() ?? '';
   return (
     <div className="md-code-block group/code">
       {label === '' ? null : <span className="md-code-language">{label}</span>}
