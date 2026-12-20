@@ -2,9 +2,10 @@
 
 *The native tool-approval card and the pending-prompt queue behind it: `app/ios/App/Core/ChatApprovals.swift`, `ChatStore.approvalObserveFrame`, and `app/ios/App/Screens/ApprovalCardView.swift`.*
 
-A tool call whose declared resources aren't already granted blocks on the
-gateway's approval gate, which fans out `approval_requested` and waits for an
-answer with **no timeout**; the prompt survives a gateway restart.
+The gateway persists a prompt before sending `approval_requested` or
+`question_asked`. Questions and resumable approvals survive a gateway restart
+and have no deadline. A non-resumable approval during execution needs its
+live tool and expires after 30 minutes. See [restart recovery](../../../docs/modules/human-ask.md#restart-survival).
 
 ## Questions in the conversation
 

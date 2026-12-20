@@ -687,7 +687,7 @@ day-of-week `0` and counts Sunday as `1`, so every numeric spelling of
 | `context` | the `<memory>` section + `MEMORY_HINT`; `frame_cron_prompt_with_context` + `frame_dream_digest` |
 | `tools` | `managed_repo` (roots, ownership, guards, audit commits — shared by `Edit`, `Write` and `MemoryDelete`), the memory tier, `MemoryDelete` |
 | `cron` | `BuiltinJobSpec` + `ensure_builtin_job`, `CronError::Builtin`, `previous_fire_at` on the trigger event |
-| `store` / `storage` | `UserActiveSession` + `sessions_with_user_messages_since` (+ its index), `cron_jobs.builtin` |
+| `store` / `storage` | `DreamCandidate`, `dream_candidates` and `set_dreamed_through_ordinal`, `cron_jobs.builtin` |
 | `agent` | the dream digest (own-agent only), the empty-window skip, `BuiltinFireContext`, `SessionTranscriptReader` |
 | `config` | `BuiltinMemoryConfig` / `DreamConfig` under `memory.builtin` |
 | `gateway` / `web` | `CronJob.builtin` on the wire; the cron page hides delete for a built-in job |

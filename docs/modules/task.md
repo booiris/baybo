@@ -48,8 +48,8 @@ never sweeps them (session data is core data).
 
 Unlike `SessionState`, the `session_tasks` table is shared state, not actor-owned
 `&mut`. Per-row writes are atomic in sqlite, so a tool writes straight from
-`execute()` even though tool calls run concurrently under `join_all` and a REST
-handler could write while the actor is mid-turn. This sidesteps the
+`execute()` even when the [dispatcher](../../crates/agent/src/runtime/agent_loop/dispatch.rs)
+runs several futures concurrently. This sidesteps the
 single-writer `mpsc` dance `spawn_subagent` needs (that exists only because
 spawning *creates* an actor + session, which only the router can do). Each tool
 holds an `Arc<dyn TaskStore>` as a constructor field; `tools::agent_tools` is

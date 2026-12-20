@@ -103,34 +103,30 @@ and write one of these. Key is referenced **by file**, API key **by env-var name
   "channels": { "cli": { "enabled": true } },
   "security": { "encryption_key_file": "<dir>/encryption.key", "leak_detection_enabled": true },
   "workspace": { "path": "/baybo-home" },
-  "sandbox": { "mode": "none" },
+  "permission": "free",
   "cost": { "rate_limit": { "max_requests": 1000000 } }
 }
 ```
-- `sandbox.mode = none` drops baybo's OS sandbox (Bash runs via `sh -c` directly)
-  but keeps the uv shim + the `work/` jail. For an **in-container** bench (bwrap
-  can't nest) you also build `--features bench-bash` — the off-by-default bench
-  profile that additionally lifts uv + the jail and inherits the container's cwd.
-  Both together = raw exec. Omit the sandbox key (default `auto`) for a host bench
-  with real isolation.
+- Use this profile only in disposable task containers. `permission = free`
+  disables Bash approvals and its OS sandbox and also waives Write/Edit approval.
+  `--features bench-bash` additionally removes the uv shim and work-directory
+  jail and inherits the task directory. See [SWE](../../../bench/swe/README.md).
 - `workspace.path` MUST be **outside** the tree you grade (e.g. `/baybo-home` while
   the repo is `/testbed`), or baybo's vault/sessions/logs pollute the captured diff.
 - Add `"base_url"` to the llm entry only when set (omit → provider default).
-- An in-process-only run (no gateway) that still fails config validation for a
-  missing `gateway` block: add a dummy `"gateway": {"bind_address":"127.0.0.1","port":<any>}`
-  (see `bench/terminal-bench-2.0/harbor_adapter`); it never binds.
 
-**Gateway (many prompts over one process):** same, but replace `sandbox` with
+**Gateway runs** use the normal host permission policy. Omit `permission`,
+add the arm’s configuration and set a loopback address and an available port.
+
 ```json
-  "gateway": { "bind_address": "127.0.0.1", "port": <port-or-0-for-auto> },
-  "<section-under-test>": <arm config>   // e.g. "memory": {...}
+{ "gateway": { "bind_address": "127.0.0.1", "port": 8888 } }
 ```
 Parse the gateway connect addr back out (`0.0.0.0` → poll `127.0.0.1`). See
 `bench/memory/src/agent.rs::{generate_config, prepare_arm_config}`.
 
 ---
 
-## 3. `run-bench.sh` skeleton
+## 3. `run.sh` skeleton
 
 One-command driver. Every UPPERCASE var is env-overridable; `.env` is auto-loaded
 and exported. Adapt the arms, the build line, and the table columns.
@@ -219,7 +215,7 @@ if command -v jq >/dev/null 2>&1; then
 else echo "(install jq for the table; raw JSON in $RESULTS_DIR/results-*-$RUN_ID.json)"; fi
 ```
 
-A populate-then-query bench (clone `bench/memory/run-bench.sh`) inserts an
+A populate-then-query bench (clone `bench/memory/run.sh`) inserts an
 `ingest` step before the `run` step inside `run_arm`, coupling them via a
 `--manifest` file keyed on `RUN_ID` (so one ingest backs many QA reruns).
 
@@ -264,7 +260,7 @@ Also: add `"bench/<name>"` to the root `Cargo.toml` `[workspace] members`, and (
 other crates reference it) `baybo-bench-<name> = { path = "bench/<name>" }` to
 `[workspace.dependencies]`.
 
-**Root `[features]` (the bench build feature, fail-closed):**
+**`crates/baybo/Cargo.toml` `[features]` (the bench build feature, fail-closed):**
 ```toml
 # Build a benchmark-only `baybo` that <does the dangerous thing>. Without this
 # feature the dangerous config is a hard startup error (never a silent
@@ -318,7 +314,7 @@ Bench-specific backend/server config (endpoints, dims, auth tokens — e.g. memo
 `OPENVIKING_*` / `MEM0_*`) is added on top; it has no canonical form.
 
 ```bash
-# Environment for the <NAME> bench real arm. Auto-loaded + exported by run-bench.sh.
+# Environment for the <NAME> bench real arm. Auto-loaded + exported by run.sh.
 # Only the real arm needs a key; noop/oracle run with none.
 BAYBO_API_KEY=
 # Optional (empty => the default in the comment):
@@ -365,7 +361,7 @@ Mirror the existing READMEs (`bench/swe/README.md` is the fullest):
 4. **Prerequisites** (Docker / uv / external servers).
 5. **How it works** — numbered, the two lifecycles (agent run vs grading) if they
    differ.
-6. **Usage** — `run-bench.sh` quick start (offline floor/ceiling first, then the
+6. **Usage** — `run.sh` quick start (offline floor/ceiling first, then the
    real arm) + driving the bins directly.
 7. **Caveats** — the real gotchas (musl-mandatory, cost/time scale, oracle-must-be-100%,
    any contamination guard, cost-read race).

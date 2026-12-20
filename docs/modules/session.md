@@ -15,7 +15,7 @@ is also the memory partition every pre-binding memory was written under. See
 
 A `Session` is the top of one trace tree. There is exactly one trace per session — subagent spawn creates new sessions with `Lineage` pointers, never new trees rooted in the same session.
 
-The conversation transcript itself is **not** carried on `Session`. It lives in `baybo_context::ContextManager` while the actor is alive; the agent loop persists each appended message and each `/compact` apply through `SessionManager::append_session_message` / `apply_session_compaction`, and the actor's run loop seeds it on cold start via `ContextManager::restore_from_store`, which calls `load_active_session_message_rows` so repaired windows retain durable ordinals.
+The conversation transcript itself is **not** carried on `Session`. It lives in `baybo_context::ContextManager` while the actor is alive; the [context manager](context.md) persists ordinary appends and compactions through `SessionManager::append_session_message` / `apply_session_compaction`, and the actor's run loop seeds it on cold start via `ContextManager::restore_from_store`, which calls `load_active_session_message_rows` so repaired windows retain durable ordinals.
 
 **Design principle**: each domain crate owns its business-logic vertical (manager + error + test-support fake) while the `*Store` trait contract lives in the `baybo-store` ports crate. Downstream callers depend on the manager crate for logic and on `baybo-store` for the trait. `baybo-storage` keeps only the sqlite implementations and exposes a `Store` bundle for assembly-layer wiring. Higher-level orchestration (Router, Actor) lives in `agent`, which re-exports `SessionManager` for convenience.
 

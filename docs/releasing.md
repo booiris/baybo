@@ -29,6 +29,14 @@ Note the build is not very parallel — 864s of CPU over 5m37s wall is an averag
 of 2.7 cores — so the 3-CPU `macos-26` runner should land near the same figure
 rather than 3x it.
 
+## Workspace compatibility
+
+Check the [SQLite schema baseline](modules/storage.md#schema-baseline-and-migrations)
+when preparing upgrade notes. Older full-snapshot databases require offline
+conversion. Startup also leaves text payload hashes unchanged, so check that
+payloads and their references use 32-byte binary hashes before upgrading.
+Keep the previous binary and a consistent workspace backup together for rollback.
+
 ## Cutting one
 
 **1. Open a version-bump PR.** Four files move together, and CI will reject the

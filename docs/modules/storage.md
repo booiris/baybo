@@ -251,8 +251,8 @@ rows themselves carry no unread/acknowledged state.
 
 ### Human-ask ledger: the `human_asks` table
 
-Every prompt the agent hands to a human — a tool approval today, an `AskUser`
-question later — is a `human_asks` row written **before** it is shown, served
+Tool approvals and `AskUser` questions each have a `human_asks` row
+written **before** the prompt is shown, served
 by `SqliteHumanAskStore` over the `HumanAskStore` trait (see
 [`human-ask.md`](human-ask.md)). Columns: `ask_id` (primary key),
 `session_id`, `channel` (the queue a pending row reloads into after a
@@ -393,6 +393,10 @@ session, message, turn, step, or span.
 
 ### Schema baseline and migrations
 
+Before starting a new binary on an older workspace, check the
+[session and turn row layouts](#json-field-strategy). Convert full snapshots
+offline and verify the remaining requirements below.
+
 Existing databases need the five `sessions.token_anchor_*` columns and 32-byte
 binary payload hashes in `content_payloads` and all owner references. Opening
 a database no longer converts text hashes, repacks files or drops retired objects.
@@ -442,7 +446,7 @@ original row in the same transaction; callers receive `Inserted` versus
 comment's uncancel / mention / wake consequences finish. Non-client events are
 complete at insertion and store 1.
 
-### Deletable tables hard-delete except `cron_jobs`, `deck_cards`, `projects`, `issues` and a project's agents
+### Deletion policy
 
 For tables that are deletable, deletion is a plain `DELETE FROM` except for
 the cases below: no generic tombstone convention, no implicit revival
@@ -460,7 +464,7 @@ another process may still be writing them.
 
 **`cron_jobs` is the first exception: it soft-deletes.** The table carries a `deleted_at INTEGER` tombstone (Unix µs; NULL = live), `CronStore::delete` stamps it, `CronStore::restore` clears it, and no code path anywhere issues a `DELETE FROM cron_jobs`.
 
-The reason is that a cron job's output outlives the job. Each fire leaves a `cron_executions` row, a session with a full transcript, and — for a one-shot — a notification appended into the conversation that scheduled it. Those are permanent (session rows and transcripts are core data that is never deleted), and the job row is the only thing that ties them to where they came from. Drop it and every one of them is stranded: an execution row points at a `job_id` that resolves to nothing, and a conversation that opened by itself can no longer say which scheduled task opened it. So the row stays, and `CronStore::get` keeps resolving it by id after deletion; only the *listings* stop returning it. `deleted_at` is orthogonal to the job's `status` — a deleted one-shot that already fired stays `executed` — so a restore can put the job back in exactly the state it was taken away in.
+The reason is that a cron job's output outlives the job. A [preflight skip](cron.md#bash-preflight-for-recurring-jobs) leaves only a `cron_executions` row. Dispatched fires also produce a session with a transcript and, for a one-shot, a notification in the originating conversation. Those are permanent (session rows and transcripts are core data that is never deleted), and the job row is the only thing that ties them to where they came from. Drop it and every one of them is stranded: an execution row points at a `job_id` that resolves to nothing, and a conversation that opened by itself can no longer say which scheduled task opened it. So the row stays, and `CronStore::get` keeps resolving it by id after deletion; only the *listings* stop returning it. `deleted_at` is orthogonal to the job's `status` — a deleted one-shot that already fired stays `executed` — so a restore can put the job back in exactly the state it was taken away in.
 
 What makes the tombstone safe is that the filter lives in SQL, not in Rust: `list_due`, `list_enabled`, `list_by_user` and `list_all` all carry `WHERE … deleted_at IS NULL`, so a deleted job cannot reach the scheduler's tick loop or a user's list. `list_deleted` is the sole query that inverts it, for the recycle-bin view. Two partial indexes back this: `idx_cron_jobs_live_due` on `(status, next_trigger_at) WHERE deleted_at IS NULL` for the tick query, and `idx_cron_jobs_deleted` on `(deleted_at) WHERE deleted_at IS NOT NULL` for the bin. The full delete/restore contract — including why a restored job's `next_trigger_at` is recomputed from now — is in [`cron.md`](cron.md).
 

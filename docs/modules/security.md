@@ -52,7 +52,7 @@ For the flushable prefix the gateway runs the scan/mint/vault pipeline, and the 
 
 ### Tool-argument reveal boundary
 
-`ToolExecutor::execute` records `ToolCallBegin { params: params.clone(), .. }` (placeholder form) on the tool-call span *before* the reveal happens, then calls `reveal_in_value` on a separate copy and passes that copy to the tool. The trace and approval prompt see placeholders; the tool receives plaintext for its real API call. On return, `sanitize_tool_output` runs on the `ToolOutput` so that any echoed secret is re-minted and vaulted before the value flows into the trace, the next LLM call's `ToolResult`, or memory.
+`ToolExecutor` records masked arguments on the span. By default, the pinned tool’s `pre_execute_ask` and execution share a separately revealed copy. `AskUser`, `CronCreate` and `CronUpdate` opt out via `reveal_secret_params`. The executor sanitizes the approval request before display and storage and scans tool output before it reaches the transcript or trace. See [approval wiring](agent.md#approval-gate-wiring).
 
 ### Prompt-injection defense
 
@@ -219,7 +219,8 @@ Tools never open the vault directly. The agent layer implements
 `baybo_tools::SecretAccess` on top of `SecurityGateway` + `UserSecretManager`
 and injects it via `ToolContext::secrets`; `Bash` resolves declared
 `secret_env` names to plaintext for child-process env injection through
-`SecretAccess::resolve_env`, and `redact` reuses the gateway's mint/vault
+`SecretAccess::resolve_env`. [Cron preflight](cron.md#moving-a-credentialed-check-to-preflight)
+uses the same resolver for previews and scheduled checks. `redact` reuses the gateway's mint/vault
 pipeline so injected values stay reveal-able. See
 [`secret-management.md`](../secret-management.md). Placeholder-bearing tool
 arguments still reach plaintext only through the tool-argument reveal boundary
@@ -236,7 +237,7 @@ Security only decides allow/deny. It does not execute network access. There is n
 - Turn `input/output` stores sanitized versions only
 - Structured logs must not print `SecretValue` directly; reveal warnings log only a SHA-256 fingerprint prefix
 - Placeholder generation is deterministic per secret — same secret → same placeholder → single vault entry
-- Plaintext at egress is permitted only at four points: the tool executor's post-reveal `params_revealed` into `tool_registry.execute`, `reveal_llm_response` on tool-side LLM replies (`billed_chat`), `SecretAccess::resolve_env` for child-process env injection, and deck's host-mediated `ctx.fetch` reveal (`crates/deck/src/host.rs` — URL/header/body placeholders revealed at egress, audit-logged with card id + host); stream deltas, outgoing messages, trace, memory, and persistence all carry placeholder form
+- Plaintext at egress is permitted only at four points: the pinned tool’s argument boundary, `reveal_llm_response` on tool-side LLM replies (`billed_chat`), `SecretAccess::resolve_env` for child-process env injection, and deck's host-mediated `ctx.fetch` reveal (`crates/deck/src/host.rs` — URL/header/body placeholders revealed at egress, audit-logged with card id + host); stream deltas, outgoing messages, trace, memory, and persistence all carry placeholder form
 - Injection detection is log-only at inbound and log-plus-wrap at tool output; never auto-block user input on injection markers alone
 - Injection log severity is scoped by provenance, and provenance is decided by `ToolExecutor` and delivered on `ScanOrigin` — the detector never infers it from the text. Only `OutputSource::DeclaredFiles` tools reading inside the session's own checkout are demoted, and a tool may claim `DeclaredFiles` only if it enumerates every file its output came from (which rules out directory-rooted searches like `Grep` / `Glob`); nothing is suppressed, and inbound channel input is always `Foreign`
 - Any tool that reads filesystem paths MUST apply `is_sensitive_path` at its entry point, regardless of approval-gate status

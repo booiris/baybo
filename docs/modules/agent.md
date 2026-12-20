@@ -151,31 +151,40 @@ larger result the span holds a `ToolCallOutput::Persisted` pointer to the
 the payload lives once. Smaller results stay inline when that serializes smaller.
 See [trace.md](trace.md#toolcall-output-storage).
 
-### Streaming delta reveal
+### Streaming deltas
 
-`AgentLoop::chat_streaming` is the only path that emits plaintext secrets. Raw chunks accumulate into a `pending` buffer; `safe_flush_boundary` returns the largest prefix that cannot contain a partial placeholder (last unmatched `[{`, or a lone trailing `[`). Buffer size is capped at `STREAM_BUFFER_HIGH_WATER = 128` bytes to force flushes under pathological input. The flushable prefix is scanned/minted/vaulted once; the placeholder form is appended to the `LlmResponse.content` accumulator that the caller returns (so trace and memory see placeholders), while `reveal_in_text` is applied to the copy sent to `delta_tx` for user-facing display.
+`AgentLoop::chat_streaming` buffers partial placeholders at chunk boundaries.
+`stream_emit` appends the sanitized fragment to the answer and sends that same
+text as `AnswerDelta`. Reasoning uses the same sanitizer and a best-effort
+send. A sanitization error drops the fragment. See [security](security.md).
 
 ### Approval gate wiring
 
-`ToolExecutor` holds an `Arc<ApprovalGateMap>` shared with `ChannelRegistry`. The map is populated automatically when channels register — `ChannelRegistry::register` reads `Channel::approval_gate()` and inserts the returned `Arc<dyn ApprovalGate>` keyed by the channel's `ChannelType`, and evicts it on `unregister`. For every call:
+`ToolExecutor` shares [`ChannelGates`](channels.md#channel-registry) with the
+channel registry. `ChannelRegistry::install` registers the channel’s approval
+and optional question gates. For each tool call the executor performs these checks.
 
-1. Pick the gate once per call. The loop computes `attended = turn_kind.is_attended()` once per turn in `run_inner` (beside `background_eligible`) and hands it to `ToolExecutor::execute`; tools never see it. Attended → `gate_map.get(user.channel, session)`. Unattended (`Cron`, `CronNotification`, `Spawned`) → the executor's required `policy_deny: Arc<dyn ApprovalGate>`, a `baybo_human_ask::PolicyDenyGate` built once in `build_managers`. The same gate serves the pre-execute check and the call's `ApprovalHandle`, so a mid-execution ask in an unattended turn is denied the same way.
-2. Compute `ResourceAccess` list via the tool's `accessed_resources(params)`.
-3. Filter out entries covered by the snapshot of `SessionState::approved_resources` passed in from `AgentLoop`.
-4. If any remain, call `gate.request(...)` with the uncovered set and a truncated params preview. The gate returns an `ApprovalOutcome`, not a bare decision; on `Deny` the call short-circuits to `ToolError::Denied` (recorded on the trace before return) whose `reason` is worded from `baybo_tools::refusal_reason(outcome.resolution)`. That distinction is the point: a prompt torn down by a cancel and a standing policy are not a human refusal, and reporting them to the model as one teaches it to re-argue with somebody who was never there. Only a during-execute approval (raised through `ApprovalHandle`) times out, after 30 minutes, as `TimedOut`; this pre-execute gate never does. The executor does not race the gate against the cancel token: the gate races its own `AskCancel` (the call's `TurnTokens`) and returns `abandoned()` on a turn cancel, stays parked on an ancestor cancel (see "Cancelled batches" below). An approval that lands after the turn was cancelled is still refused by a post-approve re-check of the token.
-5. On `ApproveAlways`, the executor de-dupes and pushes the newly-approved accesses directly into the shared `Mutex<Vec<ApprovedResource>>` passed by `AgentLoop`. After all tool calls complete, `AgentLoop` flushes the contents back into `session.state.approved_resources`, which persists through session save/restore because the types live in `baybo-model`.
+1. Use the turn’s `is_attended()` value. Attended calls look up approval by
+   channel and session, and can get a question handle by channel. Unattended
+   calls use `PolicyDenyGate` for approvals and have no question handle.
+2. Pin the tool, prepare its context and resolve execution arguments according
+   to `Tool::reveal_secret_params`. `pre_execute_ask` evaluates those arguments.
+   The executor retains the original requested accesses for execution and
+   sanitizes the request before presenting or persisting it.
+3. For cacheable requests, filter reads and accesses covered by session grants.
+   A resumed pre-execution approval must still cover the remaining resources.
+   An approved `DuringExecuteResumable` continuation resumes at the tool’s
+   designated continuation point. See [the approval rules](tools.md#user-approval-gate).
+4. Refuse denied calls with `refusal_reason`. Only cacheable `ApproveAlways`
+   decisions add grants to `SessionState::approved_resources`. Resumable asks
+   have no deadline. The 30-minute timeout applies only to non-resumable
+   during-execution approvals.
 
-5. Unattended turns are policy-denied: `PolicyDenyGate` writes a `human_asks`
-   row already resolved `PolicyDenied` and applied (no queue entry, no frame,
-   no wait) and returns `ApprovalOutcome::policy(Deny)`, so the model reads
-   `refusal_reason(Policy)` and the ledger records why the call failed.
-   Attendedness is a property of the turn's kind, not of the session or an
-   inherited marker: a cron fire's turn is `Cron`, every in-process subagent
-   turn is `Spawned`, and a later user reply in the same session is
-   `UserChat` and prompts as usual. Nothing here seeds
-   `SessionState::approved_resources`. The one deny that is not ledgered is
-   `ApprovalGateMap`'s `AutoDenyGate` fallback for a channel with no
-   registered gate.
+**Unattended turns.** `PolicyDenyGate` writes a resolved, applied
+`PolicyDenied` row without opening a prompt. This applies to `Cron`,
+`CronNotification` and `Spawned`. A later user reply runs as `UserChat` and
+can ask for approval. The `AutoDenyGate` fallback for a missing channel gate
+does not write a ledger row.
 
 **Cancelled batches.** `run_agent_loop` passes `TurnTokens { turn, release }`
 through `AgentLoop::run` → `run_inner` → `run_iteration`; each call gets a
@@ -238,7 +247,7 @@ The per-session mailbox is a **priority queue** (`mailbox::channel`): `UserInput
 
 **Where a cancel actually lands.** The iteration boundary is a backstop, not the only observation point. `AgentLoop` observes the turn's cancel token at three places, and the middle one is what makes `/stop` land in seconds:
 
-1. **During the LLM call** — `call_llm` `select!`s the non-streaming `chat()` against the token and threads it into `chat_streaming`, returning `CancelledTurn` with whatever partial text/reasoning was produced (persisted, so a reload still shows the turn's work).
+1. **During the LLM call** — `call_llm` `select!`s the non-streaming `chat()` against the token and threads it into `chat_streaming`, preserving partial text and completed thinking before returning `TurnCancelled`.
 2. **During the tool batch** — the batch is *raced* against the token rather than awaited to completion. The dispatched calls go into a `FuturesUnordered` drained under a `biased` `select!` whose stream arm is polled first, so every result already returned is kept; when the token trips, the remaining futures are dropped, which is what actually unblocks (a Rust future cancels on drop). This matters because most tools do **not** watch `ctx.cancellation_token` — only `Bash`, `Grep` and `WebFetch` do — so an MCP call or a `spawn_subagent` would otherwise hold the whole turn until its own timeout.
 3. **At the iteration boundary** — the pre-existing check, which still catches the orchestration-layer wait windows.
 

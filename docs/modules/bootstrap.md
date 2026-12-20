@@ -85,17 +85,27 @@ runtime::build_managers(config, config_path, shutdown, leak_detector, embedded_m
   │   ── config_path feeds the hot-reload orchestrator; `None` disables reload
   │   ── Store::open at <workspace>/state/storage.db
   │   ── SessionManager / TurnLifecycle / CronScheduler / SecurityGateway
+  │   ── TurnRecovery::on_startup + channel installation and ask gates
   │   ── SkillRegistry / SkillAssessor / ToolRegistry / ToolExecutor / BillableLlm / CostManager
   │   ── McpReconciler::start + sandbox cleanup supervisor
   │      (owned by ManagerGraph and deadline-bounded on shutdown)
   │
   ▼
-runtime::wire_router(&mut graph)
-  │   ── Router with cron triggers + per-session AgentActor spawner
+gateway only: HumanAskManager::reload_pending
   │
   ▼
-GatewayServer + ChannelServer bound; tokio::select! { admin, channel, router, shutdown }
+runtime::wire_router(&mut graph)
+  │   ── Router with cron triggers, ask resumes and per-session AgentActor spawner
+  │
+  ▼
+gateway: start scheduler, bind servers and supervise router + shutdown
+standalone prompt: run the requested turn and shut down
 ```
+
+The scheduler’s [preflight runner](cron.md#bash-preflight-for-recurring-jobs)
+uses the process manager, work root, live Bash policy, leak detector and security
+gateway. Only gateway startup [reloads durable asks](human-ask.md#restart-survival).
+A standalone prompt installs its own session approval override.
 
 `build_managers` constructs the shared `AgentSupervisor` with the router
 response channel. During teardown, `ManagerGraph::shutdown` calls

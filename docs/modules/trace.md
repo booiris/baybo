@@ -25,7 +25,7 @@ Steps cannot nest. Spans within a Step can be parallel (siblings sharing a `para
 ```rust
 pub enum StepKind {
     LlmIteration,
-    Compression,
+    Compression { trigger: Option<CompressionTrigger> },
     MemoryRecall,
     MemoryWrite,
     SkillSelection,
@@ -52,7 +52,7 @@ pub enum SpanKind {
 - Parallel tool calls are **sibling spans** under the same Step with the same `parallel_group: ParallelGroup`. Their time windows may overlap.
 - LLM ↔ tool pairing is by `ToolCallOrigin { llm_span_id, tool_use_id }`, not by tree structure. Tool spans are direct children of the Step.
 - `Compression`, `MemoryRecall`, `MemoryWrite`, `SkillSelection`, `ProgressObserver`, and `TitleGeneration` are first-class Step kinds, not events on an LLM step.
-- `Compression` carries `CompressionTrigger`: **why** it ran (`Threshold` / `Forced`) — the token threshold tripped, or the user typed `/compact`. There is no "how" field, because a live summary is the only way a transcript is ever shortened.
+- `Compression` carries `CompressionTrigger`: **why** it ran (`Threshold` / `Forced`) — the token threshold tripped, or the user typed `/compact`. Older rows may omit the trigger.
 - Every `Compression` step therefore wraps at least one `LlmCall` span — two when a transient failure was retried, both under the one step. A compaction whose summariser call failed applies **nothing** (no truncate fallback exists), so its step closes `Failed` with the provider's reason rather than `Ok`, and the user is told.
 
 ### Provenance lives on Span variants, not on Step
@@ -65,6 +65,7 @@ Each `SpanKind` variant carries the provenance fields that apply to it — `mode
 pub enum SpanEventKind {
     SanitizeHit { hits_count, kinds: Vec<SecretKind>, placeholder_ids: Vec<PlaceholderId> },
     Approval { decision: ApprovalDecision, resource: ResourceAccess },
+    Question { outcome: QuestionOutcomeKind },
     ToolEvent { action: String, payload: ToolEventPayload },
 }
 
@@ -77,7 +78,8 @@ pub enum ToolEventPayload {
 ```
 
 - `SanitizeHit` is emitted **only when sanitize actually modified content**. Misses are not recorded — the trace records what happened, not what ran.
-- `Approval` records **every** decision (`Approve`, `ApproveAlways`, `Deny`). The audit trail of "what did the user approve and when" is complete.
+- `Approval` records a resource decision. For the request, resolution and application state consult [the ask ledger](storage.md#human-ask-ledger-the-human_asks-table).
+- `Question` records the outcome of `AskUser` on the tool span.
 - `ToolEvent` is a tool-emitted phase artifact — one per `ToolEventSink::emit` call inside a tool body (a sub-action's elapsed time, an HTTP response summary, a side-LLM round-trip). The agent layer drains the tool's event buffer after execution, sanitizes text payload fields, then emits one `SpanEvent` per entry. `ToolEventPayload` text fields are producer-truncated and still pass through the leak detector before persistence.
 - `ParseFailure` records a shell command the destructive-command detector failed to parse with the shell grammar (it fell back to the fail-closed keyword pre-filter), so parser gaps stay visible. `command` is producer-truncated and sanitized before persistence.
 
@@ -246,7 +248,7 @@ as the close time.
 - Depends on `baybo-turn` (for `CancelReason`) and `baybo-model` (for `TurnId`, `SessionId`, `ChatMessage`, `ContentBlock`, `SecretKind`, etc.). No dependency on `baybo-storage`.
 - IDs use ULID newtypes (`StepId`, `SpanId`); `SpanEvent` uses a `(span_id, seq)` compound key
 - Storage uses columnar schema: `steps` / `spans` / `span_events` (one row per entity) plus `llm_tool_sets` (one row per distinct tool set, keyed by its own digest); the `Turn > Step > Span` parent chain is encoded by foreign keys, not by embedded child lists
-- Trace deletes are hard `DELETE FROM` — no `deleted_at` tombstone column (see [storage.md](./storage.md#hard-delete-everywhere-but-cron_jobs))
+- Trace deletes are hard `DELETE FROM` — no `deleted_at` tombstone column (see [storage.md](./storage.md#deletion-policy))
 - `SpanRecorder` holds locks only for short critical sections, never across `await`
 - `test_support::MemoryTraceStore` is gated behind the `test-support` feature so it never ships in release builds. Downstream test crates pull it in via `baybo-trace = { workspace = true, features = ["test-support"] }`.
 

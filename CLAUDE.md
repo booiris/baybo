@@ -25,7 +25,7 @@ cargo clippy --all --benches --tests --examples --all-features  # lint (zero war
 scripts/check-rustdoc.sh                                        # rustdoc gate (zero warnings — CI runs this too)
 cargo nextest run --workspace                                   # unit tests (fast runner — CI uses this)
 cargo test --workspace                                          # unit tests (no nextest; also runs doctests, which are disabled)
-RUST_LOG=baybo=debug cargo run                                   # run with logging
+RUST_LOG=baybo=debug cargo run -- gateway start  # run with logging
 
 pnpm install                                                    # hydrate TS workspaces
 pnpm --filter @baybo/channel-sdk test                            # SDK unit + e2e tests
@@ -49,8 +49,8 @@ Test layout, `test-support` feature gating, and the shared fixture inventory are
 Verbose / scoped logging:
 
 ```bash
-RUST_LOG=baybo=trace cargo run                # verbose
-RUST_LOG=baybo_agent=debug cargo run          # agent crate only
+RUST_LOG=baybo=trace cargo run -- gateway start  # verbose
+RUST_LOG=baybo_agent=debug cargo run -- gateway start  # agent crate only
 ```
 
 ## Pull Requests
@@ -171,7 +171,7 @@ Prefer generic/extensible architectures over hardcoding specific integrations. W
 - **Modular**: Each crate is an independent module; traits are defined within their own crate; crates interact via traits — high cohesion, low coupling
 - **Extensible**: Channels, Tools, and Skills all plug in via registries
 - **Domain crates own their tools**: a crate that owns a domain hosts its own `Tool` impls and depends on `baybo-tools` for the trait; `baybo-tools` carries only generic/core tools and never depends back on a domain crate (that would be a cycle)
-- **Dedup at the seam, not the surface**: when two variants share a lifecycle (e.g. the mobile `direct` vs `relay` chat legs in `app/ios/ffi/src/transport.rs`), unify that lifecycle **once** and let each variant plug in through a narrow trait seam (`ChatTransport::establish`, `FrameCodec`, `SessionLeg::registry`). Hoist identical delegation/boilerplate into a generic helper rather than re-declaring it per variant. Do **NOT** collapse genuinely divergent bodies — different protocol/crypto/auth (`establish`, the blob legs, pairing-vs-login) — into one function behind an `if variant` / `match` branch: that's a false dedup that couples things that differ essentially and grows worse with each new case. Share only what is literally identical; keep the divergent parts in their own per-variant files.
+- **Dedup at the seam, not the surface**: when two variants share a lifecycle (e.g. the mobile `direct` vs `relay` chat legs in `app/ios/ffi/src/transport/`), unify that lifecycle **once** and let each variant plug in through a narrow trait seam (`ChatTransport::establish`, `FrameCodec`, `SessionLeg::registry`). Hoist identical delegation/boilerplate into a generic helper rather than re-declaring it per variant. Do **NOT** collapse genuinely divergent bodies — different protocol/crypto/auth (`establish`, the blob legs, pairing-vs-login) — into one function behind an `if variant` / `match` branch: that's a false dedup that couples things that differ essentially and grows worse with each new case. Share only what is literally identical; keep the divergent parts in their own per-variant files.
 - **Secure**: Encrypted secret storage, input leak detection, least-privilege networking and credential injection
 - **Governable**: All Skill/Tool/extensions must carry source, version, hash, trust level, and capability declarations; selection and execution are auditable
 - **Observable**: Full call-chain tracing; Job system manages all async operation states; supports session replay, trace forking and rollback; logs/traces record only sanitized placeholders and summaries
@@ -210,11 +210,11 @@ For non-module-crate topics, read the relevant doc before touching that area. [`
 
 - [`docs/webui.md`](docs/webui.md) — embedded React dashboard (`app/web/`), pnpm/Vite workflow, OpenAPI codegen, Tailwind v4 design tokens.
 - [`docs/web-chat.md`](docs/web-chat.md) — web chat UI **feature** reference (`app/web/src/pages/ChatPage.tsx` + `app/web/src/pages/chat/`): conversations/folders/pin, composer + attachments + model switch, slash-command completion, input-history ring, the interjection queue, thread/turn rendering, and the WS data-flow backbone.
-- [`docs/cron-groups.md`](docs/cron-groups.md) — collapsing a cron job's fire sessions into one chat-list row. The grouping is **derived** from `TriggerSource::Cron { cron_job_id }`, never a `session_folders` row — read the "Why nothing is stored" section before proposing the folder-row design again.
+- [`docs/cron-groups.md`](docs/cron-groups.md) — collapsing a cron job's fire sessions into one chat-list row. The grouping is **derived** from `TriggerSource::Cron(CronTrigger { cron_job_id, .. })`, never a `session_folders` row — read the "Why nothing is stored" section before proposing the folder-row design again.
 - [`docs/sync-protocol.md`](docs/sync-protocol.md) — chat sync protocol v2 (one cursor, one sync call, three data planes): the `sync`/point-lookup REST surface, the `SubscribeState`/`Gap` wire frames, the client sync loop + outbox, and rebase/gap handling. [`docs/CONTEXT.md`](docs/CONTEXT.md) is its terminology glossary (canonical names + retired-alias smells).
 - [`docs/bench-web.md`](docs/bench-web.md) — standalone read-only viewer (`bench/bench-web`) for bench `results/` + agent `trace/` artifacts; spine model + per-bench adapters, ts-rs gate.
 - [`docs/sidecars.md`](docs/sidecars.md) — embedded JS sidecars (`sidecars/channel/*`, `sidecars/tool/*`), bundling/install pipeline, domain registration, and the browser sidecar (CDDM wrapper, security trade-offs, docker mode).
-- [`docs/modules/storage.md`](docs/modules/storage.md) — sqlite storage; deletable tables use plain `DELETE` (no soft-delete tombstones), except `cron_jobs` and `deck_cards`, which soft-delete into user-visible recycle bins via `deleted_at` (`deck_cards` alone adds a user-triggered `purge` hard delete).
+- [`docs/modules/storage.md`](docs/modules/storage.md) — SQLite layout, [database compatibility](docs/modules/storage.md#schema-baseline-and-migrations) and [deletion policy](docs/modules/storage.md#deletion-policy). Sessions and transcripts are retained. Cron jobs, deck cards, projects, issues and project agents have domain-specific removal rules.
 - [`docs/fuzzing.md`](docs/fuzzing.md) — `baybo-security` cargo-fuzz harness and targets.
 - [`docs/testing.md`](docs/testing.md) — test layout, `test-support` gating, shared fixtures.
 - [`docs/releasing.md`](docs/releasing.md) — cutting a CLI release: the version-bump PR, what `release.yml` does and why, `install.sh`, and the mistakes earlier releases made.
