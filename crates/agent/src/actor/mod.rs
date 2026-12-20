@@ -731,7 +731,7 @@ impl AgentActor {
     ) -> anyhow::Result<()> {
         let turn_input = TurnInput::IssueRun(IssueRunInput {
             run_id: run_id.clone(),
-            briefed_at: Some(briefed_at),
+            briefed_at,
             // The turn records the brief as written; the context gets the
             // framed spelling of the same thing. Same ordering either way.
             brief: baybo_model::prose_with_media(brief.to_string(), &files),

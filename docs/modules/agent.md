@@ -390,9 +390,8 @@ A terminal Turn supplies the queued settlement before claim, including
 an operator stop or budget stop. An active or unreadable Turn leaves
 the run queued. `SystemCrash` and `ParentCancelled` retain the shutdown
 recovery path. The [Turn input](turn.md#row-format)
-retains the original brief time for comment follow-up. For legacy inputs
-the router falls back to Turn creation time, which can miss a comment
-between the brief read and Turn creation.
+retains the original brief time for comment follow-up, including comments
+made during checkout.
 
 ### Actor-side slash commands
 

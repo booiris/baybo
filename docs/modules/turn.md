@@ -39,10 +39,9 @@ and subagent notifications share `ContentInput`. Stuck and failed turns share
 identical fields. Round-trip tests compare the stored fields with the public
 Serde representation after removing its tag. Nested tags in cron payloads survive.
 
-New `IssueRunInput` records include `briefed_at`, the instant the dispatcher
+`IssueRunInput` requires `briefed_at`, the instant the dispatcher
 read the card. This lets [Project settlement](project.md#the-run-ledger)
-recover the original comment window after a restart. Older inputs without
-this field still decode and re-encode without it.
+recover the original comment window after a restart.
 
 Input and output use [independent compression and deduplication](storage.md#large-json-payloads-use-online-zstd-storage).
 Changing status or completing a turn leaves its input untouched.

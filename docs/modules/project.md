@@ -1617,7 +1617,7 @@ this crate’s operations.
 
 `briefed_at` is handed straight back from `IssueRunEvent` — the executor carries
 it into the Turn input so that a re-delivery after a failed settlement
-can recover the original window. Older Turns use their creation time as a fallback. See the follow-up window below.
+can recover the original window. See the follow-up window below.
 
 `RunOutcome` is the whole of what the executor decides — it watched the turn, so
 `status`, `error` and `stopped_by_a_human` are its answers — and what those cost

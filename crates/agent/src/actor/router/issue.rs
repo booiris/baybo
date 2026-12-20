@@ -225,9 +225,7 @@ async fn retry_settlement<F, Fut>(
 
 fn run_brief_time(turn: &Turn, run: &IssueRunRow) -> Option<chrono::DateTime<chrono::Utc>> {
     match &turn.input {
-        TurnInput::IssueRun(input) if input.run_id == run.id => {
-            Some(input.briefed_at.unwrap_or(turn.created_at))
-        }
+        TurnInput::IssueRun(input) if input.run_id == run.id => Some(input.briefed_at),
         _ => None,
     }
 }
@@ -837,7 +835,7 @@ mod tests {
                 baybo_model::TriggerKind::Issue,
                 TurnInput::IssueRun(IssueRunInput {
                     run_id: run.id.clone(),
-                    briefed_at: Some(run.created_at),
+                    briefed_at: run.created_at,
                     brief: Vec::new(),
                 }),
                 None,
@@ -1083,7 +1081,7 @@ mod tests {
                 baybo_model::TriggerKind::Issue,
                 TurnInput::IssueRun(IssueRunInput {
                     run_id: first.id.clone(),
-                    briefed_at: Some(first.created_at),
+                    briefed_at: first.created_at,
                     brief: Vec::new(),
                 }),
                 None,
@@ -1194,7 +1192,7 @@ mod tests {
                 baybo_model::TriggerKind::Issue,
                 TurnInput::IssueRun(IssueRunInput {
                     run_id: run.id.clone(),
-                    briefed_at: Some(run.created_at),
+                    briefed_at: run.created_at,
                     brief: Vec::new(),
                 }),
                 None,

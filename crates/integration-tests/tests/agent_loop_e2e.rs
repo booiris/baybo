@@ -5613,7 +5613,7 @@ async fn an_issue_run_executes_as_its_own_kind_of_turn() {
         .expect("the run opened a turn of its own kind");
     assert!(
         matches!(&run_turn.input, baybo_turn::TurnInput::IssueRun(input)
-        if input.run_id == run_id && input.briefed_at == Some(briefed_at))
+        if input.run_id == run_id && input.briefed_at == briefed_at)
     );
     assert!(
         run_turn.is_terminal(),

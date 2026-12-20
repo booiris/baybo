@@ -414,6 +414,12 @@ An empty title preserves the prompt preview. Use `UTC` for jobs that predate
 timezones and `false` for fire sessions that predate `trigger.conversation`.
 Store explicit project rules, blob read tokens, deck sizes and cost reasons.
 
+Issue run Turn inputs require `briefed_at`. Before switching binaries, stop
+old writers and back up the database. For settled runs whose original brief
+time was never recorded, use the Turn creation time as an approximation.
+Update both inline and payload-backed inputs, preserving sub-microsecond
+precision. Old readers reject the added field.
+
 `init_db` applies `ADD_COLUMNS` before installing views, indexes and triggers.
 The list starts empty at this baseline. Add future columns to both the
 table definition and the list. `AddColumn::apply` uses `pragma_table_xinfo`
