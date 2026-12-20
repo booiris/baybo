@@ -31,6 +31,32 @@ pub(crate) async fn settle_run(
     Ok(Some(settled))
 }
 
+/// Retry only a failed conditional write. Either committed or lost ends the retry.
+pub async fn retry_settlement<F, Fut>(
+    run: &IssueRunRow,
+    shutdown: impl std::future::Future<Output = ()>,
+    mut error: crate::ProjectError,
+    retry: F,
+) where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+    tokio::pin!(shutdown);
+    loop {
+        tracing::warn!(run_id = %run.id, %error, "retrying settlement with the original result");
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => return,
+            _ = tokio::time::sleep(RETRY_DELAY) => {}
+        }
+        match retry().await {
+            Ok(_) => return,
+            Err(next) => error = next,
+        }
+    }
+}
+
 /// Append one entry addressed by the run that caused it.
 ///
 /// Built from the run row rather than re-read by number: the row carries

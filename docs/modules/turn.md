@@ -269,6 +269,13 @@ other processes have independent lifetimes.
 
 ### Recovery
 
+`TurnLifecycle::latest_issue_run(session, run_id)` reads the session with
+the [complete recovery query](storage.md#transaction-boundaries), newest
+first by creation time and Turn ID. It matches the typed `IssueRun` input
+and returns the Turn and original brief timestamp together. An active or
+interrupted match takes precedence over an older terminal match. Errors
+propagate to [Project](project.md#the-run-ledger) and the live waiter.
+
 The state-machine and storage shape support recovery of non-terminal turns
 (`Pending` / `InProgress` / `Stuck`). `baybo_agent::recovery` owns the cross-table
 repair because it has both turn and trace stores:

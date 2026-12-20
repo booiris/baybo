@@ -90,7 +90,7 @@ pub fn build(config: DispatchConfig) -> (RunDispatch, mpsc::Receiver<IssueRunEve
         let config = Arc::clone(&config);
         let tx = tx.clone();
         tokio::spawn(async move {
-            if let Some(event) = prepare(&config, run).await
+            if let Some(event) = prepare(&config, run, tx.closed()).await
                 && let Err(e) = tx.send(event).await
             {
                 tracing::warn!(error = %e, "issue run could not reach its executor");
@@ -101,7 +101,11 @@ pub fn build(config: DispatchConfig) -> (RunDispatch, mpsc::Receiver<IssueRunEve
     (dispatch, rx)
 }
 
-async fn prepare(config: &DispatchConfig, run: IssueRunRow) -> Option<IssueRunEvent> {
+async fn prepare(
+    config: &DispatchConfig,
+    run: IssueRunRow,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Option<IssueRunEvent> {
     let DispatchConfig {
         store,
         agents,
@@ -144,26 +148,19 @@ async fn prepare(config: &DispatchConfig, run: IssueRunRow) -> Option<IssueRunEv
         Ok(root) => root,
         Err(e) => {
             tracing::warn!(run = %run.id, error = %e, "could not open the issue's checkout");
-            // Settle here too: nothing downstream will ever see this run, so
-            // nothing downstream can settle it, and a card that shimmers
-            // forever is the alternative. Through the same path as every
-            // other settle, so the board hears it and the timeline says why.
-            if let Err(settling) = crate::settle::settle_run(
-                store,
-                events,
-                // No checkout means no tool could have parked a prompt.
-                None,
-                &run,
-                baybo_store::project::RunSettlement {
-                    expected: RunStatus::Queued,
-                    actor: IssueActor::System,
-                    status: RunStatus::Failed,
-                    error: Some(e.to_string()),
-                },
-            )
-            .await
-            {
-                tracing::error!(run = %run.id, error = %settling, "could not settle a run whose checkout failed");
+            let settlement = baybo_store::project::RunSettlement {
+                expected: RunStatus::Queued,
+                actor: IssueActor::System,
+                status: RunStatus::Failed,
+                error: Some(e.to_string()),
+            };
+            let settle = || async {
+                crate::settle::settle_run(store, events, None, &run, settlement.clone())
+                    .await
+                    .map(|row| row.is_some())
+            };
+            if let Err(error) = settle().await {
+                crate::settle::retry_settlement(&run, shutdown, error, settle).await;
             }
             return None;
         }

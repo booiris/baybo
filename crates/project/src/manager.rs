@@ -19,12 +19,12 @@ use baybo_store::{AgentProfileStore, BlobStore};
 use baybo_workspace::WorkspacePaths;
 use chrono::{DateTime, Utc};
 
-use crate::CommentDelivery;
 use crate::attachments::{self, AttachmentRequest};
 use crate::budget::Headroom;
 use crate::error::{ProjectError, Result};
 use crate::events::ProjectEvents;
 use crate::runs::{RunOutcome, Transition, ledger_entry, triggers_run};
+use crate::{CommentDelivery, RunRecovery};
 
 /// The columns a card's branch may be merged from.
 ///
@@ -363,6 +363,8 @@ pub struct ProjectManager {
     merging: tokio::sync::Mutex<()>,
     /// Optional closer for prompts abandoned by settled runs.
     prompts: parking_lot::Mutex<Option<Arc<dyn crate::CardPromptCloser>>>,
+    /// Retry unreadable evidence or a failed recovery write on the next board tick.
+    pending_recovery: parking_lot::Mutex<HashMap<IssueRunId, ProjectId>>,
     /// What interrupts a live run. See [`crate::IssueRunStopper`].
     stopper: Arc<dyn crate::IssueRunStopper>,
     /// Runs already told to stop, so the driver's next pass does not tell
@@ -390,6 +392,14 @@ pub fn no_stopper() -> Arc<dyn crate::IssueRunStopper> {
 
     #[async_trait::async_trait]
     impl crate::IssueRunStopper for StopNothing {
+        async fn recover_run(
+            &self,
+            _: &SessionId,
+            _: &IssueRunId,
+        ) -> std::result::Result<crate::RunRecovery, String> {
+            Ok(crate::RunRecovery::Resume)
+        }
+
         async fn stop_run(
             &self,
             _session: &baybo_model::SessionId,
@@ -438,6 +448,7 @@ impl ProjectManager {
             leadless: parking_lot::Mutex::default(),
             merging: tokio::sync::Mutex::new(()),
             prompts: parking_lot::Mutex::default(),
+            pending_recovery: parking_lot::Mutex::default(),
             stopper,
             stopping: parking_lot::Mutex::default(),
         }
@@ -766,6 +777,7 @@ impl ProjectManager {
     ///
     /// Returns how many cards it moved, for the tests and the log.
     pub async fn drive(&self, project: &ProjectId) -> usize {
+        self.retry_recovery(project).await;
         // One board at a time, process-wide. Reading the load and acting on
         // it is not atomic against the store, and three runs settling
         // together would otherwise each see the other two's slots as free
@@ -1216,6 +1228,9 @@ impl ProjectManager {
         let Some(parked) = crate::runs::unsettled(runs) else {
             return true;
         };
+        if self.pending_recovery.lock().contains_key(&parked.id) {
+            return false;
+        }
         if !crate::runs::parked_by_a_block(parked, issue) {
             return true;
         }
@@ -1651,21 +1666,14 @@ impl ProjectManager {
         if started.is_some_and(|started| started.id == parked.id) {
             return;
         }
-        // Re-check current gates; the run claim resolves concurrent redispatches.
-        if self.card_for(&parked).await.is_none() {
-            return;
-        }
         match parked.status {
             RunStatus::Queued => {
-                tracing::info!(
-                    issue = issue.number,
-                    run = %parked.id,
-                    "unblocked; handing its parked run back out"
-                );
-                (self.dispatch)(parked);
+                self.resume_queued(parked).await;
             }
             RunStatus::Held => {
-                if let Err(e) = self.release_held_runs(&issue.project_id).await {
+                if self.card_for(&parked).await.is_some()
+                    && let Err(e) = self.release_held_runs(&issue.project_id).await
+                {
                     tracing::error!(issue = issue.number, error = %e, "could not release held runs after an unblock");
                 }
             }
@@ -2270,6 +2278,74 @@ impl ProjectManager {
         Ok(count)
     }
 
+    async fn retry_recovery(&self, project: &ProjectId) {
+        let pending: Vec<_> = self
+            .pending_recovery
+            .lock()
+            .iter()
+            .filter(|(_, board)| *board == project)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if pending.is_empty() || self.writable_project(project).await.is_err() {
+            return;
+        }
+        for id in pending {
+            match self.store.get_run(&id).await {
+                Ok(Some(run)) if run.status == RunStatus::Queued => {
+                    self.resume_queued(run).await;
+                }
+                Ok(_) => {
+                    self.pending_recovery.lock().remove(&id);
+                }
+                Err(_) => tracing::warn!(run = %id, "could not retry run recovery"),
+            }
+        }
+    }
+
+    async fn resume_queued(&self, run: IssueRunRow) -> bool {
+        if let Some(session) = &run.session_id {
+            match self.stopper.recover_run(session, &run.id).await {
+                Ok(RunRecovery::Resume) => {
+                    self.pending_recovery.lock().remove(&run.id);
+                }
+                Ok(RunRecovery::Finished {
+                    briefed_at,
+                    outcome,
+                }) => {
+                    // Only branch discovery needs the path. A finished card may
+                    // already have reclaimed its tree.
+                    let root =
+                        crate::worktree::worktree_root(&self.paths, &run.project_id, run.number);
+                    match self
+                        .finish_in_state(&run, &root, briefed_at, RunStatus::Queued, outcome)
+                        .await
+                    {
+                        Ok(_) => {
+                            self.pending_recovery.lock().remove(&run.id);
+                        }
+                        Err(_) => {
+                            tracing::warn!(run = %run.id, "could not commit recovered result; retrying next tick");
+                            self.pending_recovery.lock().insert(run.id, run.project_id);
+                        }
+                    }
+                    return false;
+                }
+                prior => {
+                    if prior.is_err() {
+                        tracing::warn!(run = %run.id, "could not read prior execution; leaving run queued");
+                    }
+                    self.pending_recovery.lock().insert(run.id, run.project_id);
+                    return false;
+                }
+            }
+        }
+        if self.card_for(&run).await.is_none() {
+            return false;
+        }
+        (self.dispatch)(run);
+        true
+    }
+
     async fn resume_project_runs(&self, project: &ProjectId) -> Result<usize> {
         self.writable_project(project).await?;
         let mut count = 0;
@@ -2277,12 +2353,9 @@ impl ProjectManager {
             if run.status != RunStatus::Queued {
                 continue;
             }
-            // The shared verdict parks blocked rows and settles exhausted recovery.
-            if self.card_for(&run).await.is_none() {
-                continue;
+            if self.resume_queued(run).await {
+                count += 1;
             }
-            count += 1;
-            (self.dispatch)(run);
         }
         match self.release_held_runs(project).await {
             Ok(released) => count += released,

@@ -2896,6 +2896,7 @@ async fn a_board_that_was_never_archived_is_not_re_dispatched_by_a_restore() {
 struct FaultyStore {
     inner: Arc<dyn baybo_store::project::ProjectStore>,
     fail_next_settlement: std::sync::atomic::AtomicBool,
+    attempts: Option<tokio::sync::mpsc::UnboundedSender<RunSettlement>>,
 }
 
 macro_rules! forwards_everything_else {
@@ -2908,6 +2909,7 @@ macro_rules! forwards_everything_else {
                 ))
             }
             async fn settle_run(&self, id: &IssueRunId, settlement: &RunSettlement) -> StoreResult<Option<IssueRunRow>> {
+                if let Some(attempts) = &self.attempts { let _ = attempts.send(settlement.clone()); }
                 if self.fail_next_settlement.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     return Err(baybo_store::StorageError::Storage("append failed".into()));
                 }
@@ -3002,6 +3004,7 @@ async fn a_board_that_cannot_read_its_holds_still_reports_what_it_re_drove() {
     let manager = ProjectManager::new(
         Arc::new(FaultyStore {
             inner: f.store.clone(),
+            attempts: None,
             fail_next_settlement: false.into(),
         }),
         Arc::clone(&f.agents),
@@ -5880,6 +5883,14 @@ struct RecordingStopper {
 
 #[async_trait::async_trait]
 impl baybo_project::IssueRunStopper for RecordingStopper {
+    async fn recover_run(
+        &self,
+        _: &SessionId,
+        _: &IssueRunId,
+    ) -> Result<baybo_project::RunRecovery, String> {
+        Ok(baybo_project::RunRecovery::Resume)
+    }
+
     async fn stop_run(
         &self,
         session: &SessionId,
@@ -6133,6 +6144,82 @@ async fn cancelling_a_run_that_never_started_says_so_on_the_card() {
 }
 
 #[tokio::test]
+async fn failed_recovery_commit_waits_for_the_driver_and_yields_to_a_winner() {
+    for operator_wins in [false, true] {
+        let (f, p, _, run) = card_being_worked().await;
+        let db = baybo_storage::Store::open(f._workspace.path().join("storage.db"))
+            .await
+            .unwrap();
+        let turns = Arc::new(baybo_turn::TurnLifecycle::new(db.turn));
+        let turn = turns
+            .start_turn(
+                SessionId::from("sess-1"),
+                baybo_model::TriggerKind::Issue,
+                baybo_turn::TurnInput::IssueRun(baybo_turn::IssueRunInput {
+                    run_id: run.id.clone(),
+                    briefed_at: run.created_at,
+                    brief: vec![],
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        turns.start(&turn.id).await.unwrap();
+        turns.fail(&turn.id, "original").await.unwrap();
+        let (tx, mut announced) = tokio::sync::mpsc::unbounded_channel();
+        let manager = ProjectManager::new(
+            Arc::new(FaultyStore {
+                inner: f.store.clone(),
+                fail_next_settlement: true.into(),
+                attempts: None,
+            }),
+            f.agents.clone(),
+            f.blobs.clone(),
+            f.paths.clone(),
+            Arc::new(RecordingEvents(tx)),
+            Arc::new(|_| panic!("recovery must not dispatch a terminal run")),
+            baybo_project::turn_run_stopper(turns),
+        );
+        assert_eq!(manager.resume_unsettled_runs().await.unwrap(), 0);
+        assert_eq!(
+            f.store.get_run(&run.id).await.unwrap().unwrap().status,
+            RunStatus::Queued
+        );
+        // Requeue itself announces the interruption and row change.
+        assert_eq!(
+            announced.try_recv().unwrap(),
+            format!("timeline {} #1", p.id)
+        );
+        assert_eq!(announced.try_recv().unwrap(), format!("run {} #1", p.id));
+        assert!(announced.try_recv().is_err());
+        if operator_wins {
+            f.manager.cancel_run(&p.id, 1).await.unwrap();
+        }
+        manager.drive(&p.id).await;
+        manager.drive(&p.id).await;
+        let row = f.store.get_run(&run.id).await.unwrap().unwrap();
+        if operator_wins {
+            assert_eq!(row.status, RunStatus::Cancelled);
+        } else {
+            assert_eq!(row.status, RunStatus::Failed);
+            assert_eq!(row.error.as_deref(), Some("original"));
+            assert_eq!(announced.try_recv().unwrap(), format!("run {} #1", p.id));
+            assert_eq!(
+                announced.try_recv().unwrap(),
+                format!("timeline {} #1", p.id)
+            );
+        }
+        assert!(announced.try_recv().is_err());
+        let timeline = f.manager.timeline(&p.id, 1).await.unwrap();
+        let entries = settled_entries(&timeline);
+        assert_eq!(entries.len(), 1);
+        let fact = f.settlement_event(&run).await;
+        assert_eq!(fact.outcome, row.status.outcome().unwrap());
+        assert_eq!(fact.timeline_id, entries[0].id);
+    }
+}
+
+#[tokio::test]
 async fn settlement_retries_only_the_write_and_only_the_winner_notifies_or_wakes() {
     let (f, p, _, run) = card_being_worked().await;
     f.manager
@@ -6144,6 +6231,7 @@ async fn settlement_retries_only_the_write_and_only_the_winner_notifies_or_wakes
     let manager = ProjectManager::new(
         Arc::new(FaultyStore {
             inner: f.store.clone(),
+            attempts: None,
             fail_next_settlement: true.into(),
         }),
         f.agents.clone(),
@@ -6591,8 +6679,7 @@ impl baybo_project::ProjectEvents for RecordingEvents {
     }
 }
 
-#[tokio::test]
-async fn a_run_whose_checkout_cannot_be_cut_says_so_instead_of_shimmering() {
+async fn missing_repo() -> (Fixture, ProjectRow, IssueRunRow) {
     let f = fixture().await;
     let p = f.manager.create_project(new_project("p")).await.expect("p");
     let dev = seed_agent(&f, &p.id, "dev-1", AgentFramework::Baybo).await;
@@ -6614,7 +6701,163 @@ async fn a_run_whose_checkout_cannot_be_cut_says_so_instead_of_shimmering() {
     tokio::fs::remove_dir_all(&p.workdir)
         .await
         .expect("take the repository away");
+    (f, p, run)
+}
 
+struct CheckoutFailure {
+    fixture: Fixture,
+    project: ProjectRow,
+    run: IssueRunRow,
+    original: RunSettlement,
+    writes: tokio::sync::mpsc::UnboundedReceiver<RunSettlement>,
+    announced: tokio::sync::mpsc::UnboundedReceiver<String>,
+    prepared: tokio::sync::mpsc::Receiver<baybo_project::IssueRunEvent>,
+}
+
+async fn rejected_checkout_settlement() -> CheckoutFailure {
+    let (f, p, run) = missing_repo().await;
+    let (tx, mut announced) = tokio::sync::mpsc::unbounded_channel();
+    let (attempts, mut writes) = tokio::sync::mpsc::unbounded_channel();
+    let (dispatch, prepared) = baybo_project::dispatch::build(baybo_project::DispatchConfig {
+        store: Arc::new(FaultyStore {
+            inner: f.store.clone(),
+            fail_next_settlement: true.into(),
+            attempts: Some(attempts),
+        }),
+        agents: f.agents.clone(),
+        blobs: f.blobs.clone(),
+        events: Arc::new(RecordingEvents(tx)),
+        paths: f.paths.clone(),
+        user_id: "owner".to_owned(),
+        channel: baybo_model::ChannelType::owner(),
+    });
+    dispatch(run.clone());
+    drop(dispatch);
+    let original = writes.recv().await.unwrap();
+    assert!(announced.try_recv().is_err());
+    assert!(original.error.is_some());
+    assert_eq!(original.expected, RunStatus::Queued);
+    assert_eq!(original.status, RunStatus::Failed);
+    CheckoutFailure {
+        fixture: f,
+        project: p,
+        run,
+        original,
+        writes,
+        announced,
+        prepared,
+    }
+}
+
+async fn advance_retry() {
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn checkout_retry_yields_to_operator_cancellation() {
+    let CheckoutFailure {
+        fixture: f,
+        project: p,
+        run,
+        original,
+        mut writes,
+        mut announced,
+        mut prepared,
+    } = rejected_checkout_settlement().await;
+    f.manager.cancel_run(&p.id, 1).await.unwrap();
+    advance_retry().await;
+    assert!(prepared.recv().await.is_none());
+    assert_eq!(writes.recv().await, Some(original));
+    assert!(writes.recv().await.is_none());
+    assert!(announced.try_recv().is_err());
+    assert_eq!(
+        f.store.get_run(&run.id).await.unwrap().unwrap().status,
+        RunStatus::Cancelled
+    );
+    let timeline = f.manager.timeline(&p.id, 1).await.unwrap();
+    let entries = settled_entries(&timeline);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actor, IssueActor::User);
+    let fact = f.settlement_event(&run).await;
+    assert_eq!(fact.timeline_id, entries[0].id);
+    assert_eq!(
+        fact.outcome,
+        baybo_store::project::IssueRunOutcome::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn checkout_retry_stops_when_executor_closes() {
+    let CheckoutFailure {
+        fixture: f,
+        run,
+        mut writes,
+        mut announced,
+        mut prepared,
+        ..
+    } = rejected_checkout_settlement().await;
+    prepared.close();
+    advance_retry().await;
+    assert!(writes.recv().await.is_none());
+    assert!(announced.try_recv().is_err());
+    assert_eq!(
+        f.store.get_run(&run.id).await.unwrap().unwrap().status,
+        RunStatus::Queued
+    );
+}
+
+#[tokio::test]
+async fn acceptance_checkout_failure_retries_a_transient_settlement_error() {
+    let CheckoutFailure {
+        fixture: f,
+        project: p,
+        run,
+        original,
+        mut writes,
+        mut announced,
+        mut prepared,
+    } = rejected_checkout_settlement().await;
+    advance_retry().await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), prepared.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(writes.recv().await, Some(original.clone()));
+    assert!(writes.recv().await.is_none());
+    assert_eq!(announced.try_recv().unwrap(), format!("run {} #1", p.id));
+    assert_eq!(
+        announced.try_recv().unwrap(),
+        format!("timeline {} #1", p.id)
+    );
+    assert!(announced.try_recv().is_err());
+    let runs = f.manager.list_runs(&p.id, 1).await.unwrap();
+    assert_eq!(runs[0].status, RunStatus::Failed);
+    assert_eq!(runs[0].error, original.error);
+    let timeline = f.manager.timeline(&p.id, 1).await.unwrap();
+    let entries = settled_entries(&timeline);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actor, IssueActor::System);
+    assert_eq!(
+        entries[0].body,
+        IssueEventBody::RunSettled {
+            run_id: run.id.clone(),
+            attempt: run.attempt,
+            status: RunStatus::Failed,
+            error: original.error
+        }
+    );
+    let event = f.settlement_event(&run).await;
+    assert_eq!(event.outcome, baybo_store::project::IssueRunOutcome::Failed);
+    assert_eq!(event.timeline_id, entries[0].id);
+}
+
+#[tokio::test]
+async fn a_run_whose_checkout_cannot_be_cut_says_so_instead_of_shimmering() {
+    let (f, p, run) = missing_repo().await;
     let (tx, mut announced) = tokio::sync::mpsc::unbounded_channel();
     let (dispatch, _rx) = baybo_project::dispatch::build(baybo_project::DispatchConfig {
         store: Arc::clone(&f.store),

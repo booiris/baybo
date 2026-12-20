@@ -242,6 +242,16 @@ impl TurnStore for SqliteTurnStore {
         .await
     }
 
+    async fn list_by_session_for_recovery(&self, session_id: &SessionId) -> Result<Vec<TurnRow>> {
+        self.collect(
+            "turns.list_by_session_for_recovery",
+            RowDecoder::complete,
+            "SELECT * FROM turns_read WHERE session_id = ?1".to_string(),
+            vec![Value::from(session_id.as_str().to_string())],
+        )
+        .await
+    }
+
     async fn list_active_by_session(&self, session_id: &SessionId) -> Result<Vec<TurnRow>> {
         self.collect(
             "turns.list_active_by_session",
@@ -976,6 +986,54 @@ mod tests {
         let j = test_turn();
         let err = store.transition(update(&j, "pending")).await.unwrap_err();
         assert!(matches!(err, StorageError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn issue_run_recovery_never_treats_a_damaged_turn_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::open(dir.path().join("test.db")).await.unwrap();
+        let store = std::sync::Arc::new(SqliteTurnStore::new(pool));
+        let run = baybo_model::IssueRunId::generate();
+        let turn = Turn::new(
+            SessionId::from("issue"),
+            TriggerKind::Issue,
+            TurnInput::IssueRun(baybo_turn::IssueRunInput {
+                run_id: run.clone(),
+                briefed_at: chrono::Utc::now(),
+                brief: vec![],
+            }),
+            None,
+        );
+        create(&store, &turn).await;
+        let lifecycle = baybo_turn::TurnLifecycle::new(store.clone());
+        assert!(
+            lifecycle
+                .latest_issue_run(&turn.session_id, &run)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        store
+            .pool
+            .interact_write("test.damage_turn", |conn| {
+                conn.execute("UPDATE turns SET created_subus_ns = 1000", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_by_session(&turn.session_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            lifecycle
+                .latest_issue_run(&turn.session_id, &run)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

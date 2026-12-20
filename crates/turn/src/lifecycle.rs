@@ -420,6 +420,24 @@ impl TurnLifecycle {
         Ok(turns)
     }
 
+    /// The newest execution of this run in its assigned session. A later
+    /// interrupted attempt supersedes even an earlier terminal one.
+    pub async fn latest_issue_run(
+        &self,
+        session: &SessionId,
+        run: &baybo_model::IssueRunId,
+    ) -> Result<Option<(Turn, chrono::DateTime<Utc>)>> {
+        let mut rows = self.store.list_by_session_for_recovery(session).await?;
+        rows.sort_by_key(|row| std::cmp::Reverse((row.header.created_at, row.header.id)));
+        for row in rows {
+            let turn = Turn::from_row(row)?;
+            if let Some(at) = turn.issue_run_briefed_at(run) {
+                return Ok(Some((turn, at)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Per-session turn aggregates (count + latest status kind) in one
     /// grouped store query — list surfaces use this instead of a
     /// `list_by_session` fan-out across every session.
