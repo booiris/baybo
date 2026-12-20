@@ -3,8 +3,9 @@
 [`SuperAgentManager`](../../crates/super-agent/src/lib.rs) in `baybo-super-agent`
 tracks commitments across Turns. The [SQLite adapter](storage.md#super-agent-work) persists each
 transition. This covers steps 03 and 05 of the [implementation plan](../todo/work.md#implementation-plan).
-Only tests drive it today. No Gateway service, Home writer, subscription,
-Cron target or public API starts here. Project issues retain their own lifecycle
+Only tests drive the Worker today. [Cron](cron.md#durable-handoff-to-super-agent)
+can commit a targeted alarm to the log. No scheduler consumes it here yet.
+Home delivery and public intake remain future work. Project issues retain their own lifecycle
 and [Task](task.md) remains a session checklist.
 
 ## Caller contract
@@ -75,11 +76,9 @@ and the **same** process-wide Turn lifecycle, including the cancellation registr
    no targeted execution. Only `Some(Exited)` confirms exit for a target.
    Retry unconfirmed stops on the original lifecycle.
 
-This path assumes one Gateway. Before adding another executor, verify that a
-remote cancellation cannot be mistaken for local exit. If a verification
-answer is stored separately from the claimed range, carry its reference in
-`SuperAgentRunInput` and resolve it before repeating any operation with
-uncertain effects. The current Worker has no such operations.
+This path assumes one Gateway. If another process already persisted a
+cancellation, repeat the matching cancellation on the owning lifecycle to
+signal the live scope. Confirm exit there before releasing the slot.
 
 `TurnOutput::Structured.value` stores a strict version 1 `WorkerOutput`.
 Its `report` is a strict `WorkerReport` and its sibling `body` contains
@@ -112,6 +111,26 @@ numbers are 1 and 2. Each claim freezes at most 64 inputs in
 A valid result consumes only the frozen range. If more input exists, the
 item queues again without a completion or notification for the stale draft.
 A concurrent write forces a reread and reevaluation against the winning row.
+
+**Verification before execution.** `Execution::UncertainEffects` leaves
+`consumed_seq` in place and asks `VerifyEffects`. Pending additions cannot
+wake this question. Only a new assignment through `answer` for its attempt ID
+does so. The first resumed request carries `verification: Some(Verification {
+question_id, answer })` even if the answer is beyond `through_seq`. The Worker
+freezes this reference in the Turn and authorizes `Material::Verification`
+before reading the goal or batch. The trusted reader returns `None` for
+missing or inconclusive evidence. This or a blank response ends the Turn
+without inference. The versioned `unresolved_verification` marker carries
+the question ID outside the model report schema, so reconciliation can
+request verification again after restart. An answer supplies evidence only. It
+cannot grant a capability or classify an interrupted operation as safe to retry.
+
+The reference points to the same assignment retained in the ordered stream.
+Use its sequence to recognize it when it also appears in `inputs`. Only the
+contiguous batch advances the watermark. Redelivery, stop reconstruction and
+safe retries retain the reference until that batch is consumed. A later
+verification question supersedes the previous one. Ordinary questions consume
+their range, so their answers need no separate reference.
 
 Use `redeliver` only after checking liveness of the exact
 [preallocated Turn](turn.md#delivery-and-ownership). It reconstructs the same

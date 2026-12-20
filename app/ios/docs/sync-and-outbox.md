@@ -579,12 +579,14 @@ while the page is not `ready`. Those calls would only queue in the bridge's
 `pending`, and the `ready` that flushes them re-seeds again — the same work
 twice, arriving before React has committed the first pass and can recognise it.
 
-On the reconnect edge the sync runs first (the reconciliation gate), then
-unconfirmed entries resend. A **rebased** sync hides the floor, so each
-unconfirmed entry goes `unknown` and resolves via the per-key point lookup
-(`chatLookupMessage`) — found → released, absent → retry resumes. A lookup error
-leaves the entry `unknown`, and every later reconnect includes that state in the
-same gate; `unknown` is not a terminal parking state.
+On reconnect, ChatStore probes older retryable sends independently of
+the webview sync. A live reply may already have advanced the cursor past
+a persisted user row. A rebased page can also omit that row. In either
+case, `chatLookupMessage` checks the key in the session transcript.
+A match releases the entry. Only the latest lookup can re-arm a send on
+explicit absence, and only while it is still `unknown`. An intervening
+echo stops retries. A lookup error leaves the entry for the next reconnect.
+A new send carried by the dial itself keeps its normal echo window.
 
 Cold-start/foreground adoption applies the same rule before it synthesises a
 missing `SessionIndex` row. A durable outbox entry may belong to a session the

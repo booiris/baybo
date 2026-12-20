@@ -623,6 +623,7 @@ dependencies = [
  "baybo-model",
  "baybo-process",
  "baybo-security",
+ "baybo-storage",
  "baybo-store",
  "baybo-tools",
  "chrono",
@@ -771,6 +772,7 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "baybo-agent",
  "baybo-channels",
  "baybo-cli",

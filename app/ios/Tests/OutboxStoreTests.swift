@@ -119,6 +119,17 @@ struct OutboxStoreTests {
         #expect(outbox.resendExhausted(entry) == false)
     }
 
+    @Test func aLateNegativeLookupCannotRearmAnEchoedSend() throws {
+        send()
+        outbox.markUnknown(platformMsgId: Self.msgId)
+        outbox.markEchoed(platformMsgId: Self.msgId)
+        outbox.resumeSending(platformMsgId: Self.msgId)
+
+        let entry = try #require(stored())
+        #expect(entry.state == .sent)
+        #expect(!outbox.dueForBlindResend(entry))
+    }
+
     /// The lookup proved the key absent: retry resumes IMMEDIATELY (the lookup
     /// itself consumed no transmission, so `lastSentAt` is zeroed).
     @Test func resumeSendingMakesTheEntryDueAtOnce() throws {

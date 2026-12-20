@@ -347,6 +347,7 @@ async fn only_current_answer_and_matching_run_wake_waiters() {
     let mut stale = AttemptId::new();
     for name in ["first", "second"] {
         let req = db.claim(id).await;
+        assert!(req.verification.is_none());
         let ask = report(
             &req,
             Outcome::NeedInput {
@@ -653,4 +654,193 @@ async fn additions_only_update_input_position_and_version() {
         manager.snapshot(id).await.unwrap().state,
         WorkState::Cancelled
     );
+}
+
+#[tokio::test]
+async fn acceptance_verification_answer_reaches_first_resumed_request() {
+    for (initial, added) in [(63, 0), (64, 0), (129, 2)] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Fixture::open(&path).await;
+        let id = db.create("goal").await;
+        let mut sources = vec![db.source("goal").await];
+        for index in 2..=initial {
+            let source = db.source(&format!("material-{index}")).await;
+            assert_eq!(db.manager.assign(id, source, NOW).await.unwrap(), index);
+            sources.push(source);
+        }
+        let original = db.claim(id).await;
+        assert_eq!(original.inputs.len(), initial.min(64) as usize);
+        assert!(original.verification.is_none());
+        for index in 1..=added {
+            let source = db.source(&format!("during-{index}")).await;
+            db.manager.assign(id, source, NOW).await.unwrap();
+            sources.push(source);
+        }
+        let result = db
+            .manager
+            .settle(
+                id,
+                original.attempt,
+                Execution::UncertainEffects,
+                &grant(),
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, Settlement::Applied(Decision::WaitingUser));
+        let question_id = original.attempt.attempt_id;
+        let answer = db.source("verification").await;
+        assert!(db.manager.claim(id, &grant(), NOW).await.unwrap().is_none());
+        assert!(
+            db.manager
+                .answer(id, AttemptId::new(), answer, NOW)
+                .await
+                .is_err()
+        );
+        assert!(db.manager.assign(id, answer, NOW).await.is_err());
+        for _ in 0..2 {
+            assert_eq!(
+                db.manager
+                    .answer(id, question_id, answer, NOW)
+                    .await
+                    .unwrap(),
+                initial + added + 1
+            );
+        }
+        sources.push(answer);
+        let extra = db.source("after answer").await;
+        assert!(
+            db.manager
+                .answer(id, question_id, extra, NOW)
+                .await
+                .is_err()
+        );
+        db.manager.assign(id, extra, NOW).await.unwrap();
+        sources.push(extra);
+        drop(db);
+
+        let db = Fixture::open(&path).await;
+        let revoked = Grant {
+            revision: 2,
+            ..grant()
+        };
+        assert!(matches!(
+            db.manager.claim(id, &revoked, NOW).await,
+            Err(SuperAgentError::Denied)
+        ));
+        let resumed = db.claim(id).await;
+        assert_eq!(resumed.attempt.after_seq, 0);
+        assert_eq!(resumed.attempt.through_seq, 64);
+        assert_eq!(resumed.grant, original.grant);
+        let verification = resumed.verification.as_ref().unwrap();
+        assert_eq!(verification.question_id, question_id);
+        assert_eq!(verification.answer.source_event_id, answer);
+        assert_eq!(verification.answer.input_seq, initial + added + 1);
+        let later = db.source("after claim").await;
+        db.manager.assign(id, later, NOW).await.unwrap();
+        sources.push(later);
+        drop(db);
+
+        let db = Fixture::open(&path).await;
+        let m = &db.manager;
+        assert_eq!(
+            m.redeliver(id, resumed.attempt, &grant(), NOW)
+                .await
+                .unwrap(),
+            resumed
+        );
+        assert!(matches!(
+            m.redeliver(id, resumed.attempt, &revoked, NOW).await,
+            Err(SuperAgentError::Denied)
+        ));
+        let mut req = resumed;
+        let mut seen = Vec::new();
+        loop {
+            assert!(req.inputs.len() <= 64);
+            seen.extend(req.inputs.iter().map(|i| i.source_event_id));
+            let settled = m
+                .settle(id, req.attempt, ready(&req), &grant(), NOW)
+                .await
+                .unwrap();
+            assert_eq!(
+                m.snapshot(id).await.unwrap().consumed_seq,
+                seen.len() as u64
+            );
+            if settled == Settlement::Applied(Decision::Completed) {
+                break;
+            }
+            assert_eq!(settled, Settlement::Applied(Decision::Queued));
+            req = db.claim(id).await;
+            assert!(req.verification.is_none());
+        }
+        assert_eq!(seen, sources);
+    }
+}
+
+#[tokio::test]
+async fn newest_verification_supersedes_old_answer_and_survives_safe_retry_and_stop() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let m = &db.manager;
+    let id = db.create("goal").await;
+    let first = db.claim(id).await;
+    let old = db.source("old").await;
+    m.settle(
+        id,
+        first.attempt,
+        Execution::UncertainEffects,
+        &grant(),
+        NOW,
+    )
+    .await
+    .unwrap();
+    m.answer(id, first.attempt.attempt_id, old, NOW)
+        .await
+        .unwrap();
+    let second = db.claim(id).await;
+    assert_eq!(
+        second.verification.as_ref().unwrap().answer.source_event_id,
+        old
+    );
+    m.settle(
+        id,
+        second.attempt,
+        Execution::UncertainEffects,
+        &grant(),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let answer = db.source("new").await;
+    assert!(
+        m.answer(id, first.attempt.attempt_id, answer, NOW)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        m.answer(id, first.attempt.attempt_id, old, NOW)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(m.claim(id, &grant(), NOW).await.unwrap().is_none());
+    m.answer(id, second.attempt.attempt_id, answer, NOW)
+        .await
+        .unwrap();
+    let third = db.claim(id).await;
+    let verification = third.verification.as_ref().unwrap();
+    assert_eq!(verification.question_id, second.attempt.attempt_id);
+    assert_eq!(verification.answer.source_event_id, answer);
+    m.settle(id, third.attempt, Execution::RetrySafe, &grant(), NOW)
+        .await
+        .unwrap();
+    let later = NOW + Duration::seconds(1);
+    let retry = m.claim(id, &grant(), later).await.unwrap().unwrap();
+    assert_eq!(retry.verification, third.verification);
+    assert_eq!(m.stop(id, later).await.unwrap(), Some(retry.clone()));
+    drop(db);
+    let db = Fixture::open(&path).await;
+    assert_eq!(db.manager.stop(id, later).await.unwrap(), Some(retry));
 }

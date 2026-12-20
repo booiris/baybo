@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::decision::authorized;
 use crate::{
     Decision, Error, Execution, ExecutionRequest, Grant, Outcome, Result, Settlement,
-    SuperAgentManager, WorkState, WorkerReport,
+    SuperAgentManager, Verification, WorkState, WorkerReport,
 };
 
 pub const OUTPUT_VERSION: u32 = 1;
@@ -21,6 +21,15 @@ pub struct WorkerOutput {
 }
 
 impl WorkerOutput {
+    /// Only the trusted reader can produce this outcome. It is outside the
+    /// model report schema so a model cannot classify its own effects.
+    pub fn unresolved_verification(verification: &Verification) -> serde_json::Value {
+        serde_json::json!({
+            "version": OUTPUT_VERSION,
+            "unresolved_verification": verification.question_id,
+        })
+    }
+
     pub fn valid_for(&self, request: &ExecutionRequest) -> bool {
         self.version == OUTPUT_VERSION
             && self
@@ -77,6 +86,14 @@ impl SuperAgentManager {
             return Err(Error::StaleAttempt);
         }
         let execution = match turn.status {
+            TurnStatus::Completed
+                if request.verification.as_ref().is_some_and(|verification| {
+                    matches!(&turn.final_result, Some(TurnOutput::Structured {value})
+                    if *value == WorkerOutput::unresolved_verification(verification))
+                }) =>
+            {
+                Execution::UncertainEffects
+            }
             TurnStatus::Completed => WorkerOutput::from_turn(turn, request)
                 .map_or(Execution::InvalidReport, |o| Execution::Report(o.report)),
             TurnStatus::Failed(_) | TurnStatus::Cancelled(_) => Execution::RetrySafe,

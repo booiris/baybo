@@ -23,5 +23,7 @@ mod streaming_safety;
 mod tool_boundary;
 #[path = "tool_concurrency.rs"]
 mod tool_concurrency;
+#[path = "turn_cancel.rs"]
+mod turn_cancel;
 #[path = "vault_rotation_e2e.rs"]
 mod vault_rotation_e2e;

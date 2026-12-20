@@ -243,6 +243,8 @@ final class OutboxStore {
     /// `lastSentAt` is zeroed so the next sweep treats the entry as due
     /// immediately; the lookup itself consumes no transmission.
     func resumeSending(platformMsgId: String) {
+        // A live echo or a newer transmission can overtake the lookup.
+        guard items[platformMsgId]?.state == .unknown else { return }
         mutate(platformMsgId) { entry in
             entry.state = .sending
             entry.lastSentAt = 0

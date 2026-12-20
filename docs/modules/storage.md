@@ -134,6 +134,14 @@ rendering decision keys on: `user`, `user_interjection`, `issue_brief`, `cron`,
 `user_interjection` renders as a genuine user turn — `ChatMessage::from_user`
 matches it alongside `user`), `platform_msg_id` (client send idempotency key — sync-redelivery dedup, optimistic-row reconciliation, and the outbox durability point lookup), `source_event_id` (nullable durable idempotency key for internal replayable events), and `superseded_by`.
 
+Subscribed sends and outbox recovery look up the newest ordinal for a
+client key. The covering index `idx_session_messages_platform_msg_id` on
+`(session_id, platform_msg_id, ordinal)` includes only nonempty keys.
+The lookup repeats `platform_msg_id <> ''` so SQLite can use the partial
+index even when the key is a bound parameter. The index permits duplicates
+because compaction may retain a key on both the original row and a copy.
+Superseded rows still prove durability.
+
 `source_event_id` is unique per session across the **full** transcript, including
 superseded rows. `append_session_message_idempotent` performs the row insert and
 key claim in one statement, returning `Inserted { ordinal }` or the original
@@ -358,11 +366,11 @@ converted before running this version.
 
 Fields difficult to fully structure (`SessionState.extra`, `Turn.input` / `Turn.final_result`) are stored as JSON. The trace stack stores the entire entity as a JSON `data` blob; queryable fields (`turn_id`, `step_id`, `started_at`, `ended_at`) surface as `GENERATED ALWAYS AS (json_extract(...)) VIRTUAL` columns SQLite keeps in lockstep with `data` automatically — no two-side write contract for the storage layer to enforce. The security requirement still applies: values must already be sanitized before persistence.
 
-For scheduled fires, `CronStore::record_execution_if_job_unchanged` checks the
-source job's schedule/lifecycle columns and `updated_at` version, then inserts
-the execution in one immediate transaction — so a stale pre-edit snapshot
-cannot record an execution carrying superseded prompt/title/timezone; a later
-tick retries from the current row.
+For manual and scheduled fires, `CronStore::record_execution_if_job_unchanged`
+checks the job's lifecycle, slot, target and `updated_at` against the snapshot.
+The execution, event and optional `CronFire` supplied by `baybo-cron` share
+one immediate transaction. With `None`, the job stays untouched even if the
+execution time differs from the planned slot. A stale snapshot writes nothing.
 
 ### Large JSON payloads use online zstd storage
 
@@ -415,6 +423,14 @@ An empty title preserves the prompt preview. Use `UTC` for jobs that predate
 timezones and `false` for fire sessions that predate `trigger.conversation`.
 Store explicit project rules, blob read tokens, deck sizes and cost reasons.
 
+Cron jobs and executions require an explicit [target](model.md#cron-targets).
+For a database that only ever held ordinary Cron jobs, stop old writers
+and back up the database. Set the top-level `target` to `{"kind":"agent_v1"}`
+where it is missing in `cron_jobs.data` and `cron_executions.data`, including
+recycled jobs and historical executions. Verify every row before upgrading.
+For any database with experimental alarms, preserve each original work ID
+and revision. Never infer an execution's target from the current job.
+
 Issue run Turn inputs require `briefed_at`. Before switching binaries, stop
 old writers and back up the database. For settled runs whose original brief
 time was never recorded, use the Turn creation time as an approximation.
@@ -447,6 +463,11 @@ updates by ID and expected `status_kind`. It returns
 or stale update rolls back the associated payload write. The Turn domain
 validates immutable inputs, interprets the winning row and publishes
 lifecycle notifications after commit.
+
+Project execution recovery uses `TurnStore::list_by_session_for_recovery`.
+SQLite uses `RowDecoder::complete` so a damaged Turn cannot disappear and
+authorize another execution. Display lists retain their tolerant decoder.
+Turn owns input decoding and exact run matching.
 
 Operator comments may carry `issue_events.client_msg_id`, a canonical UUID and
 NULL on every non-client event. A partial unique index on
@@ -501,6 +522,16 @@ each source per item. The subject index supplies the frozen assignment range.
 Preserve the log for pending inputs, original decisions and deduplication.
 No attempt history, input list or delivery queue is copied into separate tables.
 
+`WorkStore::latest_answer` reads the latest `WaitingUser` decision before
+the supplied Work version, follows its cause to the ended attempt and loads
+the corresponding claim by key. The first scoped assignment for that item
+after the decision is the answer because no other input can leave
+`WaitingUser`. Both ordered queries use the subject index and return at most
+one row each. Later additions and later decisions cannot replace that answer
+for the original version. Super Agent compares the claim's upper bound with
+the consumed position to identify [pending verification](super-agent.md#decisions-and-recovery).
+This uses existing version 1 events and needs no schema change or backfill.
+
 ### Business event log
 
 The shared log records facts that need ordered recovery or independent readers.
@@ -508,6 +539,12 @@ The domain owns its current state, authorization and conditional writes.
 [Project settlement](project.md#observing-a-run) is the first production
 producer. The conditional ledger update, timeline entry and event share
 one transaction. Existing settlements are not backfilled.
+[Cron execution recording](cron.md#durable-handoff-to-super-agent) publishes
+`CronExecutionRecorded` v1 in the conditional insert transaction. Existing
+executions have no event backfill. The `cron_jobs.data` and `cron_executions.data`
+columns store the model snapshots directly. The [rollout constraints](cron.md#rollout-and-rollback)
+apply before enabling registration or rolling back.
+
 The Super Agent adapter publishes Work events when called. Gateway dispatch
 and [additional producers](../todo/event-log.md#adoption-and-verification)
 remain pending.

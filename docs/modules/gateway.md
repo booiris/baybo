@@ -959,8 +959,12 @@ highest persisted ordinal the scan covered, visible or not; `null` iff
 the session is empty); control events are selected at `>=` the cursor so
 anchored-at-cursor rows re-deliver and dedup client-side by `n<seq>`.
 `GET /v1/chat/sessions/:id/messages?platform_msg_id=…` is the per-send
-durability point lookup backing the client outbox's rebase-floor
-resolution. The WS never replays history — `Subscribe` answers with one
+durability point lookup for reconnects and rebases. On subscribed channels,
+the gateway checks each nonempty key against the subscribed session's
+transcript before recording it in the in-memory window. This applies to
+single messages and individual batch rows. A persisted match skips echo
+and router intake, even after a restart. A read failure also skips the row
+and leaves the key available for retry. The WS never replays history — `Subscribe` answers with one
 `SubscribeState` bundle and live frames follow.
 
 `/v1/deck/*` is the deck live-card family (`api/admin/deck.rs`, OpenAPI
@@ -1160,6 +1164,16 @@ restart, surfaced as `requires_restart: true` (the reloader reports
 error). `POST /v1/config/reload` re-reads the file on demand and returns
 a `ReloadOutcome`. If the gateway was booted without a config path
 (pure-default boot), the mutation endpoints return `400 Bad Request`.
+
+### Operator cancellation
+
+The online [CLI](cli.md#turn-cancellation) uses the authenticated
+`POST /v1/turns/{id}/cancel` route. Its `AdminState` shares the executing
+runtime's `TurnLifecycle`. A repeat can signal a live owner even when a
+different lifecycle already committed cancellation. A missing ID returns
+404. A successful response carries the winning Turn, including an earlier
+completion. Callers that reserve capacity must separately follow the
+[exit protocol](turn.md#cancellation-and-exit-confirmation).
 
 ## Runtime Assembly
 

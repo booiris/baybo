@@ -53,6 +53,26 @@ fn decode<E: Event>(event: &LoggedEvent) -> anyhow::Result<E> {
         .ok_or_else(|| anyhow::anyhow!("unexpected work event kind"))
 }
 
+fn event_by_id(
+    conn: &Connection,
+    scope: &EventScope,
+    id: EventId,
+) -> anyhow::Result<Option<LoggedEvent>> {
+    let mut stmt = conn.prepare("SELECT * FROM event_log WHERE scope=?1 AND event_id=?2")?;
+    EVENT.optional(stmt.query(params![scope.0, id.to_string()])?)
+}
+
+fn load_claim(
+    conn: &Connection,
+    scope: &EventScope,
+    id: WorkId,
+    attempt: AttemptId,
+) -> anyhow::Result<AttemptClaimed> {
+    let event = lookup(conn, scope, claim_key(id, attempt))?
+        .ok_or_else(|| anyhow::anyhow!("missing claim for settled attempt"))?;
+    decode(&event)
+}
+
 #[async_trait]
 impl WorkStore for SqliteWorkStore {
     async fn candidates(
@@ -105,11 +125,7 @@ impl WorkStore for SqliteWorkStore {
     ) -> Result<Option<LoggedEvent>, StorageError> {
         let scope = scope.clone();
         self.pool
-            .interact("work.source", move |conn| {
-                let mut stmt =
-                    conn.prepare("SELECT * FROM event_log WHERE scope=?1 AND event_id=?2")?;
-                EVENT.optional(stmt.query(params![scope.0, id.to_string()])?)
-            })
+            .interact("work.source", move |conn| event_by_id(conn, &scope, id))
             .await
     }
 
@@ -162,6 +178,67 @@ impl WorkStore for SqliteWorkStore {
             .await
     }
 
+    async fn latest_answer(
+        &self,
+        scope: &EventScope,
+        id: WorkId,
+        version: u64,
+    ) -> Result<Option<(AttemptClaimed, WorkInputAssigned)>, StorageError> {
+        let scope = scope.clone();
+        self.pool
+            .interact("work.latest_answer", move |conn| {
+                let subject = work_subject(&id);
+                let mut questions = conn.prepare(
+                    r#"SELECT * FROM event_log WHERE scope=?1 AND subject_kind=?2 AND subject_id=?3
+                   AND producer=?4 AND kind=?5 AND payload -> 'decision' = ?6
+                   AND json_extract(payload,'$.version') < ?7 ORDER BY seq DESC LIMIT 1"#,
+                )?;
+                let Some(question) = EVENT.optional(questions.query(params![
+                    scope.0,
+                    subject.kind,
+                    subject.id,
+                    WorkStateChanged::PRODUCER,
+                    WorkStateChanged::KIND,
+                    serde_json::to_string(&Decision::WaitingUser)?,
+                    i64::try_from(version)?
+                ])?)?
+                else {
+                    return Ok(None);
+                };
+                decode::<WorkStateChanged>(&question)?;
+                let cause = question
+                    .cause
+                    .ok_or_else(|| anyhow::anyhow!("missing question cause"))?;
+                let end = event_by_id(conn, &scope, cause)?
+                    .ok_or_else(|| anyhow::anyhow!("missing end for user question"))?;
+                let ended: AttemptEnded = decode(&end)?;
+                let claim = load_claim(conn, &scope, id, ended.attempt_id)?;
+                anyhow::ensure!(
+                    ended.work_id == id
+                        && claim.work_id == id
+                        && claim.attempt_id == ended.attempt_id
+                        && claim.turn_id == ended.turn_id,
+                    "inconsistent claim for user question"
+                );
+
+                // WaitingUser admits only the matching answer as its next assignment.
+                let mut answers = conn.prepare(
+                    r#"SELECT * FROM event_log WHERE scope=?1 AND subject_kind=?2 AND subject_id=?3
+                   AND producer=?4 AND kind=?5 AND seq>?6 ORDER BY seq LIMIT 1"#,
+                )?;
+                let answer = EVENT.required(answers.query(params![
+                    scope.0,
+                    subject.kind,
+                    subject.id,
+                    WorkInputAssigned::PRODUCER,
+                    WorkInputAssigned::KIND,
+                    question.reference.position.0
+                ])?)?;
+                Ok(Some((claim, decode(&answer)?)))
+            })
+            .await
+    }
+
     async fn decision(
         &self,
         scope: &EventScope,
@@ -174,10 +251,7 @@ impl WorkStore for SqliteWorkStore {
                 let Some(saved) = lookup(conn, &scope, decision_key(id, attempt))? else {
                     return Ok(None);
                 };
-                let Some(claim) = lookup(conn, &scope, claim_key(id, attempt.attempt_id))? else {
-                    anyhow::bail!("missing claim for settled attempt");
-                };
-                let claim: AttemptClaimed = decode(&claim)?;
+                let claim = load_claim(conn, &scope, id, attempt.attempt_id)?;
                 if claim.work_id != id
                     || claim.attempt_id != attempt.attempt_id
                     || claim.turn_id != attempt.turn_id

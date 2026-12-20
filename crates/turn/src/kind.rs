@@ -9,7 +9,7 @@
 //!   asserted against the payload: a maintenance turn runs inside a
 //!   `User`-trigger session and records `origin = User` honestly.
 
-use baybo_model::{ContentBlock, EventId, SessionId, TurnId, WorkId};
+use baybo_model::{AttemptId, ContentBlock, EventId, SessionId, TurnId, WorkId};
 use baybo_store::work::{Attempt, Deliverable, Grant, WorkInputAssigned};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -105,6 +105,13 @@ pub struct ResumeInput {
     pub resumed_turn_id: TurnId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Verification {
+    pub question_id: AttemptId,
+    pub answer: WorkInputAssigned,
+}
+
 /// Complete frozen claim. Only references travel with the Turn input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,6 +123,8 @@ pub struct SuperAgentRunInput {
     pub required: Deliverable,
     pub grant: Grant,
     pub call_limit: NonZeroU32,
+    /// Resolve before acting on the batch. This grants no permission to retry.
+    pub verification: Option<Verification>,
     pub inputs: Vec<WorkInputAssigned>,
 }
 

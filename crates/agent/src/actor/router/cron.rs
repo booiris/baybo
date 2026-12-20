@@ -1397,7 +1397,7 @@ mod tests {
             exec.id = "ce-1".into();
             assert!(
                 self.cron_store
-                    .record_execution_if_job_unchanged(&exec, &job)
+                    .record_execution_if_job_unchanged(&exec, &job, None)
                     .await
                     .expect("record execution")
             );
@@ -2307,6 +2307,7 @@ mod tests {
 
     fn job(title: &str) -> CronJob {
         CronJob {
+            target: baybo_model::CronTarget::Agent,
             preflight: None,
             id: "cj-1".into(),
             user_id: "u1".into(),
@@ -2450,7 +2451,7 @@ mod tests {
             exec.outcome = Some(ExecutionOutcome::Success);
             assert!(
                 h.cron_store
-                    .record_execution_if_job_unchanged(&exec, &job)
+                    .record_execution_if_job_unchanged(&exec, &job, None)
                     .await
                     .unwrap()
             );

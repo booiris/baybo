@@ -595,14 +595,13 @@ carrier didn't set one (older bundles, TUI, fixtures).
 channels) because the two plus the channel type form the
 `InboundDedup` key — which lives in THIS crate (`src/dedup.rs`), as
 one process-wide instance shared by every gateway listener and the
-router: the gateway records the key before echoing, and the router
-UN-records it when its gates reject the message (a rejected send
-persists nothing, so a burned key would black-hole every retry of the
-same id — the client outbox retries under the same id by design). The
-Multiplexed inbound arm applies the same rule to its own transient
-drops (pairing-check error, session-resolve error); ANSWERED drops — a
-pairing prompt, a handled slash command — keep the key burned
-deliberately.
+router. On subscribed channels the gateway first checks the session
+transcript for a persisted key. The in-memory window covers concurrent
+submissions while the first send awaits persistence. The gateway records
+the key before echoing. If the router rejects the message before
+persistence, it releases the key so the outbox can retry. Multiplexed
+channels also release the key on transient pairing or session resolution
+errors. A pairing prompt or handled slash command retains the key.
 
 ## Constraints
 

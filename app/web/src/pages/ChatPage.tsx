@@ -69,7 +69,10 @@ import {
   type WireWorkStep,
 } from '../api/chatWs';
 import type { components } from '../api/schema';
-import { AttachmentList } from './chat/AttachmentList';
+import { historyReader, HISTORY_PAGE_LIMIT, type HistoryPage } from './chat/historyPages';
+import { MessageHistory } from './chat/MessageHistory';
+import { formatTimestampShort, formatTimestampTooltip } from './chat/messageTime';
+import { ATTACHMENT_PLACEHOLDER, AttachmentList } from './chat/AttachmentList';
 import { ModelPicker } from './chat/ModelPicker';
 import { sessionModelPin, type SessionModelPin } from './chat/modelPin';
 import { QuestionCard } from './chat/QuestionCard';
@@ -154,9 +157,6 @@ export interface TranscriptRow {
   streaming?: boolean;
   notice?: { level: 'info' | 'warn' | 'error'; text: string };
   hasAttachments?: boolean;
-  /** Full attachment details for *live* rows (optimistic sends + WS
-   *  frames). History rows carry only `hasAttachments` — the REST
-   *  transcript DTO omits details — so those fall back to a placeholder. */
   attachments?: WireAttachment[];
   /** True while a user-authored row is on screen optimistically,
    *  waiting for the server's UserEcho. Cleared when the echo arrives
@@ -366,7 +366,6 @@ const VIEW_CACHE_LIMIT = 20;
  *  already-rendered thread (a rebase is a REPLACE under a reading user,
  *  so incremental merge is preferred all the way to the cap). */
 const SYNC_BASELINE_LIMIT = 50;
-const SYNC_MERGE_LIMIT = 200;
 
 /** Safety-net pull cadence: every 3 minutes, the FOREGROUND visible
  *  session only, skipped when any frame for it arrived within the last
@@ -377,12 +376,7 @@ const SAFETY_TICK_MS = 180_000;
  *  seconds of the 10s no-echo deadline without busy-spinning. */
 const OUTBOX_TICK_MS = 3_000;
 
-/** Page size while walking back to a search hit — the server's ceiling
- *  (`MAX_HISTORY_LIMIT`). The walk is a means, not a read: the reader is
- *  waiting on it, so it should cost as few round-trips as the API allows. */
-const JUMP_PAGE_LIMIT = 200;
-
-/** Pages that walk may load before giving up and landing on the oldest row it
+/** Pages a sidebar search may load before landing on the oldest row it
  *  reached. Measured against the live database, the longest conversation is 772
  *  rendered rows — 4 pages to reach its FIRST message — so this is well past
  *  any real jump and exists only so a pathological session cannot spin. */
@@ -391,11 +385,6 @@ const MAX_JUMP_PAGES = 10;
 /** How long the landed row stays tinted. Long enough to catch the eye after the
  *  scroll settles, short enough not to become part of the reading surface. */
 const JUMP_FLASH_MS = 1_600;
-
-/** How long the jump walk waits out a page some other trigger is already
- *  loading. One frame is not enough — the page is a round-trip — and the wait
- *  only happens when the walk and the underfill fallback overlap. */
-const JUMP_RETRY_MS = 60;
 
 /** The `?m=` a search result navigates with: the ordinal to land on. Anything
  *  else on the URL is someone else's parameter, and a jump to nowhere is worse
@@ -731,12 +720,7 @@ export function ChatPage() {
   // to the bottom edge. Kept in a ref so the auto-scroll effect can
   // consult it without re-firing on scroll alone.
   const pinnedToBottomRef = useRef(true);
-  // Synchronous re-entry guard for `loadOlder`. The `olderLoading` state flag
-  // commits a render late, so the scroll handler and the underfill effect can
-  // both fire a second `loadOlder` in the same tick before it takes — the
-  // duplicate fetch (and its rival scroll-anchor rAF) is the scroll jitter.
-  // This ref is set synchronously so only one page loads at a time.
-  const loadingOlderRef = useRef(false);
+  const loadingOlderRef = useRef<string | null>(null);
   // Last seen `transcriptTailSignature`, so the auto-scroll effect can tell a
   // genuine append at the bottom from a scroll-up prepend.
   const tailSignatureRef = useRef('');
@@ -974,24 +958,29 @@ export function ChatPage() {
     [outbox, markSendRow],
   );
 
-  /** Resolve a rebase-floored (`unknown`) entry via the per-key point
-   *  lookup — durability confirmed releases it; provable absence resumes
-   *  the retry machine. Neither consumes a transmission. */
+  /** An empty delta can mean a live reply already advanced past this send.
+   *  Only an explicit negative point lookup permits a retry. */
   const resolveUnknownEntry = useCallback(
-    async (sid: string, platformMsgId: string) => {
-      const { data, error } = await client.GET('/v1/chat/sessions/{session_id}/messages', {
+    async (sid: string, entry: OutboxEntry) => {
+      const { platformMsgId } = entry;
+      if (outbox.get(sid, platformMsgId) !== entry) return;
+      const result = await client.GET('/v1/chat/sessions/{session_id}/messages', {
         params: { path: { session_id: sid }, query: { platform_msg_id: platformMsgId } },
-      });
-      if (error || !data) return; // stays `unknown`; the next reconnect edge retries the probe
-      if (data.found) {
+      }).catch(() => undefined);
+      // A sync, echo or subsequent reconnect may have replaced this entry.
+      const found: unknown = result?.data?.found;
+      if (typeof found !== 'boolean' || outbox.get(sid, platformMsgId) !== entry) return;
+      if (found) {
         if (outbox.confirmDurable(sid, platformMsgId)) {
           markSendRow(sid, platformMsgId, { pending: false, failed: false });
         }
-      } else {
+      } else if (entry.transmissions >= MAX_AUTO_TRANSMISSIONS) {
+        failOutboxEntry(sid, platformMsgId);
+      } else if (!resendOutboxEntry(sid, entry)) {
         outbox.resumeSending(sid, platformMsgId);
       }
     },
-    [client, outbox, markSendRow],
+    [client, outbox, markSendRow, failOutboxEntry, resendOutboxEntry],
   );
 
   /** Ordinal-stamped rows carrying a `platform_msg_id` (sync / backfill
@@ -1047,13 +1036,14 @@ export function ChatPage() {
         const view = viewsRef.current[sid];
         const since = syncSince(before.cursor, view === undefined ? [] : view.transcript);
         const baseline = since === null;
+        const beforeSync = outbox.entries(sid);
         try {
           const { data, error } = await client.GET('/v1/chat/sessions/{session_id}/sync', {
             params: {
               path: { session_id: sid },
               query: {
                 ...(since === null ? {} : { since_ordinal: since }),
-                limit: baseline ? SYNC_BASELINE_LIMIT : SYNC_MERGE_LIMIT,
+                limit: baseline ? SYNC_BASELINE_LIMIT : HISTORY_PAGE_LIMIT,
               },
             },
           });
@@ -1170,10 +1160,8 @@ export function ChatPage() {
             // The rebase floor makes "absent from the page" unknowable —
             // park unconfirmed entries `unknown` and resolve each via the
             // point lookup instead of blind-resending (outbox rule 4).
-            for (const entry of outbox.entries(sid)) {
-              if (entry.state === 'failed') continue;
-              outbox.markUnknown(sid, entry.platformMsgId);
-              void resolveUnknownEntry(sid, entry.platformMsgId);
+            for (const entry of outbox.parkForLookup(sid, { beforeSync })) {
+              void resolveUnknownEntry(sid, entry);
             }
           }
         } catch (e) {
@@ -1856,8 +1844,8 @@ export function ChatPage() {
   // ── Connected edge: sync + outbox reconciliation ────────────────────
   // On every RE-connect: sync each subscribed session (the reconciliation
   // gate — the server replays nothing), refetch the session list +
-  // folders (that plane has no cursor), then resend outbox entries still
-  // lacking durability confirmation. The FIRST connected edge skips the
+  // folders (that plane has no cursor), then probe unconfirmed outbox
+  // entries before retrying. The FIRST connected edge skips the
   // refetch (the bootstrap just fetched both) and the subscribed sweep
   // (the session-open effect already syncs the active session), but
   // still runs the outbox pass so sends persisted by a previous
@@ -1878,20 +1866,9 @@ export function ChatPage() {
       // sessions, so the reconnect burst stays small.
       await Promise.all(
         [...sids].map(async (sid) => {
-          // Sync first: a send whose ack was lost but that DID persist is
-          // confirmed (and released) here instead of being re-sent.
+          const pending = outbox.parkForLookup(sid, 'reconnect');
           await runSyncSession(sid);
-          for (const entry of outbox.entries(sid)) {
-            if (entry.state === 'unknown') await resolveUnknownEntry(sid, entry.platformMsgId);
-          }
-          for (const entry of outbox.entries(sid)) {
-            if (entry.state !== 'sending' && entry.state !== 'sent') continue;
-            if (entry.transmissions >= MAX_AUTO_TRANSMISSIONS) {
-              failOutboxEntry(sid, entry.platformMsgId);
-              continue;
-            }
-            resendOutboxEntry(sid, entry);
-          }
+          for (const entry of pending) await resolveUnknownEntry(sid, entry);
         }),
       );
     })();
@@ -1901,8 +1878,6 @@ export function ChatPage() {
     refetchSessionsAndFolders,
     runSyncSession,
     resolveUnknownEntry,
-    failOutboxEntry,
-    resendOutboxEntry,
   ]);
 
   // ── Safety-net pull ─────────────────────────────────────────────────
@@ -1943,187 +1918,148 @@ export function ChatPage() {
     return () => window.clearInterval(id);
   }, [outbox, resendOutboxEntry, failOutboxEntry]);
 
-  // Scroll-up pagination: when the user is within `topThresholdPx`
-  // of the top *and* the current view still has older rows on the
-  // server, fetch one more slice and prepend it. Scroll position is
-  // pinned to the same logical row across the prepend by recording
-  // `scrollHeight - scrollTop` before the state update and restoring
-  // it after — otherwise the new top of the list would yank the
-  // viewport out from under the user.
-  //
-  // Returns the page floor the response carried, or `null` when nothing was
-  // loaded (already at the first row, a request in flight, or the fetch
-  // failed). The jump walk below drives this in a loop and must read the new
-  // floor from the RESPONSE: `views` commits a render later, so a loop that
-  // consulted it would re-request the same page until it hit its bound.
-  const loadOlderPage = useCallback(
-    async (
-      sid: string,
-      limit?: number,
-    ): Promise<{ oldestOrdinal: number | null; hasMore: boolean } | null> => {
-      if (loadingOlderRef.current) return null;
-      const view = viewsRef.current[sid];
-      if (!view || !view.hasMore || view.olderLoading || view.oldestOrdinal === null) return null;
-      loadingOlderRef.current = true;
-      const scroller = transcriptScrollRef.current;
-      // Only preserve the scroll offset when the user is reading scroll-back.
-      // When pinned to the bottom (fresh open / underfill auto-load), the
-      // auto-scroll-to-bottom effect re-pins after the prepend; a rival anchor
-      // restore here would fight it and produce jitter, so skip it.
-      const anchorFromBottom =
-        scroller && !pinnedToBottomRef.current
-          ? scroller.scrollHeight - scroller.scrollTop
-          : null;
-      setViews((prev) => mergeView(prev, sid, { olderLoading: true }));
-      try {
-        const { data, error } = await client.GET('/v1/chat/sessions/{session_id}', {
-          params: {
-            path: { session_id: sid },
-            query:
-              limit === undefined
-                ? { before_ordinal: view.oldestOrdinal }
-                : { before_ordinal: view.oldestOrdinal, limit },
-          },
-        });
-        if (error || !data) {
-          console.warn('chat history older-page load failed', sid, error);
-          setViews((prev) => mergeView(prev, sid, { olderLoading: false }));
-          return null;
-        }
-        const newRows = data.transcript.map((item) => transcriptItemToRow(sid, item));
-        // A backfill page is a durability surface too — release any outbox
-        // entry whose ordinal-stamped row shows up here.
-        confirmDurableFromItems(sid, data.transcript);
-        // Real message-ordinal bound from the server (not the transcript items,
-        // which may include control events without one).
-        const newOldest = data.oldest_ordinal ?? view.oldestOrdinal;
-        setViews((prev) => {
-          const cur = prev[sid] ?? EMPTY_VIEW;
-          return {
-            ...prev,
-            [sid]: {
-              ...cur,
-              // Fold at the seam: a turn longer than one page comes back as two
-              // `work` items (the older page's tail-of-turn half above the current
-              // thread's head-of-turn half). One turn must stay one card — but a
-              // pair straddling a compaction boundary is two turns, kept apart so
-              // the divider lands between them (a backfill page carries no
-              // `compaction_points`; the session-level set is the view's).
-              transcript: foldAdjacentWork([...newRows, ...cur.transcript], cur.compactionPoints),
-              oldestOrdinal: newOldest,
-              hasMore: data.has_more,
-              olderLoading: false,
-            },
-          };
-        });
-        // Restore scroll position so the previously-visible top row stays
-        // visible. Run after the next paint so the prepended rows have
-        // their measured height.
-        if (scroller && anchorFromBottom !== null) {
-          requestAnimationFrame(() => {
-            scroller.scrollTop = scroller.scrollHeight - anchorFromBottom;
-          });
-        }
-        return { oldestOrdinal: newOldest, hasMore: data.has_more };
-      } catch (e) {
-        console.warn('chat history older-page load threw', sid, e);
-        setViews((prev) => mergeView(prev, sid, { olderLoading: false }));
-        return null;
-      } finally {
-        loadingOlderRef.current = false;
-      }
-    },
-    [client, confirmDurableFromItems],
+  const history = useMemo(
+    () => sessionId !== undefined ? historyReader(client, sessionId) : null,
+    [client, sessionId],
   );
+  useEffect(() => () => history?.close(), [history]);
+  const historyBefore = currentView.hasMore ? currentView.oldestOrdinal : null;
 
-  /** The scroll-up / underfill trigger: one page for the session on screen. */
+  const historyMessages = useMemo(
+    () => currentView.transcript.filter(isHistoryMessage),
+    [currentView.transcript],
+  );
+  const readMessagePage = useCallback(async (before: number) => {
+    if (sessionId === undefined || !history) throw new Error('No conversation selected.');
+    const page = await history.read(before, HISTORY_PAGE_LIMIT);
+    const messages = page.items
+      .filter((item) => item.kind === 'message')
+      .map((item) => transcriptItemToRow(sessionId, item))
+      .filter(isHistoryMessage);
+    return { page, messages };
+  }, [history, sessionId]);
+
+  // Pages arrive newest first. A concurrent scroll or jump may already
+  // have committed a prefix of this walk by the time React applies it.
+  const prependHistory = useCallback((sid: string, pages: HistoryPage[]) => {
+    if (pages.length === 0) return;
+    for (const page of pages) confirmDurableFromItems(sid, page.items);
+    setViews((prev) => {
+      if (!(sid in prev)) return prev;
+      const view = prev[sid];
+      const start = pages.findIndex((page) => page.before === view.oldestOrdinal);
+      if (start < 0 || !view.hasMore) {
+        return view.olderLoading ? mergeView(prev, sid, { olderLoading: false }) : prev;
+      }
+      const head = pages.slice(start).reverse().flatMap((page) =>
+        page.items.map((item) => transcriptItemToRow(sid, item)),
+      );
+      const oldest = pages[pages.length - 1];
+      return mergeView(prev, sid, {
+        transcript: foldAdjacentWork([...head, ...view.transcript], view.compactionPoints),
+        oldestOrdinal: oldest.oldestOrdinal,
+        hasMore: oldest.hasMore,
+        olderLoading: false,
+      });
+    });
+  }, [confirmDurableFromItems]);
+
+  const restoreAfterPrepend = useRef<{ sid: string; fromBottom: number } | null>(null);
   const loadOlder = useCallback(async () => {
-    if (!sessionId) return;
-    await loadOlderPage(sessionId);
-  }, [sessionId, loadOlderPage]);
+    if (sessionId === undefined || !history || loadingOlderRef.current === sessionId) return;
+    if (currentView.olderLoading || historyBefore === null) return;
+    loadingOlderRef.current = sessionId;
+    setViews((prev) => mergeView(prev, sessionId, { olderLoading: true }));
+    try {
+      const page = await history.read(historyBefore);
+      const scroller = transcriptScrollRef.current;
+      if (scroller && currentSessionIdRef.current === sessionId && !pinnedToBottomRef.current) {
+        restoreAfterPrepend.current = {
+          sid: sessionId,
+          fromBottom: scroller.scrollHeight - scroller.scrollTop,
+        };
+      }
+      prependHistory(sessionId, [page]);
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        console.warn('chat history older-page load failed', sessionId, error);
+      }
+      setViews((prev) => sessionId in prev ? mergeView(prev, sessionId, { olderLoading: false }) : prev);
+    } finally {
+      if (loadingOlderRef.current === sessionId) loadingOlderRef.current = null;
+    }
+  }, [sessionId, history, currentView.olderLoading, historyBefore, prependHistory]);
 
-  // Landing a search hit: `/chat/<id>?m=<ordinal>&q=<terms>`, built by the
-  // sidebar's search panel. The hit can be hundreds of rows above the tail the
-  // conversation opens on, so the row has to be *fetched* before it can be
-  // scrolled to — walk the page floor down to it, then hand the scroll to the
-  // layout effect below.
+  // Restore before a jump on the same commit, never on a later animation
+  // frame that could undo the user's choice or scroll a different session.
+  useLayoutEffect(() => {
+    const anchor = restoreAfterPrepend.current;
+    restoreAfterPrepend.current = null;
+    const scroller = transcriptScrollRef.current;
+    if (scroller && anchor && anchor.sid === sessionId && !pinnedToBottomRef.current) {
+      scroller.scrollTop = scroller.scrollHeight - anchor.fromBottom;
+    }
+  }, [sessionId, currentView.oldestOrdinal, currentView.olderLoading]);
+
   const jumpTarget = parseJumpTarget(searchParams.get('m'));
   const jumpQuery = searchParams.get('q') ?? '';
-  // One walk per (session, ordinal). The effect re-fires on every commit the
-  // walk itself causes, and a second walk would race the first for the
-  // `loadingOlderRef` gate and land on a half-loaded thread.
-  const jumpRanRef = useRef<string | null>(null);
-  const [pendingJumpScroll, setPendingJumpScroll] = useState<number | null>(null);
+  const [pendingJumpScroll, setPendingJumpScroll] = useState<number | string | null>(null);
   const [flashRowKey, setFlashRowKey] = useState<string | null>(null);
+  const jumpGeneration = useRef(0);
 
-  const runJump = useCallback(
-    async (sid: string, target: number) => {
-      // A jump IS scroll-back, and every auto-scroll-to-bottom path is gated on
-      // this one ref — the tail effect, the content ResizeObserver, and
-      // `loadOlderPage`'s own anchor restore. Dropping it here is what keeps
-      // the prepends from yanking the viewport back down to the newest row.
-      pinnedToBottomRef.current = false;
-      setHasNewBelow(false);
-      const view = viewsRef.current[sid];
-      let floor = view?.oldestOrdinal ?? null;
-      let hasMore = view?.hasMore ?? false;
-      for (let page = 0; page < MAX_JUMP_PAGES; page++) {
-        if (floor === null || floor <= target || !hasMore) break;
-        const loaded = await loadOlderPage(sid, JUMP_PAGE_LIMIT);
-        if (loaded !== null) {
-          floor = loaded.oldestOrdinal;
-          hasMore = loaded.hasMore;
-          continue;
-        }
-        // Refused. Either there is nothing left to load, or — the common one on
-        // a cold open — the underfill fallback owns the in-flight page: it runs
-        // as a layout effect on the same commit that lets this walk start, so
-        // it takes the single-flight gate first. That page walks the same
-        // direction, so wait for it and re-read the floor rather than giving up
-        // one page short of the row we were asked for.
-        if (!loadingOlderRef.current) break;
-        await new Promise((resolve) => window.setTimeout(resolve, JUMP_RETRY_MS));
-        const latest = viewsRef.current[sid];
-        floor = latest?.oldestOrdinal ?? floor;
-        hasMore = latest?.hasMore ?? hasMore;
-      }
-      // Not measured here: the pages that just landed are in `views`, and the
-      // DOM they render into is a commit away.
-      setPendingJumpScroll(target);
-    },
-    [loadOlderPage],
-  );
+  const jumpToMessage = useCallback((key: string, pages: HistoryPage[]) => {
+    if (sessionId === undefined) return;
+    jumpGeneration.current++;
+    pinnedToBottomRef.current = false;
+    setHasNewBelow(false);
+    prependHistory(sessionId, pages);
+    setPendingJumpScroll(key);
+  }, [sessionId, prependHistory]);
 
+  // Sidebar search hits use ordinals and may land inside a work row.
+  // History selections already know the exact row key, including live
+  // messages and slash echoes without a persisted ordinal.
   useEffect(() => {
-    if (jumpTarget === null) {
-      // Navigating anywhere without a target re-arms the walk, so opening the
-      // same hit again later jumps again instead of being deduped against the
-      // run before it.
-      jumpRanRef.current = null;
-      return;
-    }
-    if (!sessionId) return;
-    // The walk starts from the first page's floor, so that page has to land
-    // before it can start.
-    if (!currentView.historyLoaded) return;
-    const token = `${sessionId}:${jumpTarget}`;
-    if (jumpRanRef.current === token) return;
-    jumpRanRef.current = token;
-    void runJump(sessionId, jumpTarget);
-  }, [sessionId, jumpTarget, currentView.historyLoaded, runJump]);
+    if (sessionId === undefined || !history || jumpTarget === null || !currentView.historyLoaded) return;
+    const generation = ++jumpGeneration.current;
+    pinnedToBottomRef.current = false;
+    setHasNewBelow(false);
+    const view = viewsRef.current[sessionId];
+    let floor = view?.hasMore === true ? view.oldestOrdinal : null;
+    const pages: HistoryPage[] = [];
+    void (async () => {
+      try {
+        while (floor !== null && floor > jumpTarget && pages.length < MAX_JUMP_PAGES) {
+          const page = await history.read(floor, HISTORY_PAGE_LIMIT);
+          if (generation !== jumpGeneration.current) return;
+          pages.push(page);
+          floor = page.hasMore ? page.oldestOrdinal : null;
+        }
+      } catch (error) {
+        if (generation !== jumpGeneration.current) return;
+        console.warn('chat search history load failed', sessionId, error);
+      }
+      prependHistory(sessionId, pages);
+      setPendingJumpScroll(jumpTarget);
+    })();
+    return () => { jumpGeneration.current = generation + 1; };
+  }, [sessionId, history, jumpTarget, currentView.historyLoaded, prependHistory]);
 
   useLayoutEffect(() => {
     if (pendingJumpScroll === null) return;
+    setPendingJumpScroll(null);
     const scroller = transcriptScrollRef.current;
     if (!scroller) return;
-    const anchor = anchorRowFor(scroller, pendingJumpScroll);
-    // Cleared unconditionally: a target nothing resolves to (an empty thread)
-    // must not leave the jump armed for every later commit.
-    setPendingJumpScroll(null);
-    if (!anchor) return;
-    anchor.scrollIntoView({ block: 'center' });
+    const exact = typeof pendingJumpScroll === 'string';
+    const anchor = exact
+      ? document.getElementById(pendingJumpScroll)
+      : anchorRowFor(scroller, pendingJumpScroll);
+    if (!anchor || !scroller.contains(anchor)) return;
+    anchor.scrollIntoView({ block: exact ? 'start' : 'center' });
+    pinnedToBottomRef.current = atBottom(scroller);
     setFlashRowKey(anchor.id);
-    paintSearchHighlight(anchor, jumpQuery);
+    if (exact) clearSearchHighlight();
+    else paintSearchHighlight(anchor, jumpQuery);
   }, [pendingJumpScroll, jumpQuery]);
 
   useEffect(() => {
@@ -2156,9 +2092,13 @@ export function ChatPage() {
   // "Worked" cards) no scroll is possible, so the scroll-up trigger can never
   // fire. Auto-load older pages until the thread fills or the first message is
   // reached — otherwise the user can't scroll up to the compaction seam at all.
+  const lastUnderfill = useRef<{ sid?: string; before: number | null } | null>(null);
   useLayoutEffect(() => {
     const scroller = transcriptScrollRef.current;
     if (!scroller) return;
+    // A failed auto-load must wait for a user retry instead of spinning.
+    const last = lastUnderfill.current;
+    if (last && last.sid === sessionId && last.before === historyBefore) return;
     if (
       shouldAutoLoadOlder({
         hasMore: currentView.hasMore,
@@ -2169,6 +2109,7 @@ export function ChatPage() {
         slackPx: UNDERFILL_SLACK_PX,
       })
     ) {
+      lastUnderfill.current = { sid: sessionId, before: historyBefore };
       void loadOlder();
     }
   }, [
@@ -2176,6 +2117,7 @@ export function ChatPage() {
     currentView.hasMore,
     currentView.olderLoading,
     currentView.historyLoading,
+    historyBefore,
     sessionId,
     loadOlder,
   ]);
@@ -2281,7 +2223,7 @@ export function ChatPage() {
         };
       });
       setSessions((prev) =>
-        applySessionUserMessage(prev, targetSessionId, trimmed || '[attachment]'),
+        applySessionUserMessage(prev, targetSessionId, trimmed || ATTACHMENT_PLACEHOLDER),
       );
       // A user send starts (or extends) a turn in this session — arm auto-fire
       // for its completion and protect its bucket from LRU eviction.
@@ -2364,7 +2306,7 @@ export function ChatPage() {
       });
       const lastText = prepared[prepared.length - 1].text;
       setSessions((prev) =>
-        applySessionUserMessage(prev, targetSessionId, lastText || '[attachment]'),
+        applySessionUserMessage(prev, targetSessionId, lastText || ATTACHMENT_PLACEHOLDER),
       );
       turnTokenRef.current.set(
         targetSessionId,
@@ -3443,7 +3385,7 @@ export function ChatPage() {
         <div
           ref={transcriptScrollRef}
           onScroll={handleTranscriptScroll}
-          className="chat-scroll-centered relative w-full overflow-y-auto overflow-x-hidden px-6 pt-4"
+          className="chat-scroll-centered relative w-full overflow-y-auto overflow-x-hidden px-9 pt-4"
         >
           {showWelcome ? null : currentView.historyLoading ? (
             <div className="flex justify-center py-12 text-ink-soft">
@@ -3519,6 +3461,17 @@ export function ChatPage() {
           )}
         </div>
         </div>
+
+        {sessionId !== undefined && !currentView.historyLoading ? (
+          <MessageHistory
+            key={sessionId}
+            messages={historyMessages}
+            before={historyBefore}
+            readPage={readMessagePage}
+            scroller={transcriptScrollRef}
+            onJump={jumpToMessage}
+          />
+        ) : null}
 
         {hasNewBelow ? (
           <button
@@ -3985,7 +3938,7 @@ export function routeInboundFrame(
         if (role === 'user') {
           const preview = frame.content.trim().length > 0
             ? frame.content
-            : ((frame.attachments?.length ?? 0) > 0 ? '[attachment]' : '');
+            : ((frame.attachments?.length ?? 0) > 0 ? ATTACHMENT_PLACEHOLDER : '');
           if (preview) {
             setSessions((prev) => applySessionUserMessage(prev, sid, preview));
           }
@@ -4072,7 +4025,7 @@ export function routeInboundFrame(
       if (role === 'user') {
         const preview = frame.content.trim().length > 0
           ? frame.content
-          : (hasAttachments ? '[attachment]' : '');
+          : (hasAttachments ? ATTACHMENT_PLACEHOLDER : '');
         if (preview) {
           setSessions((prev) => applySessionUserMessage(prev, sid, preview));
         }
@@ -4887,6 +4840,11 @@ export function stopRowKind(row: TranscriptRow): 'echo' | 'ack' | null {
   if (row.role === 'user' && isStopCommand(row.text)) return 'echo';
   return null;
 }
+
+function isHistoryMessage(row: TranscriptRow): boolean {
+  return row.role === 'user' && !row.notice && stopRowKind(row) === null;
+}
+
 /** Mark the turn-just-stopped's work block cancelled. The block is the last
  *  row, or sits just above a salvaged trailing reply bubble (a /stop'd partial
  *  answer kept as its own bubble). Only that one block is touched and only an
@@ -6215,36 +6173,6 @@ export function applySessionUserMessage(
   return next;
 }
 
-/** `HH:MM` for messages from today, `MM-DD HH:MM` for older rows.
- *  Keeps each bubble's timestamp short enough to sit next to a
- *  280px-wide bubble without wrapping, while still disambiguating
- *  long sessions that span multiple days. */
-function formatTimestampShort(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-  const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return hm;
-  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`;
-}
-
-/** Full date + time for the bubble's hover tooltip — locale-formatted
- *  so users in different time zones see something they recognize
- *  rather than the wire ISO. */
-function formatTimestampTooltip(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString();
-}
-
-function pad2(n: number): string {
-  return n < 10 ? `0${n}` : `${n}`;
-}
-
 // ── visual components ───────────────────────────────────────────────
 
 // Brutalist override map for ReactMarkdown. Keeps the bubble feeling
@@ -6616,7 +6544,7 @@ const ThreadRows = memo(function ThreadRows({
         key={row.key}
         id={row.key}
         data-ordinal={ordinal ?? undefined}
-        className={`min-w-0 rounded-md transition-colors duration-700 ${
+        className={`min-w-0 scroll-mt-4 rounded-md transition-colors duration-700 ${
           row.key === flashRowKey ? 'bg-selected' : 'bg-transparent'
         }`}
       >
@@ -6720,13 +6648,10 @@ function MessageBubble({
     );
   }
   const isUser = row.role === 'user';
-  // Live rows carry full attachment details (render thumbnails/filenames);
-  // history rows carry only `hasAttachments`, so those still fall back to
-  // the `[attachment]` placeholder.
   const attachmentDetails = row.attachments ?? [];
   const body =
     row.text ||
-    (row.hasAttachments && attachmentDetails.length === 0 ? '[attachment]' : '');
+    (row.hasAttachments && attachmentDetails.length === 0 ? ATTACHMENT_PLACEHOLDER : '');
   // Every bubble renders markdown, the user's included — somebody writing
   // `**this**` means emphasis, and a board run's brief is the card's
   // description straight out of the card's markdown editor.

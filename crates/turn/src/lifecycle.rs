@@ -296,6 +296,10 @@ impl TurnLifecycle {
         at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<bool> {
         if turn.status.is_terminal() {
+            // Another lifecycle can commit cancellation without reaching this owner.
+            if at.is_none() && turn.status == TurnStatusKind::Cancelled {
+                self.cancellation.cancel(&turn.id, reason, artifacts);
+            }
             return Ok(false);
         }
         let (reason, artifacts) = if at.is_some() {
@@ -419,6 +423,24 @@ impl TurnLifecycle {
         }
         turns.sort_by_key(|b| std::cmp::Reverse(b.created_at));
         Ok(turns)
+    }
+
+    /// The newest execution of this run in its assigned session. A later
+    /// interrupted attempt supersedes even an earlier terminal one.
+    pub async fn latest_issue_run(
+        &self,
+        session: &SessionId,
+        run: &baybo_model::IssueRunId,
+    ) -> Result<Option<(Turn, chrono::DateTime<Utc>)>> {
+        let mut rows = self.store.list_by_session_for_recovery(session).await?;
+        rows.sort_by_key(|row| std::cmp::Reverse((row.header.created_at, row.header.id)));
+        for row in rows {
+            let turn = Turn::from_row(row)?;
+            if let Some(at) = turn.issue_run_briefed_at(run) {
+                return Ok(Some((turn, at)));
+            }
+        }
+        Ok(None)
     }
 
     /// Per-session turn aggregates (count + latest status kind) in one
@@ -911,6 +933,9 @@ mod tests {
             )
             .await
             .unwrap();
+        let guard = lc.cancellation.track(turn.id);
+        let token = CancellationToken::new();
+        guard.register(&token).unwrap();
         lc.start(&turn.id).await.unwrap();
         lc.complete(&turn.id, dummy_output()).await.unwrap();
         // Race: an admin cancel arriving after natural completion must
@@ -920,6 +945,10 @@ mod tests {
             .expect("cancel of terminal turn is no-op");
         let loaded = lc.get(&turn.id).await.unwrap().unwrap();
         assert!(matches!(loaded.status, TurnStatus::Completed));
+        assert!(
+            matches!(loaded.final_result, Some(TurnOutput::Message { content, .. }) if content == vec![ContentBlock::Text("ok".into())])
+        );
+        assert!(!token.is_cancelled());
     }
 
     #[tokio::test]

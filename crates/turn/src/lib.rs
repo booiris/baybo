@@ -27,7 +27,7 @@ pub use cancellation_registry::{TurnCancellationGuard, TurnIdle};
 pub use error::TurnError;
 pub use kind::{
     ContentInput, CronInput, IssueRunInput, ResumeInput, SpawnedInput, SuperAgentRunInput,
-    TurnInput, TurnInputKind, TurnOutput,
+    TurnInput, TurnInputKind, TurnOutput, Verification,
 };
 pub use lifecycle::{TurnLifecycle, TurnLifecycleEvent, TurnPhase, TurnStart};
 
@@ -264,6 +264,13 @@ impl Turn {
             && self.parent_turn_id == parent
             && self.origin == origin
             && &self.input == input
+    }
+
+    pub fn issue_run_briefed_at(&self, run: &baybo_model::IssueRunId) -> Option<DateTime<Utc>> {
+        match &self.input {
+            TurnInput::IssueRun(input) if &input.run_id == run => Some(input.briefed_at),
+            _ => None,
+        }
     }
 
     /// Construct a fresh turn in `Pending` status. `origin` is the owning

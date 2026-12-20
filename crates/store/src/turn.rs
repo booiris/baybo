@@ -128,6 +128,10 @@ pub trait TurnStore: Send + Sync {
     /// A lost race returns false, a missing row returns [`StorageError::NotFound`].
     async fn transition(&self, update: TurnUpdate) -> Result<bool>;
     async fn list_by_session(&self, session_id: &SessionId) -> Result<Vec<TurnRow>>;
+    /// Recovery must fail on an unreadable row, even if display lists can skip it.
+    async fn list_by_session_for_recovery(&self, session_id: &SessionId) -> Result<Vec<TurnRow>> {
+        self.list_by_session(session_id).await
+    }
     /// Full non-terminal rows for one session. Interruption and activity
     /// queries use [`Self::active_headers`] to avoid reading payloads.
     async fn list_active_by_session(&self, session_id: &SessionId) -> Result<Vec<TurnRow>>;

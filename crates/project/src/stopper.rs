@@ -1,4 +1,4 @@
-//! Stopping a run that is already executing.
+//! Inspecting a prior execution and stopping a live run.
 //!
 //! The board records and settles runs; it does not own the turns underneath
 //! them. The seam is kept even though this crate can see `baybo-turn`: what
@@ -9,8 +9,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use baybo_model::SessionId;
+use baybo_model::{IssueRunId, SessionId};
 use baybo_turn::{CancelReason, TurnLifecycle};
+
+use crate::RunRecovery;
 
 /// Why the board is stopping a run that is already executing.
 ///
@@ -24,12 +26,19 @@ pub enum RunStopReason {
     BudgetExhausted,
 }
 
-/// Stops the turn under a card's live run.
+/// Consults the executor about a previous or live run.
 ///
 /// The executor watching that turn is what settles the ledger row, so this
-/// only has to interrupt: implementations must not write run state.
+/// port never writes run state.
 #[async_trait]
 pub trait IssueRunStopper: Send + Sync {
+    /// Inspect only this session and run. Read errors must never authorize a restart.
+    async fn recover_run(
+        &self,
+        session: &SessionId,
+        run: &IssueRunId,
+    ) -> Result<RunRecovery, String>;
+
     /// Stop whatever is executing in `session`. Idempotent: a session with
     /// nothing live is not an error, because the board re-reads a stopped
     /// run on its next tick before its executor has settled it.
@@ -48,6 +57,16 @@ struct TurnRunStopper {
 
 #[async_trait]
 impl IssueRunStopper for TurnRunStopper {
+    async fn recover_run(
+        &self,
+        session: &SessionId,
+        run: &IssueRunId,
+    ) -> Result<RunRecovery, String> {
+        RunRecovery::lookup(&self.turns, session, run)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn stop_run(&self, session: &SessionId, reason: RunStopReason) -> Result<(), String> {
         let reason = match reason {
             RunStopReason::Operator => CancelReason::OperatorCancel,

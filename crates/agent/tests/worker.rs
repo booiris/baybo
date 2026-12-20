@@ -565,3 +565,105 @@ async fn wider_policy_cannot_add_a_project_and_late_input_keeps_the_draft_privat
     assert_eq!((state.consumed_seq, state.input_seq), (1, 2));
     assert_eq!(db.stub.captured_requests().len(), 1);
 }
+
+#[tokio::test]
+async fn verification_precedes_the_batch_even_beyond_its_upper_bound() {
+    for (added, evidence) in [(0, None), (0, Some("confirmed")), (63, Some("confirmed"))] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Fixture::open(&path).await;
+        let first = db.claim().await;
+        let id = first.work_id;
+        for _ in 0..added {
+            db.manager
+                .assign(id, db.source().await, Utc::now())
+                .await
+                .unwrap();
+        }
+        db.manager
+            .settle(
+                id,
+                first.attempt,
+                Execution::UncertainEffects,
+                &grant(),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let answer = db.source().await;
+        db.manager
+            .answer(id, first.attempt.attempt_id, answer, Utc::now())
+            .await
+            .unwrap();
+        let req = db
+            .manager
+            .claim(id, &grant(), Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        let verification = req.verification.clone().unwrap();
+        assert_eq!(verification.answer.source_event_id, answer);
+        assert_eq!(
+            verification.answer.input_seq > req.attempt.through_seq,
+            added == 63
+        );
+
+        let worker = db.worker_with(Arc::new({
+            let seen = std::sync::atomic::AtomicBool::new(false);
+            move |work, object| {
+                assert_eq!(work, id);
+                let response = if !seen.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    assert_eq!(object, Material::Verification(verification.clone()));
+                    evidence
+                } else {
+                    assert_ne!(object, Material::Input(answer));
+                    assert!(evidence.is_some());
+                    Some(MATERIAL)
+                };
+                Box::pin(async move { response.map(str::to_owned) })
+            }
+        }));
+        db.stub.push_response(reply(ready(&req)));
+        worker.deliver(&req).await.unwrap();
+        let calls = db.stub.captured_requests();
+        assert_eq!(calls.len(), usize::from(evidence.is_some()));
+        if let Some(text) = evidence {
+            assert!(
+                serde_json::to_string(&calls[0].messages[1])
+                    .unwrap()
+                    .contains(text)
+            );
+        }
+        drop(worker);
+        drop(db);
+        let db = Fixture::open(&path).await;
+        let worker = db.worker();
+        let mut forged = req.clone();
+        forged.verification = None;
+        assert!(worker.deliver(&forged).await.is_err());
+        assert_eq!(worker.deliver(&req).await.unwrap(), Delivery::Terminal);
+        let decision = match (evidence, added) {
+            (None, _) => Decision::WaitingUser,
+            (Some(_), 0) => Decision::Completed,
+            _ => Decision::Queued,
+        };
+        assert_eq!(
+            worker.settle(&req, WAIT).await.unwrap(),
+            Some(Settlement::Applied(decision))
+        );
+        if decision == Decision::Completed {
+            assert_eq!(worker.result(id).await.unwrap(), PRIVATE);
+        } else if evidence.is_none() {
+            let snapshot = db.manager.snapshot(id).await.unwrap();
+            assert_eq!(snapshot.consumed_seq, 0);
+            assert!(matches!(
+                snapshot.state,
+                WorkState::WaitingUser {
+                    question: Question::VerifyEffects,
+                    ..
+                }
+            ));
+        }
+        assert!(db.stub.captured_requests().is_empty());
+    }
+}

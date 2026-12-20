@@ -42,6 +42,7 @@ every door leads through it.
 | `run_reader.rs` | Board-scoped, read-only summaries of individual runs |
 | `artifacts.rs` | Which regenerable build output an idle checkout may give back, and the one verb that offers it |
 | `runs.rs` | The two run predicates (`triggers_run`, `accepts_runs`), which row still holds a card's slot (`is_unsettled`), the ledger entry, which earlier run a run continues, and `RunOutcome` |
+| `recovery.rs` | Match execution evidence and map terminal Turns to board outcomes |
 | `dispatch.rs` | Turning a recorded row into an `IssueRunEvent` the executor can run |
 | `brief.rs` | The brief a run is handed: the card, what has been said on it since, and which of its files fit |
 | `attachments.rs` | The one door a file gets onto a card through: blob ids in, stored attachments out |
@@ -55,7 +56,7 @@ every door leads through it.
 | `worktree.rs` | The per-issue git worktree: create, branch, resolve the commit identity, merge, reclaim |
 | `asks.rs` | `install_ask_bridge` — a run's approval prompts on the card (`TimelineAskObserver`) and closed with the run (`AskCloser`) |
 | `events.rs` | The `ProjectEvents` push port (the gateway implements it) |
-| `stopper.rs` | The `IssueRunStopper` port — interrupt the turn under a live run — and the `TurnLifecycle` adapter a real assembly hands it |
+| `stopper.rs` | The `IssueRunStopper` port and its `TurnLifecycle` adapter for interruption and recovery |
 | `tools/` | The seven board tools an agent working a project can call |
 
 Everything under `runs`/`comments`/`mentions`/`stages`/`budget`/`timeline`/`driver`
@@ -147,28 +148,34 @@ Held ──(released)──► Queued ──(claimed)──► Running ──(se
   └────────────────────┴─────(cancelled, or called off)───────────────┘
 ```
 
-Nothing calls off a row that is *running*, and that rule lives in
-`runs::verdict` rather than at the call sites: it answers `Stands` for a
-`Running` row first, before it so much as reads the card. Three of the four
-doors do filter by status on the way in — `resume_project_runs` sees only
-`Queued` rows, `release_holds` and `call_off_dead_holds` only `Held` ones — but
-`redrive_after_unblock` hands over whatever is unsettled, so a rule spelled at
-the callers is a rule the fourth door does not have: one `update_issue`
-carrying both an unblock and a cancel would settle the executing row under its
-own executor, and stamp it interrupted, which it was not.
+Only the executor settles a running row. An unblock leaves a running row
+alone, even when the same edit cancels the card. The partial unique index
+reserves one slot per issue across `Held`, `Queued` and `Running`.
 
-A `Queued` row may still be one that ran, because the process-start requeue
-rolls an interrupted `Running` row back to `Queued` and leaves its session on
-it — the card carries `RunStarted` for it and the transcript exists — which is
-why the call-off has two sentences and picks between them per row rather than
-per caller.
+**Check execution before deciding whether to run again.** Requeue retains
+the session. On a live board, boot, restore and unblock all enter
+`resume_queued`. For a queued row with a session, Project asks
+`IssueRunStopper::recover_run` about that exact session and run ID before
+reading the card for a verdict, preparing a checkout or claiming a worker.
+The [Turn query](turn.md#recovery) selects the newest matching attempt.
 
-`Held`, `Queued` and `Running` are the **unsettled** states, and a partial
-unique index makes at most one of them exist per issue. That index is the
-crate's single most load-bearing invariant: it is what stops two agents sharing
-one worktree, and — with the waiter looking only at turns from its own row's
-enqueue onwards — what lets a run treat the terminal turn it sees as
-unambiguously its own.
+| Evidence | Project action |
+| --- | --- |
+| Completed or failed | Settle Done or Failed with the original brief time and clipped failure reason, even on a finished or blocked card or past the resume limit. |
+| Operator or user stop | Settle Cancelled without a note or comment wake. |
+| Budget stop or another final cancellation | Settle Cancelled with the same reason as live execution. Normal comment and budget rules apply. |
+| SystemCrash, ParentCancelled or no match | Apply the usual card and resume gates below. |
+| Active Turn or read failure | Keep the row queued. Recheck on a later board tick. |
+
+A recovered result uses the same conditional queued write as
+`finish_before_claim`. Only the winner inspects the existing worktree path
+and checks for comments since the stored `briefed_at`. A missing repository
+cannot change the outcome. The sweep count includes dispatches only.
+If the write fails, the driver rechecks the still-queued run on the next
+tick before taking its driving lock. Pending IDs also protect blocked rows
+from standing down for a lead question. The Turn and ledger survive a
+restart, so this in-memory retry set needs no persistent copy. Archived
+boards wait for restore.
 
 **The hand-out question has one home.** `runs::verdict(run, card, now)` answers
 "may the board hand this recorded row out now?", asked of the card and the row
@@ -394,12 +401,12 @@ The two **sweeps** that hand out rows recorded earlier (`release_holds` and
 themselves, against the board and the card as they are *now*: a hold can outlive
 the write that recorded it by a day, and the process can be down for a week.
 `resume_project_runs` is where both are asked — **archived** once for the board,
-through `writable_project`, and **liveness** once per row, through `live_card` —
+through `writable_project`, and **liveness** for remaining work through `card_for` —
 and it is the entry point for both callers that hand a board its work back, the
 boot sweep and a restore.
 
 The two gates dispose of a row differently, and that difference is the rule.
-A row on a **finished card** is **called off** — settled `Cancelled`, with a
+A row still awaiting execution on a **finished card** is **called off** — settled `Cancelled`, with a
 timeline entry in the board's own name. Skipping it would leave it unsettled,
 and an unsettled row holds the issue's dedupe slot: revive the card later and
 every run on it would be refused with "this issue already has a run". A row on
@@ -410,7 +417,7 @@ a called-off run and retry it. The slot it holds meanwhile blocks nothing,
 because every door that could enqueue against it is refused for the same reason
 the sweep is.
 
-A row on a **blocked card** gets the archive treatment, not the call-off: the
+A row still awaiting execution on a **blocked card** gets the archive treatment, not the call-off: the
 block is somebody's decision to pause the card, and the sweep re-driving the
 run would override it on nobody's authority (`driver::board_may_start`, the
 same predicate that keeps the driver from promoting one and `release_holds`
@@ -606,6 +613,13 @@ Both dispatchers can prepare a checkout. The claim and a pre-claim failure
 both require `queued`. If the claim wins, a late checkout or session error
 cannot settle the executing row. If the failure wins first, the claim
 fails. The guard checks status because a requeued row retains its session.
+
+The dispatcher retains the original checkout failure and retries just
+the conditional settlement after a two-second delay. The same retry loop
+serves the router. Success, a lost condition or shutdown ends the loop.
+Closing the executor receiver signals shutdown to preparation tasks.
+Until commit the checkout error lives only in memory. A process restart
+can prepare a still-queued run again if it has no terminal Turn.
 
 ### Observing a run
 
@@ -1619,11 +1633,9 @@ this crate’s operations.
 it into the Turn input so that a re-delivery after a failed settlement
 can recover the original window. See the follow-up window below.
 
-`RunOutcome` is the whole of what the executor decides — it watched the turn, so
-`status`, `error` and `stopped_by_a_human` are its answers — and what those cost
-the card is this crate's. `stopped_by_a_human` is separate from `status` because
-the ledger row cannot carry it and it changes what the board owes: somebody who
-pressed stop is not asking for a follow-up.
+`RunOutcome::from_status` maps terminal Turn statuses for both the executor
+and recovery. The board uses `stopped_by_a_human` separately from the ledger
+status because a person who pressed stop is asking to end the work.
 
 **One negative it may not assert.** "This run produced nothing" is a claim about
 the *card*, and the executor cannot see one: a run that committed, commented and
@@ -2106,8 +2118,7 @@ signal would refetch every column to learn that somebody said something.
 - **A run row is written before anything is told about it**, and a failed
   dispatch costs a delay until the next boot sweep, never a lost run.
 - **A finished card takes no runs** — `stages::is_finished` is the one
-  definition, and a row already recorded on such a card is called off rather
-  than left unsettled.
+  definition. Settle completed executions first and call off remaining queued work.
 - **One home for "may the board hand this recorded row out now?"** —
   `runs::verdict`, asked by every hand-out door through
   `ProjectManager::card_for`: the boot sweep, the hold release, the dead-hold

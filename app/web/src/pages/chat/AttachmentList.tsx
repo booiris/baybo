@@ -4,6 +4,12 @@ import { downloadBlob } from '../../api/blobs';
 import type { WireAttachment } from '../../api/chatWs';
 import { AttachmentImage } from './AttachmentImage';
 
+export const ATTACHMENT_PLACEHOLDER = '[attachment]';
+
+export function attachmentName(attachment: WireAttachment) {
+  return (attachment.filename?.trim() ?? '') || attachment.mime_type;
+}
+
 export function AttachmentList({
   attachments,
   baseUrl,
@@ -16,8 +22,7 @@ export function AttachmentList({
   return (
     <div className="flex flex-wrap items-start gap-2">
       {attachments.map((attachment, index) => {
-        const filename = attachment.filename?.trim();
-        const name = filename === undefined || filename === '' ? attachment.mime_type : filename;
+        const name = attachmentName(attachment);
         return attachment.kind === 'image' ? (
           <AttachmentImage
             key={`${attachment.blob_id}-${String(index)}`}

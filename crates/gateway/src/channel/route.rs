@@ -944,16 +944,26 @@ async fn resolve_inbound_session(
                 }
                 return None;
             }
-            // Idempotent Send: clients supply a stable `platform_msg_id`
-            // (typically a UUID generated at composer-submit time) so a
-            // retry after a transport blip — point Send / connection
-            // drops between send and echo / user mashes the button —
-            // doesn't produce a second agent turn for the same message.
-            // Subscribed-kind clients have no bot, so `bot_id` is the
-            // empty string in the dedup key tuple. Empty `platform_msg_id`
-            // continues to opt out: older clients that haven't been
-            // updated still get the previous "every send is fresh"
-            // behaviour.
+            // A restart or FIFO eviction loses the in-memory key. Check the
+            // transcript first so a failed read leaves the retry admissible.
+            if !wire_msg.platform_msg_id.is_empty() {
+                match state
+                    .session_manager
+                    .find_message_ordinal_by_platform_msg_id(&session_id, &wire_msg.platform_msg_id)
+                    .await
+                {
+                    Ok(Some(_)) => {
+                        tracing::debug!(%channel_type, %session_id, "dropping persisted send retry");
+                        return None;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%channel_type, %session_id, %error, "cannot verify send idempotency");
+                        return None;
+                    }
+                }
+            }
+            // Concurrent sends can both miss the transcript before either persists.
             if !state.inbound_dedup.check_and_record(
                 channel_type,
                 &wire_msg.bot_id,

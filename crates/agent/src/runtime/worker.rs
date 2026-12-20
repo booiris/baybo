@@ -8,7 +8,7 @@ use baybo_llm::{Attribution, CallReason, ChatRequest, LlmResponse, ToolChoice};
 use baybo_model::{ChatMessage, ContentBlock, EventId, IssueRunId, SessionId, WorkId};
 use baybo_super_agent::{
     ExecutionRequest, Grant, OUTPUT_VERSION, Outcome, REPORT_VERSION, Settlement,
-    SuperAgentManager, WorkState, WorkerOutput, WorkerReport,
+    SuperAgentManager, Verification, WorkState, WorkerOutput, WorkerReport,
 };
 use baybo_trace::{
     LifecycleOutcome, LlmCallBegin, LlmCallInputs, LlmCallResult, SpanRecorder, StepKind,
@@ -33,12 +33,14 @@ Tools and external actions are unavailable."#;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Material {
+    Verification(Verification),
     Input(EventId),
     ProjectSummary(IssueRunId),
 }
 
 /// The reader is scoped to one authenticated owner and must resolve the
-/// exact (Work, object) pair. None fails closed.
+/// exact (Work, object) pair. For verification return evidence only when
+/// conclusive. None stops the attempt before inference.
 pub type MaterialReader =
     Arc<dyn Fn(WorkId, Material) -> BoxFuture<'static, Option<String>> + Send + Sync>;
 
@@ -105,8 +107,16 @@ impl Worker {
                 _ = token.cancelled() => anyhow::bail!("worker cancelled"),
                 result = self.brief(request) => result?,
             };
-            let response = self.infer(request, &token, chat).await?;
-            let value = self.validate(request, response).await?;
+            let value = if let Some(chat) = chat {
+                let response = self.infer(request, &token, chat).await?;
+                self.validate(request, response).await?
+            } else {
+                let verification = request
+                    .verification
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("missing verification reference"))?;
+                WorkerOutput::unresolved_verification(verification)
+            };
             self.check(request).await?;
             Ok((TurnOutput::Structured { value }, ()))
         })
@@ -175,7 +185,7 @@ impl Worker {
         Ok(Some(idle))
     }
 
-    async fn brief(&self, request: &ExecutionRequest) -> Result<ChatRequest> {
+    async fn brief(&self, request: &ExecutionRequest) -> Result<Option<ChatRequest>> {
         let template = WorkerOutput {
             version: OUTPUT_VERSION,
             report: WorkerReport {
@@ -193,14 +203,23 @@ impl Worker {
         };
         let system = INSTRUCTIONS.replace("{{template}}", &serde_json::to_string(&template)?);
         let mut messages = vec![ChatMessage::system(vec![ContentBlock::Text(system)])];
+        let answer_seq = request.verification.as_ref().map(|v| v.answer.input_seq);
         let inputs = request
             .inputs
             .iter()
+            .filter(|i| Some(i.input_seq) != answer_seq)
             .map(|i| i.source_event_id)
             .filter(|id| *id != request.goal);
-        let materials = std::iter::once(request.goal)
-            .chain(inputs)
-            .map(Material::Input)
+        let materials = request
+            .verification
+            .iter()
+            .cloned()
+            .map(Material::Verification)
+            .chain(
+                std::iter::once(request.goal)
+                    .chain(inputs)
+                    .map(Material::Input),
+            )
             .chain(
                 request
                     .grant
@@ -211,9 +230,13 @@ impl Worker {
         let mut remaining = MAX_BRIEF_BYTES;
         for object in materials {
             self.check(request).await?;
-            let raw = (self.config.read)(request.work_id, object.clone())
-                .await
-                .ok_or_else(|| anyhow!("worker material unavailable"))?;
+            let raw = (self.config.read)(request.work_id, object.clone()).await;
+            if matches!(object, Material::Verification(_))
+                && raw.as_ref().is_none_or(|s| s.trim().is_empty())
+            {
+                return Ok(None);
+            }
+            let raw = raw.ok_or_else(|| anyhow!("worker material unavailable"))?;
             ensure!(raw.len() <= remaining, "worker brief too large");
             let text = self
                 .config
@@ -227,11 +250,11 @@ impl Worker {
                 .ok_or_else(|| anyhow!("worker brief too large"))?;
             messages.push(ChatMessage::user(vec![ContentBlock::Text(data)]));
         }
-        Ok(ChatRequest {
+        Ok(Some(ChatRequest {
             messages,
             tool_choice: ToolChoice::None,
             ..Default::default()
-        })
+        }))
     }
 
     async fn infer(

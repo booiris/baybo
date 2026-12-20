@@ -17,7 +17,7 @@ Contents:
 - **Governance types**: `TrustLevel`, `ArtifactSource`
 - **Security types**: `PlaceholderId`, `SecretKind`
 - **Cost & money types**: `CostRecord`, `CostSummary`, `CallReason`, `TimeRange`, `MicroUsd` (integer micro-USD; the project never uses floats for money)
-- **Cron types**: `CronJob`, `CronExecution`, `CronSchedule`, `CronStatus`, `ExecutionStatus`, `CronPreflight`, `PreflightDecision`, `PreflightResult`
+- **Cron types**: `CronJob`, `CronExecution`, `CronTarget`, `CronSchedule`, `CronStatus`, `ExecutionStatus`, `CronPreflight`, `PreflightDecision`, `PreflightResult`
 - **Human asks**: `AskKind`, `AskPhase`, `AskRequest`, `AskResolution`. The during-execute approval phases are `DuringExecuteResumable` and `DuringExecuteNonResumable`, serialized and stored in snake_case. Questions remain resumable by kind. WebSocket events and REST transcripts share `AskStepSummary`, `AskStepQuestion`, and `QuestionOption`. These types derive `utoipa::ToSchema` for the REST schema.
 - **Approval types**: `ApprovalDecision`, `ApprovedResource`, `HostPattern`, `ResourceAccess`
 - **Subagent spawn protocol** (`spawn_protocol`): `SubagentSpawnRequest`, `SubagentParentContext`, `SubagentResult`, `SubagentExitStatus`, `PendingBackgroundResult`, `BackgroundJobKind`, `OnTimeout`, the `SPAWN_SUBAGENT_TOOL_NAME` const, and related markers (`SUBAGENT_CHANNEL_TAG`, `BACKGROUND_SUBAGENT_HANDLE_PREFIX`, `BACKGROUND_DISPATCH_YIELD_GUIDANCE`)
@@ -48,6 +48,17 @@ defines its own payload and converts its typed ID to a shared `EventSubject`
 for publication and replay. A new domain can introduce a subject and payload
 without changing `model`. See [business event declarations](storage.md#declaring-an-event)
 for the stable names and versioning rules.
+
+### Cron targets
+
+`CronJob.target` is copied into `CronExecution.target` by `CronExecution::pending`.
+Both snapshots require a top-level `target`. Ordinary fires use `{"kind":"agent_v1"}`.
+The event-only target uses `{"kind":"super_agent_v1","work_id":"<ULID>","schedule_revision":7}`.
+The revision is a `u64` owned by the scheduling work item. The tag version
+and schedule revision evolve independently of the business event version.
+Missing, null, unknown and incomplete targets fail decoding. Only the execution
+snapshot determines the [handoff](cron.md#durable-handoff-to-super-agent).
+The target stays out of create and patch requests and the public Cron DTOs.
 
 ### The `<tool_output>` envelope lives here
 

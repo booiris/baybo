@@ -242,6 +242,16 @@ impl TurnStore for SqliteTurnStore {
         .await
     }
 
+    async fn list_by_session_for_recovery(&self, session_id: &SessionId) -> Result<Vec<TurnRow>> {
+        self.collect(
+            "turns.list_by_session_for_recovery",
+            RowDecoder::complete,
+            "SELECT * FROM turns_read WHERE session_id = ?1".to_string(),
+            vec![Value::from(session_id.as_str().to_string())],
+        )
+        .await
+    }
+
     async fn list_active_by_session(&self, session_id: &SessionId) -> Result<Vec<TurnRow>> {
         self.collect(
             "turns.list_active_by_session",
@@ -637,6 +647,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn acceptance_local_stop_signals_execution_after_foreign_cancellation() {
+        use baybo_turn::{
+            CancelReason, TurnError, TurnIdle, TurnLifecycle, TurnPhase, TurnSpec, TurnStart,
+        };
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let gateway = TurnLifecycle::new(crate::Store::open(&path).await.unwrap().turn);
+        let cli = TurnLifecycle::new(crate::Store::open(&path).await.unwrap().turn);
+        let turn = test_turn();
+        let id = turn.id;
+        let spec = TurnSpec {
+            session_id: turn.session_id,
+            origin: turn.origin,
+            input: turn.input,
+            parent_turn_id: turn.parent_turn_id,
+        };
+        let token = CancellationToken::new();
+        let TurnStart::Started(guard) = gateway.begin_turn(id, spec.clone(), &token).await.unwrap()
+        else {
+            panic!()
+        };
+        let mut foreign_events = cli.subscribe_lifecycle_events();
+        cli.cancel(
+            &id,
+            CancelReason::OperatorCancel,
+            vec![baybo_model::SpanId::new()],
+        )
+        .await
+        .unwrap();
+        assert!(!token.is_cancelled());
+        let before = gateway.get(&id).await.unwrap().unwrap();
+        assert!(matches!(before.status, TurnStatus::Cancelled(_)));
+        let events = gateway.subscribe_lifecycle_events();
+        let mut wrong = spec.clone();
+        wrong.session_id = SessionId::new();
+        assert!(matches!(
+            gateway.cancel_or_create(id, wrong, CancelReason::UserStopped).await,
+            Err(TurnError::IdentityConflict(conflict)) if conflict == id
+        ));
+        assert!(!token.is_cancelled());
+        gateway
+            .cancel_or_create(id, spec.clone(), CancelReason::UserStopped)
+            .await
+            .unwrap();
+        assert!(
+            token.is_cancelled(),
+            "the owner must signal its live scope even if another process wrote the cancellation"
+        );
+        gateway
+            .cancel(&id, CancelReason::UserStopped, vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway.wait_until_idle(&id, Duration::ZERO).await.unwrap(),
+            TurnIdle::TimedOut
+        );
+        drop(guard);
+        assert_eq!(
+            gateway
+                .wait_until_idle(&id, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            TurnIdle::Exited
+        );
+        let late = CancellationToken::new();
+        assert!(matches!(
+            gateway.begin_turn(id, spec, &late).await.unwrap(),
+            TurnStart::Terminal(_)
+        ));
+        assert!(!late.is_cancelled());
+        let after = gateway.get(&id).await.unwrap().unwrap();
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.ended_at, before.ended_at);
+        assert_eq!(
+            foreign_events.try_recv().unwrap().phase,
+            TurnPhase::Cancelled
+        );
+        assert!(foreign_events.is_empty());
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
     async fn concurrent_delivery_and_terminal_race_publish_only_committed_edges() {
         use baybo_turn::{CancelReason, TurnLifecycle, TurnOutput, TurnPhase, TurnSpec, TurnStart};
         use tokio_util::sync::CancellationToken;
@@ -976,6 +1070,54 @@ mod tests {
         let j = test_turn();
         let err = store.transition(update(&j, "pending")).await.unwrap_err();
         assert!(matches!(err, StorageError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn issue_run_recovery_never_treats_a_damaged_turn_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::open(dir.path().join("test.db")).await.unwrap();
+        let store = std::sync::Arc::new(SqliteTurnStore::new(pool));
+        let run = baybo_model::IssueRunId::generate();
+        let turn = Turn::new(
+            SessionId::from("issue"),
+            TriggerKind::Issue,
+            TurnInput::IssueRun(baybo_turn::IssueRunInput {
+                run_id: run.clone(),
+                briefed_at: chrono::Utc::now(),
+                brief: vec![],
+            }),
+            None,
+        );
+        create(&store, &turn).await;
+        let lifecycle = baybo_turn::TurnLifecycle::new(store.clone());
+        assert!(
+            lifecycle
+                .latest_issue_run(&turn.session_id, &run)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        store
+            .pool
+            .interact_write("test.damage_turn", |conn| {
+                conn.execute("UPDATE turns SET created_subus_ns = 1000", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_by_session(&turn.session_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            lifecycle
+                .latest_issue_run(&turn.session_id, &run)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

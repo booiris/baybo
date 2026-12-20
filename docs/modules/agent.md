@@ -114,8 +114,10 @@ verifies its own native root inside the guard. The normal Actor refuses
 hydration before restoring messages. The chat loop also refuses this input or
 trigger, and ToolExecutor refuses the trigger before looking up a tool.
 
-Every attempt constructs a new bounded brief from the goal, ordered frozen
-inputs and optional granted project summary. Each read checks the active
+Every attempt constructs a new bounded brief from any required verification
+evidence, the goal, ordered frozen inputs and optional granted project summary.
+The verification answer is read first and only once per attempt, even when
+it also falls in the batch. Each read checks the active
 claim and live policy. No model-directed lookup exists. A fresh policy check
 precedes the provider call and result write. Compacted transcript rows,
 persona files, skills, memory, tool approvals and background jobs have no
@@ -407,16 +409,19 @@ door. A turn parked on a during-execute approval keeps its actor warm. See
 Before a message enters an actor, Router completes: session identification/creation, user-level rate limiting, quota check via `CostManager::check`, select/create target `AgentActor`.
 
 The issue router hands [settlement](project.md#the-run-ledger) to Project.
-The waiter retains the outcome and brief timestamp across failed writes,
-releasing the driver lock between attempts. A repeated write never starts
-another actor. During re-delivery with an existing session, the router
-checks the newest Turn whose `IssueRun` input names that exact run.
-A terminal Turn supplies the queued settlement before claim, including
-an operator stop or budget stop. An active or unreadable Turn leaves
-the run queued. `SystemCrash` and `ParentCancelled` retain the shutdown
-recovery path. The [Turn input](turn.md#row-format)
-retains the original brief time for comment follow-up, including comments
-made during checkout.
+Project checks existing execution evidence before dispatch. The router
+repeats the same `RunRecovery::lookup` before opening a session on
+redelivery. Both use the newest Turn matching the stored session and exact
+run ID. A final result carries the original `briefed_at` into queued
+settlement. An active or unreadable Turn prevents another worker.
+`SystemCrash` and `ParentCancelled` allow normal resumption.
+
+Live lifecycle events identify a session and input kind. The waiter verifies
+the persisted run ID before accepting an edge. If the actor exits and the
+Turn cannot be read, the waiter leaves the row for boot recovery. A
+successful read with no matching execution still permits the existing
+actor-exit diagnosis. Failed settlement writes retain the result and brief
+time and use Project's retry loop outside the driver lock.
 
 ### Actor-side slash commands
 
