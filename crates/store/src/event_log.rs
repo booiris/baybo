@@ -1,42 +1,127 @@
 //! Scoped business event reads. Only a live subscription can acknowledge.
 
 use async_trait::async_trait;
-use baybo_model::event_log::{EventFact, EventPosition, EventRef, EventSubject};
-use serde::de::DeserializeOwned;
+use baybo_model::EventId;
+use baybo_model::event_log::{
+    BusinessEvent, EventKind, EventPosition, EventRef, EventScope, EventSubject,
+};
+use chrono::{DateTime, Utc};
 
 use crate::StorageError;
 use crate::error::EventDecodeError;
 
 pub const MAX_EVENT_PAGE: usize = 256;
+const WORK: &str = "work";
+
+/// Stable column values shared by producers and readers.
+pub struct EventSchema {
+    pub producer: &'static str,
+    pub kind: &'static str,
+    pub version: u32,
+}
+
+pub fn event_schema(kind: EventKind) -> EventSchema {
+    let (producer, kind) = match kind {
+        EventKind::IssueRunSettled => ("project", "IssueRunSettled"),
+        EventKind::WorkInputAssigned => (WORK, "WorkInputAssigned"),
+        EventKind::AttemptClaimed => (WORK, "AttemptClaimed"),
+        EventKind::AttemptEnded => (WORK, "AttemptEnded"),
+        EventKind::WorkCompleted => (WORK, "WorkCompleted"),
+        EventKind::NotificationRequested => (WORK, "NotificationRequested"),
+        EventKind::CronExecutionRecorded => ("cron", "CronExecutionRecorded"),
+    };
+    EventSchema {
+        producer,
+        kind,
+        version: 1,
+    }
+}
+
+pub fn subject_key(subject: &EventSubject) -> (&'static str, String) {
+    match subject {
+        EventSubject::IssueRun(id) => ("issue_run", id.to_string()),
+        EventSubject::Work(id) => (WORK, id.to_string()),
+        EventSubject::CronJob(id) => ("cron_job", id.clone()),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoggedEvent {
     pub reference: EventRef,
-    pub fact: EventFact,
+    pub scope: EventScope,
+    pub dedup_key: String,
+    pub cause: Option<EventId>,
+    pub occurred_at: DateTime<Utc>,
+    pub body: StoredEvent,
+}
+
+/// Keep the original columns until a reader selects a kind. Future events
+/// may use subjects and payloads that this binary cannot represent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredEvent {
+    producer: String,
+    kind: String,
+    schema_version: u32,
+    subject_kind: String,
+    subject_id: String,
+    payload: String,
+}
+
+impl std::fmt::Debug for StoredEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredEvent")
+            .field("producer", &self.producer)
+            .field("kind", &self.kind)
+            .field("schema_version", &self.schema_version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoredEvent {
+    pub fn from_columns(
+        producer: String,
+        kind: String,
+        schema_version: u32,
+        subject_kind: String,
+        subject_id: String,
+        payload: String,
+    ) -> Self {
+        Self {
+            producer,
+            kind,
+            schema_version,
+            subject_kind,
+            subject_id,
+            payload,
+        }
+    }
 }
 
 impl LoggedEvent {
-    /// `None` is a deliberate skip. A matching producer and kind with an unsupported version
-    /// or unreadable payload stops the reader before acknowledgement.
-    pub fn decode<T: DeserializeOwned>(
-        &self,
-        producer: &str,
-        kind: &str,
-        schema_version: u32,
-    ) -> Result<Option<T>, EventDecodeError> {
-        if self.fact.producer != producer || self.fact.kind != kind {
+    /// Unrelated rows are skippable even if their payload is unreadable.
+    pub fn decode(&self, kind: EventKind) -> Result<Option<BusinessEvent>, EventDecodeError> {
+        let schema = event_schema(kind);
+        let body = &self.body;
+        if body.producer != schema.producer || body.kind != schema.kind {
             return Ok(None);
         }
         let position = self.reference.position;
-        if self.fact.schema_version != schema_version {
+        if body.schema_version != schema.version {
             return Err(EventDecodeError::UnsupportedVersion {
                 position,
-                version: self.fact.schema_version,
+                version: body.schema_version,
             });
         }
-        T::deserialize(&self.fact.payload)
-            .map(Some)
-            .map_err(|_| EventDecodeError::InvalidPayload { position })
+        let invalid = || EventDecodeError::InvalidPayload { position };
+        let event: BusinessEvent = serde_json::from_str(&body.payload).map_err(|_| invalid())?;
+        let (subject_kind, subject_id) = subject_key(&event.subject());
+        if event.kind() != kind
+            || body.subject_kind != subject_kind
+            || body.subject_id != subject_id
+        {
+            return Err(invalid());
+        }
+        Ok(Some(event))
     }
 }
 

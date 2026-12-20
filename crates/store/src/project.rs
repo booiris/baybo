@@ -1,6 +1,7 @@
 //! Persistence interface for kanban projects and the issues on their board.
 
 use async_trait::async_trait;
+use baybo_model::event_log::IssueRunOutcome;
 use baybo_model::{AgentProfileId, IssueEventId, IssueId, IssueRunId, ProjectId, SessionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -1056,10 +1057,16 @@ impl RunStatus {
     /// Whether this run is finished. Unsettled runs hold the per-issue
     /// dedupe slot and are what the boot sweep picks up.
     pub fn is_settled(self) -> bool {
-        matches!(
-            self,
-            RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled
-        )
+        self.outcome().is_some()
+    }
+
+    pub fn outcome(self) -> Option<IssueRunOutcome> {
+        match self {
+            Self::Held | Self::Queued | Self::Running => None,
+            Self::Done => Some(IssueRunOutcome::Done),
+            Self::Failed => Some(IssueRunOutcome::Failed),
+            Self::Cancelled => Some(IssueRunOutcome::Cancelled),
+        }
     }
 }
 
@@ -1293,6 +1300,20 @@ pub struct NewIssueRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_terminal_runs_have_settlement_outcomes() {
+        for status in [RunStatus::Held, RunStatus::Queued, RunStatus::Running] {
+            assert_eq!(status.outcome(), None);
+        }
+        for (status, outcome) in [
+            (RunStatus::Done, IssueRunOutcome::Done),
+            (RunStatus::Failed, IssueRunOutcome::Failed),
+            (RunStatus::Cancelled, IssueRunOutcome::Cancelled),
+        ] {
+            assert_eq!(status.outcome(), Some(outcome));
+        }
+    }
 
     #[test]
     fn comment_without_attachments_round_trips() {

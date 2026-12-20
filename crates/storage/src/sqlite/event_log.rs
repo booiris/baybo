@@ -5,7 +5,8 @@ use baybo_model::EventId;
 use baybo_model::event_log::{EventFact, EventPosition, EventRef, EventScope, EventSubject};
 use baybo_store::StorageError;
 use baybo_store::event_log::{
-    EventReplay, EventSubscription, LoggedEvent, MAX_EVENT_PAGE, PendingEvents,
+    EventReplay, EventSubscription, LoggedEvent, MAX_EVENT_PAGE, PendingEvents, StoredEvent,
+    event_schema, subject_key,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -23,24 +24,22 @@ const EVENT: RowDecoder<LoggedEvent> = RowDecoder {
                 id: row.get::<_, String>("event_id")?.parse()?,
                 position: EventPosition(row.get("seq")?),
             },
-            fact: EventFact {
-                scope: EventScope(row.get("scope")?),
-                producer: row.get("producer")?,
-                dedup_key: row.get("dedup_key")?,
-                kind: row.get("kind")?,
-                schema_version: row.get("schema_version")?,
-                subject: EventSubject {
-                    kind: row.get("subject_kind")?,
-                    id: row.get("subject_id")?,
-                },
-                cause: row
-                    .get::<_, Option<String>>("cause_id")?
-                    .map(|s| s.parse())
-                    .transpose()?,
-                occurred_at: from_us(row.get("occurred_at")?)
-                    .ok_or_else(|| anyhow::anyhow!("invalid occurrence time"))?,
-                payload: serde_json::from_str(&row.get::<_, String>("payload")?)?,
-            },
+            scope: EventScope(row.get("scope")?),
+            dedup_key: row.get("dedup_key")?,
+            cause: row
+                .get::<_, Option<String>>("cause_id")?
+                .map(|s| s.parse())
+                .transpose()?,
+            occurred_at: from_us(row.get("occurred_at")?)
+                .ok_or_else(|| anyhow::anyhow!("invalid occurrence time"))?,
+            body: StoredEvent::from_columns(
+                row.get("producer")?,
+                row.get("kind")?,
+                row.get("schema_version")?,
+                row.get("subject_kind")?,
+                row.get("subject_id")?,
+                row.get("payload")?,
+            ),
         })
     },
 };
@@ -60,12 +59,9 @@ pub(super) fn append_in_tx(
     fact: &EventFact,
 ) -> anyhow::Result<EventRef> {
     let occurred_at = to_us(fact.occurred_at);
-    let payload = serde_json::to_string(&fact.payload)?;
-    // SQLite accepts deeper JSON than our reader. An unreadable envelope
-    // would block every subscription in the scope, including unrelated ones.
-    if serde_json::from_str::<serde_json::Value>(&payload)? != fact.payload {
-        return Err(StorageError::Storage("lossy event payload encoding".into()).into());
-    }
+    let schema = event_schema(fact.event.kind());
+    let (subject_kind, subject_id) = subject_key(&fact.event.subject());
+    let payload = serde_json::to_string(&fact.event)?;
     let inserted = tx
         .query_row(
             r#"INSERT INTO event_log
@@ -76,12 +72,12 @@ pub(super) fn append_in_tx(
             params![
                 proposed_id.to_string(),
                 fact.scope.0,
-                fact.producer,
+                schema.producer,
                 fact.dedup_key,
-                fact.kind,
-                fact.schema_version,
-                fact.subject.kind,
-                fact.subject.id,
+                schema.kind,
+                schema.version,
+                subject_kind,
+                subject_id,
                 fact.cause.map(|id| id.to_string()),
                 occurred_at,
                 payload,
@@ -99,11 +95,11 @@ pub(super) fn append_in_tx(
     let mut stmt = tx
         .prepare("SELECT * FROM event_log WHERE scope = ?1 AND producer = ?2 AND dedup_key = ?3")?;
     let original =
-        EVENT.required(stmt.query(params![fact.scope.0, fact.producer, fact.dedup_key])?)?;
-    let mut normalized = fact.clone();
-    normalized.occurred_at =
-        from_us(occurred_at).ok_or_else(|| anyhow::anyhow!("invalid occurrence time"))?;
-    if original.fact != normalized {
+        EVENT.required(stmt.query(params![fact.scope.0, schema.producer, fact.dedup_key])?)?;
+    if original.cause != fact.cause
+        || to_us(original.occurred_at) != occurred_at
+        || original.decode(fact.event.kind()).ok().flatten().as_ref() != Some(&fact.event)
+    {
         return Err(StorageError::Conflict(format!(
             "different fact for event at position {}",
             original.reference.position.0
@@ -182,7 +178,10 @@ fn page(
            ORDER BY seq LIMIT ?4"#
     ))?;
     let rows = match subject {
-        Some(s) => stmt.query(params![scope.0, after.0, through.0, limit, s.kind, s.id])?,
+        Some(s) => {
+            let (kind, id) = subject_key(s);
+            stmt.query(params![scope.0, after.0, through.0, limit, kind, id])?
+        }
         None => stmt.query(params![scope.0, after.0, through.0, limit])?,
     };
     EVENT.complete(rows)

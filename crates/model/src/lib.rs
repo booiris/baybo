@@ -44,8 +44,9 @@ pub use fingerprint::FileFingerprint;
 pub use folder::{FolderId, FolderSummary, MAX_FOLDER_NAME_LEN};
 pub use governance::{ArtifactSource, TrustLevel};
 pub use ids::{
-    BackgroundGroupName, BackgroundHandle, CohortKey, CostRecordId, EventId, ParallelGroup,
-    SessionId, SpanId, StepId, TaskId, ToolSetHash, ToolSetHashParseError, TurnId,
+    AttemptId, BackgroundGroupName, BackgroundHandle, CohortKey, CostRecordId, EventId,
+    ParallelGroup, SessionId, SpanId, StepId, TaskId, ToolSetHash, ToolSetHashParseError, TurnId,
+    WorkId,
 };
 pub use llm_entry_name::LlmEntryName;
 pub use llm_pin::LlmPin;

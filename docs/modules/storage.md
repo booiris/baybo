@@ -464,9 +464,20 @@ On a fresh database or one that meets the [SQLite baseline](#schema-baseline-and
 no columns to existing tables and leaves session rows and transcripts intact.
 Older layouts still require the offline preparation described in the baseline.
 
-Each [`EventFact`](../../crates/model/src/event_log.rs) identifies the scope,
-producer, deduplication key, kind, schema version and subject. It records the
-occurrence time, optional cause ID and sanitized JSON payload.
+Each [`EventFact`](../../crates/model/src/event_log.rs) carries a scope,
+deduplication key, occurrence time, optional cause ID and one `BusinessEvent`.
+The variant determines the producer, kind, schema version and indexed subject.
+The SQLite adapter serializes the enum into the JSON payload. The v1 format
+uses externally tagged domain and event variants. Preserve these tags and
+field names when renaming Rust items. A breaking payload change requires a
+new version and a decoder for any older versions still needed by readers.
+
+| Producer | Event kinds in v1 | Indexed subject |
+| --- | --- | --- |
+| `project` | `IssueRunSettled` | `EventSubject::IssueRun(run_id)` |
+| `work` | `WorkInputAssigned`, `AttemptClaimed`, `AttemptEnded`, `WorkCompleted`, `NotificationRequested` | `EventSubject::Work(work_id)` |
+| `cron` | `CronExecutionRecorded` | `EventSubject::CronJob(job_id)` |
+
 `event_log.seq` orders committed events within one workspace database. Start
 at zero and use the returned positions. Other scopes and duplicate inserts
 can leave gaps. Neither `occurred_at` (Unix µs) nor the ULID `event_id` orders
@@ -490,12 +501,28 @@ pub(super) fn append_in_tx(
 ) -> anyhow::Result<baybo_model::event_log::EventRef>
 ```
 
-1. Fix the proposed ID, scoped producer key, occurrence time and inputs before
-   `interact_write`, which may retry on BUSY. Use a stable producer namespace
-   and one deduplication key per logical fact. Serialize a typed, sanitized
-   projection with `serde_json::to_value`. Payloads must round-trip through
-   the JSON reader without loss. Keep credentials, read tokens,
-   transcripts, prompts, tool output and trace data out of the envelope.
+For example, Project can construct a settlement with the ID of the timeline
+entry written in the same transaction. Obtain a terminal `IssueRunOutcome`
+from `RunStatus::outcome()`. Held, queued and running statuses have no outcome.
+
+```rust
+use baybo_model::event_log::{BusinessEvent, EventFact, ProjectEvent};
+
+let fact = EventFact {
+    scope,
+    dedup_key: run_id.to_string(),
+    cause: None,
+    occurred_at,
+    event: BusinessEvent::Project(ProjectEvent::IssueRunSettled {
+        project_id, issue_id, run_id, timeline_id, outcome,
+    }),
+};
+```
+
+1. Fix the proposed ID, deduplication key, occurrence time and inputs before
+   `interact_write`, which may retry on BUSY. Use one key per logical fact
+   across all kinds from that producer. Keep credentials, read tokens,
+   transcripts, prompts, tool output and trace data out of events.
    Use scoped references and recheck access when resolving them.
 2. Win the domain condition inside the transaction. If it loses, publish
    nothing. On success use `let saved = super::event_log::append_in_tx(&tx, id, &fact)?;`
@@ -504,7 +531,8 @@ pub(super) fn append_in_tx(
 3. The unique key is `(scope, producer, dedup_key)`. Repeating the same fact
    returns the original ID and position even with a fresh proposed ID. Use
    `saved.id` for dependent events. A different kind, schema version, subject,
-   cause, time at µs precision or JSON value yields `StorageError::Conflict`.
+   cause, time at µs precision or typed value yields `StorageError::Conflict`.
+   An unreadable payload on the same key also conflicts.
    Reuse the original time on retries. The domain condition remains responsible
    for preventing duplicate domain effects.
 
@@ -526,11 +554,25 @@ the owning domain and explicitly filter earlier facts. Recheck current
 permissions and domain state before acting.
 
 `pending(limit)` returns the checkpoint and a page from one read snapshot.
-Visit every record in order. `event.decode::<T>(producer, kind, schema_version)`
-returns `None` for an unrelated producer or kind. A required unsupported
-version or invalid payload returns an error keyed by position. Stop there
-and leave that record pending. Other subscriptions can continue. A damaged
-envelope fails the read instead of silently dropping a record.
+Visit every record in order. `LoggedEvent::decode` checks the producer and kind
+before checking the version or parsing JSON. It returns `Ok(None)` for unrelated
+records, including unknown kinds. A match returns the typed `BusinessEvent`.
+For example, a projection interested only in settled runs can use
+
+```rust
+use baybo_model::event_log::{BusinessEvent, EventKind, ProjectEvent};
+
+if let Some(BusinessEvent::Project(ProjectEvent::IssueRunSettled {
+    run_id, outcome, ..
+})) = row.decode(EventKind::IssueRunSettled)? {
+    projection.record(row.reference.id, run_id, outcome).await?;
+}
+```
+
+An unsupported version, malformed payload or disagreement between the payload
+and indexed kind or subject returns an error keyed by position. Stop there
+and leave that record pending. Other subscriptions can continue. Damage to
+common metadata such as the event ID fails the page read.
 
 After each deliberate skip or durable effect, call
 `acknowledge(expected, event.reference.position)`, starting with the page's
@@ -552,7 +594,7 @@ order by ascending position in `(after, through]` and end on an empty page.
 use baybo_model::event_log::{EventPosition, EventSubject};
 
 let history = store.event_replay(authorized_scope);
-let subject = EventSubject { kind: "request".into(), id: "r1".into() };
+let subject = EventSubject::IssueRun(run_id);
 let through = history.head().await?;
 let mut after = EventPosition::default();
 loop {

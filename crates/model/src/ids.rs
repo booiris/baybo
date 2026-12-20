@@ -176,6 +176,16 @@ ulid_newtype! {
 }
 
 ulid_newtype! {
+    /// Stable identity of a work item across attempts.
+    WorkId
+}
+
+ulid_newtype! {
+    /// One claim of a work item by a worker.
+    AttemptId
+}
+
+ulid_newtype! {
     /// Identifier for a `Turn` — one externally-triggered unit of work.
     TurnId
 }
