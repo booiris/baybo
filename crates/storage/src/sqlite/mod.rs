@@ -10,6 +10,7 @@ mod device;
 mod event_log;
 mod human_ask;
 mod payload;
+mod personal;
 mod project;
 mod row;
 mod search;
@@ -33,6 +34,7 @@ pub use deck::SqliteDeckCardStore;
 pub use device::SqliteDeviceStore;
 pub use event_log::SqliteEventLog;
 pub use human_ask::SqliteHumanAskStore;
+pub use personal::SqliteWorkStore;
 pub use project::SqliteProjectStore;
 pub use search::SqliteMessageSearchStore;
 pub use secret::SqliteSecretStore;
@@ -1401,6 +1403,24 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 -- table rather than stored a second time.
                 CREATE INDEX IF NOT EXISTS idx_issue_events_feed
                     ON issue_events(project_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS work_items (
+                    scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
+                    work_id TEXT NOT NULL,
+                    version INTEGER NOT NULL CHECK (version > 0),
+                    input_seq INTEGER NOT NULL CHECK (input_seq > 0),
+                    consumed_seq INTEGER NOT NULL CHECK (consumed_seq BETWEEN 0 AND input_seq),
+                    data TEXT NOT NULL CHECK (json_valid(data)),
+                    state TEXT AS (json_extract(data, '$.state.kind')) NOT NULL,
+                    retry_at INTEGER AS (json_extract(data, '$.state.retry_at')),
+                    active_id TEXT AS (json_extract(data, '$.state.active.attempt_id')),
+                    PRIMARY KEY (scope, work_id),
+                    CHECK ((state IN ('Running','Stopping')) = (active_id IS NOT NULL)),
+                    CHECK ((state = 'Queued') = (retry_at IS NOT NULL))
+                );
+                CREATE INDEX IF NOT EXISTS idx_work_due ON work_items(scope, state, retry_at);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_work_active
+                    ON work_items(scope, active_id) WHERE active_id IS NOT NULL;
 
                 CREATE TABLE IF NOT EXISTS event_log (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,

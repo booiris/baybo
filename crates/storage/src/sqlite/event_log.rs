@@ -13,7 +13,7 @@ use super::SqlitePool;
 use super::row::RowDecoder;
 use super::time::{from_us, to_us};
 
-const EVENT: RowDecoder<LoggedEvent> = RowDecoder {
+pub(super) const EVENT: RowDecoder<LoggedEvent> = RowDecoder {
     table: "event_log",
     key: "seq",
     decode: |row| {
@@ -44,13 +44,6 @@ const EVENT: RowDecoder<LoggedEvent> = RowDecoder {
 
 /// Call after winning the domain write. Propagate errors out of the transaction.
 /// The proposed ID is not part of the fact. Always use the returned ID for causes.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "first production caller lands with Project settlement"
-    )
-)]
 pub(super) fn append_in_tx<E: Event + PartialEq>(
     tx: &Transaction<'_>,
     proposed_id: EventId,
@@ -290,6 +283,24 @@ impl EventSubscription for Subscription {
                 )?;
                 tx.commit()?;
                 Ok(changed == 1)
+            })
+            .await
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SqliteEventLog {
+    pub async fn publish_for_test<E: Event + PartialEq + Send + Sync + 'static>(
+        &self,
+        event: EventFact<E>,
+    ) -> Result<EventRef, StorageError> {
+        let id = EventId::new();
+        self.pool
+            .interact_write("test.publish", move |conn| {
+                let tx = conn.transaction()?;
+                let reference = append_in_tx(&tx, id, &event)?;
+                tx.commit()?;
+                Ok(reference)
             })
             .await
     }

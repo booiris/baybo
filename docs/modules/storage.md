@@ -11,7 +11,7 @@ Its job is:
   `TraceStore`, `CostStore`, `SecretStore`, `CronStore`, `BlobStore`,
   `ChannelSessionStore`, `ChannelBotStore`, `ChannelPairingStore`,
   `DeviceStore`, `SkillRiskStore`, `AgentProfileStore`, `ProjectStore`,
-  `DeckCardStore`, `HumanAskStore`) via sqlite
+  `DeckCardStore`, `WorkStore`, `HumanAskStore`) via sqlite
 - Provide [scoped business event readers](#business-event-log) and an append
   operation for SQLite adapters inside their existing write transactions
 - Provide `Store` for dependency injection
@@ -94,6 +94,7 @@ sqlite/session_folder.rs  → impl SessionFolderStore                   (trait +
 sqlite/task.rs            → impl TaskStore                            (trait + TaskPatch from baybo-store)
 sqlite/device.rs          → impl DeviceStore                          (trait + DeviceRow / DeviceStatus from baybo-store)
 sqlite/event_log.rs       → impl EventReplay and EventSubscription    (scoped ports from baybo_store::event_log)
+sqlite/personal.rs        → impl WorkStore                           (work_items and transactional Work events)
 sqlite/agent_profile.rs   → impl AgentProfileStore                    (trait + AgentProfileRow / AgentProfileUpdate from baybo-store)
 sqlite/project.rs         → impl ProjectStore                         (trait + ProjectRow / IssueRow / IssueRunRow / IssueEventRow and their update/new types from baybo-store)
 sqlite/deck.rs            → impl DeckCardStore                        (trait + DeckCardRow / DeckSnapshotRow / DeckLayoutEntry / DeckSize from baybo-store; deck_cards + latest-N-pruned deck_snapshots)
@@ -451,13 +452,32 @@ original row in the same transaction; callers receive `Inserted` versus
 comment's uncancel / mention / wake consequences finish. Non-client events are
 complete at insertion and store 1.
 
+### Personal work
+
+[`SqliteWorkStore`](../../crates/storage/src/sqlite/personal.rs) implements
+[`WorkStore`](../../crates/store/src/work.rs) for [Personal](personal.md).
+`init_db` adds one table on fresh and baseline databases. The primary key
+is `(scope, work_id)`. Version and the assignment and consumption positions
+are columns. The typed JSON stores the commitment, limits, Worker session,
+remaining attempts and state. Generated columns expose the state tag,
+retry time in Unix microseconds and active attempt ID for indexing.
+
+A versioned update and all event appends share one immediate transaction.
+Claims check due time and count outstanding reservations in scope while
+holding the writer lock. Running and Stopping retain the active ID. Ending
+an attempt also checks that ID. A concurrent addition changes the version,
+so Personal rereads before settling. The log's unique producer key deduplicates
+each source per item. The subject index supplies the frozen assignment range.
+Preserve the log for pending inputs, original decisions and deduplication.
+No attempt history, input list or delivery queue is copied into separate tables.
+
 ### Business event log
 
 The shared log records facts that need ordered recovery or independent readers.
 The domain owns its current state, authorization and conditional writes.
-Only the [test producer](../../crates/storage/src/sqlite/event_log/tests.rs)
-publishes events today. [Production coverage](../todo/event-log.md#adoption-and-verification)
-starts when each domain adopts the append operation. There is no backfill.
+The Personal adapter publishes Work events when called. Gateway dispatch
+and [additional producers](../todo/event-log.md#adoption-and-verification)
+remain pending. There is no backfill.
 
 On a fresh database or one that meets the [SQLite baseline](#schema-baseline-and-migrations),
 `init_db` creates the two tables with `CREATE TABLE IF NOT EXISTS`. This adds
@@ -491,7 +511,7 @@ registration is required.
 | Domain contracts | Event types | Subject function |
 | --- | --- | --- |
 | [`project`](../../crates/store/src/project.rs) | `IssueRunSettled` | `issue_run_subject(&run_id)` |
-| [`work`](../../crates/store/src/work.rs) | `WorkInputAssigned`, `AttemptClaimed`, `AttemptEnded`, `WorkCompleted`, `NotificationRequested` | `work_subject(&work_id)` |
+| [`work`](../../crates/store/src/work.rs) | `WorkInputAssigned`, `AttemptClaimed`, `AttemptEnded`, `WorkCompleted`, `WorkStateChanged`, `NotificationRequested` | `work_subject(&work_id)` |
 | [`cron`](../../crates/store/src/cron.rs) | `CronExecutionRecorded` | `cron_job_subject(&job_id)` |
 
 Each module uses `domain_events!` to generate its payload structs and
@@ -552,8 +572,8 @@ let fact = EventFact {
    Reuse the original time on retries. The domain condition remains responsible
    for preventing duplicate domain effects.
 
-The first production caller should remove the temporary `expect(dead_code)`
-on `append_in_tx`. The test producer `decide` shows a conditional update,
+The [Personal adapter](../../crates/storage/src/sqlite/personal.rs) uses this
+operation for each transition. The test producer `decide` shows a conditional update,
 append and a fallible follow-up write. Run
 `cargo nextest run -p baybo-storage sqlite::event_log` for the file-backed examples.
 

@@ -194,7 +194,7 @@ Ask what still needs to happen after all turns and background jobs have ended.
 If an existing object such as a project issue already owns that obligation,
 keep it there. A separate follow-up needs its own work item only when the
 owner can stop it, change its scope or receive its result independently.
-Personal Agent is the first proposed implementation. A shared scheduler
+[Personal](modules/personal.md) implements the first Work state machine. A shared scheduler
 and a universal work table are outside the initial design.
 
 - [Chat](sync-protocol.md) keeps transcript ordinals and its own sync cursor.

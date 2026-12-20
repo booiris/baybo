@@ -1,8 +1,8 @@
 # Personal Agent design proposal
 
-**Status.** Awaiting review. Personal Agent is unimplemented. This proposal
-uses Baybo `678d3e3e` as its baseline. New types, interfaces and defaults below
-are provisional.
+**Status.** [Personal work](../modules/personal.md) implements state and
+storage with a test executor. The service and user interfaces below remain
+proposals.
 
 **Run Personal Agent as a persistent dispatch service in the Gateway.**
 The user interacts with one assistant. It remembers commitments, acts on agreed

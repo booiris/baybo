@@ -30,6 +30,7 @@ members = [
     "crates/cron",
     "crates/deck",
     "crates/project",
+    "crates/personal",
     "crates/config",
     "crates/search",
     "crates/cli",
@@ -94,6 +95,7 @@ baybo-human-ask = { path = "crates/human-ask" }
 baybo-cron = { path = "crates/cron" }
 baybo-deck = { path = "crates/deck" }
 baybo-project = { path = "crates/project" }
+baybo-personal = { path = "crates/personal" }
 baybo-config = { path = "crates/config" }
 baybo-search = { path = "crates/search" }
 baybo-cli = { path = "crates/cli" }

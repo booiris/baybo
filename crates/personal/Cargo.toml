@@ -1,0 +1,22 @@
+[package]
+name = "baybo-personal"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+baybo-model = { workspace = true }
+baybo-store = { workspace = true }
+baybo-turn = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+baybo-storage = { workspace = true, features = ["test-support"] }
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

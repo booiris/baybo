@@ -1,7 +1,7 @@
 # Baybo Work design and implementation plan
 
-**Status.** Work and Personal Agent are proposals. Step 01 has a
-[branch implementation](event-log.md) and step 04 has delivered the
+**Status.** Step 03 implements [Personal work](../modules/personal.md)
+on the [shared log](event-log.md). Step 04 has delivered the
 [shared Turn lifecycle](../modules/turn.md#delivery-and-ownership). The restricted
 Worker and the persistent scheduler still need integration.
 
@@ -65,11 +65,11 @@ watch leaves the project run alone.
 
 | Concept | Question | Who decides | Lifetime and evidence |
 | --- | --- | --- | --- |
-| Work (proposed) | What result do we owe the user and who acts next? | Owning domain | From acceptance until completion, failure or cancellation, across wake-ups and restarts |
+| Work | What result do we owe the user and who acts next? | Owning domain | From acceptance until completion, failure or cancellation, across wake-ups and restarts |
 | [Task](../modules/task.md) | What steps are in this session’s plan? | Model via `Task*` tools | `session_tasks` persists across turns. Checking off or removing a step leaves Work unchanged. |
 | [Background Job](../background-notifications.md) | Which command or subagent is still running? | Job manager and Supervisor | In-flight registration is local to the process. The session can persist result collection and delivery state. |
 | [Turn](../modules/turn.md) | What happened during this session execution? | `TurnLifecycle` | Execution, cancellation and terminal state for one input. A Turn may make many model or tool calls or run without inference. |
-| Attempt (proposed) | Which inputs did this claim cover and which Turn may run? | Personal | From claim to settlement. At most one Worker Turn can start. Cancellation can precede startup. |
+| Attempt | Which inputs did this claim cover and which Turn may run? | Personal | From claim to settlement. At most one Worker Turn can start. Cancellation can precede startup. |
 | [CronJob and CronExecution](../modules/cron.md) | When should a schedule fire and which slots have fired? | Cron | The definition and each fire persist separately. Successful dispatch confirms the agreed handoff only. |
 | [Business event](event-log.md) | Which fact has committed? | Producing domain | Independent consumers can replay facts. Reading one again grants no new authority. |
 
@@ -334,7 +334,7 @@ flowchart TB
 
 ### Phase 1 — Durable state and execution guarantees
 
-**01 Shared Event Log and independent cursors** is implemented on a branch.
+**01 Shared Event Log and independent cursors** is implemented.
 
 - Steps 02 and 03 reuse the [SQLite append operation](../modules/storage.md#publishing-inside-a-domain-write)
   in the transaction that changes domain state. The [log contract](../modules/storage.md#business-event-log)
@@ -357,15 +357,15 @@ flowchart TB
   result. Two contenders must produce one settlement event and one timeline entry.
   Provide an authorized summary by exact `project_id + issue_id + run_id`.
 
-**03 Personal work state and SQLite transactions** depends on 01.
+**03 Personal work state and SQLite transactions** is implemented in
+[Personal](../modules/personal.md) with a test executor.
 
-- Implement state rules and `PersonalManager` in the proposed `baybo-personal`.
-  Add `work_items`, source deduplication, targeted assignment, claim, settlement,
-  answers and stopping to storage. Start with reports from a test executor.
-  Defer persistent services and user entry points.
-- Test a single winner under concurrent claims, assignment of input 11 before 10,
-  additions during execution, stale answers, late reports and duplicate budget
-  release. Every failed event write must roll back its state change.
+- `PersonalManager` owns decisions. The [SQLite adapter](../modules/storage.md#personal-work)
+  commits changes to `work_items` with assignment, claim, settlement and stop
+  events. Persistent services and user entry points remain pending.
+- [File-backed tests](../../crates/personal/tests/work.rs) cover competing claims,
+  assignment of input 11 before 10, additions during execution, stale answers,
+  late reports, capacity release and rollback on event failure.
 
 **04 Idempotent Turn start and exit confirmation** is implemented independently of 01.
 
@@ -473,9 +473,9 @@ and 11. Natural language input also requires 09.
 
 ## Rollout and acceptance
 
-Step 04 provides the Turn foundation. After 01 lands, develop 02 and 03 in
-parallel. Two independent consumers can read live project settlements while
-a test executor exercises claim and settlement. To demonstrate proactive
+Steps 03 and 04 provide the foundation for restricted execution. After 02,
+two independent consumers can read live project settlements while a test
+executor exercises claim and settlement. To demonstrate proactive
 triggers first, show live event reads and replay from 01 and 02. For an early
 user trial, combine 03 and 04 and proceed through 05 to 08 independently of
 Project and Cron.

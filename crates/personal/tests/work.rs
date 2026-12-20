@@ -1,0 +1,599 @@
+use std::num::NonZeroU32;
+use std::path::Path;
+
+use baybo_model::event_log::{EventFact, EventPosition, EventScope};
+use baybo_model::{
+    AttemptId, EventId, IssueEventId, IssueId, IssueRunId, ProjectId, SessionId, TurnId, WorkId,
+};
+use baybo_personal::*;
+use baybo_storage::Store;
+use baybo_store::event_log::{Event, LoggedEvent};
+use baybo_store::project::{IssueRunOutcome, IssueRunSettled};
+use baybo_store::work::{
+    AttemptClaimed, AttemptEnded, NotificationRequested, WorkCompleted, WorkInputAssigned,
+    work_subject,
+};
+use baybo_turn::TurnIdle;
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::Connection;
+use tempfile::tempdir;
+
+const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
+
+fn scope() -> EventScope {
+    EventScope("instance/owner".into())
+}
+
+fn grant() -> Grant {
+    Grant {
+        revision: 1,
+        expires_at: NOW + Duration::days(1),
+        project_run: Some(IssueRunId::from("watched")),
+        private_draft: false,
+    }
+}
+
+fn spec(goal: EventId) -> WorkSpec {
+    WorkSpec {
+        goal,
+        required: Deliverable::Summary,
+        grant: grant(),
+        home: SessionId::from("home"),
+        notify: true,
+        attempt_limit: 5,
+        calls_per_attempt: NonZeroU32::new(3).unwrap(),
+        retry_limit: 2,
+    }
+}
+
+struct Fixture {
+    store: Store,
+    manager: PersonalManager,
+}
+
+impl Fixture {
+    async fn open(path: &Path) -> Self {
+        let store = Store::open(path).await.unwrap();
+        let manager = PersonalManager::new(store.work.clone(), scope(), NonZeroU32::MIN);
+        Self { store, manager }
+    }
+
+    async fn source(&self, run: &str) -> EventId {
+        self.store
+            .events
+            .publish_for_test(EventFact {
+                scope: scope(),
+                dedup_key: run.into(),
+                cause: None,
+                occurred_at: NOW,
+                event: IssueRunSettled {
+                    project_id: ProjectId::parse("demo").unwrap(),
+                    issue_id: IssueId::from("item"),
+                    run_id: IssueRunId::from(run),
+                    timeline_id: IssueEventId::from(run.to_string()),
+                    outcome: IssueRunOutcome::Failed,
+                },
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn create(&self, source: &str) -> WorkId {
+        let id = WorkId::new();
+        self.manager
+            .create(id, spec(self.source(source).await), NOW)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn claim(&self, id: WorkId) -> ExecutionRequest {
+        self.manager
+            .claim(id, &grant(), NOW)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn history(&self, id: WorkId) -> Vec<LoggedEvent> {
+        let replay = self.store.events.replay(scope());
+        replay
+            .read(
+                EventPosition::default(),
+                replay.head().await.unwrap(),
+                Some(&work_subject(&id)),
+                128,
+            )
+            .await
+            .unwrap()
+    }
+}
+
+fn report(req: &ExecutionRequest, outcome: Outcome) -> Execution {
+    Execution::structured(
+        serde_json::to_value(WorkerReport {
+            version: REPORT_VERSION,
+            work_id: req.work_id,
+            session_id: req.session_id.clone(),
+            attempt: req.attempt,
+            grant_revision: req.grant.revision,
+            outcome,
+        })
+        .unwrap(),
+    )
+}
+
+fn ready(req: &ExecutionRequest) -> Execution {
+    report(
+        req,
+        Outcome::Ready {
+            result: req.attempt.turn_id,
+            deliverable: req.required,
+        },
+    )
+}
+
+fn facts<E: Event>(history: &[LoggedEvent]) -> Vec<E> {
+    history.iter().filter_map(|e| e.decode().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn later_source_first_follow_up_survives_restart_and_supersedes_result() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let early = db.source("10").await;
+    let late = db.source("11").await;
+    let id = db.create("11").await;
+    db.manager.create(id, spec(late), NOW).await.unwrap();
+    let first = db.claim(id).await;
+    assert_eq!(first.call_limit.get(), 3);
+    assert_eq!(first.inputs[0].source_event_id, late);
+    assert_eq!(db.manager.assign(id, early, NOW).await.unwrap(), 2);
+    assert_eq!(db.manager.assign(id, early, NOW).await.unwrap(), 2);
+    drop(db);
+
+    let db = Fixture::open(&path).await;
+    let m = &db.manager;
+    assert_eq!(
+        m.redeliver(id, first.attempt, &grant(), NOW).await.unwrap(),
+        first
+    );
+    assert_eq!(
+        m.settle(id, first.attempt, ready(&first), &grant(), NOW)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::Queued)
+    );
+    let snapshot = m.snapshot(id).await.unwrap();
+    assert_eq!((snapshot.input_seq, snapshot.consumed_seq), (2, 1));
+    let history = db.history(id).await;
+    assert!(facts::<NotificationRequested>(&history).is_empty());
+    assert!(facts::<WorkCompleted>(&history).is_empty());
+    let second = db.claim(id).await;
+    assert_eq!(second.session_id, first.session_id);
+    assert_eq!(second.inputs.len(), 1);
+    assert_eq!(second.inputs[0].source_event_id, early);
+    assert_eq!(second.attempt.after_seq, 1);
+    assert_eq!(
+        m.settle(id, second.attempt, ready(&second), &grant(), NOW)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::Completed)
+    );
+    let final_state = m.snapshot(id).await.unwrap();
+    assert_eq!(
+        final_state.state,
+        WorkState::Done {
+            result: second.attempt.turn_id
+        }
+    );
+    assert_eq!(final_state.consumed_seq, 2);
+    assert!(m.assign(id, db.source("12").await, NOW).await.is_err());
+    m.stop(id, NOW).await.unwrap();
+    assert_eq!(m.snapshot(id).await.unwrap(), final_state);
+    let history = db.history(id).await;
+    assert_eq!(facts::<WorkInputAssigned>(&history).len(), 2);
+    assert_eq!(facts::<AttemptEnded>(&history).len(), 2);
+    assert_eq!(
+        facts::<NotificationRequested>(&history)[0].result_version,
+        final_state.version
+    );
+    assert_eq!(
+        history.last().unwrap().cause,
+        Some(history[history.len() - 2].reference.id)
+    );
+}
+
+#[tokio::test]
+async fn two_pools_one_claim_and_one_settlement() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let a = Fixture::open(&path).await;
+    let b = Fixture::open(&path).await;
+    let id = a.create("1").await;
+    let policy = grant();
+    let (x, y) = tokio::join!(
+        a.manager.claim(id, &policy, NOW),
+        b.manager.claim(id, &policy, NOW)
+    );
+    let (x, y) = (x.unwrap(), y.unwrap());
+    assert_ne!(x.is_some(), y.is_some());
+    let req = x.or(y).unwrap();
+    let (x, y) = tokio::join!(
+        a.manager.settle(id, req.attempt, ready(&req), &policy, NOW),
+        b.manager.settle(id, req.attempt, ready(&req), &policy, NOW)
+    );
+    let outcomes = [x.unwrap(), y.unwrap()];
+    assert!(outcomes.contains(&Settlement::Applied(Decision::Completed)));
+    assert!(outcomes.contains(&Settlement::Duplicate(Decision::Completed)));
+    let history = a.history(id).await;
+    assert_eq!(facts::<AttemptClaimed>(&history).len(), 1);
+    assert_eq!(facts::<AttemptEnded>(&history).len(), 1);
+    assert_eq!(facts::<WorkCompleted>(&history).len(), 1);
+    assert_eq!(facts::<NotificationRequested>(&history).len(), 1);
+    assert_eq!(a.manager.snapshot(id).await.unwrap().remaining, 4);
+}
+
+#[tokio::test]
+async fn retry_keeps_input_changes_both_ids_and_fences_old_reports() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let id = db.create("1").await;
+    let other = db.create("2").await;
+    let req = db.claim(id).await;
+    let m = &db.manager;
+    m.settle(id, req.attempt, Execution::RetrySafe, &grant(), NOW)
+        .await
+        .unwrap();
+    assert!(m.claim(id, &grant(), NOW).await.unwrap().is_none());
+    let later = NOW + Duration::seconds(1);
+    let retry = m.claim(id, &grant(), later).await.unwrap().unwrap();
+    assert_ne!(retry.attempt.attempt_id, req.attempt.attempt_id);
+    assert_ne!(retry.attempt.turn_id, req.attempt.turn_id);
+    assert_eq!(retry.inputs, req.inputs);
+    let before = m.snapshot(id).await.unwrap();
+    drop(db);
+    let db = Fixture::open(&path).await;
+    let m = &db.manager;
+    assert_eq!(
+        m.settle(id, req.attempt, ready(&req), &grant(), later)
+            .await
+            .unwrap(),
+        Settlement::Duplicate(Decision::Queued)
+    );
+    assert!(matches!(
+        m.settle(id, retry.attempt, ready(&req), &grant(), later)
+            .await,
+        Err(PersonalError::StaleAttempt)
+    ));
+    let mut invalid = retry.attempt;
+    invalid.turn_id = req.attempt.turn_id;
+    assert!(matches!(
+        m.settle(id, invalid, ready(&req), &grant(), later).await,
+        Err(PersonalError::StaleAttempt)
+    ));
+    assert_eq!(m.snapshot(id).await.unwrap(), before);
+    assert!(m.claim(other, &grant(), later).await.unwrap().is_none());
+    assert_eq!(
+        m.settle(
+            id,
+            retry.attempt,
+            Execution::UncertainEffects,
+            &grant(),
+            later
+        )
+        .await
+        .unwrap(),
+        Settlement::Applied(Decision::WaitingUser)
+    );
+    assert!(m.claim(other, &grant(), later).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn stop_wins_and_retains_capacity_until_exact_exit() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let id = db.create("1").await;
+    let other = db.create("2").await;
+    let req = db.claim(id).await;
+    assert_eq!(db.manager.stop(id, NOW).await.unwrap(), Some(req.clone()));
+    drop(db);
+    let db = Fixture::open(&path).await;
+    let m = &db.manager;
+    assert_eq!(m.stop(id, NOW).await.unwrap(), Some(req.clone()));
+    assert!(m.redeliver(id, req.attempt, &grant(), NOW).await.is_err());
+    assert_eq!(
+        m.settle(id, req.attempt, ready(&req), &grant(), NOW)
+            .await
+            .unwrap(),
+        Settlement::Suppressed
+    );
+    for idle in [TurnIdle::TimedOut, TurnIdle::Unconfirmed] {
+        m.confirm_exit(id, req.attempt, idle, NOW).await.unwrap();
+        assert!(m.claim(other, &grant(), NOW).await.unwrap().is_none());
+        assert_eq!(
+            m.snapshot(id).await.unwrap().state,
+            WorkState::Stopping {
+                active: req.attempt
+            }
+        );
+    }
+    m.confirm_exit(id, req.attempt, TurnIdle::Exited, NOW)
+        .await
+        .unwrap();
+    assert_eq!(m.snapshot(id).await.unwrap().state, WorkState::Cancelled);
+    assert_eq!(
+        m.settle(id, req.attempt, ready(&req), &grant(), NOW)
+            .await
+            .unwrap(),
+        Settlement::Duplicate(Decision::Suppressed)
+    );
+    assert!(m.claim(other, &grant(), NOW).await.unwrap().is_some());
+    let history = db.history(id).await;
+    assert!(facts::<NotificationRequested>(&history).is_empty());
+    assert_eq!(facts::<AttemptEnded>(&history).len(), 1);
+}
+
+#[tokio::test]
+async fn only_current_answer_and_matching_run_wake_waiters() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let m = &db.manager;
+    let id = db.create("1").await;
+    let mut stale = AttemptId::new();
+    for name in ["first", "second"] {
+        let req = db.claim(id).await;
+        let ask = report(
+            &req,
+            Outcome::NeedInput {
+                question: Question::Material,
+            },
+        );
+        m.settle(id, req.attempt, ask, &grant(), NOW).await.unwrap();
+        let source = db.source(name).await;
+        let waiting = m.snapshot(id).await.unwrap();
+        assert!(m.answer(id, stale, source, NOW).await.is_err());
+        assert!(m.assign(id, source, NOW).await.is_err());
+        assert_eq!(m.snapshot(id).await.unwrap(), waiting);
+        stale = req.attempt.attempt_id;
+        m.answer(id, stale, source, NOW).await.unwrap();
+    }
+    let req = db.claim(id).await;
+    assert_eq!(req.grant, grant());
+    let wait = report(
+        &req,
+        Outcome::Wait {
+            run_id: IssueRunId::from("watched"),
+        },
+    );
+    assert_eq!(
+        m.settle(id, req.attempt, wait, &grant(), NOW)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::WaitingEvent)
+    );
+    assert!(m.assign(id, db.source("wrong").await, NOW).await.is_err());
+    assert!(m.claim(id, &grant(), NOW).await.unwrap().is_none());
+    let source = db.source("watched").await;
+    m.assign(id, source, NOW).await.unwrap();
+    assert_eq!(db.claim(id).await.inputs[0].source_event_id, source);
+}
+
+#[tokio::test]
+async fn failed_notification_rolls_back_conclusion_watermark_and_release() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let m = &db.manager;
+    let id = db.create("1").await;
+    let other = db.create("2").await;
+    let req = db.claim(id).await;
+    let before = m.snapshot(id).await.unwrap();
+    let history = db.history(id).await;
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        r#"CREATE TRIGGER reject BEFORE INSERT ON event_log
+        WHEN NEW.kind='NotificationRequested' BEGIN SELECT RAISE(ABORT,'injected'); END;"#,
+    )
+    .unwrap();
+    assert!(
+        m.settle(id, req.attempt, ready(&req), &grant(), NOW)
+            .await
+            .is_err()
+    );
+    assert_eq!(m.snapshot(id).await.unwrap(), before);
+    assert_eq!(db.history(id).await, history);
+    assert!(m.claim(other, &grant(), NOW).await.unwrap().is_none());
+    conn.execute_batch("DROP TRIGGER reject").unwrap();
+    m.settle(id, req.attempt, ready(&req), &grant(), NOW)
+        .await
+        .unwrap();
+    assert!(m.claim(other, &grant(), NOW).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn scope_permissions_and_report_ownership_are_checked() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let m = &db.manager;
+    let other = PersonalManager::new(
+        db.store.work.clone(),
+        EventScope("another".into()),
+        NonZeroU32::MIN,
+    );
+    let id = db.create("1").await;
+    assert!(other.snapshot(id).await.is_err());
+    assert!(
+        other
+            .create(id, spec(db.source("1").await), NOW)
+            .await
+            .is_err()
+    );
+    let revoked = Grant {
+        revision: 2,
+        ..grant()
+    };
+    assert!(m.claim(id, &revoked, NOW).await.is_err());
+    assert!(m.claim(id, &grant(), grant().expires_at).await.is_err());
+    let req = db.claim(id).await;
+    assert!(m.redeliver(id, req.attempt, &revoked, NOW).await.is_err());
+    let invalid = report(
+        &req,
+        Outcome::Ready {
+            result: TurnId::new(),
+            deliverable: req.required,
+        },
+    );
+    assert_eq!(
+        m.settle(id, req.attempt, invalid, &grant(), NOW)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::Failed(Failure::InvalidReport))
+    );
+    assert!(matches!(
+        m.snapshot(id).await.unwrap().state,
+        WorkState::Failed { .. }
+    ));
+    assert!(facts::<WorkCompleted>(&db.history(id).await).is_empty());
+}
+
+#[tokio::test]
+async fn stop_and_completion_commit_in_exactly_one_order() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let a = Fixture::open(&path).await;
+    let b = Fixture::open(&path).await;
+    let id = a.create("1").await;
+    let req = a.claim(id).await;
+    let policy = grant();
+    let (stop, settled) = tokio::join!(
+        a.manager.stop(id, NOW),
+        b.manager.settle(id, req.attempt, ready(&req), &policy, NOW)
+    );
+    let expected = match stop.unwrap() {
+        Some(target) => {
+            assert_eq!(target, req);
+            assert_eq!(settled.unwrap(), Settlement::Suppressed);
+            a.manager
+                .confirm_exit(id, target.attempt, TurnIdle::Exited, NOW)
+                .await
+                .unwrap();
+            WorkState::Cancelled
+        }
+        None => {
+            assert_eq!(settled.unwrap(), Settlement::Applied(Decision::Completed));
+            WorkState::Done {
+                result: req.attempt.turn_id,
+            }
+        }
+    };
+    assert_eq!(a.manager.snapshot(id).await.unwrap().state, expected);
+    let history = a.history(id).await;
+    assert_eq!(facts::<AttemptEnded>(&history).len(), 1);
+    assert_eq!(
+        facts::<NotificationRequested>(&history).len(),
+        usize::from(matches!(expected, WorkState::Done { .. }))
+    );
+}
+
+#[tokio::test]
+async fn upgrade_preserves_existing_log_and_reopens_with_active_and_due_work() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let old = Fixture::open(&path).await;
+    let goal = old.source("1").await;
+    drop(old);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE work_items")
+        .unwrap();
+    let db = Fixture::open(&path).await;
+    let id = WorkId::new();
+    db.manager.create(id, spec(goal), NOW).await.unwrap();
+    let req = db.claim(id).await;
+    let due = db.create("2").await;
+    let stopped = db.create("3").await;
+    db.manager.stop(stopped, NOW).await.unwrap();
+    drop(db);
+    let db = Fixture::open(&path).await;
+    let mut expected = [id, due];
+    expected.sort();
+    assert_eq!(db.manager.candidates(NOW, None).await.unwrap(), expected);
+    assert_eq!(
+        db.manager.candidates(NOW, Some(expected[0])).await.unwrap(),
+        &expected[1..]
+    );
+    assert_eq!(
+        db.manager
+            .redeliver(id, req.attempt, &grant(), NOW)
+            .await
+            .unwrap(),
+        req
+    );
+    assert_eq!(
+        db.manager.snapshot(stopped).await.unwrap().state,
+        WorkState::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn bounded_claims_drain_backlog_without_publishing_intermediate_results() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let id = WorkId::new();
+    let mut silent = spec(db.source("0").await);
+    silent.notify = false;
+    let m = &db.manager;
+    m.create(id, silent, NOW).await.unwrap();
+    for i in 1..=64 {
+        m.assign(id, db.source(&i.to_string()).await, NOW)
+            .await
+            .unwrap();
+    }
+    let req = db.claim(id).await;
+    assert_eq!(req.inputs.len(), 64);
+    assert_eq!(
+        m.settle(id, req.attempt, ready(&req), &grant(), NOW)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::Queued)
+    );
+    let next = db.claim(id).await;
+    assert_eq!(next.inputs.len(), 1);
+    assert_eq!(next.inputs[0].input_seq, 65);
+    m.settle(id, next.attempt, ready(&next), &grant(), NOW)
+        .await
+        .unwrap();
+    let history = db.history(id).await;
+    assert_eq!(facts::<WorkCompleted>(&history).len(), 1);
+    assert!(facts::<NotificationRequested>(&history).is_empty());
+}
+
+#[tokio::test]
+async fn failed_assignment_and_claim_preserve_the_previous_version_and_capacity() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let m = &db.manager;
+    let id = db.create("1").await;
+    let before = m.snapshot(id).await.unwrap();
+    let source = db.source("2").await;
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        r#"CREATE TRIGGER reject BEFORE INSERT ON event_log
+        WHEN NEW.producer='work' BEGIN SELECT RAISE(ABORT,'injected'); END;"#,
+    )
+    .unwrap();
+    assert!(m.assign(id, source, NOW).await.is_err());
+    assert!(m.claim(id, &grant(), NOW).await.is_err());
+    assert!(m.stop(id, NOW).await.is_err());
+    assert_eq!(m.snapshot(id).await.unwrap(), before);
+    conn.execute_batch("DROP TRIGGER reject").unwrap();
+    let (x, y) = tokio::join!(m.assign(id, source, NOW), m.assign(id, source, NOW));
+    assert_eq!((x.unwrap(), y.unwrap()), (2, 2));
+    assert_eq!(db.claim(id).await.inputs.len(), 2);
+}
