@@ -2307,6 +2307,7 @@ mod tests {
 
     fn job(title: &str) -> CronJob {
         CronJob {
+            target: Default::default(),
             preflight: None,
             id: "cj-1".into(),
             user_id: "u1".into(),

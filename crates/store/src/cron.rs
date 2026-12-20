@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use baybo_model::event_log::EventSubject;
+use baybo_model::event_log::{EventScope, EventSubject};
 use baybo_model::{
     CronExecution, CronJob, CronStatus, ExecutionOutcome, ExecutionStatus, SessionId,
 };
@@ -9,6 +9,11 @@ use crate::StorageError;
 use crate::event_log::domain_events;
 
 pub type Result<T> = std::result::Result<T, StorageError>;
+
+/// One feed per workspace database, for authorized local consumers only.
+pub fn cron_event_scope() -> EventScope {
+    EventScope("cron".into())
+}
 
 pub fn cron_job_subject(job_id: &str) -> EventSubject {
     EventSubject::new("cron_job", job_id)
@@ -111,23 +116,17 @@ pub trait CronStore: Send + Sync {
 
     // ── Execution records ──
 
-    /// Persist a scheduled execution only while the job row still matches the
-    /// snapshot from which `exec` was built: its schedule/lifecycle columns,
-    /// `updated_at` version, and exact MCP grants. Comparing the grants directly
-    /// is a security backstop for equal wall-clock timestamps.
-    ///
-    /// The checks and insert are one write transaction. This prevents a
-    /// grant revocation (or any other edit) that commits after `list_due` but
-    /// before the execution exists from being missed by a stale fire snapshot.
-    /// Returns `false` when the job moved. When two scheduler instances race on
-    /// the same `(job_id, scheduled_fire_time)` slot, the unique index rejects
-    /// the loser with [`StorageError::Conflict`]; the tick path treats that as
-    /// benign and skips the duplicate dispatch.
+    /// Insert the snapshot and its CronExecutionRecorded fact together only
+    /// while the live job's status, slot, version and target still match.
+    /// Event-only fires commit as Dispatched. Off-slot one-shots retire in
+    /// this transaction because slot dedup cannot find them after a crash.
+    /// Returns false on a moved job and [`StorageError::Conflict`] on a taken slot.
     async fn record_execution_if_job_unchanged(
         &self,
         exec: &CronExecution,
         expected_job: &CronJob,
     ) -> Result<bool>;
+    async fn load_execution(&self, execution_id: &str) -> Result<CronExecution>;
     async fn list_executions_by_job(&self, job_id: &str) -> Result<Vec<CronExecution>>;
     async fn list_executions_by_user(&self, user_id: &str) -> Result<Vec<CronExecution>>;
 
@@ -195,6 +194,29 @@ pub struct CronFire {
     pub next_trigger_at: Option<DateTime<Utc>>,
     pub last_triggered_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl CronFire {
+    pub fn one_shot(at: DateTime<Utc>) -> Self {
+        Self {
+            status: CronStatus::Executed,
+            next_trigger_at: None,
+            last_triggered_at: at,
+            updated_at: at,
+        }
+    }
+
+    pub fn off_slot_one_shot(job: &CronJob, exec: &CronExecution) -> Option<Self> {
+        (job.is_one_shot() && job.next_trigger_at != Some(exec.scheduled_fire_time))
+            .then(|| Self::one_shot(exec.triggered_at))
+    }
+
+    pub fn apply_to(&self, job: &mut CronJob) {
+        job.status = self.status.clone();
+        job.next_trigger_at = self.next_trigger_at;
+        job.last_triggered_at = Some(self.last_triggered_at);
+        job.updated_at = self.updated_at;
+    }
 }
 
 /// The fire's terminal state, stamped onto its [`CronExecution`] by the cron

@@ -7,9 +7,12 @@
 //! in the cron scheduler) so `baybo-cron` can stay free of `baybo-storage`.
 
 use async_trait::async_trait;
-use baybo_model::{CronExecution, CronJob, ExecutionStatus};
+use baybo_model::event_log::EventFact;
+use baybo_model::{CronExecution, CronJob, CronTarget, EventId, ExecutionStatus};
 use baybo_store::StorageError;
-use baybo_store::cron::{CronFire, CronStore, ExecutionCompletion, Result};
+use baybo_store::cron::{
+    CronExecutionRecorded, CronFire, CronStore, ExecutionCompletion, Result, cron_event_scope,
+};
 use chrono::{DateTime, Utc};
 use rusqlite::OptionalExtension;
 
@@ -26,8 +29,38 @@ impl SqliteCronStore {
     }
 }
 
+// Old readers ignore extra fields on a job. Nest event-only records so
+// those readers cannot accidentally deserialize one as an agent prompt.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Snapshot<T> {
+    Legacy(T),
+    Targeted { targeted: T },
+}
+
+fn encode<T: serde::Serialize>(value: &T, target: CronTarget) -> Result<String> {
+    let snapshot = match target {
+        CronTarget::Agent => Snapshot::Legacy(value),
+        CronTarget::SuperAgent { .. } => Snapshot::Targeted { targeted: value },
+    };
+    serde_json::to_string(&snapshot)
+        .map_err(|e| StorageError::Storage(format!("failed to serialize cron snapshot: {e}")))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    target: impl Fn(&T) -> CronTarget,
+) -> anyhow::Result<T> {
+    let data: String = row.get("data")?;
+    match serde_json::from_str::<Snapshot<T>>(&data)? {
+        Snapshot::Legacy(value) if target(&value) == CronTarget::Agent => Ok(value),
+        Snapshot::Targeted { targeted } if !target(&targeted).uses_inference() => Ok(targeted),
+        _ => anyhow::bail!("cron target does not match snapshot format"),
+    }
+}
+
 fn job_from_row(row: &rusqlite::Row<'_>) -> anyhow::Result<CronJob> {
-    let mut job: CronJob = serde_json::from_str(&row.get::<_, String>("data")?)?;
+    let mut job = decode(row, |job: &CronJob| job.target)?;
     let deleted_us: Option<i64> = row.get("deleted_at")?;
     // The row-level `deleted_at` column is the source of truth — `delete` and
     // `restore` own it and `save` never writes it, so a caller holding a
@@ -52,14 +85,15 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> anyhow::Result<CronJob> {
 }
 
 fn execution_from_row(row: &rusqlite::Row<'_>) -> anyhow::Result<CronExecution> {
-    let mut exec: CronExecution = serde_json::from_str(&row.get::<_, String>("data")?)?;
+    let mut exec = decode(row, |exec: &CronExecution| exec.target)?;
     let status: String = row.get("status")?;
     // The row-level `status` column is the source of truth — `update_execution_status`
     // touches the column without rewriting `data`.
     exec.status = match status.as_str() {
         "dispatched" => ExecutionStatus::Dispatched,
         "skipped" => ExecutionStatus::Skipped,
-        _ => ExecutionStatus::Pending,
+        "pending" => ExecutionStatus::Pending,
+        _ => anyhow::bail!("unsupported cron execution status"),
     };
     Ok(exec)
 }
@@ -88,6 +122,7 @@ const UNMOVED: &str = "status = :expected_status \
 struct Unmoved {
     status: String,
     next_trigger_us: i64,
+    target: CronTarget,
 }
 
 impl Unmoved {
@@ -95,17 +130,19 @@ impl Unmoved {
         let mut stmt = conn.prepare(&format!(
             "SELECT {JOB_COLS} FROM cron_jobs WHERE id = :id AND {UNMOVED}"
         ))?;
-        JOB.optional(stmt.query(rusqlite::named_params! {
+        let job = JOB.optional(stmt.query(rusqlite::named_params! {
             ":id": id,
             ":expected_status": self.status,
             ":expected_next_trigger_at": self.next_trigger_us,
-        })?)
+        })?)?;
+        Ok(job.filter(|job| job.target == self.target))
     }
 }
 
 impl From<&CronJob> for Unmoved {
     fn from(job: &CronJob) -> Self {
         Self {
+            target: job.target,
             status: job.status.as_str().to_string(),
             next_trigger_us: job.next_trigger_at.map(to_us).unwrap_or(0),
         }
@@ -130,13 +167,30 @@ fn serialize_job(job: &CronJob) -> Result<String> {
         deleted_at: None,
         ..job.clone()
     };
-    serde_json::to_string(&job)
-        .map_err(|e| StorageError::Storage(format!("failed to serialize cron job: {e}")))
+    encode(&job, job.target)
 }
 
 fn serialize_execution(exec: &CronExecution) -> Result<String> {
-    serde_json::to_string(exec)
-        .map_err(|e| StorageError::Storage(format!("failed to serialize execution: {e}")))
+    encode(exec, exec.target)
+}
+
+fn stamp_fire(
+    tx: &rusqlite::Transaction<'_>,
+    mut job: CronJob,
+    fire: &CronFire,
+) -> anyhow::Result<()> {
+    fire.apply_to(&mut job);
+    let written = tx.execute(
+        "UPDATE cron_jobs SET status = ?1, next_trigger_at = ?2, data = ?3 WHERE id = ?4",
+        rusqlite::params![
+            job.status.as_str(),
+            job.next_trigger_at.map(to_us).unwrap_or(0),
+            serialize_job(&job)?,
+            job.id,
+        ],
+    )?;
+    anyhow::ensure!(written == 1, "cron fire write failed");
+    Ok(())
 }
 
 const JOB: RowDecoder<CronJob> = RowDecoder {
@@ -292,25 +346,11 @@ impl CronStore for SqliteCronStore {
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let stored = expected.load(&tx, &id)?;
-                let Some(mut job) = stored else {
+                let Some(job) = stored else {
                     return Ok(false);
                 };
 
-                job.status = fire.status.clone();
-                job.next_trigger_at = fire.next_trigger_at;
-                job.last_triggered_at = Some(fire.last_triggered_at);
-                job.updated_at = fire.updated_at;
-
-                tx.execute(
-                    "UPDATE cron_jobs SET status = ?1, next_trigger_at = ?2, data = ?3 \
-                     WHERE id = ?4",
-                    rusqlite::params![
-                        job.status.as_str(),
-                        job.next_trigger_at.map(to_us).unwrap_or(0),
-                        serialize_job(&job)?,
-                        id,
-                    ],
-                )?;
+                stamp_fire(&tx, job, &fire)?;
                 tx.commit()?;
                 Ok(true)
             })
@@ -405,7 +445,24 @@ impl CronStore for SqliteCronStore {
         exec: &CronExecution,
         expected_job: &CronJob,
     ) -> Result<bool> {
-        let data = serialize_execution(exec)?;
+        if exec.job_id != expected_job.id || exec.target != expected_job.target {
+            return Ok(false);
+        }
+        let fire = CronFire::off_slot_one_shot(expected_job, exec);
+        let exec = exec.clone().into_recorded();
+        let data = serialize_execution(&exec)?;
+        let event_id = EventId::new();
+        let fact = EventFact {
+            scope: cron_event_scope(),
+            dedup_key: exec.id.clone(),
+            occurred_at: exec.triggered_at,
+            cause: None,
+            event: CronExecutionRecorded {
+                job_id: exec.job_id.clone(),
+                execution_id: exec.id.clone(),
+                scheduled_fire_time: exec.scheduled_fire_time,
+            },
+        };
         let scheduled_us = exec.scheduled_fire_time.timestamp_micros();
         let triggered_us = exec.triggered_at.timestamp_micros();
         let execution_id = exec.id.clone();
@@ -415,8 +472,7 @@ impl CronStore for SqliteCronStore {
         let expected_updated_at = expected_job.updated_at;
         let expected = Unmoved::from(expected_job);
 
-        let outcome = self
-            .pool
+        self.pool
             .interact_write("cron.record_execution_if_job_unchanged", move |conn| {
                 // Take the write lock before checking the row. An edit that
                 // committed first makes this return false; one that commits after
@@ -426,14 +482,14 @@ impl CronStore for SqliteCronStore {
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let stored = expected.load(&tx, &job_id)?;
                 let Some(stored) = stored else {
-                    return Ok(0_u8);
+                    return Ok(false);
                 };
                 if stored.updated_at != expected_updated_at {
-                    return Ok(0_u8);
+                    return Ok(false);
                 }
 
                 let affected = tx.execute(
-                    "INSERT OR IGNORE INTO cron_executions (id, job_id, user_id, scheduled_fire_time, triggered_at, status, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO cron_executions (id, job_id, user_id, scheduled_fire_time, triggered_at, status, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(job_id, scheduled_fire_time) DO NOTHING",
                     rusqlite::params![
                         execution_id,
                         job_id,
@@ -445,20 +501,32 @@ impl CronStore for SqliteCronStore {
                     ],
                 )?;
                 if affected == 0 {
-                    return Ok(2_u8);
+                    return Err(StorageError::Conflict(format!("{job_id}@{scheduled_us}")).into());
+                }
+                super::event_log::append_in_tx(&tx, event_id, &fact)?;
+                if let Some(fire) = &fire {
+                    stamp_fire(&tx, stored, fire)?;
                 }
                 tx.commit()?;
-                Ok(1_u8)
+                Ok(true)
             })
-            .await?;
-        match outcome {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(StorageError::Conflict(format!(
-                "{}@{}",
-                exec.job_id, scheduled_us
-            ))),
-        }
+            .await
+    }
+
+    /// Load one execution for a read-modify-write of its ledger. The row's
+    /// `data` blob carries every ledger field; the `status` column overrides
+    /// the blob's copy (see [`execution_from_row`]).
+    async fn load_execution(&self, execution_id: &str) -> Result<CronExecution> {
+        let id = execution_id.to_string();
+        self.pool
+            .interact("cron.load_execution", move |conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {EXECUTION_COLS} FROM cron_executions WHERE id = ?1"
+                ))?;
+                EXECUTION.optional(stmt.query([id])?)
+            })
+            .await?
+            .ok_or_else(|| StorageError::NotFound(execution_id.to_owned()))
     }
 
     async fn list_executions_by_job(&self, job_id: &str) -> Result<Vec<CronExecution>> {
@@ -637,22 +705,6 @@ impl SqliteCronStore {
         }
         Ok(())
     }
-
-    /// Load one execution for a read-modify-write of its ledger. The row's
-    /// `data` blob carries every ledger field; the `status` column overrides
-    /// the blob's copy (see [`execution_from_row`]).
-    async fn load_execution(&self, execution_id: &str) -> Result<CronExecution> {
-        let id = execution_id.to_string();
-        self.pool
-            .interact("cron.load_execution", move |conn| {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {EXECUTION_COLS} FROM cron_executions WHERE id = ?1"
-                ))?;
-                EXECUTION.optional(stmt.query([id])?)
-            })
-            .await?
-            .ok_or_else(|| StorageError::NotFound(execution_id.to_owned()))
-    }
 }
 
 #[cfg(test)]
@@ -684,6 +736,7 @@ mod tests {
     fn test_job(id: &str, user_id: &str, status: CronStatus) -> CronJob {
         let now = Utc::now();
         CronJob {
+            target: Default::default(),
             preflight: None,
             id: id.to_string(),
             user_id: user_id.to_string(),
@@ -1582,6 +1635,180 @@ mod tests {
     }
 
     // ── Execution record tests ──
+
+    #[tokio::test]
+    async fn cron_handoff_rolls_back_at_every_write_and_retries_the_same_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let store = SqliteCronStore::new(SqlitePool::open(&path).await.unwrap());
+        let mut job = test_job("alarm", "owner", CronStatus::Enabled);
+        job.target = CronTarget::SuperAgent {
+            work_id: baybo_model::WorkId::new(),
+            schedule_revision: 1,
+        };
+        job.schedule = CronSchedule::at(future_dt());
+        job.prompt = "private prompt".into();
+        job.preflight = Some(baybo_model::CronPreflight {
+            command: "private command".into(),
+            workdir: None,
+            timeout_seconds: 1,
+            secret_env: vec!["PRIVATE_KEY".into()],
+        });
+        store.create(&job).await.unwrap();
+        let exec = CronExecution::pending(&job, past_dt(), past_dt());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let count = || {
+            conn.query_row("SELECT COUNT(*) FROM event_log", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        for operation in [
+            "INSERT ON cron_executions",
+            "INSERT ON event_log",
+            "UPDATE ON cron_jobs",
+        ] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_write BEFORE {operation} BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+            )).unwrap();
+            let error = store
+                .record_execution_if_job_unchanged(&exec, &job)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("injected failure"), "{error}");
+            assert_eq!(count(), 0);
+            assert!(
+                store
+                    .list_executions_by_job(&job.id)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                store.get(&job.id).await.unwrap().unwrap().status,
+                CronStatus::Enabled
+            );
+            conn.execute_batch("DROP TRIGGER fail_write").unwrap();
+        }
+        assert!(
+            store
+                .record_execution_if_job_unchanged(&exec, &job)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_execution_if_job_unchanged(&exec, &job)
+                .await
+                .unwrap()
+        );
+        assert_eq!(count(), 1);
+        let body: String = conn
+            .query_row("SELECT payload FROM event_log", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "job_id":job.id, "execution_id":exec.id, "scheduled_fire_time":exec.scheduled_fire_time
+            })
+        );
+        let saved = store.load_execution(&exec.id).await.unwrap();
+        assert_eq!(saved.status, ExecutionStatus::Dispatched);
+        assert_eq!(saved.target, job.target);
+        for table in ["cron_jobs", "cron_executions"] {
+            let data: String = conn
+                .query_row(&format!("SELECT data FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            // Both legacy readers require top-level id, prompt and schedule.
+            let value: serde_json::Value = serde_json::from_str(&data).unwrap();
+            assert!(value.get("id").is_none());
+            assert!(value.get("prompt").is_none());
+            assert!(value.get("schedule").is_none());
+            conn.execute(
+                &format!("UPDATE {table} SET data = ?1"),
+                [data.replace("super_agent_v1", "super_agent_v2")],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            store.get(&job.id).await,
+            Err(StorageError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            store.load_execution(&exec.id).await,
+            Err(StorageError::Corrupt { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn legacy_cron_database_opens_without_backfill_and_publishes_new_ordinary_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(r#"
+                CREATE TABLE cron_jobs (
+                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, status TEXT NOT NULL,
+                    next_trigger_at INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER,
+                    pinned INTEGER NOT NULL DEFAULT 0, builtin INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL
+                );
+                CREATE TABLE cron_executions (
+                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                    scheduled_fire_time INTEGER NOT NULL DEFAULT 0, triggered_at INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending', completed_at INTEGER, notified_at INTEGER, data TEXT NOT NULL
+                );
+                INSERT INTO cron_jobs(id,user_id,status,next_trigger_at,data) VALUES ('job','owner','enabled',2000000,
+                    '{"id":"job","user_id":"owner","channel":"tui","title":"old","prompt":"ordinary",
+                      "schedule":{"kind":"cron","expr":"* * * * *"},"timezone":"UTC","status":"enabled",
+                      "next_trigger_at":"1970-01-01T00:00:02Z","created_at":"1970-01-01T00:00:00Z","updated_at":"1970-01-01T00:00:00Z"}');
+                INSERT INTO cron_executions(id,job_id,user_id,scheduled_fire_time,triggered_at,data) VALUES ('old','job','owner',1000000,1000000,
+                    '{"id":"old","job_id":"job","user_id":"owner","channel":"tui","prompt":"ordinary",
+                      "schedule":{"kind":"cron","expr":"* * * * *"},"status":"pending",
+                      "scheduled_fire_time":"1970-01-01T00:00:01Z","triggered_at":"1970-01-01T00:00:01Z"}');
+            "#).unwrap();
+        }
+        let db = crate::Store::open(&path).await.unwrap();
+        let replay = db.events.replay(cron_event_scope());
+        assert_eq!(replay.head().await.unwrap().0, 0);
+        let job = db.cron.get("job").await.unwrap().unwrap();
+        assert_eq!(job.target, CronTarget::Agent);
+        assert_eq!(
+            db.cron.load_execution("old").await.unwrap().target,
+            CronTarget::Agent
+        );
+        let exec = CronExecution::pending(&job, job.next_trigger_at.unwrap(), Utc::now());
+        assert!(
+            db.cron
+                .record_execution_if_job_unchanged(&exec, &job)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            db.cron.record_execution_if_job_unchanged(&exec, &job).await,
+            Err(StorageError::Conflict(_))
+        ));
+        assert_eq!(
+            db.cron
+                .list_executions_by_status(ExecutionStatus::Pending)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        let events = replay
+            .read(Default::default(), replay.head().await.unwrap(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0]
+                .decode::<CronExecutionRecorded>()
+                .unwrap()
+                .unwrap()
+                .execution_id,
+            exec.id
+        );
+    }
 
     #[tokio::test]
     async fn conditional_execution_insert_rejects_a_previously_committed_edit() {

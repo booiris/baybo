@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use baybo_model::{
     BuiltinCronJob, ChannelType, CronExecution, CronJob, CronJobPatch, CronPreflight, CronSchedule,
-    CronStatus, ExecutionStatus, PreflightDecision, PreflightResult, SessionId,
+    CronStatus, CronTarget, ExecutionStatus, PreflightDecision, PreflightResult, SessionId,
 };
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -16,6 +16,7 @@ use tracing::{debug, error, info, warn};
 use crate::error::CronError;
 use crate::shutdown::Shutdown;
 use crate::{PreflightRunner, Result, preflight};
+use baybo_store::cron::CronExecutionRecorded;
 use baybo_store::{CronFire, CronStore, ExecutionCompletion};
 
 // ── Scheduler ──────────────────────────────────────────────────────────
@@ -237,7 +238,7 @@ impl CronDeliveryLedger {
         let rows = self.store.list_executions_awaiting_delivery().await?;
         Ok(rows
             .into_iter()
-            .filter(CronExecution::is_one_shot)
+            .filter(|exec| exec.is_one_shot() && exec.awaits_delivery())
             .collect())
     }
 }
@@ -300,13 +301,14 @@ impl CronScheduler {
             project_id,
         } = spec;
 
-        validate_prompt(&prompt)?;
-        validate_preflight(&schedule, preflight.as_ref())?;
+        let target = CronTarget::Agent;
+        validate_action(target, &prompt, &schedule, preflight.as_ref())?;
 
         let now = Utc::now();
         let next_trigger_at = arm_schedule(&schedule, &timezone, now)?;
 
         let job = CronJob {
+            target,
             preflight,
             id: uuid::Uuid::new_v4().to_string(),
             user_id,
@@ -398,6 +400,7 @@ impl CronScheduler {
         let now = Utc::now();
         let next_trigger_at = arm_schedule(&schedule, &spec.timezone, now)?;
         let job = CronJob {
+            target: CronTarget::Agent,
             preflight: None,
             id: job_id.to_string(),
             user_id: spec.user_id,
@@ -470,9 +473,6 @@ impl CronScheduler {
         if patch.is_empty() {
             return Err(CronError::EmptyUpdate(job_id.to_string()));
         }
-        if let Some(prompt) = &patch.prompt {
-            validate_prompt(prompt)?;
-        }
 
         self.edit_in_place(job_id, |job, now| {
             // A built-in job's instruction is the runtime's, not the
@@ -487,7 +487,12 @@ impl CronScheduler {
                 return Err(CronError::Builtin(job.id.clone()));
             }
             patch.apply_to(job);
-            validate_preflight(&job.schedule, job.preflight.as_ref())?;
+            validate_action(
+                job.target,
+                &job.prompt,
+                &job.schedule,
+                job.preflight.as_ref(),
+            )?;
 
             if patch.reschedules() {
                 // Validated even for a paused job, which is not armed with it: a
@@ -636,16 +641,7 @@ impl CronScheduler {
     /// the tick loop so manual vs. scheduled firing produce identical lifecycle
     /// effects.
     async fn mark_one_shot_executed(&self, job: &CronJob, now: DateTime<Utc>) {
-        self.write_back(
-            job,
-            CronFire {
-                status: CronStatus::Executed,
-                next_trigger_at: None,
-                last_triggered_at: now,
-                updated_at: now,
-            },
-        )
-        .await;
+        self.write_back(job, CronFire::one_shot(now)).await;
     }
 
     /// Stamp a fire onto the job it fired — see [`CronStore::record_fire`]. The
@@ -736,13 +732,8 @@ impl CronScheduler {
 
     /// Manually fire a cron job now, bypassing the schedule and preflight.
     ///
-    /// Records an execution row (so the run is auditable) and dispatches the
-    /// trigger event. Recurring (`Cron`) jobs keep their existing
-    /// `next_trigger_at` — the normal schedule continues independently.
-    /// One-shot (`At`) jobs transition to `CronStatus::Executed` after
-    /// dispatch (the row is preserved for history; the `enabled` filter
-    /// in `list_due` keeps it from re-firing), matching the tick path so
-    /// manual vs scheduled firing have identical lifecycle effects.
+    /// Recurring jobs keep their slot. A one-shot fired outside its slot
+    /// retires with the insert so a crash cannot leave the original slot live.
     ///
     /// A job in the recycle bin does not fire, on demand no more than on
     /// schedule: it reads as absent here, the way it does in every listing.
@@ -769,17 +760,24 @@ impl CronScheduler {
                 continue;
             }
 
-            let dispatched = self.dispatch(execution).await?;
-
-            if job.is_one_shot() {
-                info!(job_id = %job.id, "marking one-shot cron job as executed after manual trigger");
+            if job.is_one_shot() && CronFire::off_slot_one_shot(&job, &execution).is_none() {
                 self.mark_one_shot_executed(&job, now).await;
             }
-
-            return Ok(dispatched);
+            return self.dispatch(execution).await;
         }
 
         Err(CronError::Contended(job_id.to_string()))
+    }
+
+    /// Resolve the event against the immutable fire, even after edits or deletion.
+    pub async fn execution_target(&self, event: &CronExecutionRecorded) -> Result<CronTarget> {
+        let exec = self.store.load_execution(&event.execution_id).await?;
+        if exec.job_id != event.job_id || exec.scheduled_fire_time != event.scheduled_fire_time {
+            return Err(CronError::Storage(
+                "cron event does not match execution".into(),
+            ));
+        }
+        Ok(exec.target)
     }
 
     /// List execution records for a job.
@@ -839,6 +837,10 @@ impl CronScheduler {
         };
 
         for exec in pending {
+            if !exec.target.uses_inference() {
+                error!(execution_id = %exec.id, "unexpected pending event-only execution");
+                continue;
+            }
             match self.store.get(&exec.job_id).await {
                 Ok(Some(job)) if !job.is_deleted() => {}
                 Ok(_) => {
@@ -923,7 +925,11 @@ impl CronScheduler {
                 }
             }
 
-            if job.preflight.is_some() && !job.builtin && !job.is_one_shot() {
+            if job.target.uses_inference()
+                && job.preflight.is_some()
+                && !job.builtin
+                && !job.is_one_shot()
+            {
                 // Leave excess slots due. Slow checks never block the tick loop or
                 // make the same job start another check on the next tick.
                 if active.jobs.len() >= MAX_CONCURRENT_PREFLIGHTS {
@@ -1018,6 +1024,9 @@ impl CronScheduler {
     }
 
     async fn dispatch(&self, mut execution: CronExecution) -> Result<CronExecution> {
+        if !execution.target.uses_inference() {
+            return Ok(execution.into_recorded());
+        }
         self.trigger_tx
             .send(CronTriggerEvent::for_execution(&execution))
             .await
@@ -1037,8 +1046,21 @@ impl CronScheduler {
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
-fn validate_preflight(schedule: &CronSchedule, check: Option<&CronPreflight>) -> Result<()> {
+fn validate_action(
+    target: CronTarget,
+    prompt: &str,
+    schedule: &CronSchedule,
+    check: Option<&CronPreflight>,
+) -> Result<()> {
+    if target.uses_inference() && prompt.trim().is_empty() {
+        return Err(CronError::BlankPrompt);
+    }
     if let Some(check) = check {
+        if !target.uses_inference() {
+            return Err(CronError::InvalidPreflight(
+                "event-only jobs do not run preflight".into(),
+            ));
+        }
         if matches!(schedule, CronSchedule::At { .. }) {
             return Err(CronError::InvalidPreflight(
                 "only recurring jobs support preflight; clear it before switching to a one-shot"
@@ -1061,17 +1083,6 @@ fn normalize_cron_expression(expression: &str) -> String {
     } else {
         expression.to_string()
     }
-}
-
-/// The gate every prompt a job is armed with goes through, creation and
-/// in-place edit alike. Whitespace reads as blank: a caller padding a field it
-/// means to leave alone must not be able to hollow out a live job into one that
-/// keeps firing with nothing to say.
-fn validate_prompt(prompt: &str) -> Result<()> {
-    if prompt.trim().is_empty() {
-        return Err(CronError::BlankPrompt);
-    }
-    Ok(())
 }
 
 /// Parse-validate a schedule at creation time. Does not check whether the
@@ -2775,6 +2786,10 @@ mod tests {
                 .record_execution_if_job_unchanged(exec, expected_job)
                 .await
         }
+        async fn load_execution(&self, id: &str) -> StoreResult<CronExecution> {
+            self.inner.load_execution(id).await
+        }
+
         async fn list_executions_by_job(&self, job_id: &str) -> StoreResult<Vec<CronExecution>> {
             self.inner.list_executions_by_job(job_id).await
         }
@@ -3204,6 +3219,7 @@ mod tests {
 
         // Manually insert a pending execution row (simulating a crash)
         let mut job = CronJob {
+            target: CronTarget::Agent,
             preflight: None,
             id: "cj-1".to_string(),
             user_id: "u1".to_string(),
@@ -3565,3 +3581,6 @@ mod tests {
         assert!(cron::Schedule::from_str("0 0 12 * * 0").is_err());
     }
 }
+
+#[cfg(test)]
+mod handoff;

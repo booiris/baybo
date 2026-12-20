@@ -1,4 +1,4 @@
-use crate::{ChannelType, SessionId};
+use crate::{ChannelType, SessionId, WorkId};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
@@ -119,6 +119,27 @@ impl CronSchedule {
     }
 }
 
+/// Only a missing target implies a legacy agent fire. New routes carry a
+/// version in their tag so unsupported versions fail decoding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum CronTarget {
+    #[default]
+    #[serde(rename = "agent_v1")]
+    Agent,
+    #[serde(rename = "super_agent_v1")]
+    SuperAgent {
+        work_id: WorkId,
+        schedule_revision: u64,
+    },
+}
+
+impl CronTarget {
+    pub fn uses_inference(&self) -> bool {
+        matches!(self, Self::Agent)
+    }
+}
+
 // ── CronJob ──────────────────────────────────────────────────────────
 
 /// A persistent cron job definition.
@@ -137,7 +158,9 @@ pub struct CronJob {
     pub title: String,
     /// When this job fires. See [`CronSchedule`] for the two variants.
     pub schedule: CronSchedule,
-    /// Prompt fed through the agent loop on every fire.
+    #[serde(default, skip_serializing_if = "CronTarget::uses_inference")]
+    pub target: CronTarget,
+    /// Instruction for agent fires. Event-only targets can leave it empty.
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight: Option<CronPreflight>,
@@ -369,11 +392,8 @@ impl CronJobPatch {
 /// Execution lifecycle status for crash recovery and idempotency.
 ///
 /// `Pending` → execution recorded but trigger not yet dispatched.
-/// `Dispatched` → trigger successfully sent to the actor.
-///
-/// On restart, `Pending` executions are re-dispatched (they crashed
-/// between record and send). `Dispatched` executions are left to the
-/// Turn system's `Stuck` recovery.
+/// `Dispatched` → sent to the actor channel or committed to the business
+/// event log for Super Agent. Neither implies work completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionStatus {
@@ -437,10 +457,12 @@ pub struct CronExecution {
     #[serde(default)]
     pub timezone: String,
     pub schedule: CronSchedule,
+    #[serde(default, skip_serializing_if = "CronTarget::uses_inference")]
+    pub target: CronTarget,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight: Option<CronPreflight>,
-    /// The schedule slot that was due (i.e. the `next_trigger_at` value from the job).
+    /// The due slot for scheduled fires or the request time for manual fires.
     pub scheduled_fire_time: DateTime<Utc>,
     pub triggered_at: DateTime<Utc>,
     pub status: ExecutionStatus,
@@ -517,6 +539,7 @@ impl CronExecution {
             timezone: job.timezone.clone(),
             project_id: job.project_id.clone(),
             schedule: job.schedule.clone(),
+            target: job.target,
             prompt: job.prompt.clone(),
             preflight: job.preflight.clone(),
             preflight_result: None,
@@ -535,11 +558,19 @@ impl CronExecution {
         }
     }
 
+    /// Insertion itself hands an event-only fire to its durable consumer.
+    pub fn into_recorded(mut self) -> Self {
+        if !self.target.uses_inference() {
+            self.status = ExecutionStatus::Dispatched;
+        }
+        self
+    }
+
     /// True once the fire's turn reached a terminal state but its result has
     /// not yet been delivered to (or terminally dropped by) the origin
     /// conversation — the boot re-drive's scan predicate.
     pub fn awaits_delivery(&self) -> bool {
-        self.completed_at.is_some() && self.notified_at.is_none()
+        self.target.uses_inference() && self.completed_at.is_some() && self.notified_at.is_none()
     }
 
     /// True when this execution ran a one-shot job, i.e. its result belongs in
@@ -588,6 +619,7 @@ mod tests {
 
     fn job_with_tz(tz: &str) -> CronJob {
         CronJob {
+            target: Default::default(),
             preflight: None,
             id: "cj-fmt".to_string(),
             user_id: "u-1".to_string(),
@@ -635,6 +667,7 @@ mod tests {
     #[test]
     fn serde_round_trip_cron() {
         let job = CronJob {
+            target: Default::default(),
             preflight: None,
             id: "cj-1".to_string(),
             user_id: "u-1".to_string(),
@@ -672,6 +705,7 @@ mod tests {
     fn serde_round_trip_at() {
         let fire_at = Utc::now();
         let job = CronJob {
+            target: Default::default(),
             preflight: None,
             id: "cj-at".to_string(),
             user_id: "u-1".to_string(),
@@ -716,6 +750,43 @@ mod tests {
             CronStatus::Executed,
             "a fired one-shot keeps its status in the recycle bin"
         );
+    }
+
+    #[test]
+    fn targets_default_only_when_absent_and_preserve_the_fire_revision() {
+        let mut job = job_with_tz("UTC");
+        let legacy = serde_json::to_value(&job).unwrap();
+        assert!(legacy.get("target").is_none());
+        assert_eq!(
+            serde_json::from_value::<CronJob>(legacy).unwrap().target,
+            CronTarget::Agent
+        );
+        let work_id = WorkId::new();
+        job.target = CronTarget::SuperAgent {
+            work_id,
+            schedule_revision: 3,
+        };
+        let exec = CronExecution::pending(&job, Utc::now(), Utc::now());
+        let mut snapshot = serde_json::to_value(&exec).unwrap();
+        assert_eq!(
+            snapshot["target"],
+            serde_json::json!({
+                "kind": "super_agent_v1", "work_id": work_id, "schedule_revision": 3
+            })
+        );
+        let mut definition = serde_json::to_value(&job).unwrap();
+        assert_eq!(definition["target"], snapshot["target"]);
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!({"kind":"unknown"}),
+            serde_json::json!({"kind":"super_agent_v1","work_id":work_id}),
+            serde_json::json!({"kind":"super_agent_v2","work_id":work_id,"schedule_revision":3}),
+        ] {
+            definition["target"] = invalid.clone();
+            snapshot["target"] = invalid;
+            assert!(serde_json::from_value::<CronJob>(definition.clone()).is_err());
+            assert!(serde_json::from_value::<CronExecution>(snapshot.clone()).is_err());
+        }
     }
 
     #[test]

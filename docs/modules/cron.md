@@ -2,9 +2,78 @@
 
 ## Overview
 
-The `cron` crate owns scheduled recurring work end-to-end: the `CronScheduler` (`scheduler.rs`) that ticks against the store, the `Shutdown` trait (`shutdown.rs`) used to bound the scheduler's tick loop, and `CronError`. The cron data types (`CronJob`, `CronExecution`, `CronStatus`, `CronSchedule`, `ExecutionStatus`, `ExecutionOutcome`, `PendingCronResult`) live in `baybo-model` (re-exported here for back-compat); the `CronStore` persistence trait lives in the `baybo-store` ports crate. It uses standard cron syntax (5-field expressions normalized to 6-field for the `cron` crate) for recurring jobs and an absolute UTC instant for one-shot jobs. The sqlite implementation of `CronStore` lives in `baybo-storage`; the LLM-invocable cron tools (`CronCreate` / `CronUpdate` / `CronDelete` / `CronPause` / `CronResume` / `CronList`, plus `report_nothing` for recurring fires) live in `baybo-cron::tools` (the crate depends on `baybo-tools` for the `Tool` trait). `baybo-agent` re-exports `CronScheduler` and `CronTriggerEvent` for assembly-layer consumers.
+The `cron` crate owns scheduled recurring work end-to-end: the `CronScheduler` (`scheduler.rs`) that ticks against the store, the `Shutdown` trait (`shutdown.rs`) used to bound the scheduler's tick loop, and `CronError`. The cron data types (`CronJob`, `CronExecution`, `CronTarget`, `CronStatus`, `CronSchedule`, `ExecutionStatus`, `ExecutionOutcome`, `PendingCronResult`) live in `baybo-model` (re-exported here for back-compat); the `CronStore` persistence trait lives in the `baybo-store` ports crate. It uses standard cron syntax (5-field expressions normalized to 6-field for the `cron` crate) for recurring jobs and an absolute UTC instant for one-shot jobs. The sqlite implementation of `CronStore` lives in `baybo-storage`; the LLM-invocable cron tools (`CronCreate` / `CronUpdate` / `CronDelete` / `CronPause` / `CronResume` / `CronList`, plus `report_nothing` for recurring fires) live in `baybo-cron::tools` (the crate depends on `baybo-tools` for the `Tool` trait). `baybo-agent` re-exports `CronScheduler` and `CronTriggerEvent` for assembly-layer consumers.
 
-Jobs belong to a user and channel. Each dispatched fire starts with a fresh session and transcript. For a one-shot job, `origin_session_id` identifies the conversation that receives the result. A recurring slot can end before dispatch when a preflight check skips it.
+Jobs belong to a user and channel. Each dispatched agent fire starts with a fresh session and transcript. For a one-shot job, `origin_session_id` identifies the conversation that receives the result. A recurring slot can end before dispatch when a preflight check skips it.
+
+## Durable handoff to Super Agent
+
+Every new execution publishes one [business event](storage.md#business-event-log),
+including ordinary jobs, manual fires and skipped preflights. The target on
+the execution determines what happens next.
+
+| Target | State at commit | Next step |
+| --- | --- | --- |
+| `CronTarget::Agent` (default) | `Pending` or `Skipped` | Send pending fires to the router, then mark dispatched. Recover pending snapshots on startup. |
+| `CronTarget::SuperAgent { work_id, schedule_revision }` | `Dispatched` | The log is the handoff. Work owns any later decision. |
+
+A Super Agent alarm skips Bash, Vault access, the trigger channel, session
+creation, inference and Cron notifications. An unexpected pending alarm is
+left for repair. The delivery ledger excludes alarms even with a one-shot
+schedule. The session and notification rules below apply to agent fires.
+
+**Creation remains disabled.** `NewCronJob` and built-in seeds create agent
+jobs. Neither `CronJobPatch` nor the CLI, tools or web API can set a target.
+Tests seed alarms through the storage port. Enable registration only after
+step 12 has a live consumer, a durable start position and an idempotent
+registration policy for each work item and revision.
+
+### Recording and recovery
+
+The [SQLite write](../../crates/storage/src/sqlite/cron.rs) checks the live
+job, status, slot, update timestamp and target in one write transaction.
+The execution target must match the snapshot, including its revision.
+The unique key `(job_id, scheduled_fire_time)` at microsecond precision
+chooses one winner. A lost condition or duplicate slot publishes nothing.
+Insert, event append and any in-transaction schedule change roll back together.
+
+A scheduled fire advances its slot after commit. If interrupted, the next
+tick finds the existing execution, ends a one-shot or advances a recurring
+schedule from now, and skips preflight and dispatch for that slot. Manual
+fires use request time as their slot. A manual one-shot outside its planned
+slot must reach `Executed` **inside** the insert transaction because a tick
+looking up the planned time would miss it. Another explicit request can
+still fire the job again. Manual recurring fires leave the schedule alone.
+See the [file-backed restart tests](../../crates/cron/src/scheduler/handoff.rs).
+
+### Consumer contract for step 12
+
+1. Bind an authorized local subscription to `baybo_store::cron::cron_event_scope()`
+   (the `cron` feed in this workspace database). Decode `CronExecutionRecorded`
+   v1. Subject replay uses `cron_job_subject(&job_id)`. The occurrence time
+   is the triggering instant. The payload contains only `job_id`,
+   `execution_id` and `scheduled_fire_time`.
+2. Resolve `CronScheduler::execution_target(&event)`. This reads by execution
+   ID and checks job ID and slot. Edits, retargeting and recycling the job
+   leave the original target intact. Filter ordinary fires. Stop at unreadable
+   required events or missing or inconsistent snapshots for repair.
+3. Deduplicate by source workspace and execution ID, also the event dedup key.
+   Recheck the work owner, active state, grants and current schedule revision
+   before acting. Time grants no authority. Persist handling or suppression
+   of stale, stopped or revoked alarms before advancing the consumer cursor.
+   Keep historical replay free of actions and acknowledgements.
+   `Dispatched` confirms the handoff alone. Query Work for progress.
+
+### Rollout and rollback
+
+Upgrade readers first. [Ordinary rows](model.md#cron-targets) retain their
+original format and history is never backfilled. SQLite nests alarm snapshots
+under `targeted` because a legacy reader ignores unknown fields but requires
+a top-level schedule and prompt. Old binaries skip these unreadable rows on
+list scans and cannot service their deadlines. Keep a compatible reader for
+outstanding alarms, pause registration and transfer or pause commitments
+before a downgrade. Preserve executions and log positions. Never flatten an
+alarm into an ordinary job to restore compatibility.
 
 ## Bash preflight for recurring jobs
 
@@ -293,7 +362,7 @@ Each `CronJob` stores `next_trigger_at` — the next time it should fire. This a
 
 ### One-shot lifecycle
 
-Jobs whose `schedule` is `CronSchedule::At { time }` transition to `CronStatus::Executed` after firing — the row is preserved, so the web UI and history queries can still see "this fired and is done", and so an edit can give the job a new moment without minting a new one (see [Editing a job in place](#editing-a-job-in-place)). `next_trigger_at` is cleared and `last_triggered_at` is stamped at the same time. The `list_due` query filter (`status = 'enabled'`) keeps `Executed` jobs from being re-fired by the tick loop. A `CronExecution` record is persisted alongside the status update.
+Jobs whose `schedule` is `CronSchedule::At { time }` transition to `CronStatus::Executed` after firing — the row is preserved, so the web UI and history queries can still see "this fired and is done", and so an edit can give the job a new moment without minting a new one (see [Editing a job in place](#editing-a-job-in-place)). `next_trigger_at` is cleared and `last_triggered_at` is stamped at the same time. The `list_due` query filter (`status = 'enabled'`) keeps `Executed` jobs from being re-fired by the tick loop. The [recording path](#recording-and-recovery) determines when the status update commits.
 
 ### Pause and resume: `status` is the firing switch
 
@@ -342,7 +411,7 @@ The job keeps its **id**, and that is the whole point. Its `cron_executions` row
 
 `status`, `next_trigger_at` and `last_triggered_at` are **not** in the patch. They are the scheduler's, derived from the schedule and moved by pause/resume — a caller says what the job *is*, never where it sits in the firing schedule.
 
-**A blank prompt is refused, on creation and on edit alike** (`CronError::BlankPrompt`, whitespace included). A job with no instruction is not a job that does nothing: it keeps its schedule and fires an empty prompt on every slot. `validate_prompt` is the single gate both entry points go through, which is what closes the API client's path to it — the LLM tools have their own reason to filter a blank field out (a model that sends `""` for "leave this alone" would otherwise hollow out a live job), and the web form will not submit one, but neither of those guards the raw REST surface.
+`validate_action` rejects a blank or whitespace-only prompt on creation or edit of an agent job. Event-only alarms allow an empty prompt and reject preflight configuration.
 
 **Rescheduling recomputes from now, and never back-fills.** Changing `schedule` **or** `timezone` re-arms the job at the first slot strictly after now (a timezone change moves the job on its own: the same expression names a different instant in a different zone). The slots that passed under the old schedule are not made up — the same rule pause/resume and restore already follow, for the same reason: an edit that fires seven times the instant it lands is a worse answer than one that fires tomorrow. A new `At` whose instant has already gone is refused with `CronError::InvalidSchedule`, exactly as `enable_job` refuses one, because arming it would leave a job with no fire time forever.
 
@@ -366,7 +435,7 @@ A fire's write-back is the one write that is *not* a whole-record write, and tha
 
 **A job in the recycle bin cannot be edited.** `is_deleted` reads as absent, exactly as it does for `enable_job`, `disable_job` and `trigger_now`: `CronError::NotFound` → 404, telling the caller to restore it first. Restoring is the only way out of the bin.
 
-**A fire already in flight is unaffected.** `CronExecution` snapshots `prompt` / `title` / `schedule` / `timezone` at record time and the trigger is built from that snapshot, so an edit that lands between record and dispatch does not change what that fire does or how its notification is named. The edit wins on the job row; the fire in flight runs what it was recorded with, and the next fire picks the edit up.
+**A recorded fire retains its original target.** An edit changes future fires. An existing execution keeps the target and instructions it captured before the edit.
 
 Three surfaces drive `update_job`: the `CronUpdate` tool, `PATCH /v1/cron/{id}` on the admin API, and the edit modal on the web cron page. All three hand back the **edited job**, not an empty acknowledgement — an edit's outcome cannot be predicted from its request (`next_trigger_at` comes out of cron parsing in the job's timezone, and whether the job re-armed at all depends on the status it was in), so returning it is what saves every caller a refetch and lets the model tell the user when the job actually runs next. The empty patch is a 400, an `At` with no future left is a 400, a binned or unknown id is a 404, and a lost race is a retryable 409 (`CronError::Contended` — nothing changed; send it again).
 
@@ -376,11 +445,11 @@ Each `CronJob` carries an IANA `timezone` field (e.g. `"Asia/Shanghai"`, `"UTC"`
 
 ### Schedule as a typed enum
 
-The `schedule` field is `CronSchedule`, a tagged enum with two variants: `Cron { expr: String }` for recurring jobs and `At { time: DateTime<Utc> }` for one-shot jobs. The variant alone determines recurrence — there is no separate "run mode" — and, now, which delivery path the fire takes. Cron-expression parsing and validation happen at creation time in `CronScheduler`, not at the type level.
+The `schedule` field is `CronSchedule`, a tagged enum with two variants: `Cron { expr: String }` for recurring jobs and `At { time: DateTime<Utc> }` for one-shot jobs. The variant determines recurrence and which delivery path an agent fire takes. Cron-expression parsing and validation happen at creation time in `CronScheduler`, not at the type level.
 
 ### The execution row is the fire's snapshot
 
-`CronExecution` snapshots what actually ran — `prompt`, `title`, `timezone`, `schedule` — so a job edited or deleted between record and dispatch cannot change what a fire does or how its notification is named. `CronTriggerEvent` is built entirely from the execution (`CronTriggerEvent::for_execution`), which is also why the boot re-drive can rebuild a delivery payload identical to the live one.
+`CronExecution` snapshots what actually ran — `target`, `prompt`, `title`, `timezone`, `schedule` — so a job edited or deleted between record and dispatch cannot change what a fire does or how its notification is named. For agent fires, `CronTriggerEvent` is built entirely from the execution (`CronTriggerEvent::for_execution`), which is also why the boot re-drive can rebuild a delivery payload identical to the live one.
 
 ### Fire-time framing: a fire is a task, not a user message
 
@@ -416,21 +485,21 @@ The `CronStore` trait lives in the `baybo-store` ports crate (its sqlite impl in
 
 **The `deleted_at` column is the source of truth for recycle-bin state, and only `delete` / `restore` write it.** The `data` blob does not carry a copy at all — `serialize_job` strips it — so the column can never be contradicted by a stale snapshot's idea of it, and `write_deleted_at` touches the column alone (re-serializing the blob there would revert a fire's write-back that landed in between).
 
-**A fire and a user's write race each other on the same row, in both directions.** The tick loop reads a due job, records an execution, then writes the job back with its advanced slot. An edit (`update_job`) reads a job, recomputes its schedule, then writes it back. Each one's window is wide enough for the other to land inside it, and *both* directions lose data if the write is a plain full-row `save`. So both writes are conditional on the row being **unmoved** — the `UNMOVED` predicate, `status = :expected AND next_trigger_at = :expected AND deleted_at IS NULL`. A fire, a pause, a resume and a reschedule all move one of those two columns, so a row that still carries both of the snapshot's values is a row nothing has happened to since it was read; the delete, which is deliberately orthogonal to `status` and so moves neither, is caught by the third clause. Editing needs no new column and no migration to say all this: `status` and `next_trigger_at` are already projected out of the blob for the tick query, which is exactly what makes them available as the guard.
+The `UNMOVED` SQL predicate checks the live status and slot. The decoded target must also match, even when the revision changed without moving the slot. Whole-record edits and execution inserts additionally check `updated_at`. Schedule advancement stamps only the fields owned by the fire.
 
 - **A fire landing inside an edit's window.** An unconditional `save` would put the pre-fire snapshot back: re-arming a slot that already ran, forgetting `last_triggered_at`, and resetting a one-shot from `Executed` to `Enabled`. The edit therefore writes through `CronStore::save_if_unchanged(job, expected)`, and on refusal reloads and re-applies the patch to the row **as the fire left it** (three attempts, then `CronError::Contended` — the row is intact and the identical request succeeds on retry, which is why it is a 409 and not a 500). Re-applying is also what makes rescheduling a fired one-shot fall out for free: the patch lands on the `Executed` row, so a future `At` re-arms it deliberately rather than by racing.
 
-- **An edit landing inside a fire's window** — the direction a compare-and-set alone cannot fix. A prompt-only edit moves neither column the predicate tests, so *any* CAS on the fire's write still passes; a write-back that re-serialized the whole pre-fire snapshot would silently revert that edit a millisecond after the user was told it landed, and the next fire would run the old prompt. So the fire's write-back stops carrying fields it does not own: `CronStore::record_fire(expected, CronFire { status, next_trigger_at, last_triggered_at, updated_at })` reads the row's **current** blob and stamps only those four fields onto it, inside a single `BEGIN IMMEDIATE` transaction so there is no window between that read and the write. It is the same idiom as `write_deleted_at` — touch the columns you own, never re-serialize the blob.
+- **An edit landing inside a scheduled fire's window.** A prompt edit leaves the slot in place. `CronStore::record_fire` reads the current blob inside `BEGIN IMMEDIATE` and applies only the four `CronFire` fields. Manual one-shots outside the planned slot use the same update inside the insertion transaction.
 
 A fire owns when it ran and where the schedule goes next. It owns nothing the user typed. And because its write is still `UNMOVED`-conditional, a pause, a delete or a reschedule that lands mid-fire wins outright: the write-back is dropped whole rather than advancing a schedule the user has just replaced. The fire already in flight completes either way — it was legitimately due — only the row's schedule is left as the user's write left it.
 
-Dropping the write-back whole costs that fire its `last_triggered_at` stamp: the job's "last run" under-reports a fire that a pause, a delete or a reschedule raced. That is deliberate and it is the cheap half of the trade — the fire itself is not lost (its `CronExecution` row is written before dispatch, so the history is intact and the fire's own conversation exists), and the alternative is to split the write-back so the stamp lands even when the slot moved, which re-opens exactly the hole the conditional write closes: a schedule the user has just replaced getting re-armed by the fire that was already in the air.
+A lost schedule write can leave the job’s `last_triggered_at` behind. The execution and its event retain the actual trigger time.
 
-Rejected: matching the blob text itself as the CAS. A stored blob that lacks a field a newer job carries (a row with an omitted optional field) does not re-serialize byte-identically, so its job would never advance again — a permanently dead schedule. `updated_at` as a version is the same class of fragility (an RFC3339 text comparison), and a dedicated version column would be a schema change to answer a question `status` and `next_trigger_at` already answer.
+Comparing decoded fields avoids treating an omitted optional field in an older blob as an edit.
 
 ## Constraints
 
-- No dependency on `agent` or `storage`. Depends on `baybo-tools` (for the `Tool` trait the cron tools implement) and `baybo-store` (the `CronStore` contract), so `baybo-cron` is no longer a leaf — it mirrors `baybo-skills`, which also carries its own `tools` module. No cycle: nothing in `baybo-tools`'s dependency graph reaches back to `baybo-cron`.
+- No production dependency on `agent` or `storage`. File-backed tests use `baybo-storage` as a dev-dependency. Depends on `baybo-tools` (for the `Tool` trait the cron tools implement) and `baybo-store` (the `CronStore` contract), so `baybo-cron` is no longer a leaf — it mirrors `baybo-skills`, which also carries its own `tools` module. No cycle: nothing in `baybo-tools`'s dependency graph reaches back to `baybo-cron`.
 - Depends on: `baybo-process`, `baybo-security`, `futures`, `iana-time-zone`, `baybo-model`, `baybo-store`, `baybo-tools`, `chrono`, `chrono-tz`, `cron`, `tokio`, `parking_lot`, `serde`, `serde_json`, `uuid`, `async-trait`, `thiserror`, `anyhow`, `tracing`
 - `test_support::InMemoryCronStore` (behind the `test-support` feature) backs the scheduler's own tests and the agent layer's delivery tests.
 

@@ -516,6 +516,14 @@ The domain owns its current state, authorization and conditional writes.
 [Project settlement](project.md#observing-a-run) is the first production
 producer. The conditional ledger update, timeline entry and event share
 one transaction. Existing settlements are not backfilled.
+[Cron execution recording](cron.md#durable-handoff-to-super-agent) publishes
+`CronExecutionRecorded` v1 in the conditional insert transaction. Existing
+executions have no backfill. The `cron_jobs.data` and `cron_executions.data`
+columns retain the ordinary snapshot layout and wrap event-only snapshots
+under `targeted` to prevent silent inference on downgrade. No DDL or rewrite
+of existing rows is required. The [rollout constraints](cron.md#rollout-and-rollback)
+apply before enabling registration.
+
 The Super Agent adapter publishes Work events when called. Gateway dispatch
 and [additional producers](../todo/event-log.md#adoption-and-verification)
 remain pending.
