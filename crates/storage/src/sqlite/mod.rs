@@ -31,6 +31,7 @@ pub use cost::SqliteCostStore;
 pub use cron::SqliteCronStore;
 pub use deck::SqliteDeckCardStore;
 pub use device::SqliteDeviceStore;
+pub use event_log::SqliteEventLog;
 pub use human_ask::SqliteHumanAskStore;
 pub use project::SqliteProjectStore;
 pub use search::SqliteMessageSearchStore;

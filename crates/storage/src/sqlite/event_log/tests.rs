@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use tempfile::tempdir;
 
 use super::*;
+use crate::Store;
 
 const START: EventPosition = EventPosition(0);
 
@@ -47,7 +48,8 @@ fn fact(key: &str) -> EventFact {
 async fn publish(store: &Store, event: EventFact) -> Result<EventRef, StorageError> {
     let id = EventId::new();
     store
-        .event_pool
+        .events
+        .pool
         .interact_write("test.publish", move |conn| {
             let tx = conn.transaction()?;
             let reference = append_in_tx(&tx, id, &event)?;
@@ -66,7 +68,8 @@ async fn decide(
 ) -> Result<Option<EventRef>, StorageError> {
     let id = EventId::new();
     store
-        .event_pool
+        .events
+        .pool
         .interact_write("test.decide", move |conn| {
             let tx = conn.transaction()?;
             if tx.execute(
@@ -89,7 +92,8 @@ async fn state_and_event_commit_or_rollback_together() {
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path().join("db")).await.unwrap();
     store
-        .event_pool
+        .events
+        .pool
         .interact_write("test.fixture", |conn| {
             let tx = conn.transaction()?;
             tx.execute_batch(
@@ -112,10 +116,11 @@ async fn state_and_event_commit_or_rollback_together() {
         Err(StorageError::Conflict(_))
     ));
     assert!(decide(&store, 3, fact("later")).await.is_err());
-    let history = store.event_replay(scope());
+    let history = store.events.replay(scope());
     assert_eq!(history.head().await.unwrap(), saved.position);
     store
-        .event_pool
+        .events
+        .pool
         .interact("test.verify", |conn| {
             let decided: Vec<i64> = conn
                 .prepare("SELECT id FROM requests WHERE decided = 1")?
@@ -136,10 +141,10 @@ async fn reject_empty_keys_subjects_and_invalid_subscriptions_before_delivery() 
     let mut invalid = fact("empty-subject");
     invalid.event = settlement("", IssueRunOutcome::Failed);
     assert!(publish(&store, invalid).await.is_err());
-    assert_eq!(store.event_replay(scope()).head().await.unwrap(), START);
+    assert_eq!(store.events.replay(scope()).head().await.unwrap(), START);
     publish(&store, fact("valid")).await.unwrap();
     for (consumer, version) in [("reader", 0), (" ", 1)] {
-        let reader = store.event_subscription(scope(), consumer.into(), version);
+        let reader = store.events.subscribe(scope(), consumer.into(), version);
         assert!(reader.pending(1).await.is_err());
     }
 }
@@ -171,7 +176,8 @@ async fn racing_pools_share_one_identity_and_reject_different_facts() {
     event.event = execution("j1");
     let third = publish(&b, event).await.unwrap();
     let rows = a
-        .event_replay(scope())
+        .events
+        .replay(scope())
         .read(START, third.position, None, 10)
         .await
         .unwrap();
@@ -181,11 +187,34 @@ async fn racing_pools_share_one_identity_and_reject_different_facts() {
 }
 
 #[tokio::test]
+async fn scoped_readers_remain_usable_after_assembly_drops_the_store() {
+    let dir = tempdir().unwrap();
+    let (history, reader, saved) = {
+        let store = Store::open(dir.path().join("db")).await.unwrap();
+        let history = store.events.replay(scope());
+        let reader = store.events.subscribe(scope(), "worker".into(), 1);
+        let saved = publish(&store, fact("one")).await.unwrap();
+        (history, reader, saved)
+    };
+
+    assert_eq!(history.head().await.unwrap(), saved.position);
+    let pending = reader.pending(1).await.unwrap();
+    assert_eq!(pending.events[0].reference, saved);
+    assert!(
+        reader
+            .acknowledge(pending.checkpoint, saved.position)
+            .await
+            .unwrap()
+    );
+    assert!(reader.pending(1).await.unwrap().events.is_empty());
+}
+
+#[tokio::test]
 async fn independent_restart_before_and_after_ack_and_read_only_replay() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
-    let open_a = |s: &Store| s.event_subscription(scope(), "A".into(), 1);
-    let open_b = |s: &Store| s.event_subscription(scope(), "B".into(), 1);
+    let open_a = |s: &Store| s.events.subscribe(scope(), "A".into(), 1);
+    let open_b = |s: &Store| s.events.subscribe(scope(), "B".into(), 1);
     let (first, second, third, before) = {
         let store = Store::open(&path).await.unwrap();
         let first = publish(&store, fact("1")).await.unwrap();
@@ -223,7 +252,7 @@ async fn independent_restart_before_and_after_ack_and_read_only_replay() {
     assert_eq!(done.checkpoint, third);
     assert!(done.events.is_empty());
 
-    let replay = store.event_replay(scope());
+    let replay = store.events.replay(scope());
     let all = replay
         .read(START, replay.head().await.unwrap(), None, 3)
         .await
@@ -234,7 +263,8 @@ async fn independent_restart_before_and_after_ack_and_read_only_replay() {
     assert_eq!(b.pending(1).await.unwrap(), done);
     assert_eq!(
         store
-            .event_subscription(scope(), "A".into(), 2)
+            .events
+            .subscribe(scope(), "A".into(), 2)
             .pending(2)
             .await
             .unwrap(),
@@ -251,11 +281,13 @@ async fn acknowledgements_are_contiguous_scoped_and_compare_the_old_position() {
     let p1 = publish(&store, fact("1")).await.unwrap().position;
     let mut foreign = fact("1");
     foreign.scope = EventScope("other".into());
-    let other = store.event_subscription(foreign.scope.clone(), "reader".into(), 1);
+    let other = store
+        .events
+        .subscribe(foreign.scope.clone(), "reader".into(), 1);
     let gap = publish(&store, foreign).await.unwrap().position;
     let p2 = publish(&store, fact("2")).await.unwrap().position;
-    let a = store.event_subscription(scope(), "reader".into(), 1);
-    let b = peer.event_subscription(scope(), "reader".into(), 1);
+    let a = store.events.subscribe(scope(), "reader".into(), 1);
+    let b = peer.events.subscribe(scope(), "reader".into(), 1);
 
     assert!(!a.acknowledge(START, p2).await.unwrap());
     assert!(!b.acknowledge(p1, p2).await.unwrap());
@@ -275,7 +307,7 @@ async fn acknowledgements_are_contiguous_scoped_and_compare_the_old_position() {
 async fn replay_filters_before_limiting_and_freezes_the_upper_bound() {
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path().join("db")).await.unwrap();
-    let history = store.event_replay(scope());
+    let history = store.events.replay(scope());
     assert_eq!(history.head().await.unwrap(), START);
     let mut wrong_type = fact("other-type");
     wrong_type.event = execution("r1");
@@ -389,7 +421,7 @@ async fn all_event_kinds_round_trip_with_their_indexed_subjects() {
             EventSubject::CronJob("j1".into()),
         ),
     ];
-    let history = store.event_replay(scope());
+    let history = store.events.replay(scope());
     let mut after = START;
     for (index, (event, kind, subject)) in cases.into_iter().enumerate() {
         let fact = EventFact {
@@ -413,7 +445,8 @@ async fn skipped_pages_advance_but_required_decode_failures_stop_only_their_read
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path().join("db")).await.unwrap();
     store
-        .event_pool
+        .events
+        .pool
         .interact_write("test.future_events", |conn| {
             let tx = conn.transaction()?;
             let payload = r#"{ "Project": { "IssueRunSettled": {
@@ -453,7 +486,7 @@ async fn skipped_pages_advance_but_required_decode_failures_stop_only_their_read
         .await
         .unwrap();
 
-    let reader = store.event_subscription(scope(), "projection".into(), 1);
+    let reader = store.events.subscribe(scope(), "projection".into(), 1);
     let required = EventKind::IssueRunSettled;
     for _ in 0..2 {
         let page = reader.pending(1).await.unwrap();
@@ -504,7 +537,7 @@ async fn skipped_pages_advance_but_required_decode_failures_stop_only_their_read
         ));
     }
 
-    let counter = store.event_subscription(scope(), "count".into(), 1);
+    let counter = store.events.subscribe(scope(), "count".into(), 1);
     let mut expected = START;
     for event in counter.pending(7).await.unwrap().events {
         assert_eq!(event.decode(EventKind::CronExecutionRecorded), Ok(None));
@@ -549,7 +582,8 @@ async fn adding_the_log_preserves_existing_sessions_and_does_not_backfill() {
 
         // Reconstruct the supported pre-log schema without copying the baseline DDL.
         store
-            .event_pool
+            .events
+            .pool
             .interact_write("test.pre_log_schema", |conn| {
                 let tx = conn.transaction()?;
                 tx.execute_batch("DROP TABLE event_checkpoints; DROP TABLE event_log;")?;
@@ -562,7 +596,8 @@ async fn adding_the_log_preserves_existing_sessions_and_does_not_backfill() {
     };
     let store = Store::open(&path).await.unwrap();
     let count: i64 = store
-        .event_pool
+        .events
+        .pool
         .interact("test.no_backfill", |conn| {
             Ok(conn.query_row("SELECT COUNT(*) FROM event_log", [], |row| row.get(0))?)
         })
@@ -570,7 +605,7 @@ async fn adding_the_log_preserves_existing_sessions_and_does_not_backfill() {
         .unwrap();
     assert_eq!(count, 0);
     let first = publish(&store, fact("1")).await.unwrap();
-    let reader = |s: &Store| s.event_subscription(scope(), "reader".into(), 1);
+    let reader = |s: &Store| s.events.subscribe(scope(), "reader".into(), 1);
     assert!(
         reader(&store)
             .acknowledge(START, first.position)
@@ -601,7 +636,8 @@ async fn committed_events_reject_updates_and_deletes() {
     let store = Store::open(dir.path().join("db")).await.unwrap();
     publish(&store, fact("1")).await.unwrap();
     store
-        .event_pool
+        .events
+        .pool
         .interact_write("test.append_only", |conn| {
             let tx = conn.transaction()?;
             assert!(

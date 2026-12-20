@@ -543,11 +543,15 @@ append and a fallible follow-up write. Run
 
 #### Reading and acknowledging
 
-Assembly must authorize the scope before handing out a
-[`baybo_store::event_log`](../../crates/store/src/event_log.rs) port.
+`Store::open` wires [`SqliteEventLog`](../../crates/storage/src/sqlite/event_log.rs)
+into `store.events` using the same connection pool and writer queue as the
+domain adapters. Assembly must check access and bind the authorized scope before
+handing each consumer its [`EventReplay` or `EventSubscription` port](../../crates/store/src/event_log.rs).
+Each reader retains its own handle to the shared pool.
 Both readers return all producers and event kinds in that scope. Subject and
 kind filters select facts within it and confer no authority.
-`Store::event_subscription(scope, consumer, version)` binds a live reader.
+
+`store.events.subscribe(scope, consumer, version)` binds a live reader.
 Use a nonempty consumer and positive subscription version. A new key starts
 at zero. To activate a live rule later, persist the activation boundary in
 the owning domain and explicitly filter earlier facts. Recheck current
@@ -584,7 +588,7 @@ A volatile mailbox send cannot satisfy that contract.
 
 #### Read-only replay by subject
 
-`Store::event_replay(scope)` binds a separate query-only port. Capture the
+`store.events.replay(scope)` binds a separate query-only port. Capture the
 scoped head once to exclude later writes. Omit the subject filter with
 `None` to read the whole scope. Both ports require a page size from 1 through
 `MAX_EVENT_PAGE`. History reads apply the exact subject pair before limiting,
@@ -593,7 +597,7 @@ order by ascending position in `(after, through]` and end on an empty page.
 ```rust
 use baybo_model::event_log::{EventPosition, EventSubject};
 
-let history = store.event_replay(authorized_scope);
+let history = store.events.replay(authorized_scope);
 let subject = EventSubject::IssueRun(run_id);
 let through = history.head().await?;
 let mut after = EventPosition::default();

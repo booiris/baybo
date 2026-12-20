@@ -13,7 +13,6 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use super::SqlitePool;
 use super::row::RowDecoder;
 use super::time::{from_us, to_us};
-use crate::Store;
 
 const EVENT: RowDecoder<LoggedEvent> = RowDecoder {
     table: "event_log",
@@ -126,23 +125,32 @@ struct Subscription {
     key: SubscriptionKey,
 }
 
-impl Store {
-    /// Bind the scope at assembly time, after checking the caller's access.
-    pub fn event_replay(&self, scope: EventScope) -> Arc<dyn EventReplay> {
+/// Assembly binds each reader to a scope after checking the caller's access.
+#[derive(Clone)]
+pub struct SqliteEventLog {
+    pool: SqlitePool,
+}
+
+impl SqliteEventLog {
+    pub(crate) fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    pub fn replay(&self, scope: EventScope) -> Arc<dyn EventReplay> {
         Arc::new(History {
-            pool: self.event_pool.clone(),
+            pool: self.pool.clone(),
             scope,
         })
     }
 
-    pub fn event_subscription(
+    pub fn subscribe(
         &self,
         scope: EventScope,
         consumer: String,
         version: u32,
     ) -> Arc<dyn EventSubscription> {
         Arc::new(Subscription {
-            pool: self.event_pool.clone(),
+            pool: self.pool.clone(),
             key: SubscriptionKey {
                 scope,
                 consumer,
