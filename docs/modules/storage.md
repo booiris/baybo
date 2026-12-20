@@ -414,6 +414,12 @@ An empty title preserves the prompt preview. Use `UTC` for jobs that predate
 timezones and `false` for fire sessions that predate `trigger.conversation`.
 Store explicit project rules, blob read tokens, deck sizes and cost reasons.
 
+Issue run Turn inputs require `briefed_at`. Before switching binaries, stop
+old writers and back up the database. For settled runs whose original brief
+time was never recorded, use the Turn creation time as an approximation.
+Update both inline and payload-backed inputs, preserving sub-microsecond
+precision. Old readers reject the added field.
+
 `init_db` applies `ADD_COLUMNS` before installing views, indexes and triggers.
 The list starts empty at this baseline. Add future columns to both the
 table definition and the list. `AddColumn::apply` uses `pragma_table_xinfo`
@@ -455,9 +461,9 @@ complete at insertion and store 1.
 
 The shared log records facts that need ordered recovery or independent readers.
 The domain owns its current state, authorization and conditional writes.
-Only the [test producer](../../crates/storage/src/sqlite/event_log/tests.rs)
-publishes events today. [Production coverage](../todo/event-log.md#adoption-and-verification)
-starts when each domain adopts the append operation. There is no backfill.
+[Project settlement](project.md#observing-a-run) is the first production
+producer. The conditional ledger update, timeline entry and event share
+one transaction. Existing settlements are not backfilled.
 
 On a fresh database or one that meets the [SQLite baseline](#schema-baseline-and-migrations),
 `init_db` creates the two tables with `CREATE TABLE IF NOT EXISTS`. This adds
@@ -514,7 +520,7 @@ pub(super) fn append_in_tx<E: baybo_store::event_log::Event + PartialEq>(
 ) -> anyhow::Result<baybo_model::event_log::EventRef>
 ```
 
-For example, Project can construct a settlement with the ID of the timeline
+[Project](../../crates/storage/src/sqlite/project.rs) constructs a settlement with the ID of the timeline
 entry written in the same transaction. Obtain a terminal `IssueRunOutcome`
 from `RunStatus::outcome()`. Held, queued and running statuses have no outcome.
 
@@ -552,8 +558,7 @@ let fact = EventFact {
    Reuse the original time on retries. The domain condition remains responsible
    for preventing duplicate domain effects.
 
-The first production caller should remove the temporary `expect(dead_code)`
-on `append_in_tx`. The test producer `decide` shows a conditional update,
+The test producer `decide` shows a conditional update,
 append and a fallible follow-up write. Run
 `cargo nextest run -p baybo-storage sqlite::event_log` for the file-backed examples.
 

@@ -381,6 +381,18 @@ door. A turn parked on a during-execute approval keeps its actor warm. See
 
 Before a message enters an actor, Router completes: session identification/creation, user-level rate limiting, quota check via `CostManager::check`, select/create target `AgentActor`.
 
+The issue router hands [settlement](project.md#the-run-ledger) to Project.
+The waiter retains the outcome and brief timestamp across failed writes,
+releasing the driver lock between attempts. A repeated write never starts
+another actor. During re-delivery with an existing session, the router
+checks the newest Turn whose `IssueRun` input names that exact run.
+A terminal Turn supplies the queued settlement before claim, including
+an operator stop or budget stop. An active or unreadable Turn leaves
+the run queued. `SystemCrash` and `ParentCancelled` retain the shutdown
+recovery path. The [Turn input](turn.md#row-format)
+retains the original brief time for comment follow-up, including comments
+made during checkout.
+
 ### Actor-side slash commands
 
 `AgentActor::handle_user_input` inspects the leading text block of every inbound `IncomingMessage` for control slash commands before routing into `run_agent_loop`. Today the only one is `/compact`, which calls `SettledTranscript::compact_now` — the method mints a turn (matching the session's trigger kind), drives `ContextManager::force_compress` via the same `CompressionRunner` the iteration-top path uses, and returns a `CompactionNotice` (severity + text). The actor wraps it as `AgentEvent::Notice` rather than `Message` so the response renders out-of-band and stays out of the assistant transcript (the user typed a control command, not a question). The severity travels with the text because one outcome is not a confirmation: a summariser failure comes back `Warn` — nothing was compacted, and nothing was dropped to fake it — and is persisted as a `notice_warn` control event so a reload still shows it as a warning. Trailing arguments are ignored; matching is case-insensitive on the command token. Sidecar channels learn the command via the gateway slash manifest (`crates/gateway/src/channel/slash.rs::manifest`), but the gateway dispatcher passes it through unchanged — only `/new` needs server-side state.

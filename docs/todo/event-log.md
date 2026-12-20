@@ -1,10 +1,10 @@
 # Shared business Event Log
 
-**Status.** Step 01 on `booiris/pa-01-event-log` implements the
-[SQLite log and scoped readers](../modules/storage.md#business-event-log)
-with a test producer. The [domain event definitions](../modules/storage.md#declaring-an-event)
-cover the examples below. The production workflows are still proposed.
-[Project settlement](work.md#implementation-plan) is the first planned producer.
+**Status.** The [SQLite log and scoped readers](../modules/storage.md#business-event-log)
+are implemented. [Project settlement](../modules/project.md#observing-a-run)
+publishes the first production event. The other
+[domain event definitions](../modules/storage.md#declaring-an-event)
+describe planned producers.
 [Personal Agent](personal-agent.md) is the first planned consumer. The
 [Work proposal](work.md#execution-protocol) describes how it claims input
 and reconciles a worker Turn.

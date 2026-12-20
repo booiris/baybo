@@ -8,7 +8,8 @@ use baybo_project::{NewIssueRequest, NewProject, ProjectError, ProjectManager};
 use baybo_store::project::{
     AttentionCounts, DEFAULT_MAX_PARALLEL_ISSUE_RUNS, IssueActor, IssueEventBody, IssueEventRow,
     IssuePriority, IssueRow, IssueRunRow, IssueStatus, IssueUpdate, NewIssue, NewIssueEvent,
-    NewIssueRun, ProjectRow, ProjectUpdate, Result as StoreResult, RunStatus, RunTrigger,
+    NewIssueRun, ProjectRow, ProjectUpdate, Result as StoreResult, RunSettlement, RunStatus,
+    RunTrigger,
 };
 use baybo_workspace::WorkspacePaths;
 use chrono::{DateTime, Utc};
@@ -16,6 +17,7 @@ use chrono::{DateTime, Utc};
 struct Fixture {
     manager: ProjectManager,
     store: Arc<dyn baybo_store::project::ProjectStore>,
+    events: baybo_storage::sqlite::SqliteEventLog,
     dispatched: Arc<parking_lot::Mutex<Vec<IssueRunRow>>>,
     stopped: Arc<parking_lot::Mutex<Vec<(SessionId, baybo_project::RunStopReason)>>>,
     agents: Arc<dyn baybo_store::AgentProfileStore>,
@@ -84,6 +86,7 @@ async fn fixture() -> Fixture {
         agents: Arc::clone(&store.agent_profile),
         blobs: Arc::clone(&store.blob),
         store: Arc::clone(&store.project),
+        events: store.events,
         dispatched,
         stopped,
         paths,
@@ -92,11 +95,37 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    async fn store_settle(&self, run: &baybo_model::IssueRunId, status: RunStatus) {
-        self.store
-            .settle_run(run, status, None)
+    async fn settlement_event(&self, run: &IssueRunRow) -> baybo_store::project::IssueRunSettled {
+        use baybo_store::project::{issue_run_subject, project_event_scope};
+        let history = self.events.replay(project_event_scope(&run.project_id));
+        let events = history
+            .read(
+                Default::default(),
+                history.head().await.unwrap(),
+                Some(&issue_run_subject(&run.id)),
+                2,
+            )
             .await
-            .expect("settle");
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        events[0].decode().unwrap().unwrap()
+    }
+
+    async fn store_settle(&self, run: &baybo_model::IssueRunId, status: RunStatus) {
+        let current = self.store.get_run(run).await.unwrap().unwrap();
+        self.store
+            .settle_run(
+                run,
+                &RunSettlement {
+                    expected: current.status,
+                    actor: IssueActor::System,
+                    status,
+                    error: None,
+                },
+            )
+            .await
+            .expect("settle")
+            .expect("won settlement");
     }
 }
 
@@ -2440,6 +2469,14 @@ async fn a_run_the_budget_held_says_held_in_the_answer_it_hands_back() {
     // follow-up path logged "queued a follow-up" for a run the budget had
     // just stopped.
     assert_eq!(started.status, RunStatus::Held);
+    let reader = f.manager.run_reader(&p.id);
+    let held = reader
+        .summary(&started.issue_id, &started.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.status, RunStatus::Held);
+    assert!(held.settled_at.is_none());
     let ledger = f.manager.list_runs(&p.id, 1).await.expect("runs");
     let recorded = ledger
         .iter()
@@ -2454,6 +2491,12 @@ async fn a_run_the_budget_held_says_held_in_the_answer_it_hands_back() {
         f.dispatched.lock().is_empty(),
         "and nothing went out on a board with no room"
     );
+    f.manager.cancel_run(&p.id, 1).await.unwrap();
+    assert_eq!(
+        f.settlement_event(&started).await.outcome,
+        baybo_store::project::IssueRunOutcome::Cancelled
+    );
+    assert!(f.dispatched.lock().is_empty());
 }
 
 #[tokio::test]
@@ -2544,6 +2587,7 @@ async fn the_boot_sweep_calls_off_a_run_whose_card_was_cancelled() {
         })
         .expect("the card says the run was called off");
     assert_eq!(settled.actor, IssueActor::System);
+    assert_eq!(f.settlement_event(&runs[0]).await.timeline_id, settled.id);
 
     f.manager
         .update_issue(
@@ -2849,19 +2893,28 @@ async fn a_board_that_was_never_archived_is_not_re_dispatched_by_a_restore() {
     assert!(matches!(refused, ProjectError::NoSuchProject(_)));
 }
 
-struct HeldRunsUnreadable(Arc<dyn baybo_store::project::ProjectStore>);
+struct FaultyStore {
+    inner: Arc<dyn baybo_store::project::ProjectStore>,
+    fail_next_settlement: std::sync::atomic::AtomicBool,
+}
 
 macro_rules! forwards_everything_else {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         #[async_trait::async_trait]
-        impl baybo_store::project::ProjectStore for HeldRunsUnreadable {
+        impl baybo_store::project::ProjectStore for FaultyStore {
             async fn held_runs(&self, _project: &ProjectId) -> StoreResult<Vec<IssueRunRow>> {
                 Err(baybo_store::StorageError::Storage(
                     "this board's holds are unreadable".into(),
                 ))
             }
+            async fn settle_run(&self, id: &IssueRunId, settlement: &RunSettlement) -> StoreResult<Option<IssueRunRow>> {
+                if self.fail_next_settlement.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err(baybo_store::StorageError::Storage("append failed".into()));
+                }
+                self.inner.settle_run(id, settlement).await
+            }
             $(async fn $name(&self, $($arg: $ty),*) -> $ret {
-                self.0.$name($($arg),*).await
+                self.inner.$name($($arg),*).await
             })*
         }
     };
@@ -2918,8 +2971,8 @@ forwards_everything_else! {
     active_runs(project: &ProjectId) -> StoreResult<Vec<IssueRunRow>>;
     drain_marks(project: &ProjectId) -> StoreResult<baybo_store::project::DrainMarks>;
     get_run(id: &IssueRunId) -> StoreResult<Option<IssueRunRow>>;
+    run_on_active_board(project: &ProjectId, issue: &IssueId, run: &IssueRunId) -> StoreResult<Option<IssueRunRow>>;
     claim_run(id: &IssueRunId, session: &SessionId) -> StoreResult<bool>;
-    settle_run(id: &IssueRunId, status: RunStatus, error: Option<&str>) -> StoreResult<bool>;
     requeue_unsettled() -> StoreResult<Vec<IssueRunRow>>;
 }
 
@@ -2947,7 +3000,10 @@ async fn a_board_that_cannot_read_its_holds_still_reports_what_it_re_drove() {
 
     let dispatched: Arc<parking_lot::Mutex<Vec<IssueRunRow>>> = Arc::default();
     let manager = ProjectManager::new(
-        Arc::new(HeldRunsUnreadable(Arc::clone(&f.store))),
+        Arc::new(FaultyStore {
+            inner: f.store.clone(),
+            fail_next_settlement: false.into(),
+        }),
         Arc::clone(&f.agents),
         Arc::clone(&f.blobs),
         f.paths.clone(),
@@ -6011,7 +6067,8 @@ async fn finish(
 ) {
     f.manager
         .finish_run(run, no_checkout(), briefed_at, outcome)
-        .await;
+        .await
+        .expect("settle");
 }
 
 #[tokio::test]
@@ -6032,6 +6089,16 @@ async fn cancelling_a_run_that_never_started_says_so_on_the_card() {
         .await
         .expect("issue");
 
+    let run = f.dispatched.lock()[0].clone();
+    let reader = f.manager.run_reader(&p.id);
+    let queued = reader
+        .summary(&run.issue_id, &run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.status, RunStatus::Queued);
+    assert!(queued.settled_at.is_none());
+
     // A queued run is settled where it stands; there is no session to stop.
     f.manager.cancel_run(&p.id, 1).await.expect("cancel");
     assert_eq!(
@@ -6039,6 +6106,18 @@ async fn cancelling_a_run_that_never_started_says_so_on_the_card() {
         RunStatus::Cancelled
     );
 
+    let cancelled = reader
+        .summary(&run.issue_id, &run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.status, RunStatus::Cancelled);
+    assert!(cancelled.settled_at.is_some());
+    assert!(cancelled.error.is_none());
+    assert_eq!(
+        f.settlement_event(&run).await.outcome,
+        baybo_store::project::IssueRunOutcome::Cancelled
+    );
     let timeline = f.manager.timeline(&p.id, 1).await.expect("timeline");
     let settled = settled_entries(&timeline);
     assert_eq!(
@@ -6050,6 +6129,173 @@ async fn cancelling_a_run_that_never_started_says_so_on_the_card() {
         settled[0].actor,
         IssueActor::User,
         "and says a person asked for it"
+    );
+}
+
+#[tokio::test]
+async fn settlement_retries_only_the_write_and_only_the_winner_notifies_or_wakes() {
+    let (f, p, _, run) = card_being_worked().await;
+    f.manager
+        .comment(&p.id, 1, IssueActor::User, "one more request", &[])
+        .await
+        .unwrap();
+    let (tx, mut announced) = tokio::sync::mpsc::unbounded_channel();
+    let dispatched = f.dispatched.clone();
+    let manager = ProjectManager::new(
+        Arc::new(FaultyStore {
+            inner: f.store.clone(),
+            fail_next_settlement: true.into(),
+        }),
+        f.agents.clone(),
+        f.blobs.clone(),
+        f.paths.clone(),
+        Arc::new(RecordingEvents(tx)),
+        Arc::new(move |row| dispatched.lock().push(row)),
+        baybo_project::no_stopper(),
+    );
+    let result = baybo_project::RunOutcome {
+        status: RunStatus::Cancelled,
+        error: None,
+        stopped_by_a_human: true,
+    };
+    let attempt = || manager.finish_run(&run, no_checkout(), run.created_at, result.clone());
+    assert!(attempt().await.is_err());
+    assert!(announced.try_recv().is_err());
+    assert!(f.dispatched.lock().is_empty());
+    assert_eq!(
+        f.store.get_run(&run.id).await.unwrap().unwrap().status,
+        RunStatus::Running
+    );
+    assert!(attempt().await.unwrap());
+    assert_eq!(announced.try_recv().unwrap(), format!("run {} #1", p.id));
+    assert_eq!(
+        announced.try_recv().unwrap(),
+        format!("timeline {} #1", p.id)
+    );
+    assert!(
+        !manager
+            .finish_run(&run, no_checkout(), run.created_at, done())
+            .await
+            .unwrap()
+    );
+    assert!(announced.try_recv().is_err());
+    assert!(f.dispatched.lock().is_empty());
+    assert_eq!(
+        f.settlement_event(&run).await.outcome,
+        baybo_store::project::IssueRunOutcome::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn run_summary_is_exact_scoped_redacted_and_read_only() {
+    let (f, p, _, run) = card_being_worked().await;
+    let other = f
+        .manager
+        .create_project(new_project("other"))
+        .await
+        .unwrap();
+    let reader = f.manager.run_reader(&p.id);
+    assert!(
+        f.manager
+            .run_reader(&other.id)
+            .summary(&run.issue_id, &run.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reader
+            .summary(&IssueId::generate(), &run.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reader
+            .summary(&run.issue_id, &IssueRunId::generate())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let live = reader
+        .summary(&run.issue_id, &run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.status, RunStatus::Running);
+    assert!(live.settled_at.is_none());
+    f.manager
+        .comment(
+            &p.id,
+            1,
+            IssueActor::Agent(run.agent_id.clone()),
+            "still working",
+            &[],
+        )
+        .await
+        .unwrap();
+    finish(
+        &f,
+        &run,
+        run.created_at,
+        baybo_project::RunOutcome {
+            status: RunStatus::Failed,
+            error: Some("Bearer secret /private/checkout".into()),
+            stopped_by_a_human: false,
+        },
+    )
+    .await;
+    let unread = f.store.first_unread_event(&run.issue_id).await.unwrap();
+    assert!(unread.is_some());
+    let timeline = f.store.list_events(&run.issue_id).await.unwrap();
+    let summary = reader
+        .summary(&run.issue_id, &run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.number, run.number);
+    assert_eq!(summary.attempt, run.attempt);
+    assert_eq!(summary.status, RunStatus::Failed);
+    assert_eq!(
+        summary.error,
+        Some(baybo_project::RunErrorSummary::Redacted)
+    );
+    assert_eq!(
+        summary.settled_at,
+        Some(settled_entries(&timeline)[0].created_at)
+    );
+    assert_eq!(
+        f.store.first_unread_event(&run.issue_id).await.unwrap(),
+        unread
+    );
+    assert_eq!(f.store.list_events(&run.issue_id).await.unwrap(), timeline);
+    assert!(f.dispatched.lock().is_empty());
+    let next = f.manager.retry_run(&p.id, 1).await.unwrap();
+    f.store_settle(&next.id, RunStatus::Failed).await;
+    assert!(
+        reader
+            .summary(&next.issue_id, &next.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .error
+            .is_none()
+    );
+    assert_eq!(
+        reader
+            .summary(&run.issue_id, &run.id)
+            .await
+            .unwrap()
+            .unwrap(),
+        summary
+    );
+    f.manager.set_project_archived(&p.id, true).await.unwrap();
+    assert!(
+        reader
+            .summary(&run.issue_id, &run.id)
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -6310,7 +6556,8 @@ async fn a_card_finished_before_its_run_settles_still_surfaces_the_branch() {
 
     f.manager
         .finish_run(&run, &root, run.created_at, done())
-        .await;
+        .await
+        .expect("settle");
 
     assert_eq!(
         f.manager
@@ -6398,6 +6645,7 @@ async fn a_run_whose_checkout_cannot_be_cut_says_so_instead_of_shimmering() {
         "and the card says why, not just that it stopped:\n{timeline:#?}"
     );
     assert_eq!(settled[0].actor, IssueActor::System);
+    assert_eq!(f.settlement_event(&run).await.timeline_id, settled[0].id);
 }
 
 #[tokio::test]
@@ -6909,18 +7157,7 @@ async fn the_ceiling_is_what_stops_it() {
     assert_eq!(column_of(&f, &p.id, 3).await, IssueStatus::Todo);
 
     let first = f.dispatched.lock()[0].clone();
-    f.manager
-        .finish_run(
-            &first,
-            std::path::Path::new("/nonexistent/checkout"),
-            first.created_at,
-            baybo_project::RunOutcome {
-                status: RunStatus::Done,
-                error: None,
-                stopped_by_a_human: false,
-            },
-        )
-        .await;
+    settle_clean(&f, &first).await;
     assert_eq!(tick(&f, &p.id).await, 1);
 
     assert_eq!(
@@ -7114,18 +7351,7 @@ async fn an_unstaffed_card_in_todo_wakes_the_lead_once() {
 
     // The lead reads it and leaves it alone, which is a legitimate answer.
     let triage = asked[0].clone();
-    f.manager
-        .finish_run(
-            &triage,
-            std::path::Path::new("/nonexistent/checkout"),
-            triage.created_at,
-            baybo_project::RunOutcome {
-                status: RunStatus::Done,
-                error: None,
-                stopped_by_a_human: false,
-            },
-        )
-        .await;
+    settle_clean(&f, &triage).await;
     tick(&f, &p.id).await;
     tick(&f, &p.id).await;
 
@@ -7177,18 +7403,7 @@ async fn the_lead_is_asked_about_the_backlog_the_board_filed_and_never_about_the
 
     // The lead looks and decides it is not ready yet, which is an answer.
     let grooming = asked[0].clone();
-    f.manager
-        .finish_run(
-            &grooming,
-            std::path::Path::new("/nonexistent/checkout"),
-            grooming.created_at,
-            baybo_project::RunOutcome {
-                status: RunStatus::Done,
-                error: None,
-                stopped_by_a_human: false,
-            },
-        )
-        .await;
+    settle_clean(&f, &grooming).await;
     tick(&f, &p.id).await;
     tick(&f, &p.id).await;
     assert_eq!(
@@ -7468,18 +7683,7 @@ async fn grooming_a_card_into_todo_is_what_starts_it() {
         )
         .await
         .expect("groom");
-    f.manager
-        .finish_run(
-            &grooming,
-            std::path::Path::new("/nonexistent/checkout"),
-            grooming.created_at,
-            baybo_project::RunOutcome {
-                status: RunStatus::Done,
-                error: None,
-                stopped_by_a_human: false,
-            },
-        )
-        .await;
+    settle_clean(&f, &grooming).await;
 
     assert_eq!(tick(&f, &p.id).await, 1, "now the board has a card to pull");
     assert_eq!(
@@ -7533,18 +7737,7 @@ async fn staffing_a_card_the_lead_was_asked_about_starts_it() {
         "promoting it now would move it into In Progress and start nothing"
     );
 
-    f.manager
-        .finish_run(
-            &triage,
-            std::path::Path::new("/nonexistent/checkout"),
-            triage.created_at,
-            baybo_project::RunOutcome {
-                status: RunStatus::Done,
-                error: None,
-                stopped_by_a_human: false,
-            },
-        )
-        .await;
+    settle_clean(&f, &triage).await;
     assert_eq!(tick(&f, &p.id).await, 1);
 
     assert_eq!(
@@ -7559,19 +7752,19 @@ async fn staffing_a_card_the_lead_was_asked_about_starts_it() {
 }
 
 /// Settle a run the way the waiter would, with nothing left behind.
-async fn settle_clean(f: &Fixture, run: &baybo_store::project::IssueRunRow) {
-    f.manager
-        .finish_run(
-            run,
-            std::path::Path::new("/nonexistent/checkout"),
-            run.created_at,
-            baybo_project::RunOutcome {
-                status: RunStatus::Done,
-                error: None,
-                stopped_by_a_human: false,
-            },
-        )
-        .await;
+async fn settle_clean(f: &Fixture, run: &IssueRunRow) {
+    assert!(
+        f.manager
+            .start_run(run, &SessionId::from("executor"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        f.manager
+            .finish_run(run, no_checkout(), run.created_at, done())
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -8401,6 +8594,21 @@ async fn the_board_stops_resuming_a_run_it_has_already_resumed_twice() {
     );
     let settled = f.manager.list_runs(&p.id, 1).await.expect("runs").remove(0);
     assert_eq!(settled.status, RunStatus::Failed);
+    let summary = f
+        .manager
+        .run_reader(&p.id)
+        .summary(&run.issue_id, &run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        summary.error,
+        Some(baybo_project::RunErrorSummary::ResumeLimitReached)
+    );
+    assert_eq!(
+        f.settlement_event(&run).await.outcome,
+        baybo_store::project::IssueRunOutcome::Failed
+    );
     assert!(
         settled
             .error

@@ -1,64 +1,34 @@
-//! Ending a run, and what the board is owed when one ends.
-//!
-//! Every settle goes through here, whoever asked for it: the executor whose
-//! turn finished, an operator cancelling a queued run, the boot sweep
-//! calling one off on a card somebody has since closed, or a dispatcher
-//! that could not cut a checkout. Settling is three writes, not one — the
-//! ledger row, the run's own invalidation, and the timeline entry saying
-//! how it ended — and a caller that does only the first leaves a card
-//! saying something the ledger under it contradicts.
-//!
-//! Nothing here consults [`writable_project`](crate::ProjectManager), and
-//! that is deliberate: a run archived out from under mid-flight still has
-//! to be able to finish its own bookkeeping. Refusing the write would
-//! strand the card, which is the failure the settle exists to prevent.
+//! A board archived mid-run still owes settlement and prompt cleanup.
 
 use std::sync::Arc;
 
 use baybo_store::project::{
-    IssueActor, IssueEventBody, IssueRunRow, NewIssueEvent, ProjectStore, RunStatus,
+    IssueActor, IssueEventBody, IssueRunRow, NewIssueEvent, ProjectStore, RunSettlement,
 };
 
 use crate::error::Result;
 use crate::events::ProjectEvents;
 
-/// Settle a run and tell the board. `Ok(false)` means somebody else settled
-/// it first, which is the same outcome and owes the board nothing more.
-/// `prompts` keeps approval cleanup at this settlement chokepoint.
+/// Only a committed winner owes notifications and cleanup. The dispatcher
+/// snapshot can predate claim, so use the session returned by the write.
 pub(crate) async fn settle_run(
     store: &Arc<dyn ProjectStore>,
     events: &Arc<dyn ProjectEvents>,
     prompts: Option<&dyn crate::CardPromptCloser>,
     run: &IssueRunRow,
-    actor: IssueActor,
-    status: RunStatus,
-    error: Option<&str>,
-) -> Result<bool> {
-    if !store.settle_run(&run.id, status, error).await? {
-        return Ok(false);
-    }
-    events.run_changed(&run.project_id, run.number);
-    record(
-        store,
-        events,
-        run,
-        actor,
-        IssueEventBody::RunSettled {
-            run_id: run.id.clone(),
-            attempt: run.attempt,
-            status,
-            error: error.map(str::to_owned),
-        },
-    )
-    .await;
-    // Preserve timeline order: run settlement precedes prompt abandonment.
-    // A run that never reached a session raised no asks.
+    settlement: RunSettlement,
+) -> Result<Option<IssueRunRow>> {
+    let Some(settled) = store.settle_run(&run.id, &settlement).await? else {
+        return Ok(None);
+    };
+    events.run_changed(&settled.project_id, settled.number);
+    events.timeline_changed(&settled.project_id, settled.number);
     if let Some(prompts) = prompts
-        && let Some(session_id) = run.session_id.as_ref()
+        && let Some(session_id) = settled.session_id.as_ref()
     {
         prompts.close_run_prompts(session_id).await;
     }
-    Ok(true)
+    Ok(Some(settled))
 }
 
 /// Append one entry addressed by the run that caused it.

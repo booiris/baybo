@@ -91,6 +91,8 @@ pub struct SpawnedInput {
 #[serde(deny_unknown_fields)]
 pub struct IssueRunInput {
     pub run_id: baybo_model::IssueRunId,
+    /// The dispatcher reads the card before checkout and Turn creation.
+    pub briefed_at: chrono::DateTime<chrono::Utc>,
     pub brief: Vec<ContentBlock>,
 }
 
@@ -238,6 +240,16 @@ mod tests {
     }
 
     #[test]
+    fn issue_run_requires_brief_time() {
+        let fields = serde_json::json!({
+            "run_id": baybo_model::IssueRunId::generate(),
+            "brief": [],
+        });
+        let error = serde_json::from_value::<IssueRunInput>(fields).unwrap_err();
+        assert!(error.to_string().contains("briefed_at"));
+    }
+
+    #[test]
     fn input_round_trips_through_serde_and_storage() {
         use crate::Turn;
         use baybo_model::{IssueRunId, SessionId, TriggerKind};
@@ -255,6 +267,7 @@ mod tests {
             TurnInput::SubagentNotification(ContentInput { content: vec![] }),
             TurnInput::IssueRun(IssueRunInput {
                 run_id: IssueRunId::generate(),
+                briefed_at: chrono::Utc::now(),
                 brief: vec![],
             }),
             resume_input(),
