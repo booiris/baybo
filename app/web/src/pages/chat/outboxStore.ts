@@ -11,9 +11,8 @@
 //     proves DURABILITY and releases the entry.
 // The retry machine: no echo within ECHO_TIMEOUT_MS → one blind resend
 // (same key; safe inside the gateway's live dedup window), hard-capped at
-// MAX_AUTO_TRANSMISSIONS total, then `failed` + manual retry. A rebased sync
-// hides the floor, so unconfirmed entries go `unknown` and resolve via the
-// per-key point lookup instead of blind-resending.
+// MAX_AUTO_TRANSMISSIONS total, then `failed` + manual retry. Reconnects
+// and rebases require a point lookup for keys outside the sync page.
 
 import type { WireAttachment } from '../../api/chatWs';
 
@@ -221,12 +220,22 @@ export class OutboxStore {
     return this.update(sessionId, platformMsgId, (e) => ({ ...e, state: 'failed' }));
   }
 
-  /** A rebased page hid the floor — this entry's absence is unknowable from
-   *  the page alone. Park it `unknown` pending the point lookup. */
-  markUnknown(sessionId: string, platformMsgId: string): OutboxEntry | undefined {
-    return this.update(sessionId, platformMsgId, (e) =>
-      e.state === 'failed' ? e : { ...e, state: 'unknown' },
-    );
+  /** Suspend the echo timer before sync. A new connection takes over any
+   *  previous probes, while a rebase during that sync leaves them alone. */
+  parkForLookup(sessionId: string, recovery: 'reconnect' | { beforeSync: OutboxEntry[] }): OutboxEntry[] {
+    const entries = this.session(sessionId);
+    const pending: OutboxEntry[] = [];
+    const candidates = recovery === 'reconnect' ? entries.values() : recovery.beforeSync;
+    for (const entry of candidates) {
+      const id = entry.platformMsgId;
+      if (entry.state === 'failed' || entries.get(id) !== entry) continue;
+      if (recovery !== 'reconnect' && entry.state === 'unknown') continue;
+      const parked: OutboxEntry = { ...entry, state: 'unknown' };
+      entries.set(id, parked);
+      pending.push(parked);
+    }
+    if (pending.length > 0) this.persist(sessionId);
+    return pending;
   }
 
   /** Point lookup proved the key absent: the normal retry machine resumes.

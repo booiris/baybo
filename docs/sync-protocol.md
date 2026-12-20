@@ -447,67 +447,48 @@ Consequences per client:
 
 ### Send path (outbox)
 
-Unchanged wire contract (`platform_msg_id` idempotency + server `InboundDedup`
-+ echo-as-ack), upgraded client discipline to the industry state machine:
+The wire contract uses `platform_msg_id` as the idempotency key. Both clients
+distinguish transport acknowledgement from persistence.
 
 1. Message enters a **persisted outbox** in state `sending`, keyed by
    `platform_msg_id` — iOS: a file alongside the mirror (survives relaunch);
    web: `localStorage` under `baybo.outbox.<sessionId>` (survives tab close;
    same pattern as the existing `baybo.queue.<sessionId>` store).
-2. **Confirmation is two-stage**, because the echo is pre-persist and proves
-   transport, not durability — a mid-turn send sits unpersisted in the actor
-   mailbox until the next turn boundary (`actor/mod.rs:610-655`). The echo
-   flips the UI `sending → sent` and stops in-connection retries; the outbox
-   entry is **retained** until an ordinal-stamped row with the same
-   `platform_msg_id` is observed — from sync, replay, or a backfill page
-   (all three confirm durability and release the entry). **Sync is the
-   reconciler**: a send whose ack was lost to the network is confirmed by
-   the next sync instead of being re-sent or stuck red (the Tencent-IM
-   "pull overwrites failed" rule).
-3. **Decided 2026-07-06 — the retry machine** (mechanics amended by the
-   same-day verification pass): the in-connection resend fires when **no
-   echo** arrives within **10 s** (transport loss; blind resend is safe
-   inside the live dedup window) — durability lag alone never triggers it,
-   since a mid-turn persist legitimately takes minutes. On every reconnect
-   edge the loop's sync runs first — that *is* the reconciliation gate —
-   then every entry still lacking *durability* confirmation resends; the
-   gateway-restart crash window (echoed, never persisted, mailbox lost) is
-   exactly what this recovers. Hard cap: **3 automatic transmissions** per
-   message (initial + 2 retries), then `failed` + the manual retry
-   affordance (manual retry reuses the same msgId).
-4. **A rebased sync makes "absent" unknowable from the page alone**: a
-   `rebased: true` response shows only rows above the new floor, so a
-   pre-floor outbox entry must be neither resent (double-run if the dedup
-   key aged out of the 4096-FIFO) nor failed (its row may sit below the
-   floor) on that evidence. Such entries go `unknown` and are resolved —
-   without consuming a transmission — by a `platform_msg_id` point lookup
-   (`GET /v1/chat/sessions/{id}/messages?platform_msg_id=…`, served from
-   the already-persisted column): found → confirmed; provably absent → the
-   normal retry machine resumes.
+2. **Confirmation is two-stage.** The echo confirms transport, moves the
+   entry from `sending` to `sent` and stops in-connection retries. A mid-turn
+   send may still be waiting in the actor mailbox. The outbox releases the
+   entry when sync or backfill returns a durable row with the same
+   `platform_msg_id`, or a point lookup confirms persistence.
+3. **Retry budget.** A missing echo after 10 s permits an in-connection
+   retry with the same key. The limit is three automatic transmissions
+   including the first send. An exhausted entry becomes `failed` and offers
+   manual retry with the same key.
+4. **Reconnect and rebase.** A live assistant reply can advance the cursor
+   beyond the corresponding user row. An empty delta at that cursor gives
+   no evidence about the user row. A baseline or rebase can also omit
+   older rows. Web parks the existing retryable sends before sync, releases
+   matches from the page and probes remaining keys in order. iOS probes
+   older sends independently of the webview sync. Both use
+   `GET /v1/chat/sessions/{id}/messages?platform_msg_id=…`. A match confirms
+   durability. Only an explicit negative result for a still-pending probe
+   permits retry. A failed lookup leaves the entry `unknown` for the next
+   reconnect. Probes consume no transmission budget.
 
 Accepted loss window, documented: `/stop` deliberately discards queued
 interjections (`actor/mod.rs:657-664`). Their echoes already fired, their
 rows never persist, and resends are swallowed by the live dedup — so they
 exhaust the cap and surface as `failed`, which is honest feedback ("this
 message was not processed"). A future `Dropped { platform_msg_ids }` control
-event could surface it immediately; out of scope for v2. Honest guarantee: the gateway's `InboundDedup` is an in-memory
-   FIFO of 4096 keys (one process-wide instance, `baybo-channels`'s
-   `dedup.rs`, shared by every listener AND the router), *not* Telegram's
-   never-expiring `random_id` store — blind retry is safe within a live
-   gateway process and the recent-send window, but a retry racing a gateway
-   restart can double-run a turn. A message the router's gates REJECT (rate
-   limit, cost cap, sanitizer, route failure) un-records its key: nothing
-   persisted, so the same-id retry must be admissible — without that, a
-   gated first send was permanently unsendable, its manual retries silently
-   swallowed pre-echo. Retries fired after a reconnect (or any suspected
-   server restart) MUST therefore be gated on sync reconciliation first
-   (does a row with my `platform_msg_id` exist?). If exactly-once ever
-   matters more, the server-side option is a durable idempotency check —
-   rows already persist `platform_msg_id`, so a store lookup on dedup miss
-   closes the window; deliberately out of scope for v2.
+event could surface it immediately; out of scope for v2.
 
-This replaces today's "one shot, red dot, human retries" on both clients
-(`ChatStore.swift:360-375`, and web's send-requires-connected guard).
+**Gateway enforcement.** For subscribed channels, the gateway checks
+nonempty keys against the session transcript before echo and router intake.
+This covers persisted rows across restarts, FIFO eviction and compaction.
+The process-wide 4096-key `InboundDedup` still guards concurrent submissions
+before the row is written. A router rejection releases the in-memory key
+so a retry can succeed. A transcript read error suppresses that attempt
+without consuming the key. Empty keys opt out. This does not guarantee
+exactly-once execution of effects that occur before persistence.
 
 ## What this deletes
 

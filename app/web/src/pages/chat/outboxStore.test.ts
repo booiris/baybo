@@ -66,7 +66,7 @@ describe('outbox store (two-stage confirm + retry machine)', () => {
   it('a rebase floor parks the entry unknown; the point lookup releases or resumes it', () => {
     const box = new OutboxStore();
     box.beginSend(SID, { platformMsgId: 'k1', text: 'hi' });
-    box.markUnknown(SID, 'k1');
+    box.parkForLookup(SID, { beforeSync: box.entries(SID) });
     expect(box.get(SID, 'k1')?.state).toBe('unknown');
     // provably absent → the retry machine resumes (no transmission consumed)
     box.resumeSending(SID, 'k1');
@@ -75,11 +75,35 @@ describe('outbox store (two-stage confirm + retry machine)', () => {
     expect(resumed.lastSentAt).toBe(0); // due immediately
   });
 
-  it('a failed entry survives markUnknown and resets on manual retry', () => {
+  it('pauses retries across sync and assigns each pending key to just one reconnect', () => {
+    const box = new OutboxStore();
+    box.beginSend(SID, { platformMsgId: 'k1', text: 'hi' }, 0);
+    const [pending] = box.parkForLookup(SID, 'reconnect');
+    expect(dueForBlindResend(pending, ECHO_TIMEOUT_MS)).toBe(false);
+    expect(box.parkForLookup(SID, { beforeSync: box.entries(SID) })).toEqual([]);
+    expect(box.get(SID, 'k1')).toBe(pending);
+    const [replacement] = box.parkForLookup(SID, 'reconnect');
+    expect(replacement).not.toBe(pending);
+    expect(replacement.transmissions).toBe(1);
+    expect(new OutboxStore().get(SID, 'k1')).toEqual(replacement);
+  });
+
+  it('a rebase leaves new sends and echoes received during sync on their original timers', () => {
+    const box = new OutboxStore();
+    box.beginSend(SID, { platformMsgId: 'old', text: 'first' });
+    const beforeSync = box.entries(SID);
+    const fresh = box.beginSend(SID, { platformMsgId: 'new', text: 'second' });
+    box.markEchoed(SID, 'old');
+    expect(box.parkForLookup(SID, { beforeSync })).toEqual([]);
+    expect(box.get(SID, 'new')).toBe(fresh);
+    expect(box.get(SID, 'old')?.state).toBe('sent');
+  });
+
+  it('a failed entry survives reconnect and resets on manual retry', () => {
     const box = new OutboxStore();
     box.beginSend(SID, { platformMsgId: 'k1', text: 'hi' });
     box.markFailed(SID, 'k1');
-    box.markUnknown(SID, 'k1');
+    expect(box.parkForLookup(SID, 'reconnect')).toEqual([]);
     expect(box.get(SID, 'k1')?.state).toBe('failed'); // failed is sticky
     box.resetForManualRetry(SID, 'k1');
     const retried = box.get(SID, 'k1')!;

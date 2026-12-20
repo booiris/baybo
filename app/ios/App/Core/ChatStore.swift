@@ -517,8 +517,6 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         } else {
             connEpochOwed = true
         }
-        // Reconcile the outbox against the reconnect: entries still
-        // lacking durability confirmation resend (sync-v2 send path).
         reconcileOutboxOnConnect(justSent: justSent)
     }
 
@@ -1270,8 +1268,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// outboxes involved here are normally one entry deep.
     private func reconcileStrandedOutboxBeforeListing() async {
         for entry in unconfirmedSends() where entry.state.canReconcile {
-            outbox.markUnknown(platformMsgId: entry.platformMsgId)
-            await lookUpUnknownEntry(platformMsgId: entry.platformMsgId)
+            await beginLookup(platformMsgId: entry.platformMsgId).value
         }
     }
 
@@ -1781,7 +1778,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         }
         if (frame["rebased"] as? Bool) == true {
             for entry in outbox.entries() where entry.state.canReconcile {
-                resolveUnknownEntry(platformMsgId: entry.platformMsgId)
+                beginLookup(platformMsgId: entry.platformMsgId)
             }
         }
         return (frame["next_cursor"] as? NSNumber)?.int64Value
@@ -1832,55 +1829,39 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         }
     }
 
-    /// After a rebased sync hid the floor: probe the key's durability directly.
-    /// Found → release; provably absent → the retry machine resumes.
-    private func resolveUnknownEntry(platformMsgId: String) {
+    private var pendingLookups: [String: UUID] = [:]
+
+    /// A reconnect can supersede a lookup while the previous leg is still
+    /// answering. Only the latest probe can authorize a retransmission.
+    @discardableResult
+    private func beginLookup(platformMsgId: String) -> Task<Void, Never> {
         outbox.markUnknown(platformMsgId: platformMsgId)
-        pendingLookups[platformMsgId, default: 0] += 1
-        Task {
-            await lookUpUnknownEntry(platformMsgId: platformMsgId)
-            pendingLookups[platformMsgId, default: 1] -= 1
-            if pendingLookups[platformMsgId] == 0 {
-                pendingLookups.removeValue(forKey: platformMsgId)
+        let probe = UUID()
+        pendingLookups[platformMsgId] = probe
+        return Task {
+            defer {
+                if pendingLookups[platformMsgId] == probe {
+                    pendingLookups.removeValue(forKey: platformMsgId)
+                }
+            }
+            do {
+                let lookup = try await client.chatLookupMessage(
+                    sessionId: sessionId, platformMsgId: platformMsgId)
+                if lookup.found {
+                    releaseDurable(platformMsgId: platformMsgId, ordinal: lookup.ordinal)
+                } else if pendingLookups[platformMsgId] == probe {
+                    outbox.resumeSending(platformMsgId: platformMsgId)
+                    startOutboxTimerIfNeeded()
+                }
+            } catch {
+                NSLog("baybo: point lookup: %@", bayboErrorText(error))
             }
         }
     }
 
-    private var pendingLookups: [String: Int] = [:]
-
-    /// Complete a point lookup for an entry already parked as `unknown`. A
-    /// transport error deliberately leaves it there; reconnect and persisted
-    /// recovery both include `unknown`, so either edge will try again.
-    private func lookUpUnknownEntry(platformMsgId: String) async {
-        do {
-            let lookup = try await client.chatLookupMessage(
-                sessionId: sessionId, platformMsgId: platformMsgId)
-            if lookup.found {
-                releaseDurable(platformMsgId: platformMsgId, ordinal: lookup.ordinal)
-            } else {
-                outbox.resumeSending(platformMsgId: platformMsgId)
-                startOutboxTimerIfNeeded()
-            }
-        } catch {
-            NSLog("baybo: point lookup: %@", bayboErrorText(error))
-        }
-    }
-
-    /// Reconnect edge: resend every outbox entry still lacking durability
-    /// confirmation (the loop's sync runs first as the reconciliation gate — the
-    /// webview drives it off the connEpoch bump). The gateway-restart crash
-    /// window (echoed, never persisted) is exactly what this recovers.
-    /// `justSent` is the message this very dial carried (`sendWhenReady`), if
-    /// any — it is exempt, see below.
+    /// The webview's sync can skip a durable send behind the live cursor.
+    /// Probe each older key independently, including previous lookup failures.
     private func reconcileOutboxOnConnect(justSent: String? = nil) {
-        // Reconciliation gate: resolve each unconfirmed entry by a per-key
-        // durability point lookup BEFORE any resend. A blind resend here would
-        // double-run a send that IS durable when the gateway restarted and
-        // evicted its in-memory dedup — the lookup (served from the persisted
-        // column, which survives a restart) confirms it instead. Found →
-        // release; provably absent → the retry timer resends (or fails at the
-        // cap); a lookup error defers to the next reconnect (never a blind
-        // resend). This is the iOS analogue of the web loop's "sync first".
         for entry in unconfirmedSends() {
             guard entry.state.canReconcile else { continue }
             // The send that DROVE this dial is microseconds old: the gateway has
@@ -1890,7 +1871,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
             // in flight, well inside the 10 s the echo needs. The sweep already
             // owns it; every OTHER entry rode a previous leg and is fair game.
             guard entry.platformMsgId != justSent else { continue }
-            resolveUnknownEntry(platformMsgId: entry.platformMsgId)
+            beginLookup(platformMsgId: entry.platformMsgId)
         }
         startOutboxTimerIfNeeded()
     }
