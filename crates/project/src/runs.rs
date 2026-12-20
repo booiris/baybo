@@ -161,9 +161,9 @@ const MAX_RUN_RESUMES: i64 = 2;
 /// Maximum unclaimed wait, excluding known block time; holds lack a release timestamp.
 const MAX_QUEUED_WAIT_HOURS: i64 = 48;
 
-const GAVE_UP_RESUMING: &str = r#"this run was interrupted and handed back out too many times without ever finishing, so the board stopped resuming it — retry the card once you know why"#;
+pub(crate) const GAVE_UP_RESUMING: &str = r#"this run was interrupted and handed back out too many times without ever finishing, so the board stopped resuming it — retry the card once you know why"#;
 
-const WAITED_TOO_LONG: &str = r#"this run waited too long to be picked up and never was; the card has moved on since — retry it if the work is still wanted"#;
+pub(crate) const WAITED_TOO_LONG: &str = r#"this run waited too long to be picked up and never was; the card has moved on since — retry it if the work is still wanted"#;
 
 const PARKED_BY_A_BLOCK: &str = "the card is blocked; leaving its recorded run parked";
 

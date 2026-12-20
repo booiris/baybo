@@ -1,7 +1,7 @@
 //! Persistence interface for kanban projects and the issues on their board.
 
 use async_trait::async_trait;
-use baybo_model::event_log::EventSubject;
+use baybo_model::event_log::{EventScope, EventSubject};
 use baybo_model::{AgentProfileId, IssueEventId, IssueId, IssueRunId, ProjectId, SessionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,10 @@ pub enum IssueRunOutcome {
     Done,
     Failed,
     Cancelled,
+}
+
+pub fn project_event_scope(project: &ProjectId) -> EventScope {
+    EventScope(format!("project/{project}"))
 }
 
 pub fn issue_run_subject(run_id: &IssueRunId) -> EventSubject {
@@ -900,14 +904,23 @@ pub trait ProjectStore: Send + Sync {
 
     async fn get_run(&self, id: &IssueRunId) -> Result<Option<IssueRunRow>>;
 
+    /// Resolve the exact live board and card in the same snapshot as the run.
+    async fn run_on_active_board(
+        &self,
+        project: &ProjectId,
+        issue: &IssueId,
+        run: &IssueRunId,
+    ) -> Result<Option<IssueRunRow>>;
+
     async fn claim_run(&self, id: &IssueRunId, session: &SessionId) -> Result<bool>;
 
+    /// Commit the ledger, timeline and business event together. Only the
+    /// winner receives the settled row, including the session stamped by claim.
     async fn settle_run(
         &self,
         id: &IssueRunId,
-        status: RunStatus,
-        error: Option<&str>,
-    ) -> Result<bool>;
+        settlement: &RunSettlement,
+    ) -> Result<Option<IssueRunRow>>;
 
     /// Atomically requeue in-flight runs and return their incremented resume counts.
     async fn requeue_unsettled(&self) -> Result<Vec<IssueRunRow>>;
@@ -1242,6 +1255,14 @@ pub struct IssueRunRow {
     /// First claim time, retained across requeues so the spend window stays complete.
     pub started_at: Option<DateTime<Utc>>,
     pub settled_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSettlement {
+    pub expected: RunStatus,
+    pub actor: IssueActor,
+    pub status: RunStatus,
+    pub error: Option<String>,
 }
 
 impl IssueRunRow {

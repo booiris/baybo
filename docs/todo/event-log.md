@@ -1,11 +1,11 @@
 # Shared business Event Log
 
-**Status.** Step 01 implements the
-[SQLite log and scoped readers](../modules/storage.md#business-event-log)
-used by [Super Agent work](../modules/super-agent.md). The
-[domain event definitions](../modules/storage.md#declaring-an-event)
-cover the examples below. [Project settlement](work.md#implementation-plan)
-and live dispatch are pending.
+**Status.** The [SQLite log and scoped readers](../modules/storage.md#business-event-log)
+are implemented. [Project settlement](../modules/project.md#observing-a-run)
+publishes the first production event. [Super Agent work](../modules/super-agent.md)
+uses the same transaction for its state changes and events.
+The [domain event definitions](../modules/storage.md#declaring-an-event)
+also cover planned producers.
 [Super Agent](super-agent.md) is the first planned consumer. The
 [Work proposal](work.md#execution-protocol) describes how it claims input
 and reconciles a worker Turn.

@@ -415,6 +415,12 @@ An empty title preserves the prompt preview. Use `UTC` for jobs that predate
 timezones and `false` for fire sessions that predate `trigger.conversation`.
 Store explicit project rules, blob read tokens, deck sizes and cost reasons.
 
+Issue run Turn inputs require `briefed_at`. Before switching binaries, stop
+old writers and back up the database. For settled runs whose original brief
+time was never recorded, use the Turn creation time as an approximation.
+Update both inline and payload-backed inputs, preserving sub-microsecond
+precision. Old readers reject the added field.
+
 `init_db` applies `ADD_COLUMNS` before installing views, indexes and triggers.
 The list starts empty at this baseline. Add future columns to both the
 table definition and the list. `AddColumn::apply` uses `pragma_table_xinfo`
@@ -492,9 +498,12 @@ No attempt history, input list or delivery queue is copied into separate tables.
 
 The shared log records facts that need ordered recovery or independent readers.
 The domain owns its current state, authorization and conditional writes.
+[Project settlement](project.md#observing-a-run) is the first production
+producer. The conditional ledger update, timeline entry and event share
+one transaction. Existing settlements are not backfilled.
 The Super Agent adapter publishes Work events when called. Gateway dispatch
 and [additional producers](../todo/event-log.md#adoption-and-verification)
-remain pending. There is no backfill.
+remain pending.
 
 On a fresh database or one that meets the [SQLite baseline](#schema-baseline-and-migrations),
 `init_db` creates the two tables with `CREATE TABLE IF NOT EXISTS`. This adds
@@ -551,7 +560,7 @@ pub(super) fn append_in_tx<E: baybo_store::event_log::Event + PartialEq>(
 ) -> anyhow::Result<baybo_model::event_log::EventRef>
 ```
 
-For example, Project can construct a settlement with the ID of the timeline
+[Project](../../crates/storage/src/sqlite/project.rs) constructs a settlement with the ID of the timeline
 entry written in the same transaction. Obtain a terminal `IssueRunOutcome`
 from `RunStatus::outcome()`. Held, queued and running statuses have no outcome.
 
