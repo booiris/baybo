@@ -252,6 +252,15 @@ gives no such guarantee. If a row exists, `cancel_or_create` checks the
 original request before signalling the owner. Any existing terminal
 result stands, including a completion that won the race.
 
+Cancellation tokens belong to the lifecycle that registered them. A separate
+process can persist `Cancelled` without signalling a live scope. Repeating
+`cancel` or a matching `cancel_or_create` on the owner signals that scope,
+including the window before registration. The original reason, artifacts
+and end time stand. Only the writer publishes the terminal edge. A conflicting
+spec, a completed or failed row, and recovery via `cancel_at` never signal
+a token on this path. The [operator command](cli.md#turn-cancellation) reaches
+the owner's lifecycle through the Gateway when online.
+
 After a successful stop request, call `wait_until_idle(&id, timeout)` on
 the same lifecycle. The timeout covers both the durable lookup and the
 wait for the last guard to drop, including error and panic unwinds.

@@ -11,6 +11,10 @@ use crate::api::dto::{BackgroundJob, BackgroundJobsResponse, ErrorBody, ListResp
 use crate::server::AdminState;
 use crate::{GatewayError, Result};
 
+pub fn cancel_turn_path(id: baybo_model::TurnId) -> String {
+    format!("/v1/turns/{id}/cancel")
+}
+
 pub fn routes() -> OpenApiRouter<AdminState> {
     OpenApiRouter::new()
         .routes(routes!(list_turns))
@@ -201,7 +205,10 @@ async fn cancel_turn(
         .turn_lifecycle
         .cancel(&turn_id, baybo_turn::CancelReason::OperatorCancel, vec![])
         .await
-        .map_err(|e: baybo_turn::TurnError| GatewayError::Turn(e.to_string()))?;
+        .map_err(|e| match e {
+            baybo_turn::TurnError::NotFound(_) => GatewayError::NotFound(format!("turn {id}")),
+            other => GatewayError::Turn(other.to_string()),
+        })?;
     let turn = state
         .turn_lifecycle
         .get(&turn_id)

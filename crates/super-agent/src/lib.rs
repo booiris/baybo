@@ -37,6 +37,12 @@ pub struct WorkSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verification {
+    pub question_id: AttemptId,
+    pub answer: WorkInputAssigned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionRequest {
     pub work_id: WorkId,
     pub session_id: SessionId,
@@ -45,6 +51,8 @@ pub struct ExecutionRequest {
     pub required: Deliverable,
     pub grant: Grant,
     pub call_limit: NonZeroU32,
+    /// Resolve before acting on the batch. This grants no permission to retry.
+    pub verification: Option<Verification>,
     pub inputs: Vec<WorkInputAssigned>,
 }
 
@@ -233,6 +241,29 @@ impl SuperAgentManager {
         {
             return Err(Error::InvalidRange);
         }
+        // Only VerifyEffects leaves the asking attempt's range unconsumed.
+        let verification = match self
+            .store
+            .latest_answer(&self.scope, row.id, row.version)
+            .await?
+        {
+            Some((claim, answer)) if claim.through_seq > attempt.after_seq => {
+                if claim.session_id != row.session_id
+                    || claim.through_seq > attempt.through_seq
+                    || answer.work_id != row.id
+                    || answer.input_seq <= claim.through_seq
+                    || answer.input_seq > row.input_seq
+                    || (answer.input_seq <= attempt.through_seq && !inputs.contains(&answer))
+                {
+                    return Err(Error::InvalidRange);
+                }
+                Some(Verification {
+                    question_id: claim.attempt_id,
+                    answer,
+                })
+            }
+            _ => None,
+        };
         let spec = &row.spec;
         Ok(ExecutionRequest {
             work_id: row.id,
@@ -242,6 +273,7 @@ impl SuperAgentManager {
             required: spec.required,
             grant: spec.grant.clone(),
             call_limit: spec.calls_per_attempt,
+            verification,
             inputs,
         })
     }

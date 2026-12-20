@@ -295,6 +295,10 @@ impl TurnLifecycle {
         at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<bool> {
         if turn.status.is_terminal() {
+            // Another lifecycle can commit cancellation without reaching this owner.
+            if at.is_none() && turn.status == TurnStatusKind::Cancelled {
+                self.cancellation.cancel(&turn.id, reason, artifacts);
+            }
             return Ok(false);
         }
         let (reason, artifacts) = if at.is_some() {
@@ -928,6 +932,9 @@ mod tests {
             )
             .await
             .unwrap();
+        let guard = lc.cancellation.track(turn.id);
+        let token = CancellationToken::new();
+        guard.register(&token).unwrap();
         lc.start(&turn.id).await.unwrap();
         lc.complete(&turn.id, dummy_output()).await.unwrap();
         // Race: an admin cancel arriving after natural completion must
@@ -937,6 +944,10 @@ mod tests {
             .expect("cancel of terminal turn is no-op");
         let loaded = lc.get(&turn.id).await.unwrap().unwrap();
         assert!(matches!(loaded.status, TurnStatus::Completed));
+        assert!(
+            matches!(loaded.final_result, Some(TurnOutput::Message { content, .. }) if content == vec![ContentBlock::Text("ok".into())])
+        );
+        assert!(!token.is_cancelled());
     }
 
     #[tokio::test]
