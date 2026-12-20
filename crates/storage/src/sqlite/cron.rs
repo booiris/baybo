@@ -252,13 +252,7 @@ impl CronStore for SqliteCronStore {
         let affected = self
             .pool
             .interact_write("cron.save", move |conn| {
-                // `pinned` is deliberately NOT in this SET list — it is owned by
-                // the targeted `set_pinned`, exactly like `sessions.pinned`. This
-                // is a whole-blob last-writer-wins UPDATE from whatever snapshot
-                // the caller holds, and `Scheduler::advance_recurring` calls it on
-                // EVERY fire with the job it read back at `list_due` — so a
-                // `pinned` written here would revert the user's pin on the job's
-                // next tick, minutes after they set it.
+                // A stale snapshot must not undo a concurrent `set_pinned`.
                 Ok(conn.execute(
                     "UPDATE cron_jobs SET user_id = ?1, status = ?2, next_trigger_at = ?3, \
                      data = ?4 WHERE id = ?5",
@@ -444,11 +438,11 @@ impl CronStore for SqliteCronStore {
         &self,
         exec: &CronExecution,
         expected_job: &CronJob,
+        fire: Option<CronFire>,
     ) -> Result<bool> {
         if exec.job_id != expected_job.id || exec.target != expected_job.target {
             return Ok(false);
         }
-        let fire = CronFire::off_slot_one_shot(expected_job, exec);
         let exec = exec.clone().into_recorded();
         let data = serialize_execution(&exec)?;
         let event_id = EventId::new();
@@ -784,7 +778,7 @@ mod tests {
         };
         assert!(
             store
-                .record_execution_if_job_unchanged(&execution, &job)
+                .record_execution_if_job_unchanged(&execution, &job, None)
                 .await
                 .unwrap()
         );
@@ -1479,7 +1473,7 @@ mod tests {
         // The user deletes it mid-tick.
         store.delete("cj-race").await.unwrap();
 
-        // The tick loop writes its snapshot back (as `advance_recurring` does).
+        // A stale whole-job save must preserve the deletion marker.
         in_flight.next_trigger_at = Some(past_dt());
         store.save(&in_flight).await.unwrap();
 
@@ -1637,6 +1631,29 @@ mod tests {
     // ── Execution record tests ──
 
     #[tokio::test]
+    async fn off_slot_execution_without_a_fire_leaves_the_job_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            SqliteCronStore::new(SqlitePool::open(dir.path().join("test.db")).await.unwrap());
+        let mut job = test_job("once", "owner", CronStatus::Enabled);
+        job.schedule = CronSchedule::at(job.next_trigger_at.unwrap());
+        store.create(&job).await.unwrap();
+        let exec = CronExecution::pending(&job, past_dt(), past_dt());
+
+        assert!(
+            store
+                .record_execution_if_job_unchanged(&exec, &job, None)
+                .await
+                .unwrap()
+        );
+        let stored = store.get(&job.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, job.status);
+        assert_eq!(stored.next_trigger_at, job.next_trigger_at);
+        assert_eq!(stored.last_triggered_at, job.last_triggered_at);
+        assert_eq!(stored.updated_at, job.updated_at);
+    }
+
+    #[tokio::test]
     async fn cron_handoff_rolls_back_at_every_write_and_retries_the_same_execution() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.db");
@@ -1656,6 +1673,18 @@ mod tests {
         });
         store.create(&job).await.unwrap();
         let exec = CronExecution::pending(&job, past_dt(), past_dt());
+        let record = || {
+            store.record_execution_if_job_unchanged(
+                &exec,
+                &job,
+                Some(CronFire {
+                    status: CronStatus::Executed,
+                    next_trigger_at: None,
+                    last_triggered_at: exec.triggered_at,
+                    updated_at: exec.triggered_at,
+                }),
+            )
+        };
         let conn = rusqlite::Connection::open(&path).unwrap();
         let count = || {
             conn.query_row("SELECT COUNT(*) FROM event_log", [], |row| {
@@ -1671,10 +1700,7 @@ mod tests {
             conn.execute_batch(&format!(
                 "CREATE TRIGGER fail_write BEFORE {operation} BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
             )).unwrap();
-            let error = store
-                .record_execution_if_job_unchanged(&exec, &job)
-                .await
-                .unwrap_err();
+            let error = record().await.unwrap_err();
             assert!(error.to_string().contains("injected failure"), "{error}");
             assert_eq!(count(), 0);
             assert!(
@@ -1690,18 +1716,8 @@ mod tests {
             );
             conn.execute_batch("DROP TRIGGER fail_write").unwrap();
         }
-        assert!(
-            store
-                .record_execution_if_job_unchanged(&exec, &job)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !store
-                .record_execution_if_job_unchanged(&exec, &job)
-                .await
-                .unwrap()
-        );
+        assert!(record().await.unwrap());
+        assert!(!record().await.unwrap());
         assert_eq!(count(), 1);
         let body: String = conn
             .query_row("SELECT payload FROM event_log", [], |row| row.get(0))
@@ -1779,12 +1795,14 @@ mod tests {
         let exec = CronExecution::pending(&job, job.next_trigger_at.unwrap(), Utc::now());
         assert!(
             db.cron
-                .record_execution_if_job_unchanged(&exec, &job)
+                .record_execution_if_job_unchanged(&exec, &job, None)
                 .await
                 .unwrap()
         );
         assert!(matches!(
-            db.cron.record_execution_if_job_unchanged(&exec, &job).await,
+            db.cron
+                .record_execution_if_job_unchanged(&exec, &job, None)
+                .await,
             Err(StorageError::Conflict(_))
         ));
         assert_eq!(
@@ -1829,7 +1847,7 @@ mod tests {
 
         assert!(
             !store
-                .record_execution_if_job_unchanged(&stale_execution, &expected)
+                .record_execution_if_job_unchanged(&stale_execution, &expected, None)
                 .await
                 .unwrap(),
             "a stale execution snapshot was inserted after an edit landed"
@@ -1847,7 +1865,7 @@ mod tests {
             CronExecution::pending(&current, current.next_trigger_at.unwrap(), Utc::now());
         assert!(
             store
-                .record_execution_if_job_unchanged(&current_execution, &current)
+                .record_execution_if_job_unchanged(&current_execution, &current, None)
                 .await
                 .unwrap()
         );
@@ -1870,7 +1888,7 @@ mod tests {
         let mut exec = test_execution("ce-dup-a", "cj-dup", "u1");
         assert!(
             store
-                .record_execution_if_job_unchanged(&exec, &job)
+                .record_execution_if_job_unchanged(&exec, &job, None)
                 .await
                 .unwrap()
         );
@@ -1879,7 +1897,7 @@ mod tests {
         // (job_id, scheduled_fire_time) slot — different `id`, same dedup key.
         exec.id = "ce-dup-b".into();
         let err = store
-            .record_execution_if_job_unchanged(&exec, &job)
+            .record_execution_if_job_unchanged(&exec, &job, None)
             .await
             .unwrap_err();
         match err {

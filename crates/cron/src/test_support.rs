@@ -240,6 +240,7 @@ impl CronStore for InMemoryCronStore {
         &self,
         exec: &CronExecution,
         expected_job: &CronJob,
+        fire: Option<CronFire>,
     ) -> Result<bool> {
         // Hold the job snapshot lock until the execution is inserted, mirroring
         // sqlite's immediate transaction around the version check and insert.
@@ -264,7 +265,7 @@ impl CronStore for InMemoryCronStore {
                 exec.scheduled_fire_time.timestamp_micros()
             )));
         }
-        if let Some(fire) = CronFire::off_slot_one_shot(job, exec) {
+        if let Some(fire) = fire {
             fire.apply_to(job);
         }
         executions.push(exec.clone().into_recorded());

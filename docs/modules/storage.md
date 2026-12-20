@@ -358,11 +358,11 @@ converted before running this version.
 
 Fields difficult to fully structure (`SessionState.extra`, `Turn.input` / `Turn.final_result`) are stored as JSON. The trace stack stores the entire entity as a JSON `data` blob; queryable fields (`turn_id`, `step_id`, `started_at`, `ended_at`) surface as `GENERATED ALWAYS AS (json_extract(...)) VIRTUAL` columns SQLite keeps in lockstep with `data` automatically — no two-side write contract for the storage layer to enforce. The security requirement still applies: values must already be sanitized before persistence.
 
-For scheduled fires, `CronStore::record_execution_if_job_unchanged` checks the
-source job's schedule/lifecycle columns and `updated_at` version, then inserts
-the execution in one immediate transaction — so a stale pre-edit snapshot
-cannot record an execution carrying superseded prompt/title/timezone; a later
-tick retries from the current row.
+For manual and scheduled fires, `CronStore::record_execution_if_job_unchanged`
+checks the job's lifecycle, slot, target and `updated_at` against the snapshot.
+The execution, event and optional `CronFire` supplied by `baybo-cron` share
+one immediate transaction. With `None`, the job stays untouched even if the
+execution time differs from the planned slot. A stale snapshot writes nothing.
 
 ### Large JSON payloads use online zstd storage
 

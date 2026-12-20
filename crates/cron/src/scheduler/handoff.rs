@@ -67,17 +67,16 @@ async fn cron_handoff_survives_exit_between_record_and_advance() {
         for (id, recurring) in [("once", false), ("periodic", true), ("manual", false)] {
             let job = alarm(id, recurring);
             store.cron.create(&job).await.unwrap();
-            let now = Utc::now();
-            let slot = if id == "manual" {
-                now
-            } else {
-                job.next_trigger_at.unwrap()
-            };
-            let exec = CronExecution::pending(&job, slot, now);
+            if id == "manual" {
+                let (scheduler, _rx) = scheduler(&store);
+                scheduler.trigger_now(&job.id).await.unwrap();
+                continue;
+            }
+            let exec = CronExecution::pending(&job, job.next_trigger_at.unwrap(), Utc::now());
             assert!(
                 store
                     .cron
-                    .record_execution_if_job_unchanged(&exec, &job)
+                    .record_execution_if_job_unchanged(&exec, &job, None)
                     .await
                     .unwrap()
             );
@@ -234,14 +233,14 @@ async fn stale_targets_and_deletion_cannot_change_committed_handoffs() {
     assert!(
         !store
             .cron
-            .record_execution_if_job_unchanged(&stale, &job)
+            .record_execution_if_job_unchanged(&stale, &job, None)
             .await
             .unwrap()
     );
     assert!(
         !store
             .cron
-            .record_execution_if_job_unchanged(&stale, &newer)
+            .record_execution_if_job_unchanged(&stale, &newer, None)
             .await
             .unwrap()
     );
@@ -276,7 +275,7 @@ async fn stale_targets_and_deletion_cannot_change_committed_handoffs() {
     assert!(
         !store
             .cron
-            .record_execution_if_job_unchanged(&deleted, &current)
+            .record_execution_if_job_unchanged(&deleted, &current, None)
             .await
             .unwrap()
     );
@@ -306,7 +305,7 @@ async fn recovery_routes_by_snapshot_and_skips_an_invalid_pending_alarm() {
     assert!(
         store
             .cron
-            .record_execution_if_job_unchanged(&exec, &job)
+            .record_execution_if_job_unchanged(&exec, &job, None)
             .await
             .unwrap()
     );

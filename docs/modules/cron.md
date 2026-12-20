@@ -40,10 +40,12 @@ Insert, event append and any in-transaction schedule change roll back together.
 A scheduled fire advances its slot after commit. If interrupted, the next
 tick finds the existing execution, ends a one-shot or advances a recurring
 schedule from now, and skips preflight and dispatch for that slot. Manual
-fires use request time as their slot. A manual one-shot outside its planned
-slot must reach `Executed` **inside** the insert transaction because a tick
-looking up the planned time would miss it. Another explicit request can
-still fire the job again. Manual recurring fires leave the schedule alone.
+fires use request time as their slot. For every manual one-shot,
+`CronScheduler::trigger_now` supplies a `CronFire` that sets the job to
+`Executed` and clears its next slot **inside** the insert transaction.
+Otherwise a restart could miss the manual execution when looking up the
+planned time. Another explicit request can still fire the job again.
+Manual recurring fires leave the schedule alone.
 See the [file-backed restart tests](../../crates/cron/src/scheduler/handoff.rs).
 
 ### Consumer contract for step 12
@@ -489,7 +491,7 @@ The `UNMOVED` SQL predicate checks the live status and slot. The decoded target 
 
 - **A fire landing inside an edit's window.** An unconditional `save` would put the pre-fire snapshot back: re-arming a slot that already ran, forgetting `last_triggered_at`, and resetting a one-shot from `Executed` to `Enabled`. The edit therefore writes through `CronStore::save_if_unchanged(job, expected)`, and on refusal reloads and re-applies the patch to the row **as the fire left it** (three attempts, then `CronError::Contended` — the row is intact and the identical request succeeds on retry, which is why it is a 409 and not a 500). Re-applying is also what makes rescheduling a fired one-shot fall out for free: the patch lands on the `Executed` row, so a future `At` re-arms it deliberately rather than by racing.
 
-- **An edit landing inside a scheduled fire's window.** A prompt edit leaves the slot in place. `CronStore::record_fire` reads the current blob inside `BEGIN IMMEDIATE` and applies only the four `CronFire` fields. Manual one-shots outside the planned slot use the same update inside the insertion transaction.
+- **An edit landing inside a scheduled fire's window.** A prompt edit leaves the slot in place. `CronStore::record_fire` reads the current blob inside `BEGIN IMMEDIATE` and applies only the four `CronFire` fields. Manual one-shots use the same update inside the insertion transaction.
 
 A fire owns when it ran and where the schedule goes next. It owns nothing the user typed. And because its write is still `UNMOVED`-conditional, a pause, a delete or a reschedule that lands mid-fire wins outright: the write-back is dropped whole rather than advancing a schedule the user has just replaced. The fire already in flight completes either way — it was legitimately due — only the row's schedule is left as the user's write left it.
 

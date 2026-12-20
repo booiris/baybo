@@ -1397,7 +1397,7 @@ mod tests {
             exec.id = "ce-1".into();
             assert!(
                 self.cron_store
-                    .record_execution_if_job_unchanged(&exec, &job)
+                    .record_execution_if_job_unchanged(&exec, &job, None)
                     .await
                     .expect("record execution")
             );
@@ -2451,7 +2451,7 @@ mod tests {
             exec.outcome = Some(ExecutionOutcome::Success);
             assert!(
                 h.cron_store
-                    .record_execution_if_job_unchanged(&exec, &job)
+                    .record_execution_if_job_unchanged(&exec, &job, None)
                     .await
                     .unwrap()
             );

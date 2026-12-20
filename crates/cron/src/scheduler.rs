@@ -612,47 +612,10 @@ impl CronScheduler {
         self.store.list_deleted().await.map_err(CronError::from)
     }
 
+    /// A committed slot can be advanced again on the next tick if this write
+    /// fails. A concurrent pause, deletion or reschedule takes precedence.
     async fn advance_slot(&self, job: &CronJob, now: DateTime<Utc>) {
-        if job.is_one_shot() {
-            self.mark_one_shot_executed(job, now).await;
-        } else {
-            self.advance_recurring(job, now).await;
-        }
-    }
-
-    /// Advance a recurring job to its next fire slot. Used by both the tick-loop
-    /// dedup path (already-recorded slot, advance past it) and the normal-fire
-    /// path (recompute after dispatch).
-    async fn advance_recurring(&self, job: &CronJob, now: DateTime<Utc>) {
-        let tz = parse_timezone_or_utc(&job.timezone, &job.id);
-        self.write_back(
-            job,
-            CronFire {
-                status: job.status.clone(),
-                next_trigger_at: compute_next_trigger(&job.schedule, tz, now),
-                last_triggered_at: now,
-                updated_at: now,
-            },
-        )
-        .await;
-    }
-
-    /// Transition a one-shot job to `Executed`. Shared between `trigger_now` and
-    /// the tick loop so manual vs. scheduled firing produce identical lifecycle
-    /// effects.
-    async fn mark_one_shot_executed(&self, job: &CronJob, now: DateTime<Utc>) {
-        self.write_back(job, CronFire::one_shot(now)).await;
-    }
-
-    /// Stamp a fire onto the job it fired — see [`CronStore::record_fire`]. The
-    /// write lands only while the row is still the job this fire read: a pause,
-    /// a delete, or an in-place edit that arrives while the slot is firing must
-    /// win over it, or the job the user just stopped is re-armed from a stale
-    /// snapshot and keeps firing.
-    ///
-    /// Failures are logged, not propagated: the trigger has already gone out, so
-    /// the row state is best-effort cleanup.
-    async fn write_back(&self, job: &CronJob, fire: CronFire) {
+        let fire = slot_fire(job, now);
         match self.store.record_fire(job, fire).await {
             Ok(true) => {}
             Ok(false) => {
@@ -732,8 +695,8 @@ impl CronScheduler {
 
     /// Manually fire a cron job now, bypassing the schedule and preflight.
     ///
-    /// Recurring jobs keep their slot. A one-shot fired outside its slot
-    /// retires with the insert so a crash cannot leave the original slot live.
+    /// Recurring jobs keep their slot. A manual one-shot retires with the
+    /// insert because a tick looking up the planned slot may miss this fire.
     ///
     /// A job in the recycle bin does not fire, on demand no more than on
     /// schedule: it reads as absent here, the way it does in every listing.
@@ -750,7 +713,7 @@ impl CronScheduler {
             let execution = CronExecution::pending(&job, now, now);
             if !self
                 .store
-                .record_execution_if_job_unchanged(&execution, &job)
+                .record_execution_if_job_unchanged(&execution, &job, one_shot_fire(&job, now))
                 .await?
             {
                 debug!(
@@ -760,9 +723,6 @@ impl CronScheduler {
                 continue;
             }
 
-            if job.is_one_shot() && CronFire::off_slot_one_shot(&job, &execution).is_none() {
-                self.mark_one_shot_executed(&job, now).await;
-            }
             return self.dispatch(execution).await;
         }
 
@@ -988,7 +948,7 @@ impl CronScheduler {
         }
         match self
             .store
-            .record_execution_if_job_unchanged(&execution, &job)
+            .record_execution_if_job_unchanged(&execution, &job, None)
             .await
             .map_err(CronError::from)
         {
@@ -1045,6 +1005,27 @@ impl CronScheduler {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
+
+fn one_shot_fire(job: &CronJob, now: DateTime<Utc>) -> Option<CronFire> {
+    job.is_one_shot().then_some(CronFire {
+        status: CronStatus::Executed,
+        next_trigger_at: None,
+        last_triggered_at: now,
+        updated_at: now,
+    })
+}
+
+fn slot_fire(job: &CronJob, now: DateTime<Utc>) -> CronFire {
+    one_shot_fire(job, now).unwrap_or_else(|| {
+        let tz = parse_timezone_or_utc(&job.timezone, &job.id);
+        CronFire {
+            status: job.status.clone(),
+            next_trigger_at: compute_next_trigger(&job.schedule, tz, now),
+            last_triggered_at: now,
+            updated_at: now,
+        }
+    })
+}
 
 fn validate_action(
     target: CronTarget,
@@ -2017,8 +1998,7 @@ mod tests {
 
         scheduler.delete_job(&job.id).await.unwrap();
 
-        // The tick loop advances its snapshot to the next slot (`advance_recurring`).
-        scheduler.store.save(&in_flight).await.unwrap();
+        scheduler.advance_slot(&in_flight, Utc::now()).await;
 
         let after = scheduler.get_job(&job.id).await.unwrap().unwrap();
         assert!(
@@ -2050,7 +2030,7 @@ mod tests {
         assert!(
             scheduler
                 .store
-                .record_execution_if_job_unchanged(&exec, &stored)
+                .record_execution_if_job_unchanged(&exec, &stored, None)
                 .await
                 .unwrap()
         );
@@ -2089,7 +2069,7 @@ mod tests {
         assert!(
             scheduler
                 .store
-                .record_execution_if_job_unchanged(&exec, &stored)
+                .record_execution_if_job_unchanged(&exec, &stored, None)
                 .await
                 .unwrap()
         );
@@ -2118,7 +2098,7 @@ mod tests {
 
         scheduler.disable_job(&job.id).await.unwrap();
 
-        scheduler.advance_recurring(&in_flight, Utc::now()).await;
+        scheduler.advance_slot(&in_flight, Utc::now()).await;
 
         let after = scheduler.get_job(&job.id).await.unwrap().unwrap();
         assert_eq!(
@@ -2589,7 +2569,7 @@ mod tests {
             .unwrap();
 
         // The post-fire write-back, carrying that pre-edit snapshot.
-        scheduler.advance_recurring(&in_flight, Utc::now()).await;
+        scheduler.advance_slot(&in_flight, Utc::now()).await;
 
         let after = scheduler.get_job(&job.id).await.unwrap().unwrap();
         assert_eq!(
@@ -2622,7 +2602,7 @@ mod tests {
             .await
             .unwrap();
 
-        scheduler.advance_recurring(&in_flight, Utc::now()).await;
+        scheduler.advance_slot(&in_flight, Utc::now()).await;
 
         let after = scheduler.get_job(&job.id).await.unwrap().unwrap();
         assert_eq!(after.schedule.display(), "0 9 * * *");
@@ -2685,26 +2665,8 @@ mod tests {
             self.attempts.store(0, Ordering::Relaxed);
         }
 
-        /// The tick loop's write-back for `job`'s current slot, exactly as
-        /// [`CronScheduler::advance_recurring`] and
-        /// [`CronScheduler::mark_one_shot_executed`] compose it.
         async fn fire(&self, job: &CronJob) {
-            let now = Utc::now();
-            let fire = if job.is_one_shot() {
-                CronFire {
-                    status: CronStatus::Executed,
-                    next_trigger_at: None,
-                    last_triggered_at: now,
-                    updated_at: now,
-                }
-            } else {
-                CronFire {
-                    status: job.status.clone(),
-                    next_trigger_at: compute_next_trigger(&job.schedule, chrono_tz::UTC, now),
-                    last_triggered_at: now,
-                    updated_at: now,
-                }
-            };
+            let fire = slot_fire(job, Utc::now());
             assert!(
                 self.inner.record_fire(job, fire).await.unwrap(),
                 "the injected fire did not land",
@@ -2781,9 +2743,10 @@ mod tests {
             &self,
             exec: &CronExecution,
             expected_job: &CronJob,
+            fire: Option<CronFire>,
         ) -> StoreResult<bool> {
             self.inner
-                .record_execution_if_job_unchanged(exec, expected_job)
+                .record_execution_if_job_unchanged(exec, expected_job, fire)
                 .await
         }
         async fn load_execution(&self, id: &str) -> StoreResult<CronExecution> {
@@ -3174,7 +3137,7 @@ mod tests {
         assert!(
             scheduler
                 .store
-                .record_execution_if_job_unchanged(&execution, &due)
+                .record_execution_if_job_unchanged(&execution, &due, None)
                 .await
                 .unwrap()
         );
@@ -3245,7 +3208,7 @@ mod tests {
         exec.id = "ce-pending".to_string();
         assert!(
             store
-                .record_execution_if_job_unchanged(&exec, &job)
+                .record_execution_if_job_unchanged(&exec, &job, None)
                 .await
                 .unwrap()
         );
@@ -3291,7 +3254,7 @@ mod tests {
         assert!(
             scheduler
                 .store
-                .record_execution_if_job_unchanged(&execution, &job)
+                .record_execution_if_job_unchanged(&execution, &job, None)
                 .await
                 .unwrap()
         );
@@ -3397,7 +3360,8 @@ mod tests {
         let fetched = scheduler.get_job(&job.id).await.unwrap().unwrap();
         assert_eq!(fetched.status, CronStatus::Executed);
         assert!(fetched.next_trigger_at.is_none());
-        assert!(fetched.last_triggered_at.is_some());
+        assert_eq!(fetched.last_triggered_at, Some(exec.triggered_at));
+        assert_eq!(fetched.updated_at, exec.triggered_at);
         let execs = scheduler.list_executions(&job.id).await.unwrap();
         assert_eq!(execs.len(), 1);
     }
