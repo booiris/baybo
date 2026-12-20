@@ -209,6 +209,13 @@ pub trait WorkStore: Send + Sync {
         id: WorkId,
         attempt: Attempt,
     ) -> Result<Vec<WorkInputAssigned>, StorageError>;
+    /// Last user question before this work version, paired with its waking assignment.
+    async fn latest_answer(
+        &self,
+        scope: &EventScope,
+        id: WorkId,
+        version: u64,
+    ) -> Result<Option<(AttemptClaimed, WorkInputAssigned)>, StorageError>;
     async fn decision(
         &self,
         scope: &EventScope,

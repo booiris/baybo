@@ -494,6 +494,16 @@ each source per item. The subject index supplies the frozen assignment range.
 Preserve the log for pending inputs, original decisions and deduplication.
 No attempt history, input list or delivery queue is copied into separate tables.
 
+`WorkStore::latest_answer` reads the latest `WaitingUser` decision before
+the supplied Work version, follows its cause to the ended attempt and loads
+the corresponding claim by key. The first scoped assignment for that item
+after the decision is the answer because no other input can leave
+`WaitingUser`. Both ordered queries use the subject index and return at most
+one row each. Later additions and later decisions cannot replace that answer
+for the original version. Super Agent compares the claim's upper bound with
+the consumed position to identify [pending verification](super-agent.md#decisions-and-recovery).
+This uses existing version 1 events and needs no schema change or backfill.
+
 ### Business event log
 
 The shared log records facts that need ordered recovery or independent readers.

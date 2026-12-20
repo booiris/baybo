@@ -63,6 +63,23 @@ A valid result consumes only the frozen range. If more input exists, the
 item queues again without a completion or notification for the stale draft.
 A concurrent write forces a reread and reevaluation against the winning row.
 
+**Verification before execution.** `Execution::UncertainEffects` leaves
+`consumed_seq` in place and asks `VerifyEffects`. Pending additions cannot
+wake this question. Only a new assignment through `answer` for its attempt ID
+does so. The first resumed request carries `verification: Some(Verification {
+question_id, answer })` even if the answer is beyond `through_seq`. Step 05
+must include this reference in the immutable Turn input, authorize and resolve
+it before any potentially repeated action, and stop for verification if the
+evidence is missing or inconclusive. An answer supplies evidence only. It
+cannot grant a capability or classify an interrupted operation as safe to retry.
+
+The reference points to the same assignment retained in the ordered stream.
+Use its sequence to recognize it when it also appears in `inputs`. Only the
+contiguous batch advances the watermark. Redelivery, stop reconstruction and
+safe retries retain the reference until that batch is consumed. A later
+verification question supersedes the previous one. Ordinary questions consume
+their range, so their answers need no separate reference.
+
 Use `redeliver` only after checking liveness of the exact
 [preallocated Turn](turn.md#delivery-and-ownership). It reconstructs the same
 request across restarts. Recheck eligibility before inference and permissions
