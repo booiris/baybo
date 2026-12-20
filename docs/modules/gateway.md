@@ -42,7 +42,7 @@ and calls `Channel::attach(Connection)` (a lazy-install fallback only
 covers out-of-tree sidecar types declared via `baybo.json` or test
 fixtures that skipped boot). The `Sidecar` owns an outbound frame mpsc
 and spawns two tasks: a translator that converts
-[`SessionEvent`](baybo_channels::SessionEvent) → [`Frame`](baybo_channels::wire::Frame),
+[`SessionEvent`](../../crates/channels/src/types.rs) → [`Frame`](../../crates/wire/src/lib.rs),
 and a pump that drains the receiver onto the WS sink. Everything fans in
 to the same mpsc, so the pump is the single serialisation point onto the
 wire.
@@ -274,7 +274,7 @@ approval gate lives on the `Channel`, not the connection — the boot-time
 registry wiring installs a type-level gate into the shared
 `ApprovalGateMap`. A single pump task drains the receiver and writes each
 frame to the WS sink with
-[`rmp_serde::to_vec_named`](baybo_channels::wire::encode) —
+[`wire::encode`](../../crates/wire/src/lib.rs) (`rmp_serde::to_vec_named`) —
 everything fans *in* to the mpsc, the pump is the only thing that
 touches the socket. On disconnect `Sidecar::shutdown()` detaches the
 connection from the channel and drops the last `frame_tx` clones, so the

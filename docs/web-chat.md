@@ -9,8 +9,8 @@ UI talks to see [`modules/gateway.md`](modules/gateway.md).
 
 The chat lives almost entirely in one large component, `app/web/src/pages/ChatPage.tsx`, with
 focused helpers under `app/web/src/pages/chat/` (sidebar, folders, the interjection-queue store +
-panel, the input-history ring, attachment rendering) and `app/web/src/components/` (the cron
-inbox, the icon rail). Several keyboard affordances (the input-history ring, slash-command
+panel, the input-history ring, attachment rendering) and `app/web/src/components/` (the global
+icon rail and shared dialogs). Several keyboard affordances (the input-history ring, slash-command
 completion) are deliberate ports of the terminal client (`crates/tui/`); those parities are
 called out where they apply.
 
@@ -19,14 +19,14 @@ called out where they apply.
 
 ## Contents
 
-- [Conversation list & sidebar](#conversation-list-sidebar)
+- [Conversation list & sidebar](#conversation-list--sidebar)
 - [Conversation folders](#conversation-folders)
 - [Composer: send, stop, attachments, model](#composer-send-stop-attachments-model)
-- [Slash commands & input history](#slash-commands-input-history)
+- [Slash commands & input history](#slash-commands--input-history)
 - [Interjection queue](#interjection-queue)
-- [Thread rendering & turn lifecycle](#thread-rendering-turn-lifecycle)
-- [Connection, frames & data flow](#connection-frames-data-flow)
-- [Cron inbox & navigation shell](#cron-inbox-navigation-shell)
+- [Thread rendering & turn lifecycle](#thread-rendering--turn-lifecycle)
+- [Connection, frames & data flow](#connection-frames--data-flow)
+- [Cron results and navigation](#cron-results-and-navigation)
 
 ## Conversation list & sidebar
 
@@ -394,12 +394,12 @@ Typing a `/` as the first character of the draft opens a popup floating directly
 - **Prefix filter.** The popup shows every command whose name starts (case-insensitively) with the token typed after the `/`, up to the first whitespace. An empty token (just `/`) lists all commands. Computed in `filteredSlash` (~`app/web/src/pages/ChatPage.tsx:1715`): `composer.slice(1).split(/\s/)[0]` lower-cased, then `slashCommands.filter(s => query.length === 0 || s.command.toLowerCase().startsWith(query))`. Mirrors the TUI's `completion_candidates`.
 - **Highlight + Up/Down wrap nav.** One row is highlighted (`selectedSlash` state). While the popup is open, `ArrowUp`/`ArrowDown` move the highlight and **wrap** at the ends (`i <= 0 ? len-1 : i-1` and `(i+1) % len`), with `preventDefault` so the arrows do not move the caret and do not fall through to the history ring (the popup nav is checked before the ring). Hovering a row with the mouse also sets the highlight (`onMouseEnter`).
 - **Tab / click to accept.** `Tab` (unshifted) accepts the highlighted candidate via `completeSlash(Math.min(selectedSlash, filteredSlash.length - 1))`; clicking a row accepts that row. Acceptance runs `applySlashCompletion` (~`:282`), which replaces the leading `/command` token (everything up to the first whitespace) with `/name ` (trailing space included) **preserving any trailing args** after the command, and lands the caret at offset `name.length + 2` — just after the inserted `/name ` (the `+2` covers the leading `/` and the trailing space). The popup then closes and `selectedSlash` resets to 0. Port of the TUI's `completion_accept`.
-- **Enter still SENDS, never accepts.** Unshifted `Enter` always submits the form (`form.requestSubmit()`), even with the popup open and a candidate highlighted — it does not accept the completion. So a fully-typed `/stop` or `/clear` sends on Enter without a detour through Tab. (`Shift+Enter` inserts a newline.)
+- **Enter still SENDS, never accepts.** Unshifted `Enter` always submits the form (`form.requestSubmit()`), even with the popup open and a candidate highlighted — it does not accept the completion. So a fully-typed `/stop` or `/compact` sends on Enter without a detour through Tab. (`Shift+Enter` inserts a newline.)
 - **Tab never moves focus.** `Tab` is `preventDefault`-ed unconditionally in the composer, so it never tab-jumps focus to the footer buttons (attach/model/send); with no popup open it is simply swallowed.
 - **Caret-aware (closes on args).** The popup is open only while the caret is still on the `/command` token; the moment the caret moves past the first whitespace into the arguments it closes (pure `caretOnSlashToken`, ~`:296`). So while editing args, `Tab` stops re-completing and `↑`/`↓` revert to the history ring — the web port of the TUI's `cursor > prefix_end` guard. The check re-runs on every edit and caret move (`onChange` + `onSelect`), so moving the caret back onto the token reopens it.
 
 Implementation notes:
-- Candidate list source: `slashCommands` state, fetched once on mount from the session-bootstrap manifest (`setSlashCommands(manifest?.items ?? [])`, ~`:620`), each item `{ command, description }`.
+- The composer loads `{ command, description }` entries from `GET /v1/chat/slash-manifest`. The gateway filters out `/new` because the sidebar already has a New chat button.
 - `showSlashHints` (recomputed by `refreshSlashHints` on both `onChange` and `onSelect` as `slashCommands.length > 0 && caretOnSlashToken(value, caret)`) gates `filteredSlash`; the popup JSX renders only when `filteredSlash.length > 0` (~`:2351`). Editing always resets `selectedSlash` to 0 (a refiltered list invalidates the old index). `setShowSlashHints` is a no-op when the boolean is unchanged, so the `onSelect` caret tracking only re-renders on an actual open/close transition.
 - Popup buttons use `onMouseDown={e => e.preventDefault()}` to keep focus in the textarea so the post-completion caret placement lands the user back in the box ready to type args.
 - `completeSlash` short-circuits if the replacement equals the current text, to avoid stranding `pendingCaret` on a bailed-out render (see caret note below).
@@ -594,7 +594,7 @@ Why: mid-turn text arrives as a normal streaming reply and is reclassified as in
 
 Layout follows from that split. A turn whose FIRST run is machinery — the overwhelmingly common shape, since most turns narrate nothing mid-way — keeps the header and that run in one card, pixel-identical to before. When the model speaks first, the header stands alone as the compact spinner card and each machinery run gets its own card below the paragraph it follows, so the block reads top-to-bottom in real chronological order. Speech sits at the band's left edge in every state, which is what keeps it from shifting sideways when the card chrome fades out at turn end. **Live**, the block is a bordered card headed by a spinning `RiLoader4Line` + "Working" + a 1 s-ticking `LiveElapsed` counter (suppressed below 1 s so it never reads "Working 0s"). A live turn with no step yet is just the compact spinner card; the steps panel grows in (grid-rows `0fr`↔`1fr` animation) only once the first step lands. **On completion** the block collapses to a dim, left-flush `Worked … ›` summary (`formatWorkedLabel`); the duration is humanized by magnitude via `formatDuration` — whole seconds under a minute (`Worked 42s`), `Xm Ys` under an hour (`Worked 1m 30s`, seconds dropped when zero), `Xh Ym` beyond (minutes rounded, a 60-minute carry rolls the hour) — mirroring the iOS transcript's formatter, and sub-second turns drop it to bare "Worked". The live `LiveElapsed` counter uses the same `formatDuration`. The three display flags (`boxed`, `panelOpen`, `toggleable`) come from the pure `workBlockDisplay`, which keys on whether the block has **machinery** rather than steps: a prose-only block grows no panel and shows no chevron, because there is nothing behind it — the standing "the arrow is always meaningful" contract, which `closeActiveWork` upholds at the other end by dropping a stepless block. A collapsed block is followed by a faint 1px full-width divider (`border-t border-line`) that disappears when re-expanded. The collapsed summary is click-to-toggle (`expanded` state); live, "settling" and machinery-less blocks are non-toggleable. A block that produced **no steps** (a direct answer) is dropped entirely on close (`closeActiveWork`), so a collapsed block always has work to show and the `›` arrow is always meaningful.
 
-While a turn streams, the machinery panel auto-pins to its tail (`useLayoutEffect` + `pinnedRef` inside `WorkMachineryPanel`) so the newest line stays visible — but only while the user is at/near the bottom (48px slack); scrolling up disengages the pin. The pin and its latch live in the panel component, not in the block: once speech splits a turn into several runs, only the run being appended to may follow its tail, and a block-level pin bound to the first run would silently stop tracking the newest tool line.
+While a turn streams, the machinery panel auto-pins to its tail (`useLayoutEffect` + `pinnedRef` inside `WorkMachineryRun`) so the newest line stays visible — but only while the user is at/near the bottom (48px slack); scrolling up disengages the pin. The pin and its latch live in the panel component, not in the block: once speech splits a turn into several runs, only the run being appended to may follow its tail, and a block-level pin bound to the first run would silently stop tracking the newest tool line.
 
 **Tool inputs and results.** The gateway sends the full sanitized `tool_input` when its compact JSON fits in 8 KiB. Live starts, reconnect snapshots and reconstructed history share this limit. Opening a row with inline input works offline. **Show output** fetches its result once available. **Hide output** collapses the result and keeps the input visible. For larger inputs and older responses without inline data, opening the row requests the full input and any available result. Chat uses `GET /v1/chat/sessions/{session_id}/tool-calls/{call_id}`. The board uses `GET /v1/projects/{project_id}/issues/{number}/runs/{attempt}/tool-calls/{call_id}`. Both require the query parameter `message_ordinal`, the assistant row that declared the call. The agent writes this row before sending `ToolStarted`. Live starts, reconnect snapshots and REST history carry its ordinal independently of the work block's first ordinal. The optional `result_ordinal` comes from `ToolCompleted` after the result is persisted, or from history or a reconnect snapshot. The gateway reads each requested display row by primary key and matches the call ID within it. Bash shows stdout, stderr and exit code when available. New results carry executor time including approval waits. Oversize results use the digest and size in persisted metadata to verify a workspace spill. Older or unavailable spills leave the transcript’s truncation notice intact. A mismatch or hidden compaction copy returns 404. A step without a complete lookup address can still show its inline input. The mounted row retains its result across collapse and resets on a session, ordinal or call change.
 
@@ -734,7 +734,7 @@ The gateway sends no WebSocket event for a model change on another client. On ea
 
 `applyModel` sends `{ llm, model, reasoning_effort }` to `PUT /v1/chat/sessions/{session_id}/model`. A null `model` follows the entry default. A null `llm` also clears the entry pin. The picker skips an unchanged pair and disables the trigger for that session during the write. The gateway response confirms the selection for the next turn. A failure leaves the previous selection in place and adds an error notice to the transcript.
 
-## Cron inbox & navigation shell
+## Cron results and navigation
 
 ### Global icon rail
 
@@ -749,7 +749,11 @@ Each label surfaces only as the native `title` hover tooltip; the rail shows ico
 
 Note: the `/cron` route reached from this rail is the cron-*job* admin page (`CronPage`), which lists, inspects and edits the scheduled jobs themselves, and serves the recycle bin.
 
-### Cron fires are conversations, not a side panel
+The recurring job editor can [test a Bash preflight](modules/cron.md#bash-preflight-for-recurring-jobs)
+before saving. Testing executes the command on the gateway host with the specified
+vault secrets. A scheduled check that exits 10 leaves no conversation or unread badge.
+
+### Cron results in chat
 
 There is no cron notification pane. A fire's output reaches the user through the ordinary chat surfaces, so it needs no second home:
 

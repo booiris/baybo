@@ -9,7 +9,7 @@ A third agent arm for `bench/swe`, holding the **model constant** so it compares
 ```bash
 # validation (first 3 instances)
 bench/swe-claude/run.sh
-# full run + compare to an baybo run
+# full run + compare to a Baybo run
 LIMIT=500 AGENT_RESULTS=../swe/results/latest-agent.json bench/swe-claude/run.sh
 # a specific set, on Lite
 DATASET_NAME=princeton-nlp/SWE-bench_Lite INSTANCE_IDS="django__django-12983 ..." bench/swe-claude/run.sh
@@ -38,7 +38,7 @@ DATASET_NAME=princeton-nlp/SWE-bench_Lite INSTANCE_IDS="django__django-12983 ...
   setup.py/tox.ini contamination guard), graded by `swebench.harness.run_evaluation`.
 - **Captured per instance:** Claude Code's own token usage (input + cache_read +
   output) → preds → results; and a transcript — raw `trace/<run>/agent/<id>.stream.jsonl`
-  plus an baybo-format `<id>.messages.json` the `export_baybo_trajs.py` / `compare_arms.py`
+  plus a Baybo-format `<id>.messages.json` the `export_baybo_trajs.py` / `compare_arms.py`
   tooling can render alongside baybo/mini.
 
 Knobs (env): `LIMIT` / `INSTANCE_IDS` / `SLICE`, `WORKERS`, `MAX_WORKERS` (grader),

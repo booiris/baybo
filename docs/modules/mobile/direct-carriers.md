@@ -1,6 +1,9 @@
 # Direct Carriers for Relay Bindings
 
-**Status: implemented: PR1 (protocol, C and gateway) and PR2 (the app).** The design is delivered as two stacked PRs:
+**Implemented across the gateway, remote host and iOS.** The two stages below
+identify where the changes landed. See the [Linux NAT matrix](../../testing.md#direct-carrier-nat-matrix)
+for end-to-end coverage and the [deployment guide](../../../remote-host/DEPLOY.md)
+for operator configuration.
 
 - **PR1: protocol, C and gateway.**
   - Wire types and the address policy (`remote-host/crates/protocol`).
@@ -9,7 +12,7 @@
   - `POST /direct/{relay_node_id}` and the per-punch UDP rendezvous on C.
   - The gateway's carrier runtime, link table and `baybo device status`.
 
-  PR1 is inert until an app speaks it and is covered by gateway↔C e2e tests. C deploys after PR1 merges.
+  Gateway-to-relay tests cover the signaling path. Direct connections require a compatible app.
 - **PR2: the app.** The iOS ffi prober, carriers and idle chat rotation; the Swift path monitor and Settings row; the netns NAT matrix.
 
 Paths cited with a line number point into this tree. A statement marked (PR1) or (PR2) describes code that PR changed or added. The *Delivery plan* lists both PRs.

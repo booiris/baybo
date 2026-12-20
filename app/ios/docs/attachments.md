@@ -128,7 +128,7 @@ The ENGINE is native — `AudioPlayerCenter` (`app/ios/App/Core/AudioPlayerCente
 
 Native rather than an in-webview `<audio>` because the bytes never cross the bridge as base64 and AVAudioSession `.playback` means the ringer switch can't silence foreground media. The app intentionally declares no audio background mode, so playback is not promised past lock/background; Now Playing and remote commands only mirror the active foreground player.
 
-Backing out to the chat LIST stops it (`AppStore.chatPath`'s didSet, when the last `.session` route leaves the stack — **NOT** `ChatScreen.onDisappear`, which also fires under fullScreenCovers like the image viewer): audio with no visible card to control it reads as a bug. The composer's draft is checkpointed off that same didSet, for the mirror-image reason — see [The draft belongs to the SESSION](#the-draft-belongs-to-the-session-not-to-the-composer-frame).
+Backing out to the chat LIST stops it (`AppStore.chatPath`'s didSet, when the last `.session` route leaves the stack — **NOT** `ChatScreen.onDisappear`, which also fires under fullScreenCovers like the image viewer): audio with no visible card to control it reads as a bug. The composer's draft is checkpointed off that same didSet, for the mirror-image reason — see [The draft belongs to the SURFACE](#the-draft-belongs-to-the-surface-not-to-the-composer-frame).
 
 Playback runs off the materialised preview file (`materializePreviewFile` — AVPlayer sniffs the container by extension). Starting a track stops the previous one and tells its card `stopped`; a card mounting mid-playback resyncs via `queryAudioState`; `resetChatStores` (logout/rebind) stops the player outright.
 

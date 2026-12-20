@@ -170,9 +170,9 @@ the answer sits a turn over, so `--context K` prints K turns on each side.
 
 ```bash
 # the ceiling's misses with surrounding context (best signal for gold noise)
-python3 bench/memory/trace_incorrect.py oracle full10 --context 1 --limit 15
+uv run --project bench --no-sync python bench/memory/trace_incorrect.py oracle full10 --context 1 --limit 15
 # a single conversation
-python3 bench/memory/trace_incorrect.py openviking full10b --conv 0
+uv run --project bench --no-sync python bench/memory/trace_incorrect.py openviking full10b --conv 0
 ```
 
 **`trace_recall.py` — what baybo actually recalled.** Reads each question's exported
@@ -185,11 +185,11 @@ a wrong answer to a **recall miss** (fact never recalled), an **extraction loss*
 
 ```bash
 # wrong answers in conv 0 and the memory baybo saw for each
-python3 bench/memory/trace_recall.py openviking full10b --conv 0 --incorrect
+uv run --project bench --no-sync python bench/memory/trace_recall.py openviking full10b --conv 0 --incorrect
 # one question, full recall text (--chars 0 = untruncated)
-python3 bench/memory/trace_recall.py openviking full10b --conv 0 --q 1 --chars 0
+uv run --project bench --no-sync python bench/memory/trace_recall.py openviking full10b --conv 0 --q 1 --chars 0
 # compare what a different backend recalled for the same question
-python3 bench/memory/trace_recall.py mem0 full10b --conv 0 --q 1
+uv run --project bench --no-sync python bench/memory/trace_recall.py mem0 full10b --conv 0 --q 1
 ```
 
 ## Caveats

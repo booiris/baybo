@@ -7,7 +7,7 @@
 Contents:
 
 - **Content models**: `ContentBlock`, `BlobRef`, `ChatMessage` (including the persisted `platform_msg_id` idempotency key for channel-originated user rows), `Role`, `MessageSource`, `ThinkingContent`, `MessageMetadata` (now an empty struct), `ToolResultMeta`, plus the `TOOL_OUTPUT_OPEN_PREFIX` / `TOOL_OUTPUT_CLOSE_PREFIX` marker constants and the `SHA256_PREFIX` blob-id prefix with its `blob_content_digest` helper
-- **Session types**: `Session`, `User`, `ChannelType`, `SessionState`, `TriggerSource`, `CronTrigger`, `IssueTrigger`, `TriggerKind`, `Lineage`, `LineageKind`, `BackgroundCompressionPayload`, `BackgroundNotificationState`, `BackgroundNotificationGroup`, `BackgroundNotificationDelivery`, `MAX_SESSION_TITLE_LEN`
+- **Session types**: `Session`, `User`, `ChannelType`, `SessionState`, `TriggerSource`, `CronTrigger`, `IssueTrigger`, `TriggerKind`, `Lineage`, `LineageKind`, `BackgroundNotificationState`, `BackgroundNotificationGroup`, `BackgroundNotificationDelivery`, `MAX_SESSION_TITLE_LEN`
 - **Memory types**: `MessageSource::RecalledMemory` (the framed recall-injection marker) + the `ChatMessage::recalled_memory` constructor
 - **Task types** (`task`): `Task`, `TaskStatus`, the `TASK_CREATE_TOOL_NAME` / `TASK_GET_TOOL_NAME` / `TASK_LIST_TOOL_NAME` / `TASK_UPDATE_TOOL_NAME` consts, and `TASK_MUTATING_TOOL_NAMES`
 - **Control events**: `ControlEvent`, `ControlEventKind`
@@ -16,7 +16,7 @@ Contents:
 - **Governance types**: `TrustLevel`, `ArtifactSource`
 - **Security types**: `PlaceholderId`, `SecretKind`
 - **Cost & money types**: `CostRecord`, `CostSummary`, `CallReason`, `TimeRange`, `MicroUsd` (integer micro-USD; the project never uses floats for money)
-- **Cron types**: `CronJob`, `CronExecution`, `CronSchedule`, `CronStatus`, `ExecutionStatus`
+- **Cron types**: `CronJob`, `CronExecution`, `CronSchedule`, `CronStatus`, `ExecutionStatus`, `CronPreflight`, `PreflightDecision`, `PreflightResult`
 - **Human asks**: `AskKind`, `AskPhase`, `AskRequest`, `AskResolution`. The during-execute approval phases are `DuringExecuteResumable` and `DuringExecuteNonResumable`, serialized and stored in snake_case. Questions remain resumable by kind. WebSocket events and REST transcripts share `AskStepSummary`, `AskStepQuestion`, and `QuestionOption`. These types derive `utoipa::ToSchema` for the REST schema.
 - **Approval types**: `ApprovalDecision`, `ApprovedResource`, `HostPattern`, `ResourceAccess`
 - **Subagent spawn protocol** (`spawn_protocol`): `SubagentSpawnRequest`, `SubagentParentContext`, `SubagentResult`, `SubagentExitStatus`, `PendingBackgroundResult`, `BackgroundJobKind`, `OnTimeout`, the `SPAWN_SUBAGENT_TOOL_NAME` const, and related markers (`SUBAGENT_CHANNEL_TAG`, `BACKGROUND_SUBAGENT_HANDLE_PREFIX`, `BACKGROUND_DISPATCH_YIELD_GUIDANCE`)
@@ -61,7 +61,7 @@ All `model` types are `Send + Sync + Clone`; persisted and wire-visible types ar
 
 ## Constraints
 
-- `model` depends on no other workspace crate
+- `model` depends on [`baybo-workspace`](workspace.md) for persona paths, built-in identity and reserved names
 - `model` does not define business interfaces or error types
 - All upper layers use `model` only as a data exchange layer
 - Any field that may enter logs, Trace, or Turn should be sanitizable and serializable by default
@@ -71,4 +71,4 @@ All `model` types are `Send + Sync + Clone`; persisted and wire-visible types ar
 | Module | Role |
 |--------|------|
 | `memory` | Owns the pluggable `Memory` trait + `NoopMemory`; consumes `MessageSource::RecalledMemory` / `ChatMessage::recalled_memory` for framed recall injection |
-| `workspace` | Complements with identity/strategy files (no overlap) |
+| `workspace` | Supplies `WorkspacePaths`, `IdentityKind` and persona naming constants |

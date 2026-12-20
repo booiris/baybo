@@ -2313,13 +2313,8 @@ impl AgentLoop {
     /// Run a streaming chat request, forwarding each text chunk through
     /// `delta_tx` while accumulating the full response to return.
     ///
-    /// The delta stream is the single place where real plaintext may
-    /// legitimately leave the agent: each chunk is scanned for leaks
-    /// (tokenized into the placeholder form that the accumulated
-    /// `content` remembers) and then revealed via the vault just before
-    /// being sent to the adapter. The returned `LlmResponse.content`
-    /// remains in placeholder form so trace / memory / next-turn context
-    /// never see real secrets.
+    /// The channel and accumulated answer must see the same sanitized text.
+    /// Revealing placeholders here would expose vaulted values to subscribers.
     ///
     /// Returns `(TokenUsage, Result)` so partial usage seen before a
     /// stream error still bills. Providers that only emit usage in
