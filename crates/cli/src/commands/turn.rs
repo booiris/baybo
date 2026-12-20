@@ -145,22 +145,61 @@ async fn cancel(ctx: &CommandContext, id: &str, yes: bool) -> Result<CommandOutp
         )));
     }
 
-    let mgr = turns(ctx)?;
     let turn_id = parse_id(id)?;
-    mgr.cancel(&turn_id, CancelReason::OperatorCancel, vec![])
-        .await
-        .map_err(|e: baybo_turn::TurnError| CliError::Manager(format!("cancel turn: {e}")))?;
-    let turn = mgr
-        .get(&turn_id)
-        .await
-        .map_err(|e: baybo_turn::TurnError| CliError::Manager(format!("reload turn: {e}")))?
-        .ok_or_else(|| CliError::Manager(format!("turn {id} not found after cancel")))?;
-
+    let status = match ctx.invocation {
+        Invocation::Slash => cancel_local(ctx, turn_id).await?,
+        Invocation::Argv => match baybo_workspace::acquire_workspace_lock(ctx.workspace.root()) {
+            Ok(_lock) => cancel_local(ctx, turn_id).await?,
+            Err(_) => cancel_online(ctx, turn_id).await?,
+        },
+    };
     Ok(CommandOutput {
-        human: format!("cancelled turn {id} (status now {})", turn.status.kind()),
+        human: format!("turn {id} after cancellation request: {status}"),
         data: Some(json!({
             "cancelled": id,
-            "status": turn.status.kind().to_string(),
+            "status": status.to_string(),
         })),
     })
+}
+
+async fn cancel_local(ctx: &CommandContext, id: TurnId) -> Result<TurnStatusKind> {
+    let mgr = turns(ctx)?;
+    mgr.cancel(&id, CancelReason::OperatorCancel, vec![])
+        .await
+        .map_err(|e| CliError::Manager(format!("cancel turn: {e}")))?;
+    let turn = mgr
+        .get(&id)
+        .await
+        .map_err(|e| CliError::Manager(format!("reload turn: {e}")))?
+        .ok_or_else(|| CliError::Manager(format!("turn {id} not found after cancel")))?;
+    Ok(turn.status.kind())
+}
+
+async fn cancel_online(ctx: &CommandContext, id: TurnId) -> Result<TurnStatusKind> {
+    #[derive(serde::Deserialize)]
+    struct Response {
+        id: TurnId,
+        status: Status,
+    }
+    #[derive(serde::Deserialize)]
+    struct Status {
+        kind: TurnStatusKind,
+    }
+
+    let address = baybo_gateway::config::admin_dial_addr(&ctx.config.gateway)
+        .map_err(|e| CliError::Manager(format!("gateway address unknown: {e}")))?;
+    let response: Response = super::admin::request(
+        ctx,
+        address,
+        reqwest::Method::POST,
+        &baybo_gateway::api::admin::turns::cancel_turn_path(id),
+    )
+    .await
+    .map_err(|e| CliError::Manager(format!("cancel turn {id}: {e}")))?;
+    if response.id != id || !response.status.kind.is_terminal() {
+        return Err(CliError::Manager(format!(
+            "gateway did not confirm a terminal status for turn {id}"
+        )));
+    }
+    Ok(response.status.kind)
 }

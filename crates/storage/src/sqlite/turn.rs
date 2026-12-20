@@ -637,6 +637,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn acceptance_local_stop_signals_execution_after_foreign_cancellation() {
+        use baybo_turn::{
+            CancelReason, TurnError, TurnIdle, TurnLifecycle, TurnPhase, TurnSpec, TurnStart,
+        };
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let gateway = TurnLifecycle::new(crate::Store::open(&path).await.unwrap().turn);
+        let cli = TurnLifecycle::new(crate::Store::open(&path).await.unwrap().turn);
+        let turn = test_turn();
+        let id = turn.id;
+        let spec = TurnSpec {
+            session_id: turn.session_id,
+            origin: turn.origin,
+            input: turn.input,
+            parent_turn_id: turn.parent_turn_id,
+        };
+        let token = CancellationToken::new();
+        let TurnStart::Started(guard) = gateway.begin_turn(id, spec.clone(), &token).await.unwrap()
+        else {
+            panic!()
+        };
+        let mut foreign_events = cli.subscribe_lifecycle_events();
+        cli.cancel(
+            &id,
+            CancelReason::OperatorCancel,
+            vec![baybo_model::SpanId::new()],
+        )
+        .await
+        .unwrap();
+        assert!(!token.is_cancelled());
+        let before = gateway.get(&id).await.unwrap().unwrap();
+        assert!(matches!(before.status, TurnStatus::Cancelled(_)));
+        let events = gateway.subscribe_lifecycle_events();
+        let mut wrong = spec.clone();
+        wrong.session_id = SessionId::new();
+        assert!(matches!(
+            gateway.cancel_or_create(id, wrong, CancelReason::UserStopped).await,
+            Err(TurnError::IdentityConflict(conflict)) if conflict == id
+        ));
+        assert!(!token.is_cancelled());
+        gateway
+            .cancel_or_create(id, spec.clone(), CancelReason::UserStopped)
+            .await
+            .unwrap();
+        assert!(
+            token.is_cancelled(),
+            "the owner must signal its live scope even if another process wrote the cancellation"
+        );
+        gateway
+            .cancel(&id, CancelReason::UserStopped, vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway.wait_until_idle(&id, Duration::ZERO).await.unwrap(),
+            TurnIdle::TimedOut
+        );
+        drop(guard);
+        assert_eq!(
+            gateway
+                .wait_until_idle(&id, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            TurnIdle::Exited
+        );
+        let late = CancellationToken::new();
+        assert!(matches!(
+            gateway.begin_turn(id, spec, &late).await.unwrap(),
+            TurnStart::Terminal(_)
+        ));
+        assert!(!late.is_cancelled());
+        let after = gateway.get(&id).await.unwrap().unwrap();
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.ended_at, before.ended_at);
+        assert_eq!(
+            foreign_events.try_recv().unwrap().phase,
+            TurnPhase::Cancelled
+        );
+        assert!(foreign_events.is_empty());
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
     async fn concurrent_delivery_and_terminal_race_publish_only_committed_edges() {
         use baybo_turn::{CancelReason, TurnLifecycle, TurnOutput, TurnPhase, TurnSpec, TurnStart};
         use tokio_util::sync::CancellationToken;

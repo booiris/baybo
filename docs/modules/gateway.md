@@ -1156,6 +1156,16 @@ error). `POST /v1/config/reload` re-reads the file on demand and returns
 a `ReloadOutcome`. If the gateway was booted without a config path
 (pure-default boot), the mutation endpoints return `400 Bad Request`.
 
+### Operator cancellation
+
+The online [CLI](cli.md#turn-cancellation) uses the authenticated
+`POST /v1/turns/{id}/cancel` route. Its `AdminState` shares the executing
+runtime's `TurnLifecycle`. A repeat can signal a live owner even when a
+different lifecycle already committed cancellation. A missing ID returns
+404. A successful response carries the winning Turn, including an earlier
+completion. Callers that reserve capacity must separately follow the
+[exit protocol](turn.md#cancellation-and-exit-confirmation).
+
 ## Runtime Assembly
 
 `start` builds the full manager graph — `SessionManager`,

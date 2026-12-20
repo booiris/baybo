@@ -55,9 +55,10 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
 baybo-cli = { workspace = true, features = ["test-support"] }
 baybo-config = { workspace = true }
-baybo-gateway = { workspace = true }
+baybo-gateway = { workspace = true, features = ["test-support"] }
 baybo-process = { workspace = true }
 baybo-setup = { workspace = true }
 hex = { workspace = true }
