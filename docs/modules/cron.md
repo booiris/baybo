@@ -46,7 +46,8 @@ fires use request time as their slot. For every manual one-shot,
 Otherwise a restart could miss the manual execution when looking up the
 planned time. Another explicit request can still fire the job again.
 Manual recurring fires leave the schedule alone.
-See the [file-backed restart tests](../../crates/cron/src/scheduler/handoff.rs).
+See [the scheduler tests](../../crates/cron/src/scheduler.rs), including
+`cron_handoff_survives_exit_between_record_and_advance`.
 
 ### Consumer contract for step 12
 
