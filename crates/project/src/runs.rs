@@ -6,12 +6,8 @@ use baybo_store::project::{
     IssueActor, IssueRow, IssueRunRow, IssueStatus, NewIssueRun, RunStatus, RunTrigger,
 };
 
-/// How a run ended, as the executor that ran it saw it.
-///
-/// The executor decides these — only it watched the turn — and the board
-/// decides what they cost the card. `stopped_by_a_human` is separate from
-/// `status` because the ledger row cannot carry it and it changes what the
-/// board owes: a person who pressed stop is not asking for a follow-up.
+/// A live or recovered execution result. Human stops suppress comment
+/// follow-up even though the ledger also uses Cancelled for system stops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOutcome {
     pub status: RunStatus,
@@ -187,15 +183,8 @@ pub(crate) enum Verdict {
 
 /// Decide whether a recorded row may run now.
 ///
-/// A `Running` row is its executor's, and this answers `Stands` for one
-/// before anything else — including before the card is read. The rule lives
-/// here rather than at the call sites because only three of the four filter
-/// by status on the way in (`resume_project_runs` sees `Queued` rows,
-/// `release_holds` and `call_off_dead_holds` `Held` ones);
-/// `redrive_after_unblock` hands over whatever is unsettled. It used to
-/// reach the call-off below, so one `update_issue` that lifted a block *and*
-/// cancelled the card settled a live row under the agent still working it,
-/// and stamped it "interrupted before it could resume" — which it was not.
+/// The executor owns a running row even when an edit cancels the card.
+/// Queued rows enter this check after recovery has ruled out a prior result.
 pub(crate) fn verdict(
     run: &IssueRunRow,
     card: Option<&IssueRow>,

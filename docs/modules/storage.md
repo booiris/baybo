@@ -448,6 +448,11 @@ or stale update rolls back the associated payload write. The Turn domain
 validates immutable inputs, interprets the winning row and publishes
 lifecycle notifications after commit.
 
+Project execution recovery uses `TurnStore::list_by_session_for_recovery`.
+SQLite uses `RowDecoder::complete` so a damaged Turn cannot disappear and
+authorize another execution. Display lists retain their tolerant decoder.
+Turn owns input decoding and exact run matching.
+
 Operator comments may carry `issue_events.client_msg_id`, a canonical UUID and
 NULL on every non-client event. A partial unique index on
 `(issue_id, client_msg_id) WHERE client_msg_id IS NOT NULL` is the durable idempotency

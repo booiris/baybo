@@ -235,6 +235,13 @@ pub struct TurnSpec {
 }
 
 impl Turn {
+    pub fn issue_run_briefed_at(&self, run: &baybo_model::IssueRunId) -> Option<DateTime<Utc>> {
+        match &self.input {
+            TurnInput::IssueRun(input) if &input.run_id == run => Some(input.briefed_at),
+            _ => None,
+        }
+    }
+
     /// Construct a fresh turn in `Pending` status. `origin` is the owning
     /// session's root trigger.
     pub fn new(
