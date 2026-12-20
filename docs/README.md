@@ -28,14 +28,15 @@ specs carry their detailed status and unresolved decisions.
 - [Chat sync protocol](sync-protocol.md) and its [terminology](CONTEXT.md).
 - [Turn progress events](turn-progress-events.md).
 - [Background-job notifications](background-notifications.md).
-- [Cron groups](cron-groups.md).
+- [Scheduling and Bash preflight checks](modules/cron.md#bash-preflight-for-recurring-jobs) and [cron groups](cron-groups.md).
+- [Human approvals and questions](modules/human-ask.md), [restart recovery](modules/human-ask.md#restart-survival) and [client shortcuts](modules/cli.md#slash-integration).
 - [Chat search (titles and transcripts)](search.md).
 - [Mid-turn user interjection](mid-turn-user-interjection.md) — design rationale.
 - [External agents](external-agents.md).
 
 ## Configuration, security and integrations
 
-- [Config hot reload](config-hot-reload.md).
+- [Configuration](modules/config.md), [sample JSON](../baybo.example.json) and [hot reload](config-hot-reload.md).
 - [Permission policy](permission.md).
 - [Secret management](secret-management.md) — cross-module design rationale.
 - [Embedded sidecars](sidecars.md).
@@ -62,9 +63,21 @@ specs carry their detailed status and unresolved decisions.
 - [iOS tests and device checklist](../app/ios/docs/testing.md).
 - [Web unit tests](web-unit-tests.md).
 - [Security fuzzing](fuzzing.md).
-- [Benchmark results viewer](bench-web.md).
 - [CLI releases](releasing.md) and [iOS build/release workflow](../app/ios/docs/build.md).
 - [OpenAPI contract](openapi.json).
+
+## Deployment and upgrades
+
+- [Installation](../README.md#install) and [gateway service](modules/gateway.md).
+- [Docker Compose and volume backups](../deploy/docker/README.md#persistence-and-backup).
+- [Relay deployment](../remote-host/DEPLOY.md).
+- [Session and turn layouts](modules/storage.md#json-field-strategy) and [SQLite upgrade requirements](modules/storage.md#schema-baseline-and-migrations).
+
+## Benchmarks
+
+- [Memory](../bench/memory/README.md) and [Terminal-Bench](../bench/terminal-bench-2.0/README.md).
+- [SWE harness](../bench/swe/README.md), [baseline](../bench/swe-baseline/README.md) and [Claude comparison](../bench/swe-claude/README.md).
+- [Results and trace viewer](bench-web.md).
 
 ## Planned work
 

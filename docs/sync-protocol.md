@@ -129,8 +129,8 @@ around it.
      (the final assistant reply ordinal-stamped; the user echo ordinal-less
      by decision — see the echo section). Never lossy.
    - **State plane** — idempotent REPLACE snapshots of *current* session
-     state: turn activity, in-flight work steps, pending approvals, task
-     list. Delivered as one bundle on subscribe; updated by live frames.
+     state: turn activity, in-flight work steps, pending approvals and
+     questions, and the task list. Delivered as one bundle on subscribe; updated by live frames.
      Losing one is repaired by the next snapshot, not by history.
    - **Ephemeral plane** — `AnswerDelta` / `Reasoning` / tool lifecycle /
      transient notices / `SessionActivity`. Droppable by design; a client
@@ -304,9 +304,8 @@ ended, and an arithmetic discard would wipe the only mid-turn state source
 for a joining client. The rule: discard the `turn`/`work_steps` halves only
 when the client already holds a turn-end signal for the SAME turn, matched
 by `started_at` — a `TurnState { active: false }`, the turn's final
-assistant `Message`, or its closed work row from sync. Approvals and tasks
-need no such test: they are latest-wins REPLACEs, and later live frames win
-by arrival order. Live updates to each component keep their existing frames
+assistant `Message`, or its closed work row from sync. Approvals, questions and tasks
+use the latest snapshot, followed by live frames in arrival order. Live updates to each component keep their existing frames
 and REPLACE/append semantics.
 
 **Decided 2026-07-06 — the bundle stays a subscribe-time frame, NOT part of

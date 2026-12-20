@@ -107,12 +107,12 @@ _Avoid_: notice ordinal, negative-ordinal rows
 
 **State plane**:
 Idempotent REPLACE snapshots of current session state (turn, work steps,
-approvals, tasks) — delivered as one **SubscribeState** bundle on
+approvals, questions, tasks) — delivered as one **SubscribeState** bundle on
 subscribe, repaired by the next snapshot, not by history.
 
 **SubscribeState**:
 The one atomic state-plane bundle (turn, work steps, pending approvals,
-tasks, `as_of_ordinal`) the server sends immediately on subscribe; by
+pending questions, tasks, `as_of_ordinal`) the server sends immediately on subscribe; by
 decision a subscribe-time frame, never part of Sync. Its turn/work halves
 go stale by **Turn identity**, not ordinal arithmetic.
 _Avoid_: on-subscribe drizzle (the retired four-frame

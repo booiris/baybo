@@ -34,7 +34,7 @@ Core responsibilities:
   [`NoticeLevel`]).
 - Define error types ([`ChannelError`], [`ConnectionNotFoundError`]).
 - Provide [`ChannelRegistry`] for `Arc<Channel>` install / lookup and
-  approval-gate fan-in.
+  approval and question gate registration.
 - Re-export the `wire` crate under `wire::{Frame, Message}` (MessagePack, named
   fields) so the gateway's WS server, the built-in TUI's private WS client, the
   embedded web chat client, the iOS companion, and the third-party TypeScript SDK
@@ -46,7 +46,7 @@ Core responsibilities:
   / `COMPACT_COMMAND_NAME`, `STOP_COMMAND` / `STOP_COMMAND_NAME` /
   `STOP_COMMAND_DESCRIPTION`). The trait impls live outside the crate
   (e.g. `baybo-cli`) so channel adapters stay independent of the
-  command layer while every adapter hooks into the same dispatcher.
+  command layer. See [the client-specific dispatchers](cli.md#slash-integration).
 
 ## Channel and Connection
 
@@ -88,6 +88,7 @@ impl Channel {
     pub fn channel_type(&self) -> &ChannelType;
     pub fn kind(&self) -> ChannelKind;
     pub fn approval_gate(&self) -> Option<Arc<dyn ApprovalGate>>;
+    pub fn question_gate(&self) -> Option<Arc<dyn QuestionGate>>;
     pub fn has_subscribers(&self, session_id: &SessionId) -> bool;
     pub fn connection_count(&self) -> usize;
     pub fn pending_asks(&self, session_id: &SessionId) -> Vec<PendingAsk>;
@@ -246,7 +247,7 @@ the gateway crate.
 ## Channel Registry
 
 `ChannelRegistry` is a thin map from `ChannelType` to `Arc<Channel>`
-plus a shared `ApprovalGateMap` populated at install time. Channels
+plus shared `ChannelGates` populated at install time. Channels
 are created at gateway boot from `ChannelsConfig`, and nothing here drops
 them at runtime — but boot is not the only door in. A `/v1/channel-ws`
 upgrade naming a type the registry does not hold installs it on the spot
@@ -278,10 +279,11 @@ if it runs after, B gets `DuplicateChannel` back out of
 channel …" }`.
 
 ```rust
-pub struct ChannelRegistry { /* DashMap<ChannelType, Arc<Channel>>, Arc<ApprovalGateMap> */ }
+pub struct ChannelRegistry { /* DashMap<ChannelType, Arc<Channel>>, ChannelGates */ }
 
 impl ChannelRegistry {
     pub fn new() -> Self;
+    pub fn gates(&self) -> ChannelGates;
     pub fn approval_gates(&self) -> Arc<ApprovalGateMap>;
     pub fn install(&self, channel: Arc<Channel>) -> Result<()>;       // boot + lazy first-connect
     pub fn get(&self, channel_type: &ChannelType) -> Option<Arc<Channel>>;
@@ -302,12 +304,14 @@ split (one `Arc<Channel>` per `session_id` for the TUI) and the
 connection on the `tui` channel, keyed by `ConnectionId` like any other
 client.
 
-Bootstrap hands the shared `Arc<ApprovalGateMap>` to `ToolExecutor` so
-gates registered later are visible immediately without re-plumbing.
-`ChannelRegistry::install` populates only the type-level tier of the gate
-map; the map itself is two-tier — a session-level `(ChannelType,
-SessionId)` entry (used by the one-shot `baybo prompt` path) wins over the
-channel-type gate, and lookup fails closed to `AutoDenyGate`.
+Bootstrap hands `ChannelRegistry::gates()` to `ToolExecutor`. Both maps
+are shared, so installs are visible to later tool calls.
+
+- `ApprovalGateMap` looks up the session override first (used by standalone
+  `baybo prompt`), then the installed channel gate, then `AutoDenyGate`.
+- `QuestionGateMap` looks up the channel type alone. Only owner and TUI
+  channels have a question gate. An unsupported channel receives no
+  `QuestionHandle`. See [human asks](human-ask.md) for persistence and recovery.
 
 Each channel's gate is a `baybo_human_ask::ChannelAskGate` over the
 channel's `AskQueue` (fetched from the shared `AskQueues`, so a queue the
@@ -603,9 +607,8 @@ deliberately.
 ## Constraints
 
 - `channels` stays independent of `agent`, `llm`, and other business
-  crates (depends only on `baybo-model`, `wire`, and `baybo-tools`;
-  `baybo-tools` is pulled in only for the `ApprovalGate` +
-  `ApprovalGateMap` types).
+  crates that execute turns. It uses `baybo-model` and `wire` for data,
+  `baybo-tools` for the gate interfaces and `baybo-human-ask` for the queue.
 - Transports own framing and encoding. This crate only defines the
   neutral `wire::{Frame, Message}` shapes (MessagePack-named) and the
   `encode` / `decode` helpers both sides call; the gateway route and
@@ -617,6 +620,6 @@ deliberately.
 | ---------- | ----------------------------------------------------------------------------------------------------------------- |
 | `model`    | Provides `ContentBlock`, `ChannelType`, `SessionId`, `ResourceAccess`, `User`                      |
 | `agent`    | Router owns the registry and calls `Channel::dispatch_agent` (and the approval-dispatch helpers) by `ChannelType` |
-| `tools`    | Provides `ApprovalGate` + `ApprovalGateMap` reused by the registry; `human-ask`'s `AskQueue` backs `AskSurface` |
+| `tools`    | Provides `ChannelGates` and the approval and question interfaces. `human-ask`'s `AskQueue` backs `AskSurface` |
 | `gateway`  | Hosts the in-tree transports (`/v1/channel-ws` and the paired-device Noise relay leg); installs channels at boot from config and lazily on any uninstalled type's first connect, builds per-WS `Connection`s, owns the `ConnectionSink` impl, and translates `SessionEvent` → `wire::Frame` |
 | `security` | Inbound user messages go to `SecurityGateway` first after entering the system                                     |

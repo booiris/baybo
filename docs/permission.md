@@ -17,7 +17,7 @@ Accepted values are:
 | --- | --- |
 | `auto` | Default. Judge risky deletes and sandbox escapes, prompt only when the judge cannot approve automatically. |
 | `manual` | Human approval before every executable Bash command, and again before any unsandboxed retry. |
-| `free` | No approval gate at all. Bash also runs directly, without the OS sandbox. |
+| `free` | Bash runs directly without prompting or using the OS sandbox. `Write` and `Edit` also skip approval. |
 
 `open` and `none` are legacy aliases for `free`.
 
@@ -34,6 +34,15 @@ MCP tools are outside it in both directions: they never consult `permission`,
 and as of the lazy-loading change they raise no approval prompt at all — see
 [`todo/mcp-tool-approval.md`](todo/mcp-tool-approval.md) for why, and for what
 still gates them (trust, channel, and trigger scope).
+
+### Recurring cron checks
+
+[Preflight checks](modules/cron.md#bash-preflight-for-recurring-jobs) and previews
+run Bash directly on the gateway host. `manual` denies the check, so the
+scheduler dispatches the agent with the failure. In `auto` and `free` the check
+can run with the gateway’s filesystem and network access. Model requests to
+install or replace a check always require fresh approval, including its
+`secret_env` names. The Bash tool’s cached grants do not cover this action.
 
 ## Execution Model
 

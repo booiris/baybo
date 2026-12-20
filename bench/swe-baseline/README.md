@@ -9,7 +9,7 @@ with the **same official `swebench` harness**, and emits a results JSON in
 ```bash
 # validation (first 5 instances)
 bench/swe-baseline/run.sh
-# full 300 + side-by-side vs an baybo run
+# full 300 + side-by-side vs a Baybo run
 LIMIT=300 AGENT_RESULTS=../swe/results/latest-agent.json bench/swe-baseline/run.sh
 ```
 
@@ -33,9 +33,11 @@ member of the `bench/` uv workspace: `pyproject.toml` here, the shared
 ## Reading the conversations + comparing arms
 
 Three stdlib-only helpers turn a graded run's raw transcripts into readable
-Markdown and a side-by-side HTML page. **One-click:**
+Markdown and a side-by-side HTML page. From the repository root, use the
+shared environment created by the benchmark scripts. Pick one invocation.
 
 ```bash
+export PY="$PWD/bench/.venv/bin/python"
 bench/swe-baseline/view_compare.sh          # latest baybo + mini runs → serve on :8091
 PORT=9000 bench/swe-baseline/view_compare.sh   # different port
 SERVE=0   bench/swe-baseline/view_compare.sh   # just regenerate, don't serve
@@ -50,24 +52,25 @@ view it:  ssh -L 8091:localhost:8091 <host>   then open  http://localhost:8091/c
 stop:     pkill -f "http.server 8091"
 ```
 
-The page shows the **36 divergent cases** (one arm solved, the other didn't) in
+The page shows the divergent cases (one arm solved, the other didn't) in
 two scrollable columns with **module-aware snap scrolling** (Step N lines up
 with Step N), filter buttons, and a `Sync scroll` toggle.
 
-The steps it runs, if you want them individually (run ids come from the
-`results-<arm>-<run_id>.json` filenames):
+To run the steps individually, set `BAYBO_RID` and `MINI_RID` to the run IDs
+from the `results-<arm>-<run_id>.json` filenames. Start at the repository root.
 
 ```bash
+cd bench/swe-baseline
 # baybo: trace .messages.json -> trace/<RID>/_export/<id>.md + index.md
-python ../swe/export_baybo_trajs.py --run-id <BAYBO_RID>
+../.venv/bin/python ../swe/export_baybo_trajs.py --run-id "$BAYBO_RID"
 # mini: runs/<RID>/<id>/<id>.traj.json -> runs/<RID>/_export/<id>.md + index.md
-python export_trajs.py --run-id <MINI_RID>
+../.venv/bin/python export_trajs.py --run-id "$MINI_RID"
 # both -> _compare/compare.html (divergent cases, side by side)
-python compare_arms.py \
-  --baybo-export ../swe/trace/<BAYBO_RID>/_export \
-  --mini-export runs/<MINI_RID>/_export \
-  --baybo-results ../swe/results/results-agent-<BAYBO_RID>.json \
-  --mini-results results/results-baseline-<MINI_RID>.json \
+../.venv/bin/python compare_arms.py \
+  --baybo-export ../swe/trace/"$BAYBO_RID"/_export \
+  --mini-export runs/"$MINI_RID"/_export \
+  --baybo-results ../swe/results/results-agent-"$BAYBO_RID".json \
+  --mini-results results/results-baseline-"$MINI_RID".json \
   --out _compare/compare.html
 ```
 

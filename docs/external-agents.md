@@ -17,7 +17,7 @@ in-process baybo `AgentActor`. Two are registered today:
 > needs no `codex` binary, speaks the public Responses API in-process, and is
 > configured as an `llm[]` entry rather than under `external_agents.codex`.
 
-Both let an baybo subagent's task be handled by the external
+Both let a Baybo subagent's task be handled by the external
 agent's own autonomous loop without spending baybo's own per-token API
 credit.
 
@@ -349,7 +349,7 @@ Event mapping (vs claude's `stream-json`):
 - `item.completed { item: { type: "command_execution", … } }` →
   emit `Intermediate(Assistant ToolUse name="codex_shell")` followed by
   `Intermediate(Tool ToolResult)`. Name is codex-prefixed so transcript
-  readers don't confuse it with an baybo-audited tool call.
+  readers don't confuse it with a Baybo-audited tool call.
 - `item.completed { item: { type: "file_change", changes } }` →
   same `ToolUse` + `ToolResult` pair with `name="codex_file_change"`.
 - `turn.completed { usage }` → emit `Usage` + `FinalContent`.

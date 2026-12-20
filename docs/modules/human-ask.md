@@ -11,31 +11,19 @@
 An **ask** is the agent stopping a turn to hand a question to a human and
 waiting for the answer. Baybo has two kinds:
 
-- **Approval** — "may this tool call touch these resources?" Today this is the
-  per-channel `ApprovalQueue` + `ChannelApprovalGate` in
-  `crates/tools/src/approval.rs`: in-memory, per-channel, oneshot-backed,
-  300 s then self-deny.
-- **Question** — new. The model calls **`AskUser`** with 1–4 multiple-choice
-  questions (each a tab in the UI), the user picks, and the structured answer
-  comes back as the tool result.
+- **Approval** — a tool requests permission to perform an operation.
+- **Question** — `AskUser` presents one to four structured questions. The
+  caller receives the answers, a decline or an explicit cancellation.
 
-Both kinds share one lifecycle — raise, park the tool future, wait for a human,
-resolve, continue the turn — and today that lifecycle has three properties the
-design changes:
+`baybo-human-ask` writes each ask to SQLite before presenting it. A channel
+queue holds pending prompts. Resolving one wakes the waiting tool or schedules
+[recovery](#restart-survival) if its future has gone away. Resolved rows remain
+in the ledger, with a separate timestamp for applying the decision.
 
-1. **It is in-memory.** A gateway restart loses every parked prompt and the
-   turn behind it; hydration then persists a synthetic "interrupted" result for
-   the dangling `tool_use` (`crates/context/src/transcript_repair.rs`).
-2. **It times out.** `APPROVAL_TIMEOUT = 300 s` (`crates/gateway/src/channel/boot.rs`)
-   denies on the user's behalf. A question that takes a human an afternoon to
-   think about cannot live under a five-minute window.
-3. **It is approval-shaped end to end** — payload, decision enum, wire frames,
-   the chat-list "approval pending" bit.
-
-The `baybo-human-ask` crate owns the generalized lifecycle; the kinds are
-payloads. Pending asks are **written to sqlite before they are shown**, never
-time out in attended turns, survive a gateway restart, and are resumed by the
-user's eventual answer. Resolved rows are kept forever as an audit ledger.
+Questions and resumable approvals have no timeout. Only a non-resumable
+approval during execution depends on the live tool future and expires after
+30 minutes. See [the earlier gate design](../todo/approval-gate-merge.md) for
+the in-memory queues this replaced.
 
 Layering, following the store/storage split the rest of the schema uses:
 
@@ -45,7 +33,7 @@ Layering, following the store/storage split the rest of the schema uses:
 | `baybo-store` (`store::human_ask`) | `HumanAskRow` + the `HumanAskStore` port. No delete method. |
 | `baybo-storage` (`sqlite/human_ask.rs`) | `SqliteHumanAskStore` over the `human_asks` table. DDL in `sqlite/mod.rs` like every other table. |
 | `baybo-tools` (`tools::approval`, new `tools::ask`) | The **tool-facing ports** only: `ApprovalGate`, `ApprovalGateMap`, `AutoDenyGate`, `ApprovalHandle`, `ApprovalOutcome`, `refusal_reason`; new `QuestionGate`, `QuestionHandle`, `AskCancel`, `ParkGauge`, `ToolContext.question`, `Tool::sole_call()`. Never depends on `baybo-human-ask`. |
-| `baybo-human-ask` | `AskQueue` (the queue/oneshot/pending-edge mechanism, moved out of `tools::approval`), `AskQueues` (one queue per `ChannelType`, `get_or_create`), `AskCore` (store + observers, shared by gates and manager), `AskChannels` (builds a channel's queue + gate over the one core — the gateway's handle for channel installs), `ChannelAskGate` (implements both gates: persist → enqueue → wake → await, no timeout except a during-execute approval's deadline, origin-aware cancel), `PolicyDenyGate`, `HumanAskManager` (the verbs every other crate calls), the `ResumeSink` / `LivePendingAsks` / `AskObserver` ports, the `AskUser` tool, `AskStepInput`, `MemoryHumanAskStore` test fixture. Never names `Channel`. |
+| `baybo-human-ask` | `AskQueue` (the queue/oneshot/pending-edge mechanism, moved out of `tools::approval`), `AskQueues` (one queue per `ChannelType`, `get_or_create`), `AskCore` (store + observers, shared by gates and manager), `AskChannels` (builds a channel's queue + gate over the one core — the gateway's handle for channel installs), `ChannelAskGate` (implements both gates: persist → enqueue → wake → await, no timeout except for non-resumable approvals during execution, origin-aware cancel), `PolicyDenyGate`, `HumanAskManager` (the verbs every other crate calls), the `ResumeSink` / `LivePendingAsks` / `AskObserver` ports, the `AskUser` tool, `AskStepInput`, `MemoryHumanAskStore` test fixture. Never names `Channel`. |
 | `baybo-channels` | `AskSurface` on `Channel`, `SessionEvent::{QuestionAsked, AskResolved}`. (The Resume door is not a channel message: it has its own receiver on the router.) |
 | `baybo-storage`, `baybo` | `Store.human_ask` (the DI bundle field) and the single `stores.human_ask.clone()` read in `build_managers` that constructs `AskCore`. |
 | `baybo-gateway`, `baybo-agent`, `baybo-project` | Consumers that receive `Arc<HumanAskManager>` (the verbs) and, for the gateway's channel installs, `AskChannels` — never the store. Only the composition root (`baybo`) and `project`'s observer wiring hold `Arc<AskCore>`. `gateway`: wire arms, SubscribeState, queue watchers that dispatch frames, push, REST, the lazy channel install. `agent`: executor/loop/actor/router, the `ResumeSink` impl. `project`: the timeline observer and card-close verb. (`baybo-tui` keeps its own `PendingAsks` and does not depend on this crate.) |
@@ -67,7 +55,7 @@ the router) arrives as a port it defines.
 - **`AskPhase`** — `BeforeExecute` (the executor's pre-execute gate),
   `DuringExecuteResumable` (an explicit continuation for this approval), or
   `DuringExecuteNonResumable` (an approval that needs its live tool future).
-  Both use their snake_case names in storage and serialization.
+  The phases use their snake_case names in storage and serialization.
   Questions are resumable by kind regardless of phase.
 - **Resumable** — an ask whose answer can still be applied after the original
   tool future is gone: `resumable(kind, phase)` is `kind == Question || matches!(phase, BeforeExecute | DuringExecuteResumable)`.
@@ -103,19 +91,11 @@ the router) arrives as a port it defines.
 
 ### One mechanism, two payloads
 
-`ApprovalQueue`, `PendingApproval`, `PendingEdge`, `PendingWatcher`, the
-outbox/`publish_pending` ordering machinery and `QueueCleanup` in
-`crates/tools/src/approval.rs:263-728` are kind-agnostic in mechanism; what is
-approval-typed is the payload surface — the oneshot and `ResolveFn`
-(`:274`) carry `ApprovalDecision`, `peek_head`/`enqueue_mirror` trade in
-`ApprovalRequest`, `push` reads `req.call_id`/`req.tool`. They move to
-`baybo_human_ask::queue` as `AskQueue` / `PendingAsk` with the oneshot and
-resolver carrying `AskResolution` and entries carrying `AskRequest`. The
-approval-typed surface only the TUI and `baybo prompt` used leaves the queue
-altogether (see [Data model](#data-model)). What stays approval-specific stays where it
-is: `ApprovalRequest` (payload, moves to `baybo-model` so the store can type
-it), `ApprovalDecision`, `ApprovalOutcome`, `refusal_reason`, `ApprovalHandle`,
-`ApprovalGateMap` and the `ApprovalGate` trait (ports in `baybo-tools`).
+[`AskQueue`](../../crates/human-ask/src/queue.rs) holds `PendingAsk` values
+for both approvals and questions. Each entry holds the request plus an optional
+oneshot sender for the tool future. `AskResolution` carries either kind of
+response. `baybo-model` owns request and decision types. `baybo-tools` owns
+the gate interfaces and handles that tools call.
 
 Rejected: adding `kind: Question` to `ApprovalRequest` and `Answer(..)` to
 `ApprovalDecision`. `ApprovalDecision` is persisted in `ToolResultMeta`, span
@@ -123,8 +103,7 @@ events and the issue timeline; widening it would make every ledger record a
 question as an approval, and `AutoDenyGate`'s fail-closed semantics would be
 applied to questions on channels that have no question UI.
 
-The invariants the queue already carries and which the move must keep
-(`approval.rs:303-336, 389-455, 643-647`):
+The queue preserves three invariants.
 
 - The queue is **per channel, not per session**; the waker is handed the ask it
   is woken for and never re-reads the queue.
@@ -132,20 +111,12 @@ The invariants the queue already carries and which the move must keep
   it, in mutation order. **Watchers run inline on the parked tool's future and
   must not block** — no sqlite write inside a watcher. The write-ahead insert
   happens in the async gate, *before* `push`.
-- `PendingAsk.responder: Option<oneshot::Sender<_>>` — `None` is a dead ask,
+- `Entry.responder: Option<oneshot::Sender<_>>` — `None` is a dead ask,
   one no tool future waits on.
 
-`tool_call_id` becomes a plain `String` everywhere the design touches:
-`ApprovalRequest`, `ApprovalHandle::new`, `QuestionHandle`, the row, the new
-frames. Today it is an `Option` only so test fixtures can skip it
-(`approval.rs:48`, `lib.rs:649-651`); every production caller passes `Some`
-(`tool_executor.rs:833, :965`). `CLAUDE.md`'s "no `Option<T>` to accommodate
-tests" applies. The one `Option` that stays is on the wire —
-`Frame::ApprovalRequested.tool_call_id` and `ApprovalCard.tool_call_id`,
-pinned byte-for-byte by the TUI and iOS mirrors; the gateway fills it from
-the `String` at dispatch, and the three client-side `ApprovalRequest`
-constructions (`tui/src/client/transport.rs:343, :393`, `prompt_cmd.rs:621`)
-`unwrap_or_default()` it back.
+`tool_call_id` is required for tool handles, requests and ledger rows. On the
+wire `Frame::ApprovalRequested.tool_call_id` and `ApprovalCard.tool_call_id`
+remain optional for compatibility. The gateway populates them at dispatch.
 
 ### `human_asks`: a write-ahead ledger that is never deleted
 
@@ -210,51 +181,15 @@ CREATE INDEX IF NOT EXISTS idx_human_asks_unapplied
 
 ### Attendedness
 
-Today's "unattended" marker is `Option<InheritedToolContext>`, minted only by
-cron fires (`actor/mod.rs:757`) and inherited by their subagents; the executor
-reads it at `tool_executor.rs:807` and `:960`. Two other doors answer the
-same question differently: issue runs pass `None` and **do** prompt (through
-`TimelineApprovalGate`, answerable from the kanban card); in-process subagents
-run on channel `subagent`, which has no registered gate, so
-`ApprovalGateMap::get` already falls back to `AutoDenyGate` for them
-(`approval.rs:237-241`, `subagent_spawner.rs:663`). Three spellings, two
-homes. One predicate, in `baybo-turn` beside `is_chat_turn`:
+The [turn classification](turn.md#kind-level-predicates) is shared by chat, subagent, project and
+cron execution. `TurnInputKind::is_attended` allows `UserChat`,
+`SubagentNotification`, `Compact`, `Resume`, `AskSettlement` and `IssueRun` to
+prompt. `Cron`, `CronNotification` and `Spawned` are unattended.
+Tool visibility still depends on the channel and trigger scope.
 
-```rust
-impl TurnInputKind {
-    /// A human can see and answer asks raised by this turn.
-    pub fn is_attended(self) -> bool {
-        match self {
-            UserChat | SubagentNotification | Compact | Resume | IssueRun => true,
-            Cron | CronNotification | Spawned => false,
-        }
-    }
-}
-```
-
-- `UserChat`, `Resume`: the user is in the conversation.
-- `SubagentNotification`: a background result delivered into a live user
-  session; the tab is subscribed, the ask is visible. Attended.
-- `IssueRun`: attended **for approvals**, via the card timeline + board
-  (see next section). It never sees `AskUser`.
-- `Cron`, `CronNotification`: fires, including the dream pass and one-shots,
-  on whatever channel created the job. Unattended, as today.
-- `Spawned`: every in-process subagent turn. Unattended — this is what the
-  channel door already does by accident; `is_attended` makes it the rule's
-  home and the channel door defence in depth. **Not a behaviour change.**
-
-`AgentLoop::run_inner` computes `attended = turn_kind.is_attended()` once,
-beside `background_eligible`, and passes it to `ToolExecutor::execute`. Tools
-never see the bool: the only attendedness signal a tool gets is whether
-`ctx.approval` / `ctx.question` is wired to a gate that can prompt. The two
-`inherited_context.is_some()` spellings collapse into one branch per phase.
-`InheritedToolContext` and its plumbing are deleted
-(`model/inherited_tool_context.rs`, `ToolContext.inherited_context` at
-`tools/src/lib.rs:428,512`, `run_with_inherited_context`,
-`SubagentParentContext.inherited_context` at `spawn_protocol.rs:179`,
-`SubagentTool` forwarding at `subagent/tool.rs:616` and its tests at
-`:899-929`, `SubagentSpawned.inherited_context`, `subagent_spawner.rs:199,319-366`,
-`agent_loop_e2e.rs:3382-3416`, the prose at `mcp/reconciler.rs:555`).
+[`AgentLoop::dispatch_calls`](../../crates/agent/src/runtime/agent_loop/dispatch.rs)
+passes `turn.kind.is_attended()` to the executor. Tools receive handles through
+`ctx.approval` and `ctx.question`. They do not classify the turn themselves.
 
 **Unattended turns are policy-denied through `PolicyDenyGate`**, a
 `baybo-human-ask` type implementing `ApprovalGate` over `AskCore`: it writes
@@ -289,56 +224,20 @@ survives the generalization.
 
 ### Issue runs stay attended for approvals
 
-`Q11` of the design interview grouped project runs with cron as "unattended".
-The code says otherwise: issue runs prompt through `TimelineApprovalGate`
-(`crates/project/src/approvals.rs`), the board renders `attention().approvals`,
-`POST /projects/{id}/issues/{n}/approvals/{ask_id}` answers them, and
-`Timeline.tsx` has the buttons. Auto-denying would retire a working feature.
+`IssueRun` can request approval on the board. Trigger scope hides `AskUser`
+from issue sessions. The board displays the pending approval and sends the
+answer to `POST /v1/projects/{project_id}/issues/{number}/approvals/{ask_id}`.
 
-Decision: `IssueRun` is attended for approvals and keeps its whole surface;
-the timeout removal and persistence apply to it like any other session.
-`AskUser` is hidden from issue sessions by trigger scope (below), so the board
-never has to render a question.
+[`install_ask_bridge`](../../crates/project/src/asks.rs) connects the shared
+ledger to the project manager. `TimelineAskObserver` records an
+`ApprovalRequested` event with the unsettled attempt when available and an
+`ApprovalResolved` event when the ask closes. It ignores questions and policy
+denials. Reloading an existing prompt never repeats the raise event.
 
-`TimelineApprovalGate` today wraps the owner gate's `request` to bracket it
-with timeline events and keeps an in-memory `open` ledger with three closers
-(settle / shutdown / `AbandonGuard`). With asks durable and resolvable while
-the project crate's wrapper is not on the call stack, the bracket pattern
-cannot see every resolution. It becomes an **async observer**:
-`AskCore::add_observer(Arc<dyn AskObserver>)` with
-`#[async_trait] async fn on_event(&self, ask: &HumanAskRow, event: AskEvent)`,
-invoked from the gates' and manager's **async verbs** (after `store.create`
-on raise, after the claim on resolve/abandon/policy-deny) — never from the
-sync queue-watcher drain. The project crate records
-`IssueEventBody::ApprovalRequested / ApprovalResolved` from there for
-`TriggerSource::Issue` sessions (the `attempt` it needs comes from
-`list_runs` at `Raised` time; a `Resolved` after a restart carries none,
-which the store's `attempt: Option<i64>` already allows) and drops its own
-open-ledger. Boot reload never publishes an observer `Raised`, so a restart
-does not append a duplicate `approval_requested` timeline row; a pending
-non-resumable ask the reload abandons does publish `Resolved(Abandoned)`, so
-the card's open prompt is closed rather than left with live buttons that
-would only 404.
-
-The card-close cancel (`close_card_prompts`, keyed by `(project, number)`
-and reached from `settle_run` and `stop_live_run` through the existing
-`CardPromptCloser` / `set_prompt_closer` seam, `approvals.rs:122-138`,
-`manager.rs:446-450`) calls `HumanAskManager::abandon_for_session(run.session_id)`
-— live and dead asks alike; a run with `session_id: None` has no asks. What
-makes a raced *Allow* return `AskClosed` is the store claim losing, replacing
-the open-ledger arbitration `project.md:1875-1883` describes.
-
-`install_timeline_approval_gate` (`boot.rs:92-107`) is replaced by one
-wiring call in `baybo-project`, run after both managers exist:
-`baybo_project::install_ask_bridge(core, project, asks, sessions)` adds the
-`TimelineAskObserver { manager: Weak<ProjectManager>, sessions }` to
-`AskCore` and sets `project`'s prompt closer to an `AskCloser { asks }`. The
-observer holds a `Weak` for the same reason today's `ParkedPrompts` does
-(`approvals.rs:104-108`): `ProjectManager → closer → HumanAskManager → AskCore
-→ observers` would otherwise be a strong `Arc` cycle. The gate map holds the
-channel's own gate again, so `gate_map.get(owner)` and `channel.ask_gate()`
-are the same object (today they are not). `ManagerGraph.timeline_approvals`
-goes away; nothing awaits it at shutdown.
+The observer holds a weak manager reference because the manager’s prompt
+closer already references the ask manager. When a run settles, `AskCloser`
+calls `abandon_for_session` for its session. A concurrent answer and an
+abandonment compete for the same conditional update in the ledger.
 
 Issue sessions never use the chat Resume door
 ([below](#answering-a-dead-ask-the-resume-turn)): `resolve` on a dead ask
@@ -728,23 +627,11 @@ interjection, drained at the next iteration boundary as today
 
 ### The outer tool deadline pauses while parked
 
-`tokio::time::timeout(ctx.timeout + APPROVAL_HEADROOM, tool.execute(..))`
-(`tool_executor.rs:1051-1058`) is the only wall-clock bound on a tool body and
-would kill a parked `DuringExecuteNonResumable` approval at `max_timeout + 300 s`. It is
-replaced by a `PausableDeadline`: `ApprovalHandle` and `QuestionHandle` share
-a `ParkGauge` (`Arc<AtomicUsize>`) they increment for the duration of a parked
-request; the deadline future accrues elapsed time only while the gauge reads
-zero. In unattended turns asks never park, so the gauge never moves.
-
-The 300 s headroom served two purposes and only one goes away. Bash's own
-command deadline defaults to `ctx.timeout` and its default `on_timeout` is
-`background`: the detach-and-register step runs *after* the inner deadline
-fires (`bash/mod.rs:798-801, :928-929, :1199-1292`), and the in-tree comment
-at `bash/mod.rs:88-91` names the executor's slack as what keeps the outer
-timer from racing that handoff. So the budget becomes
-`ctx.timeout + TOOL_DEADLINE_GRACE` with `TOOL_DEADLINE_GRACE` a small named
-constant (seconds, not minutes) documented as handoff slack, cited from the
-Bash comment. The approval-mirroring part of the headroom is what is deleted.
+`PausableDeadline` counts down only when the shared `ParkGauge` is zero.
+`ApprovalHandle` and `QuestionHandle` hold a guard while a request is parked.
+The outer budget is `ctx.timeout + TOOL_DEADLINE_GRACE`. The 15-second grace
+period gives Bash time to register a detached job after its own deadline.
+Unattended turns never park.
 
 ### The `AskUser` tool
 
@@ -985,16 +872,11 @@ deleted with the behaviour it justified.
 
 ### Push and the session-list mark
 
-`PendingEdge::Raised` carries `kind`. `ApprovalPushRelay` becomes
-`AskPushRelay`: unchanged nag/backoff logic, built in `build_managers` (see
-boot order), per-kind title — `APPROVAL_TITLE` as today,
-`QUESTION_TITLE = "Baybo has a question"` — and a body that carries no
-model-authored text ("Open the conversation to answer"; the approval body
-keeps the tool name only, `push/approval.rs:63-76`). The pre-POST recheck
-(`push/mod.rs:720-729`) consults the generic pending set.
-`RENAG_AFTER_ABANDONED` keeps its value; `Abandoned` now only means `/stop`,
-card close or moved-on, never a self-deny. Push is best-effort, as everywhere
-in `push/`; the REST list is the cold-start truth.
+[`AskPushRelay`](../../crates/gateway/src/push/ask.rs) uses the ask kind to
+choose the title and body. Approval previews include the tool name. Questions
+use “Baybo has a question” and “Open the conversation to answer” to keep the
+model’s text off the lock screen. The gateway rechecks the pending set before
+sending. Push is best effort. Clients restore the list from REST on cold start.
 
 The chat-list mark (`boot.rs:184-200` watcher → `SessionPatch.awaiting_human`)
 fires for either kind.
@@ -1564,13 +1446,9 @@ implemented as written unless overridden.
    see `AskUser`; the boot requeue is their resume path). The interview's Q11
    wording listed "project runs" as unattended; the board's approval feature
    would die. Recommended: keep.
-2. **REST keeps `approval_pending` as a deprecated twin of `awaiting_human`
-   until the iOS stage.** Option C renamed everything now; the code read shows the
-   REST issue bit also *authorizes* the iOS card's approve/deny controls and
-   fills its Waiting-on-you strip, so a bare rename would make issue-run
-   approvals unanswerable from the phone while the self-deny that used to
-   unblock them is gone. The `SessionPatch` wire key is still renamed
-   outright. Recommended: twin on REST only.
+2. **REST compatibility.** Keep `approval_pending` alongside `awaiting_human`
+   for installed clients, including iOS board approval controls. The live
+   `SessionPatch` uses `awaiting_human` for both questions and approvals.
 3. **Shutdown leaves asks pending and `/stop` abandons them.** The executor
    passes `TurnTokens` to the gate so it can distinguish the two. An owner
    can answer a parked question after `baybo gateway restart`.

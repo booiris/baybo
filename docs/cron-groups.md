@@ -1,9 +1,9 @@
 # Cron groups — collapsing a job's fires into one chat-list row
 
-A recurring cron job mints a **brand-new session on every fire** (`agent/src/actor/router/cron.rs`
-`mint_fire_session`), and a recurring fire's session *is* a first-class conversation — listed,
-replyable, pushable. A `*/30 * * * *` job therefore opens **48 conversations a day**, and they land
-flat in the chat list next to real ones.
+Each dispatched recurring fire gets a new conversation in `mint_fire_session`.
+A half-hourly schedule can add 48 conversations in a day. A [preflight skip](modules/cron.md#bash-preflight-for-recurring-jobs)
+creates no session and never enters a group. A [silent report](modules/cron.md#a-recurring-fire-can-stay-silent)
+keeps its transcript in a hidden session.
 
 A **cron group** collapses all of one job's fires into a single list row. Tapping it opens a screen
 holding that job's history.

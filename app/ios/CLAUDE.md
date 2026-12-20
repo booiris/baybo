@@ -195,7 +195,7 @@ was tried and failed, and several name a bug that shipped once already.
   `NavigationStack`, the interactive-pop gesture and its velocity clamp, and
   Liquid Glass on an 18.0 deployment target.
 - [`docs/chat-list.md`](docs/chat-list.md) — `SessionIndex`, live unread, the
-  approval mark, the app-icon badge, and push-tap routing.
+  pending question and approval mark, the app-icon badge, and push-tap routing.
 - [`docs/connection.md`](docs/connection.md) — the chat-leg connection
   supervisor (one loop owns dial/death/subscription state), the `LegDialer`
   seam, the send gate, the ack judgment, and the Swift `connState`
@@ -212,8 +212,8 @@ was tried and failed, and several name a bug that shipped once already.
   [`docs/sync-protocol.md`](../../docs/sync-protocol.md) first.
 - [`docs/model-picker.md`](docs/model-picker.md) — the header capsule, the
   hand-rolled menu panel, and the per-session `(entry, model, effort)` pin.
-- [`docs/approvals.md`](docs/approvals.md) — the native tool-approval card and
-  the four frames that drive it.
+- [`docs/approvals.md`](docs/approvals.md) — inline questions, the native
+  tool-approval card and pending prompt recovery.
 - [`docs/projects.md`](docs/projects.md) — the Projects tab: the cards root,
   the one-stage-at-a-time board, the Waiting-on-you strip, the Move sheet's
   consequence rows, the card page (a third webview), its mirrors and warm

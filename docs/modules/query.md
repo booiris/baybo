@@ -4,7 +4,7 @@
 
 The `query` crate is the read-only facade over `Session` / `Turn` / `Step` / `Span` / `Cost` for admin / CLI / UI consumers. `QueryApi` collapses session + turn + trace + cost reads behind a single error type (`QueryError`) so handlers don't match four different store error types.
 
-Fourteen endpoints today:
+Public queries on [`QueryApi`](../../crates/query/src/lib.rs) include the following operations.
 
 1. `load_session` — resolves lineage
 2. `list_turns` — turn summaries for a session
@@ -12,7 +12,7 @@ Fourteen endpoints today:
 4. `load_step` — Step + spans + span events
 5. `find_recoverable_turns` — recovery scan over non-terminal turns
 6. `list_active_subagents` — live Subagent-lineage children
-7. `lineage_tree` — ancestry + immediate descendants
+7. `lineage_tree` — descendants rooted at the requested session, bounded by `MAX_LINEAGE_DEPTH`
 8. `cost_summary` — `User` / `Session` / `Turn` / `TimeRange` scope
 9. `replay` — chronological Turn → Step → Span tree
 10. `list_session_summaries` — paginated, filtered per-session aggregates for the admin session browser
@@ -20,6 +20,9 @@ Fourteen endpoints today:
 12. `load_trace_overview` — a session's turn list + message log once, for the trace sidebar
 13. `load_turn_trace` — one turn's full `steps → spans → events` tree (follow-up to `load_trace_overview`)
 14. `trace_counts` — per-session `(turns, steps, spans)` tally via SQL counts (CLI `session show`)
+15. `load_lineage_overview` — flat descendants with parent span IDs and turn summaries for [subagent navigation](../webui.md#subagent-lineage)
+16. `load_tool_set` — look up the tool definitions for a recorded hash
+17. `load_span_input` — resolve one LLM call’s message references and tool set for the [context matrix](../webui.md#the-context-matrix)
 
 ## Design Decisions
 

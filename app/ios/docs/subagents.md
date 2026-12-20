@@ -178,7 +178,7 @@ re-sync on return, i.e. straight into the rebase path. A sheet does not fire it.
 The child renders in its **own** `WKWebView`, built lazily and torn down on
 dismiss, so the singleton `TranscriptHost` keeps serving the parent untouched.
 Precedent already ships: `DeckHost` is a permanent second webview, and
-`ImageViewer`'s `SvgImageWebView` is a third one living inside a cover over the
+`ImageViewer`'s `ZoomableVectorView` is a third one living inside a cover over the
 live transcript. The "one transcript webview" rule is a **latency** decision
 (cold-booting a 423KB bundle per chat push), not a memory one.
 

@@ -9,9 +9,20 @@ implementation not started · **in progress**: partially landed on master · **o
 branch**: built but unmerged · **deferred**: consciously parked, with the reason
 recorded.
 
+## Implemented designs
+
+- [Human asks](modules/human-ask.md) now use a durable ledger for approvals and
+  questions. The [gate merger](todo/approval-gate-merge.md), [resumable approvals](todo/during-execute-approvals.md)
+  and [restart review](todo/human-ask-review-followups.md) record the decisions.
+- [Direct carriers](modules/mobile/direct-carriers.md) ship across the gateway,
+  remote host and iOS app. The [NAT matrix](testing.md#direct-carrier-nat-matrix)
+  exercises the transport in Linux network namespaces.
+
 ## Agent core
 
-- **Work across turns** — *design*. Personal Agent will track commitments
+- **Work across turns** — *design*. The shared [Turn lifecycle](modules/turn.md#delivery-and-ownership)
+  already supports preallocated IDs and exit confirmation. The restricted worker
+  and persistent scheduler remain proposed. Personal Agent will track commitments
   across waits and restarts. Project, Cron and Chat retain their own state
   and execution rules. See the [design](todo/work.md) and the
   [implementation plan](todo/work.md#implementation-plan).
@@ -73,11 +84,6 @@ Beyond those recorded gaps, planned work — all *todo*:
   read-only/destructive hints,
   operation-grain durable grants, and one policy knob shared with Bash. Spec:
   [`todo/mcp-tool-approval.md`](todo/mcp-tool-approval.md).
-- **One persisted approval record** — *design*. Collapse the live in-memory channel
-  approval gate and the kanban card's timeline decorator into a single durable
-  record, structurally removing the phantom "waiting on you" card a dropped future
-  can leave behind. Spec:
-  [`todo/approval-gate-merge.md`](todo/approval-gate-merge.md).
 - **Sandbox follow-ups** — *deferred*. Kernel-level per-host network enforcement on
   Linux/Docker (`allowed_hosts` is advisory there today; enforced on macOS),
   sandboxing MCP stdio server spawns, a `[sandbox]` config section, and a
@@ -100,19 +106,15 @@ Beyond those recorded gaps, planned work — all *todo*:
 - **Android support** — *todo*. An Android counterpart to the iOS companion app.
 - **Voice on iOS** — *todo*. Voice input/output in the iOS app.
 
-## Remote-host
-
-- **NAT hole punching (direct carriers)** — *in progress*. A paired phone and its
-  gateway move their traffic off the relay onto a direct carrier (QUIC over UDP on
-  a LAN, IPv6, public or hole-punched IPv4 address) whenever the
-  network allows, with the relay as the baseline that always works. The protocol,
-  the remote-host's `POST /direct` and per-punch UDP rendezvous, and the gateway's
-  carrier runtime are built; the app side (the prober, the carriers and idle chat
-  rotation) and the netns NAT matrix are not. Spec:
-  [`modules/mobile/direct-carriers.md`](modules/mobile/direct-carriers.md).
-
 ## Platform & infrastructure
 
+- **Trace instrumentation** — *in progress*. The [step and span audit](todo/trace-step-kind-audit.md)
+  tracks the remaining recording gaps. See the [current viewer](webui.md#trace-viewer-layout)
+  for the layout that followed the [original tree proposal](todo/trace-tree-redesign.md).
+- **User identity** — [open design question](todo/user-identity.md) before using `user.id`
+  to partition durable data.
+- **Attachment metadata** — the [media probe note](todo/blob-media-home.md)
+  records when to reconsider which crate owns the probes.
 - **Shared business Event Log** — *design*. Commit business events with the
   domain changes they describe. Support read-only replay and independent
   consumers, starting with Personal Agent. See the [proposal](todo/event-log.md).
