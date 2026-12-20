@@ -754,6 +754,9 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 -- against a partial index's identical WHERE clause.
                 CREATE INDEX IF NOT EXISTS idx_session_messages_source_created
                     ON session_messages(source, created_at);
+                CREATE INDEX IF NOT EXISTS idx_session_messages_platform_msg_id
+                    ON session_messages(session_id, platform_msg_id, ordinal)
+                    WHERE platform_msg_id <> '';
 
                 -- Identity of the pipeline that produced `message_fts`, so a
                 -- changed segmenter rebuilds instead of leaving half the index

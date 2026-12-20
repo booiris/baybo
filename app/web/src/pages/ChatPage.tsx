@@ -974,24 +974,29 @@ export function ChatPage() {
     [outbox, markSendRow],
   );
 
-  /** Resolve a rebase-floored (`unknown`) entry via the per-key point
-   *  lookup — durability confirmed releases it; provable absence resumes
-   *  the retry machine. Neither consumes a transmission. */
+  /** An empty delta can mean a live reply already advanced past this send.
+   *  Only an explicit negative point lookup permits a retry. */
   const resolveUnknownEntry = useCallback(
-    async (sid: string, platformMsgId: string) => {
-      const { data, error } = await client.GET('/v1/chat/sessions/{session_id}/messages', {
+    async (sid: string, entry: OutboxEntry) => {
+      const { platformMsgId } = entry;
+      if (outbox.get(sid, platformMsgId) !== entry) return;
+      const result = await client.GET('/v1/chat/sessions/{session_id}/messages', {
         params: { path: { session_id: sid }, query: { platform_msg_id: platformMsgId } },
-      });
-      if (error || !data) return; // stays `unknown`; the next reconnect edge retries the probe
-      if (data.found) {
+      }).catch(() => undefined);
+      // A sync, echo or subsequent reconnect may have replaced this entry.
+      const found: unknown = result?.data?.found;
+      if (typeof found !== 'boolean' || outbox.get(sid, platformMsgId) !== entry) return;
+      if (found) {
         if (outbox.confirmDurable(sid, platformMsgId)) {
           markSendRow(sid, platformMsgId, { pending: false, failed: false });
         }
-      } else {
+      } else if (entry.transmissions >= MAX_AUTO_TRANSMISSIONS) {
+        failOutboxEntry(sid, platformMsgId);
+      } else if (!resendOutboxEntry(sid, entry)) {
         outbox.resumeSending(sid, platformMsgId);
       }
     },
-    [client, outbox, markSendRow],
+    [client, outbox, markSendRow, failOutboxEntry, resendOutboxEntry],
   );
 
   /** Ordinal-stamped rows carrying a `platform_msg_id` (sync / backfill
@@ -1047,6 +1052,7 @@ export function ChatPage() {
         const view = viewsRef.current[sid];
         const since = syncSince(before.cursor, view === undefined ? [] : view.transcript);
         const baseline = since === null;
+        const beforeSync = outbox.entries(sid);
         try {
           const { data, error } = await client.GET('/v1/chat/sessions/{session_id}/sync', {
             params: {
@@ -1170,10 +1176,8 @@ export function ChatPage() {
             // The rebase floor makes "absent from the page" unknowable —
             // park unconfirmed entries `unknown` and resolve each via the
             // point lookup instead of blind-resending (outbox rule 4).
-            for (const entry of outbox.entries(sid)) {
-              if (entry.state === 'failed') continue;
-              outbox.markUnknown(sid, entry.platformMsgId);
-              void resolveUnknownEntry(sid, entry.platformMsgId);
+            for (const entry of outbox.parkForLookup(sid, { beforeSync })) {
+              void resolveUnknownEntry(sid, entry);
             }
           }
         } catch (e) {
@@ -1856,8 +1860,8 @@ export function ChatPage() {
   // ── Connected edge: sync + outbox reconciliation ────────────────────
   // On every RE-connect: sync each subscribed session (the reconciliation
   // gate — the server replays nothing), refetch the session list +
-  // folders (that plane has no cursor), then resend outbox entries still
-  // lacking durability confirmation. The FIRST connected edge skips the
+  // folders (that plane has no cursor), then probe unconfirmed outbox
+  // entries before retrying. The FIRST connected edge skips the
   // refetch (the bootstrap just fetched both) and the subscribed sweep
   // (the session-open effect already syncs the active session), but
   // still runs the outbox pass so sends persisted by a previous
@@ -1878,20 +1882,9 @@ export function ChatPage() {
       // sessions, so the reconnect burst stays small.
       await Promise.all(
         [...sids].map(async (sid) => {
-          // Sync first: a send whose ack was lost but that DID persist is
-          // confirmed (and released) here instead of being re-sent.
+          const pending = outbox.parkForLookup(sid, 'reconnect');
           await runSyncSession(sid);
-          for (const entry of outbox.entries(sid)) {
-            if (entry.state === 'unknown') await resolveUnknownEntry(sid, entry.platformMsgId);
-          }
-          for (const entry of outbox.entries(sid)) {
-            if (entry.state !== 'sending' && entry.state !== 'sent') continue;
-            if (entry.transmissions >= MAX_AUTO_TRANSMISSIONS) {
-              failOutboxEntry(sid, entry.platformMsgId);
-              continue;
-            }
-            resendOutboxEntry(sid, entry);
-          }
+          for (const entry of pending) await resolveUnknownEntry(sid, entry);
         }),
       );
     })();
@@ -1901,8 +1894,6 @@ export function ChatPage() {
     refetchSessionsAndFolders,
     runSyncSession,
     resolveUnknownEntry,
-    failOutboxEntry,
-    resendOutboxEntry,
   ]);
 
   // ── Safety-net pull ─────────────────────────────────────────────────

@@ -1255,7 +1255,7 @@ async fn duplicate_platform_msg_id_drops_retry_on_subscribed_channel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn messages_batch_reaches_router_as_one_ordered_intake() {
+async fn persisted_retries_are_skipped_before_echo_and_ordered_batch_intake() {
     // The web "send every queued message at once" path: a single
     // `Frame::Messages` carrying N user rows must reach the router as ONE
     // `RouterInbound::Batch` (so the actor coalesces them into a single turn),
@@ -1265,6 +1265,30 @@ async fn messages_batch_reaches_router_as_one_ordered_intake() {
     let cfg = ChannelsConfig::default();
     boot::install_channels(&tg.deps.channel_registry, &cfg, &tg.deps.ask_channels)
         .expect("install");
+
+    // The transcript survives a restart, the in-memory dedup window doesn't.
+    let session = tg
+        .deps
+        .session_manager
+        .create_session(
+            User {
+                id: WEB_OPERATOR_USER_ID.into(),
+                name: None,
+                channel: ChannelType::owner(),
+            },
+            ChannelType::owner(),
+        )
+        .await
+        .unwrap();
+    for id in ["old-single", "old-batch"] {
+        let row =
+            ChatMessage::user(vec![ContentBlock::Text("previous".into())]).with_platform_msg_id(id);
+        tg.deps
+            .session_manager
+            .append_session_message(&session.id, &row)
+            .await
+            .unwrap();
+    }
 
     let shutdown = tg.shutdown.clone();
     let mut incoming_rx = tg.incoming_rx;
@@ -1278,16 +1302,16 @@ async fn messages_batch_reaches_router_as_one_ordered_intake() {
     send_frame(
         &mut client,
         Frame::Subscribe {
-            session_id: "sess-batch".into(),
+            session_id: session.id.clone(),
         },
     )
     .await
     .expect("send Subscribe");
-    expect_idle_subscribe_state(&mut client, "sess-batch").await;
+    expect_idle_subscribe_state(&mut client, session.id.as_str()).await;
 
     let msg = |id: &str, content: &str| WireMessage {
         content: content.into(),
-        session_id: "sess-batch".into(),
+        session_id: session.id.clone(),
         user_id: WEB_OPERATOR_USER_ID.into(),
         channel_type: ChannelType::owner(),
         bot_id: String::new(),
@@ -1296,14 +1320,32 @@ async fn messages_batch_reaches_router_as_one_ordered_intake() {
         role: MessageRole::User,
         ordinal: None,
     };
+    send_frame(&mut client, Frame::Message(msg("old-single", "previous")))
+        .await
+        .unwrap();
     send_frame(
         &mut client,
         Frame::Messages {
-            messages: vec![msg("a", "alpha"), msg("b", "beta"), msg("c", "gamma")],
+            messages: vec![
+                msg("a", "alpha"),
+                msg("old-batch", "previous"),
+                msg("b", "beta"),
+                msg("c", "gamma"),
+            ],
         },
     )
     .await
     .expect("send batch");
+
+    for id in ["a", "b", "c"] {
+        let frame = recv_frame_skip_activity(&mut client, Duration::from_secs(2))
+            .await
+            .expect("user echo");
+        let Frame::Message(echo) = frame else {
+            panic!("expected a user echo");
+        };
+        assert_eq!(echo.platform_msg_id, id);
+    }
 
     let inbound = tokio::time::timeout(Duration::from_secs(2), incoming_rx.recv())
         .await

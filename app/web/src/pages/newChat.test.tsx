@@ -9,9 +9,13 @@ import { installMemoryLocalStorage } from '../test/memoryStorage';
 import { ChatPage } from './ChatPage';
 import { DraftProvider } from './chat/draftStore';
 import { FolderProvider } from './chat/folderStore';
+import { OutboxStore } from './chat/outboxStore';
 import * as queueStore from './chat/queueStore';
 
 let onFrame: ChatWsOptions['onFrame'];
+let onStatus: ChatWsOptions['onStatus'];
+const lookup = vi.fn<(id: string) => Response | Promise<Response>>();
+const sync = vi.fn<(since: string | null) => Response | Promise<Response>>();
 const sendMessage = vi.fn();
 const setModel = vi.fn<(id: string, pin: unknown) => Promise<Response>>();
 vi.mock('../api/chatWs', async (importOriginal) => ({
@@ -19,6 +23,7 @@ vi.mock('../api/chatWs', async (importOriginal) => ({
   ChatWs: class {
     constructor(opts: ChatWsOptions) {
       onFrame = opts.onFrame;
+      onStatus = opts.onStatus;
       opts.onStatus?.({ state: 'connected' });
     }
     close() {}
@@ -30,6 +35,7 @@ vi.mock('../api/chatWs', async (importOriginal) => ({
 
 function mount(path: string, create: () => Promise<Response>, count = 1, scheduled = false) {
   installMemoryLocalStorage();
+  sync.mockImplementation(() => Response.json({ rows: [], next_cursor: 0 }));
   window.localStorage.setItem('baybo.admin.token', 'mock');
   window.localStorage.setItem('baybo.admin.base_url', 'http://localhost');
   vi.stubGlobal('fetch', async (req: Request) => {
@@ -62,7 +68,12 @@ function mount(path: string, create: () => Promise<Response>, count = 1, schedul
     if (url.pathname === '/v1/chat/sessions/existing') {
       return Response.json({ last_llm: 'Other', last_model: 'fast', last_effort: 'high' });
     }
-    if (url.pathname.endsWith('/sync')) return Response.json({ rows: [], next_cursor: 0 });
+    if (url.pathname.endsWith('/sync')) {
+      return sync(url.searchParams.get('since_ordinal'));
+    }
+    if (url.pathname.endsWith('/messages') && url.searchParams.has('platform_msg_id')) {
+      return lookup(url.searchParams.get('platform_msg_id')!);
+    }
     return Response.json({ items: [] });
   });
   render(
@@ -85,9 +96,82 @@ function mount(path: string, create: () => Promise<Response>, count = 1, schedul
 }
 
 afterEach(() => {
+  lookup.mockReset();
+  sync.mockReset();
+  sendMessage.mockReset();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.clearAllMocks();
+});
+
+function reconnect() {
+  act(() => onStatus?.({ state: 'connecting' }));
+  act(() => onStatus?.({ state: 'connected' }));
+}
+
+it('checks echoed sends behind the live cursor before replaying an empty reconnect delta', async () => {
+  const input = mount('/chat/existing', vi.fn());
+  await screen.findByRole('link', { name: /Previous/ });
+  const frame = { kind: 'message', session_id: 'existing', channel_type: 'owner', user_id: 'web-operator' } as const;
+  for (let i = 0; i < 12; i++) {
+    const content = `question ${i}`;
+    fireEvent.change(input, { target: { value: content } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    const { clientMsgId } = sendMessage.mock.calls[i][0];
+    act(() => onFrame({ ...frame, role: 'user', content, platform_msg_id: clientMsgId }));
+    act(() => onFrame({ ...frame, role: 'assistant', content: `reply ${i}`, ordinal: 2 * i + 2 }));
+  }
+  expect(new OutboxStore().entries('existing')).toHaveLength(12);
+  lookup.mockImplementation(() => Response.json({ found: true, ordinal: 1 }));
+  sync.mockReturnValueOnce(Response.json({ rows: [], next_cursor: 24 }));
+  reconnect();
+  await waitFor(() => expect(sync).toHaveBeenCalledWith('24'));
+  await waitFor(() => expect(new OutboxStore().entries('existing')).toHaveLength(0));
+  expect(lookup).toHaveBeenCalledTimes(12);
+  expect(sendMessage).toHaveBeenCalledTimes(12);
+});
+
+it('keeps a lost send parked across a lookup error and retries only on proven absence', async () => {
+  const input = mount('/chat/existing', vi.fn());
+  await screen.findByRole('link', { name: /Previous/ });
+  sendMessage.mockReturnValue(true);
+  fireEvent.change(input, { target: { value: 'lost send' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  const [original] = sendMessage.mock.calls[0];
+  lookup.mockRejectedValueOnce(new TypeError('offline'));
+  reconnect();
+  await waitFor(() => expect(lookup).toHaveBeenCalledWith(original.clientMsgId));
+  expect(new OutboxStore().entries('existing')).toMatchObject([{ state: 'unknown', transmissions: 1 }]);
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+
+  sync.mockReturnValueOnce(Response.json({ rows: [], rebased: true, next_cursor: 10 }));
+  lookup.mockReturnValueOnce(Response.json({ found: false }));
+  reconnect();
+  await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
+  expect(sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+    sessionId: original.sessionId, clientMsgId: original.clientMsgId, content: original.content,
+  }));
+  expect(lookup).toHaveBeenCalledTimes(2);
+  expect(new OutboxStore().entries('existing')).toMatchObject([{ state: 'sending', transmissions: 2 }]);
+});
+
+it('ignores a negative lookup overtaken by a live echo', async () => {
+  const input = mount('/chat/existing', vi.fn());
+  await screen.findByRole('link', { name: /Previous/ });
+  fireEvent.change(input, { target: { value: 'in flight' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  const [{ clientMsgId }] = sendMessage.mock.calls[0];
+  let answer!: (response: Response) => void;
+  lookup.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+  reconnect();
+  await waitFor(() => expect(lookup).toHaveBeenCalledWith(clientMsgId));
+  act(() => onFrame({
+    kind: 'message', session_id: 'existing', channel_type: 'owner', user_id: 'web-operator',
+    role: 'user', content: 'in flight', platform_msg_id: clientMsgId,
+  }));
+  await act(async () => answer(Response.json({ found: false })));
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+  expect(new OutboxStore().entries('existing')).toMatchObject([{ state: 'sent', transmissions: 1 }]);
 });
 
 it('keeps IME edits out of the sidebar and transcript and sends only the committed text', async () => {

@@ -31,10 +31,10 @@
   },
   "src/pages/ChatPage.tsx": {
     "@typescript-eslint/no-unnecessary-condition": {
-      "count": 36
+      "count": 35
     },
     "@typescript-eslint/strict-boolean-expressions": {
-      "count": 85
+      "count": 84
     }
   },
   "src/pages/chat/AttachmentImage.tsx": {
