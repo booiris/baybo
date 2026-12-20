@@ -14,7 +14,6 @@ use super::time::to_us;
 
 mod columns;
 use columns::WORK;
-pub(super) use columns::copy_legacy_rows;
 
 pub struct SqliteWorkStore {
     pool: SqlitePool,

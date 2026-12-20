@@ -179,6 +179,7 @@ Prefer generic/extensible architectures over hardcoding specific integrations. W
 - **Actor model**: Message events decoupled from execution via Actor-based concurrency
 - **Long-running**: Supports cron scheduling, workspace identity files, and daemon-style operation
 - **Discuss JSON columns before adding them.** Store fixed fields in separate typed columns. Before adding any column that stores JSON (including JSON encoded as SQLite `TEXT` or `BLOB`), explain to the owner which parts of the data are dynamic and why typed columns are insufficient. Agree on the need for JSON with the owner before implementing the schema change.
+- **Notify the owner before adding database migration logic.** Explain which existing databases need the migration, why it is necessary, and how it affects stored data. Check whether the previous schema ever shipped before adding compatibility code for it.
 - **Derive history before adding tables.** Keep current state and enforce invariants in the owning domain. Before adding a history, attempt or outbox table, check whether existing records or the [business Event Log](docs/architecture.md#business-events-and-current-state) can answer the question. Explain any independent constraint, retry state or measured query cost that justifies a separate table. Commit each business event with its state change. Keep consumer progress separate and replay free of side effects.
 
 All I/O is async with tokio. Use `Arc<T>` for shared state, `RwLock` for concurrent access.

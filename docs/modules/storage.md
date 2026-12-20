@@ -477,12 +477,6 @@ reloaded grant compares exactly with the original. The due index uses
 `(scope, attempt_id)` pairs. Checks enforce the fields allowed in each state,
 the active input range and the budget bounds.
 
-On opening a database with the earlier `work_items.data` column, `init_db`
-converts each row and rebuilds both indexes in one immediate transaction.
-An invalid row aborts the conversion and preserves the old table. The new
-layout has no `data` column, so reopening skips conversion. Migration emits
-no business events and leaves sessions and transcripts intact.
-
 A versioned update and all event appends share one immediate transaction.
 Claims check due time and count outstanding reservations in scope while
 holding the writer lock. Running and Stopping retain the active ID. Ending

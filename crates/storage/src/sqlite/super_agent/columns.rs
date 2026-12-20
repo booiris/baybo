@@ -251,39 +251,3 @@ pub(super) fn end_attempt(
         },
     )?)
 }
-
-pub(in crate::sqlite) fn copy_legacy_rows(tx: &Transaction<'_>) -> anyhow::Result<()> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct LegacyData {
-        spec: WorkSpec,
-        session_id: SessionId,
-        remaining: u32,
-        retries: u8,
-        state: WorkState,
-    }
-    let mut stmt = tx.prepare("SELECT * FROM work_items_legacy")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let id = row.get_ref("work_id")?.as_str()?.parse()?;
-        let data: LegacyData = serde_json::from_str(row.get_ref("data")?.as_str()?)
-            .map_err(|_| anyhow::anyhow!("invalid legacy work data for {id}"))?;
-        let item = WorkRow {
-            scope: EventScope(row.get("scope")?),
-            id,
-            version: row.get::<_, i64>("version")?.try_into()?,
-            input_seq: row.get::<_, i64>("input_seq")?.try_into()?,
-            consumed_seq: row.get::<_, i64>("consumed_seq")?.try_into()?,
-            spec: data.spec,
-            session_id: data.session_id,
-            remaining: data.remaining,
-            retries: data.retries,
-            state: data.state,
-        };
-        anyhow::ensure!(
-            insert(tx, &item)? == 1,
-            "duplicate work item during upgrade"
-        );
-    }
-    Ok(())
-}

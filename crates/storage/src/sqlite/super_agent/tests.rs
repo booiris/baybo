@@ -5,29 +5,9 @@ use tempfile::tempdir;
 
 use super::*;
 use crate::Store;
-use crate::sqlite::{has_column, init_work_items};
+use crate::sqlite::{has_column, init_db};
 
-const OLD_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS work_items (
-    scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
-    work_id TEXT NOT NULL,
-    version INTEGER NOT NULL CHECK (version > 0),
-    input_seq INTEGER NOT NULL CHECK (input_seq > 0),
-    consumed_seq INTEGER NOT NULL CHECK (consumed_seq BETWEEN 0 AND input_seq),
-    data TEXT NOT NULL CHECK (json_valid(data)),
-    state TEXT AS (json_extract(data, '$.state.kind')) NOT NULL,
-    retry_at INTEGER AS (json_extract(data, '$.state.retry_at')),
-    active_id TEXT AS (json_extract(data, '$.state.active.attempt_id')),
-    PRIMARY KEY (scope, work_id),
-    CHECK ((state IN ('Running','Stopping')) = (active_id IS NOT NULL)),
-    CHECK ((state = 'Queued') = (retry_at IS NOT NULL))
-);
-CREATE INDEX IF NOT EXISTS idx_work_due ON work_items(scope, state, retry_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_work_active
-    ON work_items(scope, active_id) WHERE active_id IS NOT NULL;
-"#;
-
-fn old_item(conn: &Connection, state: WorkState) -> WorkRow {
+fn insert_item(conn: &mut Connection, state: WorkState) -> WorkRow {
     let row = WorkRow {
         scope: EventScope("instance/owner".into()),
         id: WorkId::new(),
@@ -54,14 +34,9 @@ fn old_item(conn: &Connection, state: WorkState) -> WorkRow {
         retries: 2,
         state,
     };
-    let data = serde_json::json!({
-        "spec":row.spec,"session_id":row.session_id,"remaining":row.remaining,
-        "retries":row.retries,"state":row.state,
-    });
-    conn.execute(
-        "INSERT INTO work_items(scope,work_id,version,input_seq,consumed_seq,data) VALUES(?1,?2,8,5,2,?3)",
-        params![row.scope.0,row.id.to_string(),data.to_string()],
-    ).unwrap();
+    let tx = conn.transaction().unwrap();
+    assert_eq!(columns::insert(&tx, &row).unwrap(), 1);
+    tx.commit().unwrap();
     row
 }
 
@@ -75,11 +50,11 @@ fn attempt() -> Attempt {
 }
 
 #[tokio::test]
-async fn upgrade_preserves_all_states_and_full_precision_across_reopens() {
+async fn work_columns_preserve_all_states_and_full_precision_across_reopens() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(OLD_SCHEMA).unwrap();
+    let mut conn = Connection::open(&path).unwrap();
+    init_db(&mut conn).unwrap();
     let items = [
         WorkState::Queued {
             retry_at: DateTime::from_timestamp_micros(123_456).unwrap(),
@@ -101,7 +76,7 @@ async fn upgrade_preserves_all_states_and_full_precision_across_reopens() {
         },
         WorkState::Cancelled,
     ]
-    .map(|state| old_item(&conn, state));
+    .map(|state| insert_item(&mut conn, state));
     drop(conn);
     for _ in 0..2 {
         let store = Store::open(&path).await.unwrap();
@@ -111,7 +86,6 @@ async fn upgrade_preserves_all_states_and_full_precision_across_reopens() {
         }
         let conn = Connection::open(&path).unwrap();
         assert!(!has_column(&conn, "work_items", "data").unwrap());
-        assert!(!has_column(&conn, "work_items_legacy", "data").unwrap());
         let generated: i64 = conn
             .query_row(
                 "SELECT count(*) FROM pragma_table_xinfo('work_items') WHERE hidden != 0",
@@ -136,35 +110,10 @@ async fn upgrade_preserves_all_states_and_full_precision_across_reopens() {
 }
 
 #[test]
-fn malformed_legacy_claim_rolls_back_the_whole_conversion() {
-    let dir = tempdir().unwrap();
-    let mut conn = Connection::open(dir.path().join("db")).unwrap();
-    conn.execute_batch(OLD_SCHEMA).unwrap();
-    old_item(&conn, WorkState::Cancelled);
-    let active = Attempt {
-        after_seq: 0,
-        ..attempt()
-    };
-    old_item(&conn, WorkState::Running { active });
-    assert!(init_work_items(&mut conn).is_err());
-    assert!(has_column(&conn, "work_items", "data").unwrap());
-    assert!(!has_column(&conn, "work_items_legacy", "data").unwrap());
-    let (count, original): (i64, String) = conn
-        .query_row("SELECT count(*),max(active_id) FROM work_items", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .unwrap();
-    assert_eq!(count, 2);
-    assert_eq!(original, active.attempt_id.to_string());
-}
-
-#[test]
 fn inconsistent_state_columns_and_budgets_are_rejected() {
-    let dir = tempdir().unwrap();
-    let mut conn = Connection::open(dir.path().join("db")).unwrap();
-    conn.execute_batch(OLD_SCHEMA).unwrap();
-    old_item(&conn, WorkState::Running { active: attempt() });
-    init_work_items(&mut conn).unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
+    init_db(&mut conn).unwrap();
+    insert_item(&mut conn, WorkState::Running { active: attempt() });
     for patch in [
         "state='Done'",
         "turn_id=NULL",
