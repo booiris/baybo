@@ -91,6 +91,9 @@ pub struct SpawnedInput {
 #[serde(deny_unknown_fields)]
 pub struct IssueRunInput {
     pub run_id: baybo_model::IssueRunId,
+    /// Absent on historical Turns created before settlement recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub briefed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub brief: Vec<ContentBlock>,
 }
 
@@ -255,6 +258,12 @@ mod tests {
             TurnInput::SubagentNotification(ContentInput { content: vec![] }),
             TurnInput::IssueRun(IssueRunInput {
                 run_id: IssueRunId::generate(),
+                briefed_at: Some(chrono::Utc::now()),
+                brief: vec![],
+            }),
+            TurnInput::IssueRun(IssueRunInput {
+                run_id: IssueRunId::generate(),
+                briefed_at: None,
                 brief: vec![],
             }),
             resume_input(),

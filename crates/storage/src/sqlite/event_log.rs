@@ -44,13 +44,6 @@ const EVENT: RowDecoder<LoggedEvent> = RowDecoder {
 
 /// Call after winning the domain write. Propagate errors out of the transaction.
 /// The proposed ID is not part of the fact. Always use the returned ID for causes.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "first production caller lands with Project settlement"
-    )
-)]
 pub(super) fn append_in_tx<E: Event + PartialEq>(
     tx: &Transaction<'_>,
     proposed_id: EventId,

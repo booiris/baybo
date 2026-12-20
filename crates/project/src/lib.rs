@@ -14,6 +14,7 @@ mod error;
 mod events;
 mod manager;
 mod mentions;
+mod run_reader;
 mod runs;
 mod settle;
 mod stages;
@@ -35,6 +36,7 @@ pub use manager::{
     NewProject, NewTeamMember, Placement, ProjectManager, RunDispatch, RunWithSpend, no_dispatch,
     no_stopper, validate_workdir,
 };
+pub use run_reader::{ProjectRunReader, RunErrorSummary, RunSummary};
 /// Reachable only from a test build. The agent crate's tests assert that
 /// the session its router opens and the window this crate's brief is a
 /// delta from name the same run — an invariant that spans both crates, so

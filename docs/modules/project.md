@@ -37,8 +37,9 @@ every door leads through it.
 
 | File | What it owns |
 | --- | --- |
-| `manager.rs` | `ProjectManager`: the whole write surface, the enqueue chokepoint, and the executor's port |
-| `settle.rs` | The settle chokepoint: the ledger row, the invalidation, and the timeline entry, as one sequence |
+| `manager.rs` | `ProjectManager`: board writes, enqueue rules and the executor’s port |
+| `settle.rs` | Commits settlement through the store, then announces changes and closes prompts |
+| `run_reader.rs` | Board-scoped, read-only summaries of individual runs |
 | `artifacts.rs` | Which regenerable build output an idle checkout may give back, and the one verb that offers it |
 | `runs.rs` | The two run predicates (`triggers_run`, `accepts_runs`), which row still holds a card's slot (`is_unsettled`), the ledger entry, which earlier run a run continues, and `RunOutcome` |
 | `dispatch.rs` | Turning a recorded row into an `IssueRunEvent` the executor can run |
@@ -91,14 +92,32 @@ settled by whoever executed it. Record-before-deliver, the same discipline cron
 delivery uses: a crash between recording and dispatch is a run the boot sweep
 finds, not work that silently never happened.
 
-**Settling is three writes, not one**, and `settle.rs` is where they happen
-together: the ledger row, the run's own invalidation, and the `RunSettled`
-entry saying how it ended. A caller doing only the first leaves a card claiming
-something the ledger under it contradicts — either a card that shimmers forever
-because nobody was told, or a timeline that skips a run's whole ending. Every
-door goes through it: the executor's `finish_run`, the operator's `cancel_run`,
-the sweep's `call_off`, and the dispatcher settling a checkout it could not cut.
-The actor differs per door and is the caller's to supply; the sequence is not.
+**First settlement commits three records in one SQLite transaction.**
+`ProjectStore::settle_run` updates the ledger only where `settled_at IS NULL`
+and the expected status still holds. It returns the updated row to the
+winner, including the session assigned at claim. In that transaction it
+inserts the existing `RunSettled` timeline entry and appends the shared
+[settlement event](#observing-a-run). All three use the same instant.
+An error in either append rolls back all three. A lost condition writes
+nothing. The ordinary timeline path still handles starts, interruptions,
+comments and their client message keys.
+
+| Path | Expected state | Timeline actor |
+| --- | --- | --- |
+| Executor completion, failure or interrupted live stop | Running | Run agent |
+| Session open failure or recovered terminal Turn | Queued | Run agent |
+| Checkout failure | Queued | System |
+| Operator cancellation before claim | Queued or held as observed | User |
+| Recovery call-off, exhaustion or stand-down before a block question | Queued or held as observed | System |
+
+Only the winner sends `run_changed` and `timeline_changed` and closes
+prompts for the committed session when a closer is installed. Executor
+settlement returns `Ok(true)` after branch discovery and any eligible
+comment wake under the driver lock. A lost condition returns `Ok(false)`
+and a failed write returns `Err`. Both skip all those effects. Follow-ups
+still use the existing enqueue rules. A failed stand-down also prevents
+the lead wake. These post-commit actions are not durable deliveries.
+A crash after commit can lose a push. Consumers can read the log independently.
 
 `cancel_run` is that door for a run with no live turn to interrupt, and the
 split is on **status**, not on whether a session was ever opened: a `Running`
@@ -582,55 +601,50 @@ at zero the same way.
 
 ### One dispatch per row — which is not guaranteed
 
-`claim_run` is scoped to
-`queued`, so two dispatches of one row collapse into one *execution* — but that
-is the claim, and the dispatcher does real work before it: it cuts the issue's
-worktree (`worktree::ensure`, a check-then-`git worktree add` that is not
-concurrency safe) and settles the row itself when that fails. Two dispatchers on
-one row therefore race on the checkout, and the loser settles `Failed` — which
-`settle_run` accepts, because it gates on `settled_at IS NULL` and not on
-status, even though the winner has since claimed the row and is executing it.
-The card would then show a git error while an agent is live, the winner's own
-settle would be a no-op, and the freed dedupe slot would let a comment wake or a
-retry put a second agent into the same worktree.
+The boot sweep and a live enqueue or restore can hand out the same row.
+Both dispatchers can prepare a checkout. The claim and a pre-claim failure
+both require `queued`. If the claim wins, a late checkout or session error
+cannot settle the executing row. If the failure wins first, the claim
+fails. The guard checks status because a requeued row retains its session.
 
-Since the dispatcher settles through `settle.rs` like everybody else, that
-losing settle now *announces* and writes its timeline entry. That makes the race
-more visible, not more likely: the row was already wrong, and a board that
-renders the wrong row faithfully is easier to diagnose than one that renders a
-stale right one.
+### Observing a run
 
-The callers narrow this; none of them removes it.
+Use [scoped Event Log readers](storage.md#reading-and-acknowledging).
+The producer is `project`, kind `IssueRunSettled`, version **1**.
+`project_event_scope(&project_id)` yields `project/<project_id>`.
+The deduplication key is the run ID and the subject is
+`issue_run_subject(&run_id)`. The payload has `project_id`, `issue_id`,
+`run_id`, `timeline_id` and `outcome` (`done`, `failed` or `cancelled`).
+The envelope's `occurred_at` is the settlement time. Raw diagnostics,
+checkout paths, prompts and session content stay outside the shared log.
 
-A **restore** is an edge — `set_project_archived`'s UPDATE is conditional on the
-state changing, so its `true` is the archived→live edge rather than "the row
-exists" — so it can only overlap a dispatcher that is mid-checkout right then.
-A **process start** is not an edge at all. The sweep comes up alongside the
-server (`gateway_cmd.rs` spawns it into the task tracker; the router is
-assembled after), and `resume_project_runs` hands out every `Queued` row
-`active_runs` returns with no filter on when the row was written. So a card
-filed into In Progress in the first seconds of a process — by an operator, by
-`issue_create`, by a cron-fired session — is dispatched by its own `enqueue` and
-again by the sweep, and the first dispatcher is still inside `dispatch::prepare`
-— `get_issue` → `comments_for_brief` → `worktree::prepare_for_issue`, which
-shells out to git. That window is 100 ms to seconds on a real repo, not
-microseconds.
+Coverage begins at the first committed settlement under this producer in
+each project. Its first matching log position is the earliest covered fact.
+There is no backfill. A pre-upgrade run can have a terminal ledger row
+without an event or timeline entry. Use the ledger for earlier history or
+label a report as partial. A previously queued run that settles after
+upgrade is covered.
 
-Two smaller shapes sit beside it: the restore one above, and the gap inside
-`resume_project_runs` between `set_project_archived` committing and `active_runs`
-reading — the board is writable across it, so a door into `enqueue` can write and
-dispatch a row the sweep's read then hands out again.
+For the step 10 watcher, trusted assembly must authorize the target before
+binding `ProjectManager::run_reader(&project_id)`. Hand the consumer only
+the resulting `ProjectRunReader`. Its `summary(&issue_id, &run_id)`
+checks the board, card number and IDs together in one snapshot. Missing,
+mismatched and archived targets return `Ok(None)`. Storage errors remain
+errors. The result names the card and attempt, status and settlement time.
+Held, queued and running rows remain unfinished. Recovery failures can
+report a resume or queue limit. Other nonempty failure details yield
+`Redacted`. Missing or redacted details are insufficient evidence for
+a diagnosis. Reading changes no read markers, checkpoints or execution state.
 
-Closing that means the row defending itself, and the cheap way is the failure
-path settling only a run **nobody has claimed**: a second store method whose
-`WHERE` carries `status = 'queued'` alongside `settled_at IS NULL`, called in
-place of `settle_run` at that one site in the dispatcher. The predicate has to
-be the status and not `session_id IS NULL` — a `queued` row keeps the session
-of the run it was rolled forward from, so an ownership test spelled that way
-would refuse to settle every resumed run whose checkout failed, and leave the
-card sitting queued with nobody on it and its dedupe slot held. Reordering the
-claim ahead of the checkout would work too, but the claim needs a session the
-router mints, so it is a real reordering rather than a `WHERE` clause.
+1. Authorize the exact target and capture the scoped log head. Persist that
+   activation position with the watch.
+2. Immediately reread the same run through the reader. This covers a result
+   already committed or racing registration. Consume positions after the
+   boundary and match all three IDs. Deduplicate the read and event by
+   watch and run ID.
+3. Check current watch authorization and visibility again before acting.
+   An event grants no access. Replay by subject is read-only. Keep each
+   live consumer's acknowledgement independent.
 
 ### Holds and release
 
@@ -1591,19 +1605,19 @@ door open; claiming it buys something today would be false.
 
 `baybo-agent` executes runs; it does not write boards. It holds an
 `Arc<ProjectManager>` and nothing under it — no `ProjectStore`, no
-`ProjectEvents` — so the set of board writes it can perform is exactly the two
-this crate offers it:
+`ProjectEvents` — so the set of board writes it can perform is bounded by
+this crate’s operations.
 
 | | What it does | Why it is one call and not three |
 | --- | --- | --- |
 | `start_run(run, session)` | Claims the row, announces the row's move to `running`, then says `RunStarted` on the card **once** | The claim is what stops two agents on one card, so nothing may say a run started without having won it. A re-claimed row is already on the card — the interruption between the two claims is the sweep's `RunInterrupted`, not a second "started". Only the *entry* is deduplicated: the state change is announced either way, or a resumed run renders as `queued` for the whole of its second life |
+| `finish_before_claim(event, outcome)` | Ends a queued run before claiming it | A session failure or recovered result must yield to another claimant |
 | `finish_run(run, checkout, briefed_at, outcome)` | Settles, surfaces the branch, then follows up on comments | The order is a rule: the branch is read before the follow-up because a follow-up enqueues another run against the same checkout, and the settle is first so a card whose branch cannot be read still stops shimmering |
 | `run_left_a_mark(run, briefed_at)` | Answers whether this run touched the card after it was briefed | The executor may say a run *failed* — it watched the turn — but not that it produced *nothing*, because it cannot see the card |
 
 `briefed_at` is handed straight back from `IssueRunEvent` — the executor carries
-it rather than deriving it, because it is the only record of when the run's
-brief was read and the ledger row's own two instants both fall on the wrong side
-of it. See the follow-up window below.
+it into the Turn input so that a re-delivery after a failed settlement
+can recover the original window. Older Turns use their creation time as a fallback. See the follow-up window below.
 
 `RunOutcome` is the whole of what the executor decides — it watched the turn, so
 `status`, `error` and `stopped_by_a_human` are its answers — and what those cost
@@ -2107,8 +2121,7 @@ signal would refetch every column to learn that somebody said something.
   the two bounds fired (`GaveUpOn`) — `resumes` alone cannot say, and an age
   give-up read as a resume give-up that somehow fired at zero.
   The count lives in `issue_runs.resumes` and not in a tally over timeline
-  entries: a timeline append is explicitly allowed to fail without failing the
-  thing it describes, so an events-derived counter undercounts on exactly the
+  entries. A `RunInterrupted` append may fail after requeue, so an events-derived counter undercounts on exactly the
   boot where the append failed — and the loop comes back.
 - **Archived is read-only for a board's contents** — issues, comments, the
   team, a retry, and starting a run — enforced in `writable_project`, which
@@ -2123,14 +2136,10 @@ signal would refetch every column to learn that somebody said something.
   board was shelved is left unsettled — not called off, as a finished card's is
   — and the restore hands it back out, on the archived→live edge and nowhere
   else.
-- **A queued row is executed once — not dispatched once.** The claim collapses
-  two dispatches into one execution, but only after both have cut the worktree
-  and either may have settled the row. The boot sweep hands out rows a live
-  enqueue is dispatching right now, so this is a known open shape rather than an
-  invariant; see "One dispatch per row" for the fix and where it belongs.
-- **A timeline append never fails the thing it describes.** Losing the note that
-  a card moved is bad; refusing the move because the note could not be written
-  is worse.
+- **One claimant per queued row.** Multiple dispatchers may prepare a
+  checkout. The first claim excludes pre-claim failures from settlement.
+- **Settlement requires its timeline entry.** Other best-effort notes,
+  including a card move, retain their existing failure behavior.
 - **A project's workdir may not overlap baybo's workspace**, in either
   direction, checked after canonicalisation because the sandbox resolves
   symlinks when it mounts. `work/` is the single exemption.

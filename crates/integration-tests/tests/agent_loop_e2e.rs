@@ -5526,6 +5526,7 @@ async fn an_issue_run_is_refused_a_tool_scoped_to_another_trigger() {
     harness
         .mailbox
         .send(AgentMessage::IssueRun {
+            briefed_at: chrono::Utc::now(),
             run_id: baybo_model::IssueRunId::generate(),
             number: 7,
             brief: "Check the dev server renders".into(),
@@ -5561,9 +5562,11 @@ async fn an_issue_run_executes_as_its_own_kind_of_turn() {
     });
 
     let run_id = baybo_model::IssueRunId::generate();
+    let briefed_at = chrono::Utc::now();
     harness
         .mailbox
         .send(AgentMessage::IssueRun {
+            briefed_at,
             run_id: run_id.clone(),
             number: 7,
             brief: "Fix the WS reconnect storm\n\nThe timer never clears.".into(),
@@ -5608,6 +5611,10 @@ async fn an_issue_run_executes_as_its_own_kind_of_turn() {
         .iter()
         .find(|t| t.input_kind() == baybo_turn::TurnInputKind::IssueRun)
         .expect("the run opened a turn of its own kind");
+    assert!(
+        matches!(&run_turn.input, baybo_turn::TurnInput::IssueRun(input)
+        if input.run_id == run_id && input.briefed_at == Some(briefed_at))
+    );
     assert!(
         run_turn.is_terminal(),
         "and it finished, so the waiter has an edge to settle on: {:?}",

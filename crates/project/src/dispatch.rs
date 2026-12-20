@@ -154,9 +154,12 @@ async fn prepare(config: &DispatchConfig, run: IssueRunRow) -> Option<IssueRunEv
                 // No checkout means no tool could have parked a prompt.
                 None,
                 &run,
-                IssueActor::System,
-                RunStatus::Failed,
-                Some(&e.to_string()),
+                baybo_store::project::RunSettlement {
+                    expected: RunStatus::Queued,
+                    actor: IssueActor::System,
+                    status: RunStatus::Failed,
+                    error: Some(e.to_string()),
+                },
             )
             .await
             {

@@ -1097,6 +1097,7 @@ async fn requeue_issue_run(harness: &AgentTestHarness) {
     harness
         .mailbox
         .send(baybo_agent::actor::AgentMessage::IssueRun {
+            briefed_at: chrono::Utc::now(),
             run_id: baybo_model::IssueRunId::generate(),
             number: 1,
             brief: "fix it".to_string(),
