@@ -10,9 +10,12 @@ import {
 import { entryModelIds } from '../../api/llm';
 import type { components } from '../../api/schema';
 import { useDismiss } from '../../components/useDismiss';
+import { EffortSlider } from './EffortSlider';
 import type { SessionModelPin } from './modelPin';
 
-type Entry = Pick<components['schemas']['LlmModelEntry'], 'name' | 'provider' | 'model' | 'model_list'>;
+type CatalogEntry = components['schemas']['LlmModelEntry'];
+type Entry = Pick<CatalogEntry, 'name' | 'provider' | 'model' | 'model_list' | 'reasoning_effort'>
+  & Partial<Pick<CatalogEntry, 'available_efforts'>>;
 
 export function ModelPicker({
   catalog,
@@ -34,20 +37,27 @@ export function ModelPicker({
 
   const { items, default_name: defaultName } = catalog;
   if (items.length === 0) return null;
-  if (current.llm === null && items.length === 1 && entryModelIds(items[0]).length === 1) return null;
 
   const activeName = current.llm ?? defaultName;
   const activeEntry = items.find((entry) => entry.name === activeName);
+  const levels = activeEntry?.available_efforts ?? [];
+  if (current.llm === null && items.length === 1 && entryModelIds(items[0]).length === 1
+    && levels.length === 0 && current.reasoning_effort === null) return null;
   const activeModel = current.model ?? activeEntry?.model ?? activeName;
   const label = current.llm === null
     ? `Default · ${activeModel}`
     : activeName === activeModel ? activeModel : `${activeModel} · ${activeName}`;
 
   function pick(llm: string | null, model: string | null) {
+    if (busy) return;
     close();
     trigger.current?.focus();
     if (current.llm === llm && current.model === model) return;
-    onSelect({ ...current, llm, model });
+    const target = items.find(entry => entry.name === (llm ?? defaultName));
+    const effort = current.reasoning_effort;
+    const unsupported = target?.name !== activeName && effort !== null
+      && target?.available_efforts?.includes(effort) === false;
+    onSelect({ llm, model, reasoning_effort: unsupported ? null : effort });
   }
 
   return (
@@ -64,63 +74,78 @@ export function ModelPicker({
       >
         {busy && <RiLoader4Line className="text-sm animate-spin shrink-0" />}
         <span className="font-medium truncate">{label}</span>
+        {current.reasoning_effort !== null && (
+          <span className="shrink-0 text-xs text-black">{current.reasoning_effort}</span>
+        )}
         <RiArrowDownSLine className="text-sm shrink-0" />
       </button>
       {panel !== 'closed' && (
         <div
           key={panel === 'entries' ? 'entries' : `models-${panel.name}`}
-          className="absolute right-0 bottom-full mb-2 z-20 w-72 max-h-[45vh] overflow-y-auto overscroll-contain bg-surface rounded-2xl shadow-panel p-1 text-[13px]"
+          className="absolute right-0 bottom-full mb-2 z-20 flex flex-col w-[min(380px,calc(100vw-5rem))] max-h-[45vh] bg-surface rounded-2xl shadow-panel p-1 text-[13px]"
         >
-          {panel === 'entries' ? (
-            <>
-              <Row
-                label={`Default · ${defaultName}`}
-                detail="Follow the global default"
-                selected={current.llm === null}
-                onClick={() => pick(null, null)}
-              />
-              <div className="my-1 border-t border-line" />
-              {items.map((entry) => (
+          <div className="min-h-0 overflow-y-auto overscroll-contain">
+            {panel === 'entries' ? (
+              <>
                 <Row
-                  key={entry.name}
-                  label={entry.name}
-                  detail={`${entry.provider} · ${entry.name === activeName ? activeModel : entry.model}`}
-                  selected={entry.name === current.llm}
-                  next
-                  onClick={() => setPanel(entry)}
+                  label={`Default · ${defaultName}`}
+                  detail="Follow the global default"
+                  selected={current.llm === null}
+                  onClick={() => pick(null, null)}
                 />
-              ))}
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                autoFocus
-                aria-label="Back to providers"
-                onClick={() => {
-                  setPanel('entries');
-                  trigger.current?.focus();
-                }}
-                className="sticky top-0 flex w-full items-center gap-1 border-b border-line bg-surface px-2 py-2 text-ink-soft hover:bg-hover rounded-t-xl"
-              >
-                <RiArrowLeftSLine className="shrink-0 text-base" />
-                <span className="truncate">{panel.name}</span>
-              </button>
-              {entryModelIds(panel).map((model) => (
+                <div className="my-1 border-t border-line" />
+                {items.map((entry) => (
+                  <Row
+                    key={entry.name}
+                    label={entry.name}
+                    detail={`${entry.provider} · ${entry.name === activeName ? activeModel : entry.model}`}
+                    selected={entry.name === current.llm}
+                    next
+                    onClick={() => setPanel(entry)}
+                  />
+                ))}
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  autoFocus
+                  aria-label="Back to providers"
+                  onClick={() => {
+                    setPanel('entries');
+                    trigger.current?.focus();
+                  }}
+                  className="sticky top-0 flex w-full items-center gap-1 border-b border-line bg-surface px-2 py-2 text-ink-soft hover:bg-hover rounded-t-xl"
+                >
+                  <RiArrowLeftSLine className="shrink-0 text-base" />
+                  <span className="truncate">{panel.name}</span>
+                </button>
+                {entryModelIds(panel).map((model) => (
+                  <Row
+                    key={model}
+                    label={model}
+                    detail={model === panel.model ? 'Entry default' : undefined}
+                    selected={panel.name === activeName && model === activeModel}
+                    onClick={() => pick(panel.name, model)}
+                  />
+                ))}
+                <div className="my-1 border-t border-line" />
                 <Row
-                  key={model}
-                  label={model}
-                  detail={model === panel.model ? 'Entry default' : undefined}
-                  selected={panel.name === activeName && model === activeModel}
-                  onClick={() => pick(panel.name, model)}
+                  label="Follow entry default"
+                  onClick={() => pick(panel.name, null)}
                 />
-              ))}
-              <div className="my-1 border-t border-line" />
-              <Row
-                label="Follow entry default"
-                onClick={() => pick(panel.name, null)}
-              />
-            </>
+              </>
+            )}
+          </div>
+          {(panel === 'entries' || panel.name === activeName)
+            && (levels.length > 0 || current.reasoning_effort !== null) && (
+            <EffortSlider
+              levels={levels}
+              inherited={activeEntry?.reasoning_effort}
+              effort={current.reasoning_effort}
+              busy={busy}
+              onChange={reasoning_effort => onSelect({ ...current, reasoning_effort })}
+            />
           )}
         </div>
       )}

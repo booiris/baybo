@@ -90,30 +90,13 @@ export const EMPTY_DRAFT: SessionDraft = Object.freeze({
   attachments: NO_ATTACHMENTS,
 });
 
-/** The bucket for the conversation-less `/chat` surface. That route is real
- *  (`App.tsx`) and its composer is fully typeable, and the window is not a
- *  flicker: the rail's own Chat link lands there, and so does hiding the last
- *  conversation. A matched `/chat/:sessionId` segment can never be empty, so
- *  the empty string cannot collide with a session id. */
-export const NO_SESSION_DRAFT_KEY = '';
-
-/** The one bucket that does NOT persist. It exists to carry what you typed into
- *  the conversation you are about to land in, which is a hand-off inside one
- *  visit; a stored copy turns it into a surprise — the row outlives the visit,
- *  and the next load's bootstrap redirect hands a sentence you typed days ago to
- *  whichever unrelated conversation happens to resolve first and be empty. Every
- *  draft that belongs to an actual conversation persists. */
-const persists = (key: string) => key !== NO_SESSION_DRAFT_KEY;
-
-export const draftKeyFor = (sessionId: string | undefined): string =>
-  sessionId ?? NO_SESSION_DRAFT_KEY;
-
 /** Whether a draft still holds anything. Deliberately NOT trimmed: the map is
  *  the textarea's source of truth, so treating whitespace as empty would delete
  *  the bucket mid-keystroke and erase the spaces as the user typed them. The
  *  send gate does the trimming (`hasContent`). */
 function isEmptyDraft(draft: SessionDraft | StoredDraft): boolean {
-  return draft.text.length === 0 && draft.attachments.length === 0 && draft.model === undefined;
+  return draft.text.length === 0 && draft.attachments.length === 0 && draft.model === undefined
+    && !('effort' in draft && draft.effort !== undefined);
 }
 
 export function draftAt(drafts: DraftMap, key: string): SessionDraft {
@@ -149,9 +132,7 @@ export function discardDraft(drafts: DraftMap, key: string): DraftMap {
   return rest;
 }
 
-/** Hand the no-session draft to the conversation the user lands in — but only
- *  when that conversation has nothing typed of its own. The source is never
- *  destroyed by a refusal: it stays put and is found again at `/chat`. */
+/** Preserve an unsent first message if creation succeeded but delivery failed. */
 export function adoptDraft(drafts: DraftMap, fromKey: string, toKey: string): DraftMap {
   if (fromKey === toKey) return drafts;
   const incoming = drafts[fromKey];
@@ -199,6 +180,7 @@ interface StoredDraft {
   // Existing drafts store the entry name in "model". Keep them readable.
   model?: string;
   modelId?: string;
+  effort?: string;
   attachments: { localId: string; filename: string; mime: string; size: number; blobId: string }[];
 }
 
@@ -207,6 +189,7 @@ function toStored(draft: SessionDraft): StoredDraft {
     text: draft.text,
     model: draft.model?.llm ?? undefined,
     modelId: draft.model?.model ?? undefined,
+    effort: draft.model?.reasoning_effort ?? undefined,
     attachments: draft.attachments.flatMap((a) =>
       a.status === 'ready'
         ? [
@@ -228,6 +211,7 @@ function isStoredDraft(v: unknown): v is StoredDraft {
   const d = v as Record<string, unknown>;
   if (typeof d.text !== 'string' || !Array.isArray(d.attachments)) return false;
   if (d.model !== undefined && typeof d.model !== 'string') return false;
+  if (d.effort !== undefined && typeof d.effort !== 'string') return false;
   if (d.modelId !== undefined && typeof d.modelId !== 'string') return false;
   return d.attachments.every((a: unknown) => {
     if (typeof a !== 'object' || a === null) return false;
@@ -245,9 +229,9 @@ function isStoredDraft(v: unknown): v is StoredDraft {
 function fromStored(stored: StoredDraft): SessionDraft {
   return {
     text: stored.text,
-    model: stored.model === undefined
+    model: stored.model === undefined && stored.effort === undefined
       ? undefined
-      : sessionModelPin({ last_llm: stored.model, last_model: stored.modelId }),
+      : sessionModelPin({ last_llm: stored.model, last_model: stored.modelId, last_effort: stored.effort }),
     attachments: stored.attachments.map((a) => ({ ...a, status: 'ready' })),
   };
 }
@@ -262,7 +246,7 @@ export function loadDrafts(): DraftMap {
       const raw = window.localStorage.key(i);
       if (raw === null || !raw.startsWith(DRAFT_KEY_PREFIX)) continue;
       const key = raw.slice(DRAFT_KEY_PREFIX.length);
-      if (!persists(key)) continue;
+      if (key === '') continue;
       // Per row, not around the sweep: one unparseable row must cost its own
       // conversation's draft and nobody else's.
       let stored: unknown;
@@ -284,7 +268,7 @@ export function loadDrafts(): DraftMap {
 }
 
 function persistDraft(key: string, draft: SessionDraft | undefined): void {
-  if (!persists(key)) return;
+  if (key === '') return;
   try {
     const stored = draft === undefined ? undefined : toStored(draft);
     if (stored === undefined || isEmptyDraft(stored)) {

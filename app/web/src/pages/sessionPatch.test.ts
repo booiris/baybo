@@ -147,7 +147,7 @@ describe('what the front of the list means, once bucketed', () => {
     const prev = [row('p1', { pinned: true }), row('p2', { pinned: true }), row('plain')];
     const buckets = bucketSessions(bumpSessionToFront(prev, 'p2'), reachable);
     expect(buckets.pinned.map((s) => s.session_id)).toEqual(['p2', 'p1']);
-    expect(buckets.uncategorized.map((s) => s.session_id)).toEqual(['plain']);
+    expect(buckets.recent.map((s) => s.session_id)).toEqual(['plain']);
   });
 
   it('lifts a foldered chat inside its own folder', () => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useLayoutEffect, useRef, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   RiAddLine,
@@ -11,6 +11,7 @@ import {
   RiStackLine,
   RiArrowRightSLine,
   RiArrowDownSLine,
+  RiArrowLeftLine,
   RiFolderAddLine,
   RiFolder3Line,
   RiFolderOpenLine,
@@ -27,6 +28,7 @@ import {
   useDraggable,
   useDroppable,
   pointerWithin,
+  closestCenter,
   type DragStartEvent,
   type DragEndEvent,
 } from '@dnd-kit/core';
@@ -47,23 +49,12 @@ import {
   bucketSessions,
   cronCollapseKey,
   cronGroupUnread,
-  resolveCollapsed,
   type CronGroup,
 } from './sessionBuckets';
 import { SearchPanel } from './SearchPanel';
 import { searchOpenHref } from './searchJump';
-
-// Chat zone 2: the session list sidebar (the global icon rail is zone 1, the
-// thread + floating composer is zone 3). A recency-ordered conversation list
-// of compact rows organised into a 2-level folder tree, plus lifted Pinned and
-// trailing Uncategorized buckets. Drag a chat onto a folder header to file it,
-// drag folders to reorder/nest; right-click for the full action set.
-//
-// It renders two kinds of group and they are NOT the same thing: user folders
-// (server rows — draggable, droppable, renameable, deletable) and **cron
-// groups** (derived from the session list — a recurring job's fires collapsed
-// under one header, with no CRUD, no drag, no drop, no context menu; see
-// `docs/cron-groups.md`).
+import { Activity, ViewLink, unreadLabel } from './SidebarNavigation';
+import { dayLabel, filterChats, useSidebarView, usePinOrder } from './sidebarViews';
 
 const MAX_DEPTH = 2;
 
@@ -71,16 +62,13 @@ const MAX_DEPTH = 2;
 // namespaced and parsed back on drag end.
 const CHAT_PREFIX = 'chat:';
 const FOLDER_PREFIX = 'folder:';
+const MOVE_TARGET_PREFIX = 'move:';
 const UNCATEGORIZED_DROP_ID = 'drop:uncategorized';
 
 /** The unread pill, shared by a chat row and a collapsed cron group's
  *  header (which sums the unread of the rows it is hiding). */
 const UNREAD_BADGE =
   'shrink-0 min-w-[20px] h-5 px-1.5 rounded-full bg-accent text-white text-[11px] font-medium flex items-center justify-center leading-none';
-
-function unreadLabel(count: number): string {
-  return `${count} unread message${count === 1 ? '' : 's'}`;
-}
 
 /** Cap the badge's digits — a half-hourly cron job racks up fires fast. */
 function unreadDigits(count: number): string {
@@ -91,6 +79,7 @@ type DragKind = { kind: 'chat'; id: string } | { kind: 'folder'; id: string } | 
 
 function parseDragId(raw: string): DragKind {
   if (raw.startsWith(CHAT_PREFIX)) return { kind: 'chat', id: raw.slice(CHAT_PREFIX.length) };
+  if (raw.startsWith(MOVE_TARGET_PREFIX)) return { kind: 'folder', id: raw.slice(MOVE_TARGET_PREFIX.length) };
   if (raw.startsWith(FOLDER_PREFIX)) return { kind: 'folder', id: raw.slice(FOLDER_PREFIX.length) };
   return null;
 }
@@ -126,6 +115,7 @@ interface RowRenameProps {
 }
 
 function SessionRow({
+  reorderable,
   session,
   active,
   hasPending,
@@ -141,6 +131,7 @@ function SessionRow({
   onRenameCommit,
   onRenameCancel,
 }: {
+  reorderable: boolean;
   session: SessionSummary;
   active: boolean;
   hasPending: boolean;
@@ -150,17 +141,11 @@ function SessionRow({
   depth: number;
 } & RowCallbacks &
   RowRenameProps) {
-  // A chat is a plain draggable, NOT a sortable: chat order is recency-driven
-  // (the conversation last spoken in leads), so dragging one must not reflow
-  // the list — it only lifts
-  // out to drop onto a folder. The floating preview is the DragOverlay; the
-  // source row just dims in place (no transform), so nothing slides around.
-  //
-  // A cron fire is not draggable at all: it groups by its job and its
-  // `folder_id` is ignored, so filing one would write a folder the sidebar
-  // never reads — a dead affordance. The context menu hides "Move to folder"
-  // on the same rows for the same reason.
-  const draggable = session.cron_job_id === undefined;
+  const draggable = session.cron_job_id === undefined || reorderable;
+  const { setNodeRef: setDropRef, isOver } = useDroppable({
+    id: CHAT_PREFIX + session.session_id,
+    disabled: !reorderable,
+  });
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
     id: `${CHAT_PREFIX}${session.session_id}`,
     disabled: !draggable,
@@ -213,7 +198,7 @@ function SessionRow({
   const age = relativeAge(session.last_active);
   const showAge = !showUnread && queueCount === 0 && !hasPending;
   return (
-    <div className={`group/row relative flex items-center rounded-xl transition-colors ${rowTone}`}>
+    <div ref={setDropRef} className={`${isOver && !isDragging ? 'ring-1 ring-accent' : ''} group/row relative flex items-center rounded-xl transition-colors ${rowTone}`}>
       <Link
         ref={setNodeRef}
         style={style}
@@ -239,7 +224,7 @@ function SessionRow({
           <RiChat1Line className={`text-[13px] shrink-0 ${active ? 'text-ink' : 'text-ink-soft'}`} aria-hidden />
         )}
         <span
-          className={`text-sm flex-1 truncate ${label ? '' : 'italic opacity-70'}`}
+          className={`text-sm flex-1 truncate ${label != null && label.length > 0 ? '' : 'italic opacity-70'}`}
           title={label ?? undefined}
         >
           {label ?? 'New conversation'}
@@ -275,8 +260,8 @@ function SessionRow({
           type="button"
           onClick={() => onTogglePin(session.session_id, !session.pinned)}
           className={iconBtn}
-          title={session.pinned ? 'Unpin from top' : 'Pin to top'}
-          aria-label={session.pinned ? 'Unpin conversation' : 'Pin conversation to top'}
+          title={session.pinned ? 'Unpin' : 'Pin'}
+          aria-label={session.pinned ? 'Unpin conversation' : 'Pin conversation'}
         >
           {session.pinned ? (
             <RiPushpin2Fill className="text-sm" />
@@ -310,14 +295,12 @@ function ChatDragPreview({ session }: { session: SessionSummary }) {
   );
 }
 
-/** Small divider label for the pinned / uncategorized blocks. */
-function SectionLabel({ children, action }: { children: ReactNode; action?: ReactNode }) {
+function SectionLabel({ children }: { children: ReactNode }) {
   return (
     <div className="px-2 pt-2 pb-0.5 flex items-center justify-between gap-2 select-none">
       <span className="text-[13px] font-medium text-ink-soft">
         {children}
       </span>
-      {action}
     </div>
   );
 }
@@ -325,6 +308,8 @@ function SectionLabel({ children, action }: { children: ReactNode; action?: Reac
 /** A folder header: drag handle (sortable), drop target (droppable), caret,
  *  folder icon, and name (or inline rename input). */
 function FolderHeader({
+  children,
+  onNewChat,
   folder,
   depth,
   collapsed,
@@ -336,6 +321,8 @@ function FolderHeader({
   onToggle,
   onContextMenu,
 }: {
+  children: ReactNode;
+  onNewChat: () => void;
   folder: Folder;
   depth: number;
   collapsed: boolean;
@@ -358,7 +345,7 @@ function FolderHeader({
   const style = {
     transform: CSS.Transform.toString(transform),
     transition,
-    paddingLeft: depth > 0 ? `${depth * 14 + 4}px` : '4px',
+    paddingLeft: `${depth * 14 + 4}px`,
     opacity: isDragging ? 0.4 : undefined,
   };
   return (
@@ -373,27 +360,6 @@ function FolderHeader({
         isOver ? 'border-accent bg-selected' : 'border-transparent hover:bg-hover'
       }`}
     >
-      <button
-        type="button"
-        onPointerDown={(e) => e.stopPropagation()}
-        onClick={onToggle}
-        className="shrink-0 flex items-center justify-center h-5 w-5 text-ink-soft hover:text-ink cursor-pointer"
-        title={collapsed ? 'Expand folder' : 'Collapse folder'}
-        aria-label={collapsed ? 'Expand folder' : 'Collapse folder'}
-      >
-        {collapsed ? (
-          <RiArrowRightSLine className="text-base" />
-        ) : (
-          <RiArrowDownSLine className="text-base" />
-        )}
-      </button>
-      <span className="shrink-0 cursor-grab active:cursor-grabbing flex items-center text-ink-soft" {...attributes} {...listeners}>
-        {collapsed ? (
-          <RiFolder3Line className="text-base" aria-hidden />
-        ) : (
-          <RiFolderOpenLine className="text-base" aria-hidden />
-        )}
-      </span>
       {renaming ? (
         <input
           autoFocus
@@ -412,14 +378,30 @@ function FolderHeader({
           className="flex-1 min-w-0 bg-surface border border-line rounded px-1.5 py-0.5 text-xs text-ink focus:outline-none focus:border-accent"
         />
       ) : (
-        <span
-          className="flex-1 min-w-0 truncate text-xs font-medium text-ink cursor-grab active:cursor-grabbing"
-          {...attributes}
-          {...listeners}
-          title={folder.name}
-        >
-          {folder.name}
-        </span>
+        <>
+          <button
+            {...attributes}
+            {...listeners}
+            type="button"
+            aria-expanded={!collapsed}
+            title={folder.name}
+            onClick={onToggle}
+            onKeyDown={event => {
+              if (event.key !== 'Enter') listeners?.onKeyDown(event);
+            }}
+            className="flex flex-1 min-w-0 items-center gap-1.5 text-sm text-ink py-0.5"
+          >
+            {collapsed ? <RiArrowRightSLine aria-hidden /> : <RiArrowDownSLine aria-hidden />}
+            {collapsed ? <RiFolder3Line aria-hidden /> : <RiFolderOpenLine aria-hidden />}
+            <span className="truncate text-left flex-1">{folder.name}</span>
+            {children}
+          </button>
+          <button type="button" onClick={onNewChat} title="New chat here"
+            aria-label={`New chat in ${folder.name}`}
+            className="rounded-md p-0.5 text-ink-soft hover:text-ink hover:bg-surface">
+            <RiAddLine />
+          </button>
+        </>
       )}
     </div>
   );
@@ -547,15 +529,10 @@ function NewFolderRow({
   );
 }
 
-/** The trailing Uncategorized bucket doubles as a drop target that clears a
- *  chat's folder (and promotes a dropped folder to top-level). */
-function UncategorizedDropZone({ children }: { children: ReactNode }) {
-  const { setNodeRef, isOver } = useDroppable({ id: UNCATEGORIZED_DROP_ID });
+function DropTarget({ id, children }: { id: string; children: ReactNode }) {
+  const { setNodeRef, isOver } = useDroppable({ id });
   return (
-    <div
-      ref={setNodeRef}
-      className={`rounded-md ${isOver ? 'bg-selected ring-1 ring-accent' : ''}`}
-    >
+    <div ref={setNodeRef} className={isOver ? 'rounded-xl bg-selected ring-1 ring-accent' : ''}>
       {children}
     </div>
   );
@@ -574,6 +551,7 @@ interface ChatMenuState {
 
 export function SessionSidebar({
   hidden = false,
+  onShow,
   sessions,
   activeSessionId,
   pendingIds,
@@ -593,6 +571,7 @@ export function SessionSidebar({
   onNewChatInFolder,
 }: {
   hidden?: boolean;
+  onShow: () => void;
   sessions: SessionSummary[];
   activeSessionId: string | null | undefined;
   pendingIds: ReadonlySet<string>;
@@ -616,8 +595,8 @@ export function SessionSidebar({
   onNewChatInFolder: (folderId: string) => void;
 }) {
   const queueCounts = useQueueCounts();
-  const { folders, collapsed } = useFolders();
-  const { toggleCollapse, ensureExpanded } = useFolderStore();
+  const { folders, expanded } = useFolders();
+  const { toggleExpansion, ensureExpanded } = useFolderStore();
   const navigate = useNavigate();
 
   // Sidebar-local: nothing above needs to know the sidebar is in search mode,
@@ -625,25 +604,12 @@ export function SessionSidebar({
   const [search, setSearch] = useState('');
   const searching = search.trim().length > 0;
 
-  // ── Buckets ────────────────────────────────────────────────────────────
-  // Pinned chats are lifted out of the tree entirely. Cron fires collapse into
-  // their job's group (ignoring folder_id). Everything else is grouped by
-  // folder_id; folder ids that no longer exist fall back to uncategorized so a
-  // stale folder_id never hides a chat. Incoming order is preserved within
-  // each bucket. Rules + precedence live in `sessionBuckets`.
   const folderById = useMemo(() => {
     const m = new Map<string, Folder>();
     for (const f of folders) m.set(f.id, f);
     return m;
   }, [folders]);
 
-  // Folder ids the tree walk can actually reach from a root within MAX_DEPTH:
-  // every top-level folder (depth 0) plus every folder whose parent is itself a
-  // top-level folder (depth 1). This inherently excludes dangling parents,
-  // cycles among non-top-level folders, and depth-≥2 grandchildren — folders
-  // that exist but render nowhere. A chat filed under such a folder must still
-  // surface, so bucketing keys "is this folder real?" off reachability, not
-  // mere existence, and falls the chat back to Uncategorized otherwise.
   const reachableFolderIds = useMemo(() => {
     const topLevel = new Set<string>();
     for (const f of folders) {
@@ -656,7 +622,7 @@ export function SessionSidebar({
     return reachable;
   }, [folders]);
 
-  const { pinned, cronGroups, chatsByFolder, uncategorized } = useMemo(
+  const { recent, pinned, cronGroups, chatsByFolder, ungroupedFires } = useMemo(
     () => bucketSessions(sessions, reachableFolderIds),
     [sessions, reachableFolderIds],
   );
@@ -681,24 +647,38 @@ export function SessionSidebar({
     [childFolders],
   );
 
-  // ── Auto-expand the active chat's group ──────────────────────────────────
-  // Its folder path, or — for a cron fire — the cron group holding it. A cron
-  // fire never consults `folder_id`, so the two are mutually exclusive.
-  const activeSession = sessions.find((s) => s.session_id === activeSessionId);
-  const activeVisible = activeSession && !activeSession.pinned ? activeSession : undefined;
-  const activeFolderId = activeVisible?.cron_job_id ? undefined : activeVisible?.folder_id;
-  const activeCronJobId = activeVisible?.cron_job_title ? activeVisible.cron_job_id : undefined;
+  const { view, select, nav, filter, setFilter, page } = useSidebarView(searching);
+  const { ordered, reorder } = usePinOrder(pinned);
+  const title = view === 'folders' ? 'Folders' : 'Scheduled';
+  const searchInput = useRef<HTMLInputElement>(null);
+  const focusOnShow = useRef(false);
+  function selectSearch() {
+    searchInput.current?.focus();
+    searchInput.current?.select();
+  }
+
+  useLayoutEffect(() => {
+    if (!hidden && focusOnShow.current) {
+      focusOnShow.current = false;
+      selectSearch();
+    }
+  }, [hidden]);
+
   useEffect(() => {
-    if (!activeFolderId) return;
-    const folder = folderById.get(activeFolderId);
-    if (!folder) return;
-    const path = folder.parent_id ? [folder.parent_id, folder.id] : [folder.id];
-    ensureExpanded(path);
-  }, [activeFolderId, folderById, ensureExpanded]);
-  useEffect(() => {
-    if (!activeCronJobId) return;
-    ensureExpanded([cronCollapseKey(activeCronJobId)]);
-  }, [activeCronJobId, ensureExpanded]);
+    function focusSearch(e: KeyboardEvent) {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'k'
+        || e.defaultPrevented || e.isComposing || document.querySelector('dialog[open]')) return;
+      e.preventDefault();
+      if (hidden) {
+        focusOnShow.current = true;
+        onShow();
+      } else {
+        selectSearch();
+      }
+    }
+    window.addEventListener('keydown', focusSearch);
+    return () => window.removeEventListener('keydown', focusSearch);
+  }, [hidden, onShow]);
 
   // ── Inline create / rename state ─────────────────────────────────────────
   // `creatingIn`: undefined = no create open; null = a top-level create;
@@ -789,8 +769,7 @@ export function SessionSidebar({
         if (overParsed?.kind === 'folder') {
           onAssignFolder(src.id, overParsed.id);
         }
-        // Dropping a chat over another chat is ignored — chat order is
-        // recency-driven, not hand-arrangeable.
+        if (overParsed?.kind === 'chat') reorder(src.id, overParsed.id);
         return;
       }
 
@@ -829,7 +808,7 @@ export function SessionSidebar({
       if (folderHasChildren(dragged.id)) return;
       onMoveFolder(dragged.id, target.id);
     },
-    [folderById, childFolders, folderHasChildren, onAssignFolder, onMoveFolder, onReorderFolders],
+    [folderById, childFolders, folderHasChildren, onAssignFolder, onMoveFolder, onReorderFolders, reorder],
   );
 
   // ── Render helpers ───────────────────────────────────────────────────────
@@ -837,6 +816,7 @@ export function SessionSidebar({
     (s: SessionSummary, depth: number) => (
       <SessionRow
         key={s.session_id}
+        reorderable={view === 'recent' && s.pinned}
         session={s}
         active={s.session_id === activeSessionId}
         hasPending={pendingIds.has(s.session_id)}
@@ -854,6 +834,7 @@ export function SessionSidebar({
       />
     ),
     [
+      view,
       activeSessionId,
       pendingIds,
       queueCounts,
@@ -867,69 +848,181 @@ export function SessionSidebar({
     ],
   );
 
-  const renderFolderSubtree = useCallback(
-    (folder: Folder, depth: number): ReactNode => {
-      const folderCollapsed = resolveCollapsed(collapsed, folder.id);
-      const directChats = chatsByFolder.get(folder.id) ?? [];
-      const subFolders = depth + 1 < MAX_DEPTH ? (childFolders.get(folder.id) ?? []) : [];
-      return (
-        <div key={folder.id} className="flex flex-col">
-          <FolderHeader
-            folder={folder}
-            depth={depth}
-            collapsed={folderCollapsed}
-            renaming={renamingId === folder.id}
-            renameDraft={renameDraft}
-            onRenameDraft={setRenameDraft}
-            onRenameCommit={commitRename}
-            onRenameCancel={cancelRename}
-            onToggle={() => toggleCollapse(folder.id)}
-            onContextMenu={openFolderMenu}
+  const term = filter.trim().toLowerCase();
+  const sortedFolders = useMemo(() => (childFolders.get(null) ?? []).flatMap(
+    f => [f, ...(childFolders.get(f.id) ?? [])],
+  ), [childFolders]);
+  const scheduled = useMemo(() => cronGroups.flatMap(g => g.sessions).concat(ungroupedFires), [cronGroups, ungroupedFires]);
+  const filed = useMemo(() => [...chatsByFolder.values()].flat(), [chatsByFolder]);
+  const [foldedMatches, setFoldedMatches] = useState(new Set<string>());
+  const matches = useMemo(() => {
+    const results = new Map<string, SessionSummary[]>();
+    if (term) {
+      for (const folder of sortedFolders) {
+        const rows = chatsByFolder.get(folder.id) ?? [];
+        const hits = folder.name.toLowerCase().includes(term) ? rows : filterChats(rows, term);
+        if (hits === rows || hits.length > 0) results.set(folder.id, hits);
+      }
+    }
+    return results;
+  }, [term, sortedFolders, chatsByFolder]);
+  const visibleFolders = term ? sortedFolders.filter(f => matches.has(f.id)) : topLevelFolders;
+  const renderFolderSubtree = (folder: Folder, depth: number): ReactNode => {
+    const folderCollapsed = term ? foldedMatches.has(folder.id) : !expanded.has(folder.id);
+    const directChats = matches.get(folder.id) ?? chatsByFolder.get(folder.id) ?? [];
+    const children = depth + 1 < MAX_DEPTH && !term ? (childFolders.get(folder.id) ?? []) : [];
+    return (
+      <div key={folder.id}>
+        <FolderHeader
+          folder={folder}
+          depth={depth}
+          collapsed={folderCollapsed}
+          onNewChat={() => onNewChatInFolder(folder.id)}
+          renaming={renamingId === folder.id}
+          renameDraft={renameDraft}
+          onRenameDraft={setRenameDraft}
+          onRenameCommit={commitRename}
+          onRenameCancel={cancelRename}
+          onToggle={() => {
+            if (!term) return toggleExpansion(folder.id);
+            setFoldedMatches(prev => {
+              const next = new Set(prev);
+              if (!next.delete(folder.id)) next.add(folder.id);
+              return next;
+            });
+          }}
+          onContextMenu={openFolderMenu}
+        >
+          <Activity sessions={directChats} pendingIds={pendingIds} />
+        </FolderHeader>
+        {!folderCollapsed && children.map(child => renderFolderSubtree(child, depth + 1))}
+        {!folderCollapsed && (directChats.length > 0 || children.length === 0)
+          && renderChats(directChats, `folder:${folder.id}`, depth + 1)}
+        {creatingIn === folder.id && (
+          <NewFolderRow
+            depth={depth + 1}
+            onCommit={(name) => {
+              onCreateFolder(name, folder.id);
+              setCreatingIn(undefined);
+            }}
+            onCancel={() => setCreatingIn(undefined)}
           />
-          {!folderCollapsed ? (
-            <div className="flex flex-col gap-0.5">
-              {/* Sub-folders first, then the folder's loose chats. */}
-              {subFolders.map((sf) => renderFolderSubtree(sf, depth + 1))}
-              {creatingIn === folder.id ? (
-                <NewFolderRow
-                  depth={depth + 1}
-                  onCommit={(name) => {
-                    onCreateFolder(name, folder.id);
-                    setCreatingIn(undefined);
-                  }}
-                  onCancel={() => setCreatingIn(undefined)}
-                />
-              ) : null}
-              {directChats.map((s) => renderChatRow(s, depth + 1))}
-            </div>
-          ) : null}
-        </div>
-      );
-    },
-    [
-      collapsed,
-      chatsByFolder,
-      childFolders,
-      renamingId,
-      renameDraft,
-      commitRename,
-      cancelRename,
-      toggleCollapse,
-      openFolderMenu,
-      creatingIn,
-      onCreateFolder,
-      renderChatRow,
-    ],
-  );
+        )}
+      </div>
+    );
+  };
 
-  // Only FOLDERS are sortable (reorder within a sibling group). Chats are
-  // plain draggables and deliberately stay OUT of the SortableContext, so
-  // dragging a chat — or a folder — never reflows the chat rows.
-  const allSortableIds = useMemo(() => {
-    const ids: string[] = [];
-    for (const f of folders) ids.push(`${FOLDER_PREFIX}${f.id}`);
-    return ids;
-  }, [folders]);
+  function renderChats(rows: SessionSummary[], groupKey?: string, depth = 0) {
+    const { items, remaining, more } = page(rows, groupKey);
+    const today = new Date();
+    let previous = '';
+    return (
+      <>
+        {items.length === 0 && (
+          <div className="py-6 text-sm text-center text-ink-soft">
+            {term ? 'No matches.' : 'No conversations yet.'}
+          </div>
+        )}
+        {items.map(s => {
+          const label = view === 'recent' ? dayLabel(s.last_active, today) : '';
+          const heading = label !== previous;
+          previous = label;
+          return (
+            <Fragment key={s.session_id}>
+              {heading && <SectionLabel>{label}</SectionLabel>}
+              {renderChatRow(s, depth)}
+            </Fragment>
+          );
+        })}
+        {remaining > 0 && (
+          <button type="button" onClick={more}
+            className="w-full py-2 text-xs font-medium text-accent rounded-xl hover:bg-hover">
+            Show more ({remaining} remaining)
+          </button>
+        )}
+      </>
+    );
+  }
+
+  function renderView() {
+    if (view === 'recent') {
+      return (
+        <>
+          <div className="sticky -top-2 z-10 bg-canvas pt-2 -mt-2 pb-2 mb-2 border-b border-line">
+            <ViewLink name="Folders" icon={<RiFolder3Line />} onOpen={() => select('folders')}>
+              <Activity sessions={filed} count={sortedFolders.length} pendingIds={pendingIds} />
+            </ViewLink>
+            <ViewLink name="Scheduled" icon={<RiTimeLine />} onOpen={() => select('scheduled')}>
+              <Activity sessions={scheduled} count={cronGroups.length + ungroupedFires.length} pendingIds={pendingIds} />
+            </ViewLink>
+          </div>
+          {ordered.length > 0 && (
+            <section aria-label="Pinned" className="border-b border-line mb-2 pb-2">
+              <h2 className="px-2 py-1 text-sm font-medium text-ink">Pinned</h2>
+              <div className="max-h-[28vh] overflow-y-auto">{ordered.map(s => renderChatRow(s, 0))}</div>
+            </section>
+          )}
+          {(recent.length > 0 || ordered.length === 0) && (
+            <>
+              <h2 className="px-2 pt-1 text-sm font-medium text-ink">Recent</h2>
+              {renderChats(recent)}
+            </>
+          )}
+        </>
+      );
+    }
+    if (view === 'folders') {
+      return (
+        <SortableContext items={sortedFolders.map(f => FOLDER_PREFIX + f.id)} strategy={verticalListSortingStrategy}>
+          {creatingIn === null && (
+            <NewFolderRow
+              depth={0}
+              onCommit={(name) => {
+                onCreateFolder(name);
+                setCreatingIn(undefined);
+              }}
+              onCancel={() => setCreatingIn(undefined)}
+            />
+          )}
+          {visibleFolders.length === 0 && creatingIn !== null && (
+            <div className="text-center py-4 text-sm text-ink-soft">
+              {term ? 'No matches.' : 'No folders yet.'}
+            </div>
+          )}
+          {visibleFolders.map(f => renderFolderSubtree(f, 0))}
+          {dragging?.kind === 'folder' && (
+            <DropTarget id={UNCATEGORIZED_DROP_ID}>
+              <div className="px-2 py-2 text-sm text-ink-soft">Move to top level</div>
+            </DropTarget>
+          )}
+        </SortableContext>
+      );
+    }
+    if (scheduled.length === 0) {
+      return <div className="text-center py-6 text-sm text-ink-soft">No scheduled conversations.</div>;
+    }
+    return (
+      <>
+        {cronGroups.map(group => {
+          const key = cronCollapseKey(group.jobId);
+          const groupCollapsed = !expanded.has(key);
+          return (
+            <div key={key}>
+              <CronGroupHeader
+                group={group}
+                collapsed={groupCollapsed}
+                unread={cronGroupUnread(group)}
+                onToggle={() => toggleExpansion(key)}
+                onTogglePin={onToggleCronPin}
+              />
+              {!groupCollapsed && renderChats(group.sessions, key, 1)}
+            </div>
+          );
+        })}
+        {ungroupedFires.length > 0 && renderChats(ungroupedFires)}
+      </>
+    );
+  }
 
   const draggingSession =
     dragging?.kind === 'chat'
@@ -942,14 +1035,14 @@ export function SessionSidebar({
     <aside
       id="conversation-sidebar"
       hidden={hidden}
-      className="w-[clamp(232px,19vw,272px)] border-r border-line flex flex-col bg-canvas shrink-0"
+      className="relative w-[clamp(232px,19vw,272px)] border-r border-line flex flex-col bg-canvas shrink-0"
     >
       <div className="px-3 pt-3 pb-1 flex flex-col gap-2">
         <button
           type="button"
-          onClick={onNewChat}
+          onClick={() => { select('recent'); setSearch(''); onNewChat(); }}
           disabled={creating}
-          className="w-full flex items-center justify-center gap-2 pl-3 pr-11 h-[38px] bg-surface text-ink border border-line rounded-xl text-sm hover:bg-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          className="w-full flex items-center justify-center gap-2 px-3 h-[38px] bg-surface text-ink border border-line rounded-xl text-sm hover:bg-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         >
           <RiAddLine className="text-lg" />
           New chat
@@ -961,11 +1054,22 @@ export function SessionSidebar({
               can't be styled to match and doesn't fire our Escape handling. */}
           <input
             type="text"
+            ref={searchInput}
+            aria-keyshortcuts="Control+k Meta+k"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
               if (e.key === 'Escape') setSearch('');
+              if (searching && (e.key === 'ArrowDown' || e.key === 'Enter')) {
+                const result = nav.current?.querySelector('button');
+                if (!result) return;
+                e.preventDefault();
+                if (e.key === 'Enter') result.click();
+                else result.focus();
+              }
             }}
+            title="Search conversations (Ctrl/⌘ K)"
             placeholder="Search conversations"
             aria-label="Search titles and messages"
             className="w-full pl-9 pr-7 h-9 bg-hover border border-transparent rounded-xl text-[13px] placeholder:text-ink-soft focus:outline-none focus:bg-surface focus:border-accent"
@@ -982,130 +1086,92 @@ export function SessionSidebar({
           ) : null}
         </div>
       </div>
-      <nav className="flex-1 overflow-auto px-2 py-2 flex flex-col gap-1">
-        {searching ? (
-          // Search replaces the tree rather than filtering it: results are a
-          // flat, cross-session, relevance-ordered list, and folders/pin/drag
-          // are meaningless over them. Clearing the box restores the tree.
-          <SearchPanel
-            query={search}
-            activeSessionId={activeSessionId}
-            onOpen={(id, ordinal) => navigate(searchOpenHref(id, ordinal, search))}
-          />
-        ) : loading ? (
-          <div className="flex justify-center py-6 text-ink-soft">
-            <RiLoader4Line className="text-2xl animate-spin" />
+      {!searching && view !== 'recent' && (
+        <div className="px-3 pt-2">
+          <div className="flex items-center gap-2 mb-2">
+            <button type="button" onClick={() => select('recent')}
+              aria-label={`Back to recent from ${title}`}
+              className="flex flex-1 items-center gap-2 p-1.5 rounded-lg text-sm font-medium text-ink hover:bg-hover">
+              <RiArrowLeftLine className="text-ink-soft" aria-hidden />
+              {title}
+            </button>
+            {view === 'folders' && (
+              <button type="button" title="New folder" aria-label="New folder"
+                className="p-1 rounded-lg hover:bg-hover text-ink-soft"
+                onClick={() => { setFilter(''); setCreatingIn(null); }}>
+                <RiFolderAddLine />
+              </button>
+            )}
           </div>
-        ) : sessions.length === 0 && folders.length === 0 ? (
-          <div className="text-center text-ink-soft text-sm py-6">
-            No conversations yet.
+          {view !== 'scheduled' && (
+            <input type="search" value={filter}
+              placeholder="Filter folders and chats"
+              aria-label="Filter folders and chats"
+              onChange={e => { setFoldedMatches(new Set()); setFilter(e.target.value); }}
+              onKeyDown={e => { if (e.key === 'Escape') setFilter(''); }}
+              className="w-full h-8 bg-surface rounded-lg border border-line px-2.5 text-[13px] focus:outline-none focus:border-accent" />
+          )}
+        </div>
+      )}
+      <DndContext
+        sensors={sensors}
+        collisionDetection={args => args.pointerCoordinates ? pointerWithin(args) : closestCenter(args)}
+        onDragStart={onDragStart}
+        onDragEnd={onDragEnd}
+        onDragCancel={() => setDragging(null)}
+      >
+        {draggingSession && draggingSession.cron_job_id === undefined && (
+          <div className="absolute top-3 left-full z-40 w-56 max-h-[90%] overflow-auto rounded-xl border border-line bg-surface p-2 shadow-panel">
+            <SectionLabel>Move to folder</SectionLabel>
+            <DropTarget id={UNCATEGORIZED_DROP_ID}>
+              <div className="px-2 py-1.5 text-sm">Remove from folder</div>
+            </DropTarget>
+            {sortedFolders.map(f => (
+              <DropTarget key={f.id} id={MOVE_TARGET_PREFIX + f.id}>
+                <div className={`py-1.5 text-sm truncate ${f.parent_id !== undefined ? 'pl-6' : 'pl-2'}`}>{f.name}</div>
+              </DropTarget>
+            ))}
           </div>
-        ) : (
-          <DndContext
-            sensors={sensors}
-            collisionDetection={pointerWithin}
-            onDragStart={onDragStart}
-            onDragEnd={onDragEnd}
-            onDragCancel={() => setDragging(null)}
-          >
-            <SortableContext items={allSortableIds} strategy={verticalListSortingStrategy}>
-              {pinned.length > 0 ? (
-                <>
-                  <SectionLabel>Pinned</SectionLabel>
-                  {pinned.map((s) => renderChatRow(s, 0))}
-                </>
-              ) : null}
-
-              <SectionLabel
-                action={
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCreatingIn(null);
-                      ensureExpanded([]);
-                    }}
-                    className="flex items-center justify-center h-5 w-5 rounded text-ink-soft hover:bg-white hover:text-ink cursor-pointer"
-                    title="New folder"
-                    aria-label="New folder"
-                  >
-                    <RiFolderAddLine className="text-xs" />
-                  </button>
-                }
-              >
-                Folders
-              </SectionLabel>
-              {creatingIn === null ? (
-                <NewFolderRow
-                  depth={0}
-                  onCommit={(name) => {
-                    onCreateFolder(name);
-                    setCreatingIn(undefined);
-                  }}
-                  onCancel={() => setCreatingIn(undefined)}
-                />
-              ) : null}
-              {topLevelFolders.length === 0 && creatingIn !== null ? (
-                <div className="px-3 py-1 text-[11px] text-ink-soft italic">
-                  No folders yet.
-                </div>
-              ) : null}
-              {topLevelFolders.map((f) => renderFolderSubtree(f, 0))}
-
-              {/* Cron groups sit after the user's folders and before
-                  Uncategorized: they render like a top-level folder (one
-                  header + indented chats) but carry no `position`, so
-                  interleaving them would reshuffle a folder order the user
-                  chose. They are outside the Uncategorized drop zone — a group
-                  is not a drop target and its members' `folder_id` is never
-                  read. */}
-              {cronGroups.map((group) => {
-                const key = cronCollapseKey(group.jobId);
-                const groupCollapsed = resolveCollapsed(collapsed, key);
-                return (
-                  <div key={key} className="flex flex-col">
-                    <CronGroupHeader
-                      group={group}
-                      collapsed={groupCollapsed}
-                      unread={cronGroupUnread(group)}
-                      onToggle={() => toggleCollapse(key)}
-                      onTogglePin={onToggleCronPin}
-                    />
-                    {!groupCollapsed ? (
-                      <div className="flex flex-col gap-0.5">
-                        {group.sessions.map((s) => renderChatRow(s, 1))}
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-
-              <UncategorizedDropZone>
-                <SectionLabel>Uncategorized</SectionLabel>
-                {uncategorized.length > 0 ? (
-                  uncategorized.map((s) => renderChatRow(s, 0))
-                ) : (
-                  <div className="px-3 py-1.5 text-[11px] text-ink-soft italic select-none">
-                    Drop a chat here to remove its folder.
-                  </div>
-                )}
-              </UncategorizedDropZone>
-            </SortableContext>
-
-            <DragOverlay>
-              {draggingSession ? (
-                <ChatDragPreview session={draggingSession} />
-              ) : draggingFolder ? (
-                <div className="flex items-center gap-1.5 px-2 py-1 rounded-md border border-line bg-surface shadow-card w-[220px]">
-                  <RiFolder3Line className="text-base text-ink-soft shrink-0" aria-hidden />
-                  <span className="text-xs font-medium truncate">
-                    {draggingFolder.name}
-                  </span>
-                </div>
-              ) : null}
-            </DragOverlay>
-          </DndContext>
         )}
-      </nav>
+        <nav ref={nav} className={`flex-1 min-h-0 overflow-auto px-2 py-2 ${searching ? 'space-y-1' : ''}`}
+          onKeyDown={e => {
+            if (!searching || e.nativeEvent.isComposing) return;
+            if (e.key === 'Escape') {
+              setSearch('');
+              searchInput.current?.focus();
+            }
+            if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+            e.preventDefault();
+            const buttons = Array.from(e.currentTarget.querySelectorAll('button'));
+            const index = buttons.findIndex(b => b === e.target);
+            if (e.key === 'ArrowUp' && index === 0) searchInput.current?.focus();
+            else buttons[index + (e.key === 'ArrowDown' ? 1 : -1)]?.focus();
+          }}>
+          {searching ? (
+            <SearchPanel
+              query={search}
+              activeSessionId={activeSessionId}
+              onOpen={(id, ordinal) => navigate(searchOpenHref(id, ordinal, search))}
+            />
+          ) : loading ? (
+            <div className="flex justify-center py-6 text-ink-soft">
+              <RiLoader4Line className="text-2xl animate-spin" />
+            </div>
+          ) : renderView()}
+        </nav>
+        <DragOverlay>
+          {draggingSession ? (
+            <ChatDragPreview session={draggingSession} />
+          ) : draggingFolder ? (
+            <div className="flex items-center gap-1.5 px-2 py-1 rounded-md border border-line bg-surface shadow-card w-[220px]">
+              <RiFolder3Line className="text-base text-ink-soft shrink-0" aria-hidden />
+              <span className="text-xs font-medium truncate">
+                {draggingFolder.name}
+              </span>
+            </div>
+          ) : null}
+        </DragOverlay>
+      </DndContext>
 
       {folderMenu ? (
         <FolderContextMenu
@@ -1116,7 +1182,7 @@ export function SessionSidebar({
           onNewChatHere={() => onNewChatInFolder(folderMenu.folder.id)}
           onNewSubfolder={() => {
             setCreatingIn(folderMenu.folder.id);
-            ensureExpanded([folderMenu.folder.id]);
+            ensureExpanded(folderMenu.folder.id);
           }}
           onDelete={() => onDeleteFolder(folderMenu.folder.id)}
           onClose={() => setFolderMenu(null)}

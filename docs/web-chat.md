@@ -30,19 +30,19 @@ called out where they apply.
 
 ## Conversation list & sidebar
 
-The chat sidebar (`app/web/src/pages/chat/SessionSidebar.tsx`) is "zone 2" of the three-zone `/chat` layout (zone 1 = the global icon rail, zone 3 = thread + composer). It is a `bg-canvas` column sized to `clamp(232px, 19vw, 272px)` rendered from `ChatPage` (`app/web/src/pages/ChatPage.tsx`, around line 2192) with the full `SessionSummary[]` list, the active session id, the set of sessions with a pending approval, and a bundle of mutation callbacks. The list itself is a recency-ordered set of compact single-line rows organised into a two-level folder tree, with a lifted `Pinned` block on top and a trailing `Uncategorized` bucket. Folder mechanics (drag-and-drop filing, the tree, context menus) are documented separately; this section covers the per-conversation row behavior and the list's live-update model.
+The conversation sidebar (`app/web/src/pages/chat/SessionSidebar.tsx`) sits between the icon rail and the thread. Its home view links to **Folders** and **Scheduled** above an always-open **Pinned** section and the **Recent** list. Recent shows unpinned ordinary conversations from across all folders in user-message order, grouped by local date. Pinned scrolls independently beyond 28% of the viewport height. Scheduled contains recurring job groups and any ungroupable fires, except individually pinned fires. The shortcuts show counts, blue dots for unread messages and amber dots for pending requests.
 
 ### New-chat button
 
-The sidebar’s **New chat** button opens a local draft at `/chat?new`. Clicking again returns to the same draft. **New chat here** uses `/chat?new=<folder id>` for an independent draft in each folder. Neither action creates a session or adds a sidebar row.
+The bare `/chat` route and **New chat** share the local draft at `/chat?new`. Neither selects or marks any existing conversation read. A direct `/chat/<id>` link opens that conversation without changing the sidebar view or expanding folders or scheduled groups. **New chat here** uses `/chat?new=<folder id>` for an independent draft in each folder. No session is created until the first send.
 
 On the first nonempty send, `sendFirstMessage` calls `POST /v1/chat/sessions` once, applies the folder and selected model, then sends through the existing WebSocket path. The sidebar reconciles the response with any earlier Created broadcast. The session URL replaces the draft URL only if the user is still there. A failed create keeps the local draft for retry. If creation succeeds but the model cannot be applied or the socket is unavailable, the unsent draft moves to that session so a retry reuses it.
 
-### List ordering: most-recent user message first, with pinned lifted out
+### List ordering
 
 Incoming server order is newest-first, and the one live update that reorders the list is a **user-authored message**: the conversation the user just spoke in moves to the front, whether they typed it in this tab, in another tab, or on the phone. Everything else merges in place. `applySessionPatch` and `applySessionActivity` both merge fields onto the existing row by index and explicitly leave position untouched — a title patch, a pin, or an assistant reply must not reshuffle the list under the user. The move itself is one three-line helper, `bumpSessionToFront`, called from exactly two places: `applySessionUserMessage` (this tab's sends and the inbound user echoes) and the `source === 'user'` arm of the `session_activity` handler — the latter being the *only* signal for a session this tab isn't subscribed to, since the user echo reaches subscribers alone. A genuinely new session (a patch for an unknown `session_id` carrying `created_at` + `last_active`) is **prepended**. `/stop` counts as a user message here, as it already does for the preview text — it is typed by the user, echoed as a user bubble, and reaches every client's pulse — with one consequence worth knowing: the router answers a stop *before* it touches `last_active` (`crates/agent/src/actor/router/user_input.rs`), so a stop is the one raise the server does not record, and the row settles back into `last_active` order at the next refetch.
 
-The bump agrees with the server instead of fighting it, which is why it needs no client-side clock: `GET /v1/chat/sessions` sorts `last_active DESC` (`crates/storage/src/sqlite/session.rs`) and the gateway touches `last_active` on user input (`crates/agent/src/actor/router/user_input.rs`), so the next refetch reproduces the same order. `bumpSessionToFront` therefore moves position only and writes no field — no `last_active` on a live row is ever client-invented: `applySessionActivity` projects the server-stamped `at` off the pulse that comes back for the same message, and `applySessionPatch` merges whatever a full Created/unhide patch carries — both of them the server's own value. (The one locally stamped timestamp is the one a chat created in this tab is born with, until that Created patch lands on it.) Within `SessionSidebar`, the rows are then bucketed (`useMemo`, ~511): every `pinned` session is lifted entirely out of the folder tree into the top `Pinned` block; non-pinned sessions are grouped by `folder_id`; a session whose `folder_id` points at a folder that isn't *reachable* in the rendered tree (dangling parent, cycle, or depth ≥ 2 grandchild) falls back to `Uncategorized` rather than vanishing. Bucketing preserves the incoming order within each block, so "front of the list" means front of the row's own block: a pinned chat tops the `Pinned` block, a foldered chat tops its folder's chats, and a cron fire tops its group. A cron *group* has no array position at all — it sorts by its newest member's `last_active` — so a user reply into a fire floats the whole group only once the server's activity pulse lands. The `Pinned` block only renders when at least one session is pinned.
+The bump agrees with the server instead of fighting it, which is why it needs no client-side clock: `GET /v1/chat/sessions` sorts `last_active DESC` (`crates/storage/src/sqlite/session.rs`) and the gateway touches `last_active` on user input (`crates/agent/src/actor/router/user_input.rs`), so the next refetch reproduces the same order. `bumpSessionToFront` therefore moves position only and writes no field — no `last_active` on a live row is ever client-invented: `applySessionActivity` projects the server-stamped `at` off the pulse that comes back for the same message, and `applySessionPatch` merges whatever a full Created/unhide patch carries — both of them the server's own value. (The one locally stamped timestamp is the one a chat created in this tab is born with, until that Created patch lands on it.) The Recent, folder and default Pinned views preserve this order. Each job in Scheduled sorts by the latest activity among its visible members, with pinned jobs first.
 
 ### Active-row highlight
 
@@ -68,30 +68,30 @@ The row title renders `session.title` — a short summary of the user's **openin
 
 ### Hiding a conversation
 
-The eye-off button opens `HideSessionModal`. “Hide conversation?” explains that the messages stay saved. Cancel, Escape and backdrop clicks dismiss the dialog while idle. The browser restores focus to the invoking control on cancel. Hide sends `DELETE /v1/chat/sessions/{session_id}`, which only sets the server-side `hidden` flag. On success the client removes the row from the list and releases its WebSocket view. If the active session was the one hidden, it navigates to a fallback session (first remaining, else the anchor) or to `/chat?new`. A server-side failure (e.g. 404) is surfaced inside the still-open dialog (`HTTP <status>` or the error body) and the row stays visible — the hide is server-authoritative. The local DELETE and a sibling tab's hide converge on the same `applySessionPatch` path: a `SessionUpdated` patch with `hidden: true` filters the row out and (in the frame router, ~763) releases the view and redirects if it was foregrounded.
+The eye-off button opens `HideSessionModal`. “Hide conversation?” explains that the messages stay saved. Cancel, Escape and backdrop clicks dismiss the dialog while idle. The browser restores focus to the invoking control on cancel. Hide sends `DELETE /v1/chat/sessions/{session_id}`, which only sets the server-side `hidden` flag. On success the client removes the row from the list and releases its WebSocket view. If the active session was the one hidden, it navigates to the local New chat draft. A server-side failure (e.g. 404) is surfaced inside the still-open dialog (`HTTP <status>` or the error body) and the row stays visible — the hide is server-authoritative. The local DELETE and a sibling tab's hide converge on the same `applySessionPatch` path: a `SessionUpdated` patch with `hidden: true` filters the row out and (in the frame router, ~763) releases the view and redirects if it was foregrounded.
 
 ### Archived conversations never render
 
 Archiving is an **iOS affordance the web client only honours**: there is no archive button, no Archived view, and no unarchive path in the dashboard — a conversation archived from the phone simply has no row here, and comes back the moment the phone unarchives it. `GET /v1/chat/sessions` deliberately keeps returning archived rows (`crates/gateway/src/api/admin/chat.rs` — "the list never filters on it, so clients with an archived view can render it"), so the filtering is entirely client-side.
 
-It happens **at draw time, not at ingest**: `sessions` holds the server's full truth and `withoutArchived` (`app/web/src/pages/chat/sessionBuckets.ts`) is applied on the way into `SessionSidebar`, into the bootstrap's anchor pick, and into the post-hide fallback navigation. Two things force that shape:
+It happens **at draw time, not at ingest**: `sessions` holds the server's full truth and `withoutArchived` (`app/web/src/pages/chat/sessionBuckets.ts`) is applied on the way into `SessionSidebar`. Two things force that shape:
 
 - `PUT /v1/chat/sessions/:id/archive` broadcasts a **sparse** `SessionPatch { archived }` and nothing else. Had the archive dropped the row from `sessions`, the later unarchive patch would arrive for an id the tab no longer knows, hit `applySessionPatch`'s "unknown session with no `created_at`" branch, and be discarded — the conversation would stay missing until a reload.
 - `Frame::SessionActivity` for an unknown id triggers `refetchSessionsAndFolders`. An archived conversation still emits activity (the flag is never cleared by new turns), so a filtered-at-ingest list would pull the whole list on every ping, drop the row again, and pull again on the next one.
 
 Filtering before `bucketSessions` also settles the derived blocks for free: an archived row is out of the Pinned block, out of its folder, and out of its cron group — and a job whose every listed fire is archived emits no group header at all, rather than an empty one. Sort order and the group's unread sum likewise only ever see the visible members.
 
-Two deliberate non-consequences. A `/chat/<id>` URL for an archived conversation **still opens** and keeps its title and transcript — the link is the only way back in from the browser, so it is not taken away; only the *fallback* picks (cold-start anchor, post-hide navigation) skip archived, so the tab can never land on a thread with no row. And chat **search** needs no work: `GET /v1/chat/search` excludes archived conversations server-side unless `include_archived` is passed, which the panel never does.
+Two deliberate non-consequences. A `/chat/<id>` URL for an archived conversation **still opens** and keeps its title and transcript — the link is the way back in from the browser. Chat **search** needs no work: `GET /v1/chat/search` excludes archived conversations server-side unless `include_archived` is passed, which the panel never does.
 
 Archive is not hide. Hidden rows never reach the client at all (the list endpoint filters them) and hiding is offered here behind a confirmation modal; archived rows arrive and are dropped locally, and the dashboard cannot produce or undo one.
 
 ### Pin / unpin
 
-The hover pin button (and the context-menu `Pin`/`Unpin` action) calls `onTogglePin` → `handleTogglePin` (`ChatPage.tsx` ~1906), which is **optimistic**: it flips the local row's `pinned` immediately so the sidebar re-buckets (the row jumps to/from the `Pinned` block) and then `PUT /v1/chat/sessions/{session_id}/pin`. On request failure it reverts the optimistic flip. The server's `SessionPatch` broadcast (`pinned` field on a `Frame::SessionUpdated`) converges every tab. Pinned rows also carry a **persistent fill-pin glyph** (`RiPushpin2Fill`) before the title so the state reads at a glance even without hovering; that glyph is `group-hover:hidden` so it yields to the interactive toggle on hover. Pin state is independent of folder assignment — a pinned row stays in the `Pinned` block regardless of its `folder_id`, and assigning a folder to a pinned row (`handleAssignFolder`) does *not* auto-unpin; the assignment simply takes effect when it's later unpinned.
+Pin and Unpin optimistically update membership in **Pinned** via `PUT /v1/chat/sessions/{session_id}/pin`. The sidebar rolls back on failure and receives changes from other tabs via `SessionPatch`. Pinned rows have a persistent pin glyph. Dragging a row onto another in Pinned sets a browser-local order (`baybo.chat.pinOrder`). New pins without a saved position appear first. This order only applies to Pinned.
 
 ### Search / filter
 
-The sidebar header carries a **`Search conversations` box** under the New-chat button (`SessionSidebar.tsx`), and it **replaces the tree rather than filtering it**: once the query is non-empty, `SearchPanel` renders in place of the folder/cron/pin structure, because results are a flat, cross-session, relevance-ordered list over which folders, pin and drag are meaningless. Clearing the box (the inline ✕, or `Escape` in the field) restores the tree. It is `type="text"`, not `"search"` — webkit paints its own unstyleable clear button inside a search input, next to ours, and doesn't route `Escape` through our handler.
+**Search conversations** searches all visible titles and messages from any view. Ctrl/⌘ K opens the sidebar and focuses the field. Enter opens the first result, and the arrow keys walk result buttons. Escape or clearing the field returns to the previous view. Each view keeps its filter, loaded row count and scroll offset while mounted. The Folders filter matches directory names, conversation titles and latest user previews before pagination. Recent, each folder and each scheduled group initially render 30 rows and Show more adds 30. The session-list request still fetches all summaries.
 
 The query goes to `GET /v1/chat/search` with nothing but `q` (`SearchPanel.tsx`), which means the server's defaults apply: **hidden and archived conversations are excluded**, and adding an `include_*` flag here would resurface exactly what the user filed away.
 
@@ -128,42 +128,36 @@ Invariants worth calling out, since they're easy to misread: (1) the only live u
 
 ## Conversation folders
 
-The chat sidebar (`app/web/src/pages/chat/SessionSidebar.tsx`) organizes conversations into a user-created, two-level folder tree, rendered above a trailing **Uncategorized** bucket and below a lifted **Pinned** block. Folders are server state; per-folder collapse is the only client-local bit. The store lives in `app/web/src/pages/chat/folderStore.tsx`, context menus in `app/web/src/pages/chat/FolderContextMenu.tsx`, and all REST handlers in `app/web/src/pages/ChatPage.tsx` (`handleAssignFolder`, `handleCreateFolder`, `handleRenameFolder`, `handleMoveFolder`, `handleReorderFolders`, `handleDeleteFolder`, `handleNewChat`).
+The Folders view shows the two-level directory. Click a folder row to expand or collapse its subfolders and chats inline. Clicking the header title or arrow in Folders and Scheduled returns to Recent. The store lives in `app/web/src/pages/chat/folderStore.tsx`, context menus in `app/web/src/pages/chat/FolderContextMenu.tsx`, and REST handlers in `app/web/src/pages/ChatPage.tsx`.
 
 ### Two-level folder tree
 
 A `Folder` (`app/web/src/pages/chat/types.ts`) is `{ id, parent_id?, name, position, created_at }`; `parent_id` absent means top-level. Depth is capped at two levels — `MAX_DEPTH = 2` in `SessionSidebar.tsx`. The sidebar renders `topLevelFolders` (children of the `null` parent key) and, under each, its direct subfolders, recursively via `renderFolderSubtree(folder, depth)`. The recursion stops descending past depth 1: `subFolders = depth + 1 < MAX_DEPTH ? childFolders.get(folder.id) : []`, so a depth-2 grandchild folder is never walked.
 
-`childFolders` is a `Map<parent_id|null, Folder[]>` with each sibling group **sorted by `position` ascending** — this `position` ordering is what folder reordering and nesting mutate server-side. Within a folder, subfolders render first, then the folder's direct chats (`directChats`).
+`childFolders` is a `Map<parent_id|null, Folder[]>` with each sibling group **sorted by `position` ascending** — this `position` ordering is what folder reordering and nesting mutate server-side.
 
-Chats are bucketed by **reachability, not mere existence** (`reachableFolderIds`): only top-level folders plus folders whose parent is itself top-level are reachable. A chat whose `folder_id` points at a dangling parent, a cycle, or a depth-≥2 grandchild — folders that exist in the list but render nowhere — falls back to Uncategorized instead of vanishing. A chat with a `folder_id` that no longer exists at all does the same.
-
-Each `FolderHeader` shows a collapse caret, a folder glyph (`RiFolder3Line` closed / `RiFolderOpenLine` open), and the name (or an inline rename input).
-
-### Uncategorized bucket
-
-The trailing **Uncategorized** block (`UncategorizedDropZone`) holds every non-pinned chat not filed under a reachable folder. It is always rendered, even when empty, where it shows the hint "Drop a chat here to remove its folder." It doubles as a drop target (dnd id `drop:uncategorized`): dropping a chat clears its folder, and dropping a folder promotes that folder to top-level.
+Only reachable folders and their direct children appear. Unfiled chats and chats with a stale folder ID remain accessible in Recent or Pinned. Each folder row shows its name and direct chat count. The plus button creates a local draft there. Filtering includes matches in collapsed folders and leaves saved expansion choices intact.
 
 ### Create / rename / delete (delete dissolves, never deletes chats)
 
 - **Create** — the "Folders" section label carries a `RiFolderAddLine` button that opens an inline `NewFolderRow` at top level (`creatingIn = null`); a folder's context-menu "New subfolder" opens one under that parent (`creatingIn = <parentId>`, only offered for top-level folders, gated by `canAddSubfolder = folder.parent_id == null` to keep depth ≤ 2). Enter commits a trimmed non-empty name, Escape cancels, blur commits-or-cancels. Commit calls `onCreateFolder(name, parentId?)` → `POST /v1/chat/folders` with `{ name, parent_id }`.
 - **Rename** — context-menu "Rename" (or starting a rename) swaps the header label for an inline input seeded with the current name. `commitRename` fires `onRenameFolder` → `PATCH /v1/chat/folders/{folder_id}` only when the trimmed name is non-empty **and** actually changed. Note: the PATCH is fired from the handler body, not inside a `setState` updater, specifically because React StrictMode double-invokes updaters in dev and would send the request twice.
-- **Delete** — the folder context menu's "Delete folder" requires an inline **"Delete?" Yes/No** confirm (state local to `FolderContextMenu`, not a native `confirm`). Confirm calls `onDeleteFolder` → `DELETE /v1/chat/folders/{folder_id}`. **Deleting a folder dissolves it — it never deletes the chats inside it.** Client-side this happens by convergence: the server broadcasts a `Frame::FoldersChanged` snapshot (folder gone) plus `SessionPatch.folder_id = 'uncategorized'` for each affected chat, and `applySessionPatch` (`ChatPage.tsx`) clears those rows' `folder_id` so they reappear under Uncategorized.
+- **Delete** — the folder context menu's "Delete folder" requires an inline **"Delete?" Yes/No** confirm (state local to `FolderContextMenu`, not a native `confirm`). Confirm calls `onDeleteFolder` → `DELETE /v1/chat/folders/{folder_id}`. **Deleting a folder dissolves it — it never deletes the chats inside it.** Client-side this happens by convergence: the server broadcasts a `Frame::FoldersChanged` snapshot (folder gone) plus `SessionPatch.folder_id = 'uncategorized'` for each affected chat, and `applySessionPatch` (`ChatPage.tsx`) clears those rows' `folder_id` without changing their visibility in Recent or Pinned.
 
 All folder CRUD handlers are **fire-and-converge**: they do not optimistically mutate the store-owned folder list; they wait for the server's `Frame::FoldersChanged` snapshot. On error they only `console.warn`.
 
 ### Drag and drop (chats and folders)
 
-Drag-drop uses `@dnd-kit/core` + `@dnd-kit/sortable`. Folders and chats share one `DndContext` with `pointerWithin` collision detection; dnd ids are namespaced (`chat:<id>` / `folder:<id>`) and parsed back on drag end via `parseDragId`. A `DragOverlay` renders a floating preview (`ChatDragPreview` for chats, an inline folder chip for folders); the dragged source dims in place (`opacity 0.4`). The pointer sensor has a 4px activation distance so a click-to-open doesn't register as a drag.
+Drag-drop uses `@dnd-kit/core` + `@dnd-kit/sortable`. Folders and chats share one `DndContext` with `pointerWithin` for pointers and `closestCenter` for keyboards; dnd ids are namespaced (`chat:<id>` / `folder:<id>`) and parsed back on drag end via `parseDragId`. A `DragOverlay` renders a floating preview (`ChatDragPreview` for chats, an inline folder chip for folders); the dragged source dims in place (`opacity 0.4`). The pointer sensor has a 4px activation distance so a click-to-open doesn't register as a drag.
 
-Crucially, **chats are plain `useDraggable`, not sortable** — they are deliberately kept out of `SortableContext` (`allSortableIds` contains only folder ids). Chat list order is recency-driven (most-recent user message first within each bucket) and is **not** hand-arrangeable; dragging a chat only lifts it out to re-file it, and never reflows the list. Folders use `useSortable` (which registers the same id as both the sortable and the drop target via one `setNodeRef`/`isOver`, avoiding a double-registration race).
+Dragging a chat reveals a floating list of folder targets and Remove from folder. Pinned rows also serve as drop targets for ordering in Pinned. Folders use `useSortable` for sibling reordering.
 
 `onDragEnd` resolves by source kind:
 
-- **Chat → Uncategorized drop zone** → `onAssignFolder(chatId, null)`.
+- **Chat → Remove from folder** → `onAssignFolder(chatId, null)`.
 - **Chat → folder header** → `onAssignFolder(chatId, folderId)`.
-- **Chat → another chat** → ignored (order is recency-driven, never hand-arranged).
-- **Folder → Uncategorized drop zone** → promote to top-level (`onMoveFolder(id, null)`), no-op if already top-level.
+- **Chat → another chat** → reorder in Pinned only.
+- **Folder → Move to top level** → promote to top-level (`onMoveFolder(id, null)`), no-op if already top-level.
 - **Folder → folder, same parent** → reorder within the sibling group via `arrayMove` → `onReorderFolders(parentId, orderedIds)`.
 - **Folder → folder, different parent** → nest under the target (`onMoveFolder(id, targetId)`), with client-side guards that reject the move (server is the final arbiter) if it would exceed depth 2 (target is itself nested), if the dragged folder already has children, or if dropping onto itself.
 
@@ -171,21 +165,21 @@ Crucially, **chats are plain `useDraggable`, not sortable** — they are deliber
 
 ### Context menus
 
-Right-clicking a folder header opens `FolderContextMenu` (Rename / New chat here / New subfolder [top-level only] / Delete folder); right-clicking a chat row opens `ChatContextMenu` (Move to folder ▸ submenu / Pin·Unpin / Hide). Both are rendered via a `document.body` `createPortal` so they escape the sidebar's `overflow-auto` clip and position at the raw cursor point (clamped to the viewport), and both dismiss on outside-click or Escape. The chat menu's "Move to folder" submenu lists every folder plus an explicit **Uncategorized** entry (`onMoveToFolder(null)`) and flips to the left if it would clip the right edge. “New chat here” opens the folder’s local draft. The first send files the new session through the same folder assignment handler as a drag.
+Right-clicking a folder header opens `FolderContextMenu` (Rename / New chat here / New subfolder [top-level only] / Delete folder); right-clicking a chat row opens `ChatContextMenu` (Move to folder ▸ submenu / Pin·Unpin / Hide). Both are rendered via a `document.body` `createPortal` so they escape the sidebar's `overflow-auto` clip and position at the raw cursor point (clamped to the viewport), and both dismiss on outside-click or Escape. The chat menu's "Move to folder" submenu lists every folder plus a **Remove from folder** action (`onMoveToFolder(null)`) and flips to the left if it would clip the right edge. “New chat here” opens the folder’s local draft. The first send files the new session through the same folder assignment handler as a drag.
 
 ### Pinned vs. folder interaction
 
-Pinned chats are **lifted entirely out of the folder tree** into the Pinned block at the top — a chat is filed under at most one display location, and pin wins. A row's `folder_id` is retained while pinned (assigning a folder to a pinned row does **not** auto-unpin; the assignment just takes visible effect once the row is unpinned). Bucketing reflects this: `s.pinned` short-circuits into `pinnedRows` before any folder check. Auto-expand of the active chat's folder path is suppressed for a pinned active chat (`activeFolderId = activeSession?.pinned ? undefined : activeSession?.folder_id`).
+Pinning an ordinary chat moves it from Recent to Pinned and keeps it visible in its folder. Moving it updates its filing immediately and preserves the pin. An individually pinned cron fire appears only in Pinned until unpinned.
 
 ### Persistence and convergence model
 
 The folder list is **server state**, mirrored on a flat `sessions.folder_id` column per chat (analogous to the `pinned`/`hidden` flat columns), with the folder rows themselves in their own table. The web folder list is seeded on bootstrap from `GET /v1/chat/folders` and **replaced wholesale** on every `Frame::FoldersChanged` WS snapshot — folders are few, so there is no patch-merge; both paths call `folderStore.replaceFolders` (`ChatPage.tsx`). `WireFolder` mirrors the Rust `FolderView` (`app/web/src/api/chatWs.ts`).
 
-Per-chat folder assignment converges over `Frame::SessionUpdated` patches. `SessionPatch.folder_id` is the three-state `FolderChange`: **absent** = no change, `'uncategorized'` = clear, `{ set: { id } }` = file under that folder. `applySessionPatch` resolves it to the row's `folder_id` (`undefined` for the first two). This is the same channel folder-delete uses to dissolve chats to Uncategorized.
+Per-chat folder assignment converges over `Frame::SessionUpdated` patches. `SessionPatch.folder_id` is the three-state `FolderChange`: **absent** = no change, `'uncategorized'` = clear, `{ set: { id } }` = file under that folder. `applySessionPatch` resolves it to the row's `folder_id` (`undefined` for the first two). Removing a folder uses this same channel to clear its chats’ assignments.
 
-The **only client-local** folder state is per-folder collapse: `folderStore.tsx` persists the collapsed-id set under the single `localStorage` key `baybo.folders.collapsed` (stored as a JSON array; the key is removed when the set is empty). It is synced across tabs via the `storage` event. `collapsed` lives in React state for reactivity; an internal `collapsedRef` is updated synchronously before `setState` so two collapse mutations in one tick compose instead of clobbering through a stale ref. The store exposes an imperative `FolderApi` (`replaceFolders`, `toggleCollapse`, `setCollapsed`, `ensureExpanded`) consumed via `useFolderStore()` (non-reactive, captured once by the WS closure) and a reactive `useFolders()` (`{ folders, collapsed }`) for the sidebar. `ensureExpanded(path)` reveals the active chat's folder path on load (no-op when none on the path are collapsed). The `<FolderProvider>` wraps the app in `app/web/src/main.tsx`.
+Folders and scheduled groups start closed. `folderStore.tsx` persists manual expansions under `baybo.folders.expanded` and syncs them across tabs using the storage event. Creating a subfolder expands its parent. Selecting a conversation leaves expansion unchanged.
 
-Gotchas / invariants: a stale or unreachable `folder_id` never hides a chat (it falls to Uncategorized). Chats are never user-sortable. Folder CRUD is fire-and-converge (no optimistic folder-list mutation); only chat folder *assignment* and the "new chat here" row insert are optimistic. Depth-2 nesting and self/child nesting are guarded client-side but the server is the final arbiter.
+Gotchas / invariants: a stale or unreachable `folder_id` never hides a chat. Folder CRUD is fire-and-converge (no optimistic folder-list mutation); chat folder *assignment* is optimistic. Depth-2 nesting and self/child nesting are guarded client-side but the server is the final arbiter.
 
 ## Composer: send, stop, attachments, model
 
@@ -262,7 +256,7 @@ would post one conversation's screenshot under another's words.
 - **Every other conversation stays reference-identical**, which is the reported
   bug expressed as data.
 
-**New chat drafts** use the canonical new-chat URL as their key. Each draft keeps its text, uploaded attachments and optional model in the same store as existing conversations. Moving to an existing chat leaves the new draft alone. The bare `/chat` route reserves the empty key while it resolves the latest visible conversation or the local new-chat page. Its composer stays hidden during this lookup. Only this transient key is eligible for automatic adoption on entry.
+**New chat drafts** use the canonical new-chat URL as their key. Each draft keeps its text, uploaded attachments and optional model in the same store as existing conversations. Moving to an existing chat leaves the new draft alone. The bare `/chat` route shares the persistent `/chat?new` draft.
 
 **Staged files.** `uploadAttachment` takes the conversation as a *parameter*, not
 something read back when the upload lands: a switch during a big upload must
@@ -322,12 +316,6 @@ sent, to be sent a second time. The write-through lives inside `apply`, after it
 the key is absent, and removing a row on that would delete what a sibling tab
 wrote for a conversation this one never typed in.
 
-**The `/chat` bucket is the one draft that does not persist.** It exists to carry
-what you typed into the conversation you are about to land in — a hand-off inside
-one visit. A stored copy outlives the visit, and the next load's bootstrap
-redirect would hand a sentence typed days ago to whichever unrelated conversation
-resolved first and happened to be empty.
-
 The `storage` event is deliberately **not** listened to. A queue is shared intent
 and converges across tabs; a draft is what *this* tab's textarea is showing, and
 adopting a sibling tab's keystrokes would rewrite the box under someone's hands.
@@ -377,11 +365,13 @@ Non-image attachments render as named download chips. Pressing one calls the sha
 
 ### Per-session model picker
 
-The composer shows [ModelPicker](../app/web/src/pages/chat/ModelPicker.tsx) beside Send once it knows the draft or session pin and the catalog from `GET /v1/llm/models`. A single provider with multiple models is enough. A lone model stays hidden unless the session has a pin to clear.
+The composer shows [ModelPicker](../app/web/src/pages/chat/ModelPicker.tsx) beside Send once it knows the draft or session pin and the catalog from `GET /v1/llm/models`. A single provider with multiple models is enough. A lone model stays visible when it offers effort controls or the session has a pin to clear.
 
 The button shows the effective model ID alongside the configured entry name or `Default`. The first level lists the named entries, including the one currently serving as the global default. Opening an entry makes no change. Its second level shows the entry's `model` first, followed by the remaining `model_list` IDs in order, with duplicates removed. A check marks the effective model within that entry. Back returns to the entries. Escape or a click outside closes the panel.
 
-Selecting a model pins its exact ID, even when it happens to be the entry's default today. **Follow entry default** keeps the named entry and lets its model change with configuration. **Default** on the first level follows the global `default-llm` again. All three preserve the session's reasoning effort. See [per-session model pin](#per-session-model-pin) for persistence.
+Selecting a model pins its exact ID, even when it happens to be the entry's default today. **Follow entry default** keeps the named entry and lets its model change with configuration. **Default** on the first level follows the global `default-llm` again. Changing models keeps the effort setting. When switching providers, a setting outside the new provider's advertised levels returns to its default. See [per-session model pin](#per-session-model-pin) for persistence.
+
+The **Reasoning effort** control uses the active entry's `available_efforts` in server order. Drag continuously to preview the nearest level. Releasing snaps to that level and commits once. Arrow keys move one level at a time. The current level appears at the left. **Default** clears only the effort override and follows the provider's `reasoning_effort`. Providers without advertised levels have no slider. A saved override that becomes unavailable can still be reset.
 
 ## Slash commands & input history
 
@@ -663,7 +653,7 @@ Liveness: after `register_ack` the client runs a combined heartbeat/watchdog tim
 
 ### Admin-token auth
 
-The WS authenticates with the dashboard's **admin token**. Bootstrap (`ChatPage.tsx` mount effect, ~558-699) picks an anchor session — URL `sessionId` if it names an existing session, else newest existing, else the local New chat draft — and stores only the session id. The admin token from `useAuth()` feeds the WS effect and authorizes attachment-blob fetches via `Authorization: Bearer <adminToken>` (`<img>` can't carry it, so images are fetched and shown via object URL).
+The WS authenticates with the dashboard's **admin token**. Bootstrap checks explicit conversation URLs against the session list. A missing session returns to the local New chat draft. The admin token from `useAuth()` feeds the WS effect and authorizes attachment-blob fetches via `Authorization: Bearer <adminToken>` (`<img>` can't carry it, so images are fetched and shown via object URL).
 
 Browser `WebSocket` cannot set `Authorization`, so `buildWsUrl` passes the admin token as `?token=` on `/v1/channel-ws`. The admin auth middleware validates it and strips the query parameter before request tracing. There is no per-session web channel token, refresh endpoint, or token re-mint path in the web UI.
 
@@ -728,11 +718,11 @@ The chat view shows the **real conversation, not the model's active context**. E
 
 ### Per-session model pin
 
-A local New chat draft stores the entry name and optional model ID together. On first send, `sendFirstMessage` waits for `applyModel` to confirm the choice before sending the message. Following the global default needs no write on a new session.
+A local New chat draft stores the entry name, model ID and reasoning effort, including effort-only overrides. On first send, `sendFirstMessage` waits for `applyModel` to confirm the choice before sending the message. A new session following all defaults needs no write.
 
 The gateway sends no WebSocket event for a model change on another client. On each open, including a cached conversation, the session detail read refreshes `SessionView.modelPin` from `last_llm`, `last_model` and `last_effort`. A pending or completed local save takes precedence over an earlier read.
 
-`applyModel` sends `{ llm, model, reasoning_effort }` to `PUT /v1/chat/sessions/{session_id}/model`. A null `model` follows the entry default. A null `llm` also clears the entry pin. The picker skips an unchanged pair and disables the trigger for that session during the write. The gateway response confirms the selection for the next turn. A failure leaves the previous selection in place and adds an error notice to the transcript.
+`applyModel` sends `{ llm, model, reasoning_effort }` to `PUT /v1/chat/sessions/{session_id}/model`. A null `model` follows the entry default. A null `llm` also clears the entry pin. The picker skips unchanged selections. While the save is pending, the picker and slider show the requested settings from `pendingModelPin` and the composer holds off on sending, except for Stop. The gateway response confirms the selection for the next turn. A failure restores the last confirmed selection and adds an error notice to the transcript.
 
 ## Cron results and navigation
 

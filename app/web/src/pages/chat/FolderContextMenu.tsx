@@ -205,7 +205,7 @@ export function ChatContextMenu({
                   className={ROW}
                 >
                   <span className="h-3 w-3 shrink-0 rounded-sm border border-line bg-canvas" />
-                  <span className="flex-1 truncate text-ink-soft">Uncategorized</span>
+                  <span className="flex-1 truncate text-ink-soft">Remove from folder</span>
                 </button>
                 {folders.map((f) => (
                   <button
@@ -237,7 +237,7 @@ export function ChatContextMenu({
       />
       <MenuRow
         icon={pinned ? <RiPushpin2Fill /> : <RiPushpin2Line />}
-        label={pinned ? 'Unpin' : 'Pin to top'}
+        label={pinned ? 'Unpin' : 'Pin'}
         onClick={() => {
           onClose();
           onTogglePin();
