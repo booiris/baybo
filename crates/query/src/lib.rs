@@ -197,8 +197,8 @@ fn derive_session_kind(session: &Session) -> SessionKind {
         return SessionKind::Subagent;
     }
     match session.trigger {
-        baybo_model::TriggerSource::Cron { .. } => SessionKind::Cron,
-        baybo_model::TriggerSource::Issue { .. } => SessionKind::Issue,
+        baybo_model::TriggerSource::Cron(_) => SessionKind::Cron,
+        baybo_model::TriggerSource::Issue(_) => SessionKind::Issue,
         baybo_model::TriggerSource::User => SessionKind::User,
     }
 }
@@ -217,18 +217,19 @@ fn session_summary_title(session: &Session, turns: &[Turn]) -> Option<String> {
 
 fn turn_input_text(input: &TurnInput) -> Option<String> {
     let blocks = match input {
-        TurnInput::UserChat { content }
-        | TurnInput::CronNotification { content }
-        | TurnInput::SubagentNotification { content } => Some(content.as_slice()),
-        TurnInput::Spawned { initial_prompt } => Some(initial_prompt.as_slice()),
-        TurnInput::IssueRun { brief, .. } => Some(brief.as_slice()),
-        TurnInput::Cron { action_payload } => {
-            return action_payload
+        TurnInput::UserChat(message)
+        | TurnInput::CronNotification(message)
+        | TurnInput::SubagentNotification(message) => Some(message.content.as_slice()),
+        TurnInput::Spawned(spawn) => Some(spawn.initial_prompt.as_slice()),
+        TurnInput::IssueRun(run) => Some(run.brief.as_slice()),
+        TurnInput::Cron(cron) => {
+            return cron
+                .action_payload
                 .get("prompt")
                 .and_then(serde_json::Value::as_str)
                 .and_then(truncate_title_text);
         }
-        TurnInput::Compact | TurnInput::Resume { .. } | TurnInput::AskSettlement => None,
+        TurnInput::Compact | TurnInput::Resume(_) | TurnInput::AskSettlement => None,
     }?;
 
     let text = blocks
@@ -250,6 +251,17 @@ fn truncate_title_text(text: &str) -> Option<String> {
     Some(collapsed.chars().take(MAX_SESSION_TITLE_LEN).collect())
 }
 
+/// Sort keys available before trace pagination without fetching individual turns.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum SessionSummarySort {
+    #[default]
+    LastActive,
+    CreatedAt,
+    TurnCount,
+    SessionId,
+    Status,
+}
+
 /// Filter for [`QueryApi::list_session_summaries`]. All fields are
 /// AND-combined; `None` means no constraint. `status_kind` matches
 /// against the *latest* turn's `TurnStatusKind` (not any historical turn).
@@ -258,7 +270,10 @@ pub struct SessionSummaryFilter {
     pub status_kind: Option<TurnStatusKind>,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
-    pub session_id_prefix: Option<String>,
+    pub search: Option<String>,
+    pub min_turns: Option<usize>,
+    pub sort: SessionSummarySort,
+    pub ascending: bool,
     /// Coarse trigger/lineage label. Filters the `list_all` pool by
     /// [`derive_session_kind`]. `Compression` matches no live row
     /// (compaction runs as a step inside the turn's turn), so that
@@ -952,7 +967,7 @@ impl QueryApi {
     // ── 10. list_session_summaries ─────────────────────────────
 
     /// List session summaries for the trace browser. Filters apply
-    /// against `last_active` (time range), session id prefix, and the
+    /// against `last_active` (time range), session id or stored title, and the
     /// **latest** turn's status kind. Sessions with zero turns are
     /// dropped (a session with no trace is invisible to the browser).
     ///
@@ -971,9 +986,14 @@ impl QueryApi {
         // trigger/lineage class.
         let mut sessions = self.sessions.list_all().await.map_err(SessionError::from)?;
 
-        if let Some(prefix) = filter.session_id_prefix.as_deref() {
-            let needle = prefix.to_ascii_lowercase();
-            sessions.retain(|s| s.id.as_str().to_ascii_lowercase().contains(&needle));
+        if let Some(text) = filter.search.as_deref() {
+            let needle = text.to_lowercase();
+            sessions.retain(|s| {
+                s.id.as_str().to_lowercase().contains(&needle)
+                    || s.title
+                        .as_ref()
+                        .is_some_and(|title| title.to_lowercase().contains(&needle))
+            });
         }
         if let Some(since) = filter.since {
             sessions.retain(|s| s.last_active >= since);
@@ -997,14 +1017,36 @@ impl QueryApi {
         // grouped stats alone — no per-session reads yet.
         sessions.retain(|s| match turn_stats.get(&s.id) {
             None => false,
-            Some(stats) => filter
-                .status_kind
-                .is_none_or(|want| stats.latest_status_kind == want.as_snake_case()),
+            Some(stats) => {
+                filter.min_turns.is_none_or(|min| stats.turn_count >= min)
+                    && filter
+                        .status_kind
+                        .is_none_or(|want| stats.latest_status_kind == want.as_snake_case())
+            }
         });
 
-        // `SessionStore::list_all` already orders by `last_active`
-        // DESC and every retain above preserves that order — paginate
-        // before paying any per-session aggregate cost.
+        // The retain above guarantees a stats row for every remaining session.
+        sessions.sort_unstable_by(|a, b| {
+            let order = match filter.sort {
+                SessionSummarySort::SessionId => a.id.as_str().cmp(b.id.as_str()),
+                SessionSummarySort::LastActive => a.last_active.cmp(&b.last_active),
+                SessionSummarySort::CreatedAt => a.created_at.cmp(&b.created_at),
+                SessionSummarySort::TurnCount => turn_stats[&a.id]
+                    .turn_count
+                    .cmp(&turn_stats[&b.id].turn_count),
+                SessionSummarySort::Status => turn_stats[&a.id]
+                    .latest_status_kind
+                    .cmp(&turn_stats[&b.id].latest_status_kind),
+            };
+            let order = if filter.ascending {
+                order
+            } else {
+                order.reverse()
+            };
+            order
+                .then_with(|| b.last_active.cmp(&a.last_active))
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
         let total = sessions.len();
         let start = page.offset.min(total);
         let end = if page.limit == 0 {
@@ -1782,14 +1824,14 @@ mod tests {
     use baybo_store::TurnStore as _;
     use baybo_trace::CompressionTrigger;
     use baybo_trace::test_support::MemoryTraceStore;
-    use baybo_turn::TurnInput;
     use baybo_turn::test_support::MemoryTurnStore;
+    use baybo_turn::{ContentInput, TurnInput};
     use std::sync::Arc;
 
     fn user_input() -> TurnInput {
-        TurnInput::UserChat {
+        TurnInput::UserChat(ContentInput {
             content: vec![ContentBlock::Text("hi".into())],
-        }
+        })
     }
 
     #[test]
@@ -1815,9 +1857,9 @@ mod tests {
         let mut first = Turn::new(
             session.id.clone(),
             TriggerKind::User,
-            TurnInput::UserChat {
+            TurnInput::UserChat(ContentInput {
                 content: vec![ContentBlock::Text(opening)],
-            },
+            }),
             None,
         );
         first.created_at = base;

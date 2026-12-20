@@ -5,23 +5,23 @@
 The `baybo-cli` crate is the **operator-facing command layer** for Baybo. It does two things and only two things:
 
 1. **Argv mode** — `baybo <command>` executes a one-shot command against the running (or freshly-loaded) domain graph and exits. Example: `baybo config show`, `baybo turn list`, `baybo session export <id>`.
-2. **Slash mode** — while a user is chatting over any channel, lines starting with `/` (e.g. `/config show`, `/cron list`) are intercepted by the channel adapter, dispatched through the same parser and handlers as Argv mode, and their output returned to the user as a normal response. Slash commands **do not** enter the agent's conversation context.
+2. **Slash mode** — `CliSlashHandler` offers a subset of the parser and handlers to in-process callers. The shipped clients use their own [chat shortcuts](#slash-integration).
 
 `baybo-cli` adds no business logic. Every command is a thin adapter that turns parsed flags into an existing manager call (`SessionManager`, `TurnLifecycle`, `ToolRegistry`, `SkillRegistry`, `CronScheduler`, `SecretVault`, `WorkspacePaths`, `BayboConfig`). When a subsystem is not yet implemented, its command family is omitted — the CLI never surfaces a "zombie" command that prints `not implemented`.
 
-The command taxonomy is organized by subsystem: one family per manager exposed in `crates/baybo/src/main.rs`. Subsystems that do not yet exist in Baybo (e.g. browser control, node fabric, `mcp serve`) get no command family at all.
+The command taxonomy is organized by subsystem: one family per manager exposed in `crates/baybo/src/main.rs`. Some capabilities, including the [browser sidecar](../sidecars.md), are configured through setup without a dedicated command family.
 
 ## Design Decisions
 
 ### Single parser, two entry points
 
-`Argv` and `Slash` share one `clap::Command` tree built by the `#[derive(Parser)]` types in `cli.rs`. Slash input is shell-tokenized (`shell-words`), the leading `/` is stripped, and the tokens are fed to `Cli::try_parse_from`. The resulting `Commands` enum goes through the same `dispatch::run(ctx, cmd)` async function. This guarantees that `baybo foo --bar baz` and `/foo --bar baz` always produce identical results — there is no second parser to drift.
+`Argv` and `Slash` share one `clap::Command` tree built by the `#[derive(Parser)]` types in `cli.rs`. Slash input is shell-tokenized (`shell-words`), the leading `/` is stripped, and the tokens are fed to `Cli::try_parse_from`. The resulting `Commands` enum goes through the same `dispatch::run(ctx, cmd)` async function. `slash_admissible` restricts the operations available to this handler. Interactive setup, process control and unbounded log streaming require a shell.
 
 ### Slash commands do not touch agent context
 
-A slash command never becomes a `ChatMessage`, is never seen by the LLM, and is never appended to the session history. It is a side-channel into the domain graph. This is a hard invariant: dispatching `/config set …` in the middle of a conversation must not pollute the model's context with operator chatter.
+An operator command handled by `CliSlashHandler` never becomes a `ChatMessage`, is never seen by the LLM, and is never appended to the session history. It is a side-channel into the domain graph. This is a hard invariant: dispatching `/config set …` in the middle of a conversation must not pollute the model's context with operator chatter.
 
-Reserved slash tokens (`/quit`, `/exit`, `/clear`) stay local to the adapter and never reach the dispatcher — they control the terminal, not the domain graph.
+The TUI handles `/quit`, `/exit` and `/clear` locally.
 
 ### `CommandContext` is the only handle
 
@@ -51,7 +51,7 @@ Commands return `CommandOutput`, not `String`. The caller decides how to render:
 
 ### `SlashHandler` lives in `channels`
 
-The trait that lets a channel adapter intercept `/` input is defined in `baybo-channels` (not `baybo-cli`). `baybo-cli` _implements_ the trait but does not own it. This matters for dependency direction: the gateway WS transport and any future telegram/discord sidecar can accept an `Arc<dyn SlashHandler>` without any of them depending on `baybo-cli`.
+The trait that lets a channel adapter intercept `/` input is defined in `baybo-channels` (not `baybo-cli`). `baybo-cli` _implements_ the trait but does not own it. This matters for dependency direction: an in-process adapter can accept an `Arc<dyn SlashHandler>` without depending on `baybo-cli`. Sidecars get their command manifest over the channel WebSocket.
 
 ## Command Reference
 
@@ -131,7 +131,7 @@ variables and ignore them, so a false-positive injection is a no-op.
 | `skills`     | `search [query]` · `check [name]`                                                                         | `SkillRegistry::search` / `validate_all`                                     | read-only; `check` validates declared `required_bins` on `$PATH`, `required_env` in env, and basic declarative shape; `required_models` is reported as a note only | shipped                                           |
 | `channel`    | `list` · `add` · `remove`                                                                                 | `ChannelBotStore` + vault                                                    | `add`/`remove` mutate; `list` is read-only                                                         | shipped                                           |
 | `channel`    | `status` · `logs [channel]`                                                                               | `ChannelRegistry` / adapter logs                                             | read-only                                                                                          | deferred — needs per-adapter status + log drain   |
-| `mcp`        | `add <name> <command-or-url> [...]` · `list` · `get <name>` · `remove <name>`                              | `baybo-tools::mcp` (config: `<workspace>/.mcp.json`) + `SecretVault` (tokens) | `add`/`remove` mutate `.mcp.json` + vault; `add` runs the OAuth flow inline when an OAuth flag is passed for an HTTP server. The running gateway's `McpReconciler` picks up changes within ~5s. | shipped                                           |
+| `mcp`        | `add <name> <command-or-url> [...]` · `list` · `get <name>` · `remove <name>`                              | `baybo-tools::mcp` (config: `<workspace>/config/.mcp.json`) + `SecretVault` (tokens) | `add`/`remove` mutate `.mcp.json` + vault; `add` runs the OAuth flow inline when an OAuth flag is passed for an HTTP server. The running gateway's `McpReconciler` picks up changes within ~5s. | shipped                                           |
 | `llm`        | `status`                                                                                                  | `LlmClient`                                                                  | read-only                                                                                          | shipped                                           |
 | `llm`        | `probe [name]` · `live-model [name]`                                                                      | `LlmProviderRegistry::list_live_models` / `LlmClient::probe`                 | `probe` issues a minimal chat request                                                              | shipped                                           |
 | `llm`        | `add` · `edit` · `remove` · `default`                                                                     | Interactive editors that write the active config + vault                     | mutates `baybo.json` and per-entry vault keys                                                       | shipped                                           |
@@ -140,7 +140,7 @@ variables and ignore them, so a false-positive injection is a no-op.
 | `session`    | `list` · `show <id>` · `history <id> [--include-superseded \| --superseded-only]` · `search <query…> [--channel <c>] [--session <id>] [--include-hidden] [--include-archived] [--include-cron-workspaces] [--all] [-n <limit>] [--per-session <n>] [--scan <n>]` · `export <id> [--out <path>]` | `SessionManager` + `baybo_session::search::SessionSearch` + `QueryApi::replay` | read-only. `show` returns metadata + message count + (when `QueryApi` is wired) turns/steps/spans counts from the trace store. `history` defaults to the *active* (non-superseded) transcript; `--include-superseded` walks the full log and tags each row `[active]` or `[→ #N]`, `--superseded-only` keeps just the dropped rows. `search` is full-text search over session titles and transcript prose (sqlite FTS5, [`docs/search.md`](../search.md)), grouped by session with a per-session excerpt cap and a scan window per index (`truncated` when either fills); results are newest first (sessions by their newest match — a title match dates from the session's last activity — and hits inside a session newest first); sessions whose title matches print a `[title match]` marker on the group line (the header counts them), and a title-only group prints no hit lines. Default scope is every channel `list` shows but excludes hidden/archived/cron-workspace sessions; `--include-*`/`--all` widen, `--channel`/`--session` narrow. Prints `#<ordinal>` per hit, the `ordinal` of the row `history --include-superseded --json` returns, and flags both a full scan window and a session-cap cut in the header. `--json` mirrors `GET /v1/chat/search`'s `groups`/`truncated`/`title_match` names plus `query`/`scope`/`limits`/`sessions_matched`/`channel`/`score`, with every key present (null rather than omitted). `export` writes the full call tree as pretty JSON (stdout, or `--out <path>` with `--yes` required in slash mode). | shipped                                           |
 | `turn`       | `list [--status]` · `show <id>` · `cancel <id>`                                                           | `TurnLifecycle`                                                              | `cancel` mutates                                                                                   | shipped                                           |
 | `cron`       | `list` · `show <id>`                                                                                      | `CronScheduler::list_all_jobs` / `get_job`                                   | read-only operator view. `show` returns the full job row (prompt body + `origin_session_id` + timestamps); cron jobs are bound to `user_id + channel`, not to a session, so a session's audit trail of cron creations is better viewed via `session export` than a cron-side filter. Cron mutations are driven through the LLM tools (`CronCreate`, `CronUpdate`, `CronDelete`, `CronPause`, `CronResume`, `CronList`) registered by `baybo-cron::tools::agent_tools`, and through the admin `/v1/cron` API + web cron page, which additionally own the recycle bin (list deleted / restore). | shipped                                           |
-| `log`        | `main [--date <YYYY-MM-DD>] [-n <limit>] [-f/--follow]` · `channel <channel> [--date] [-n] [-f]` | Workspace `logs/` files (`logs/baybo.log.<date>`, `logs/channel/<ch>.log.<date>`) written by the tracing appender | read-only. Tails the last `--limit` lines (default 200) by seeking backwards from EOF; `--follow` polls for appended bytes until Ctrl-C (incompatible with `--json`). | shipped                                           |
+| `log`        | `main [--date <YYYY-MM-DD>] [-n <limit>] [-f/--follow]` · `tui [--date] [-n] [-f]` · `channel <channel> [--date] [-n] [-f]` | Workspace `logs/` files (`logs/baybo.log.<date>`, `logs/channel/<ch>.log.<date>`) written by the tracing appender | read-only. Tails the last `--limit` lines (default 200) by seeking backwards from EOF; `--follow` polls for appended bytes until Ctrl-C (incompatible with `--json`). | shipped                                           |
 | `secret`     | `add [NAME] [--force]` · `list` · `delete [NAME] [--yes]`                                                 | `baybo_security::UserSecretManager` over `SecretVault` (`user_env.<NAME>`)    | `add`/`delete` mutate the vault. `add` reads the value via masked TTY input (never an argument that would hit shell history) and is terminal-only (rejected in slash); `list` shows a masked first/last-char preview; `delete` with no NAME is an interactive single-select picker and needs `--yes` in slash mode. Agent-side counterparts are the `SecretAdd`/`SecretList`/`SecretCheck` tools — there is no agent delete. | shipped |
 | `security`   | `audit` · `leaks check <file>`                                                                            | `SecurityGateway::audit` / `LeakDetector::check_file`                        | read-only; `audit` would return rule count by action + vault master-key flag (never secret material); `leaks check` would report blocked/hits via the shared detector | deferred — no `Security` variant in the clap tree yet |
 | `cost`       | `show [--user <u> \| --session <id> \| --turn <id>] [--since <YYYY-MM-DD>] [--until <YYYY-MM-DD>]`       | `QueryApi::cost_summary` (`CostScope::{User, Session, Turn, TimeRange}`)     | read-only. Scopes are mutually exclusive: `--user` is bounded by `--since`/`--until` (default = current UTC day); `--session`/`--turn` ignore the time range. Output reports total micro-USD + token aggregates (input / output / cached input / cache writes). | shipped (requires the full domain graph; returns a `Manager` error in argv-light boots that lack `QueryApi`) |
@@ -247,19 +247,31 @@ Each family is added under the same naming scheme when its subsystem ships.
 
 ## Slash Integration
 
-### Wiring
+### Shipped clients
 
-`baybo tui` is a `/v1/channel-ws` client into a running gateway: `crates/baybo/src/tui_cmd.rs` connects via `WsTransport`, builds `baybo_tui::client::TuiSlashHandler` and `TuiDashboardProvider` (both forward calls over the WS to the gateway), and hands them to `TuiAdapter::new().with_slash_handler(...).with_dashboard_provider(...)`. The CLI's `CliSlashHandler` / `CliDashboardProvider` are defined in `baybo-cli` for use by future in-process adapters but are not wired by the binary today. Other adapters (HTTP/Telegram/Discord) accept the same `Arc<dyn SlashHandler>` when they land; `DashboardProvider` is only consumed by adapters that can render interactive views (i.e. TUI).
+Run operator commands such as `baybo config show` in the shell. The binary does
+not install `CliSlashHandler` or `CliDashboardProvider` in chat. Sending an
+unrecognized slash command can pass the text on to the agent.
+
+| Surface | Commands and routing |
+| --- | --- |
+| Channel sidecars | The [gateway manifest](../../crates/gateway/src/channel/slash.rs) advertises `/new`, `/compact` and `/stop`. |
+| Web chat | [Completion](../web-chat.md#slash-commands--input-history) uses `GET /v1/chat/slash-manifest`. New chat has its own button, leaving `/compact` and `/stop` in the menu. |
+| Terminal | [`TuiSlashHandler`](../../crates/tui/src/client/slash.rs) handles local commands and view shortcuts. `/stop` interrupts the current turn through the gateway. See [TUI commands](tui.md#slash-commands). |
 
 Persistent TUI input history is owned by the gateway, not `baybo-cli`. The TUI loads and appends the ring over the channel WS via `Frame::HistorySnapshot` and `Frame::HistoryAppend`; see [`tui.md`](./tui.md) and [`security.md`](./security.md). This keeps the TUI decoupled from `baybo-security` and ensures a single writer (the gateway) owns the encrypted blob, so concurrent `baybo tui` clients can't clobber each other.
 
-### Dashboard shortcut
+### In-process CLI handler
+
+The following shortcuts describe `CliSlashHandler` for an adapter that explicitly installs it.
+
+#### Dashboard shortcut
 
 Bare dashboard commands — `/skills`, `/turns`, `/sessions` with no further tokens — bypass the clap path and return `SlashOutcome::OpenView(ViewKind::_)`. Interactive adapters swap into a table view backed by `DashboardProvider::snapshot(kind)`; line-mode adapters treat the outcome as a no-op. Commands with arguments (e.g. `/skills info foo`) still go through clap as `SlashOutcome::Handled`.
 
-### Skill shortcut
+#### Skill shortcut
 
-`CliSlashHandler::commands()` also surfaces every user-invocable skill (`SkillDefinition::command.is_some()`) so the TUI completion popup lists `/<skill>` alongside built-in commands. Clap subcommands win on name collisions. When `handle` sees `/<token>` whose first token matches a registered user-invocable skill, it returns `SlashOutcome::PassThrough` so the TUI forwards the raw line to the agent as a normal user message — `SkillRegistry::select` then narrows on the exact-match branch. This is the one sanctioned exception to the "slash ≠ chat message" invariant below: skill invocations are explicit user intent to run a skill, not operator chatter, so they belong in the conversation.
+`CliSlashHandler::commands()` also surfaces every user-invocable skill (`SkillDefinition::command.is_some()`) so an adapter can list `/<skill>` alongside built-in commands. Clap subcommands win on name collisions. When `handle` sees `/<token>` whose first token matches a registered user-invocable skill, it returns `SlashOutcome::PassThrough` so the adapter can forward the raw line to the agent as a normal user message — `SkillRegistry::select` then narrows on the exact-match branch. This is the one sanctioned exception to the "slash ≠ chat message" invariant below: skill invocations are explicit user intent to run a skill, not operator chatter, so they belong in the conversation.
 
 ### Output rendering over channels
 

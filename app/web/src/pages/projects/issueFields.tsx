@@ -40,7 +40,7 @@ export const PRIORITY_TONE: Record<IssuePriority, string> = {
 /// The status chip minus its horizontal padding — a trigger and a panel row
 /// need different amounts, and everything else about them has to match.
 export const statusChipShape =
-  'rounded-md border py-[1px] font-mono text-[0.58rem] uppercase tracking-wider';
+  'rounded-md border py-[1px] text-[11px]';
 
 export function StatusPill({ status }: { status: IssueStatus }) {
   return (

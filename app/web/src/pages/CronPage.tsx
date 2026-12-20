@@ -1,11 +1,9 @@
-import { useEffect, useState, type ChangeEvent } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useState, type ChangeEvent } from 'react';
 import {
   RiAlarmLine,
   RiRefreshLine,
   RiEyeLine,
   RiTimeLine,
-  RiChatSmile2Line,
   RiLoader4Line,
   RiDeleteBinLine,
   RiPauseLine,
@@ -14,15 +12,22 @@ import {
   RiPencilLine,
   RiSaveLine,
 } from 'react-icons/ri';
+import { MockToggle, TablePagination } from '../components/AdminTable';
+import { ModalDialog } from '../components/ModalDialog';
+import { AdminLoadError } from '../components/AdminLoadError';
 import { Button } from '../components/Button';
 import { IconButton } from '../components/IconButton';
 import { SelectBox } from '../components/SelectBox';
 import { SearchBox } from '../components/SearchBox';
 import { useAdminClient, useAuth } from '../api/auth';
+import { useAdminQuery, networkMessage, responseErrorMessage, queryResult, type QueryResult } from '../api/useAdminQuery';
 import type { AdminClient } from '../api/client';
 import type { components } from '../api/schema';
 import { useMockMode, MOCK_CRONS } from '../api/mock';
 
+type CronPreflight = components['schemas']['CronPreflight'];
+const DEFAULT_CHECK_TIMEOUT = 15;
+const MAX_CHECK_TIMEOUT = 60;
 type CronJob = components['schemas']['CronJob'];
 type CronStatus = components['schemas']['CronStatus'];
 type CronSchedule = components['schemas']['CronSchedule'];
@@ -34,20 +39,14 @@ const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
 
 const MOCK_BLOCKED = 'Cron mutations are disabled in mock mode.';
 
-const thCell =
-  'px-6 py-4 text-left font-bold text-[0.85rem] uppercase tracking-wider border-b-2 border-black sticky top-0 z-10 bg-white';
-
-const fieldLabel = 'block text-[0.7rem] font-bold uppercase text-ink-soft mb-1';
-
-const textInput =
-  'w-full px-3 py-2 bg-white border-2 border-black rounded-md shadow-brutal-xs font-mono text-[0.9rem] outline-none disabled:opacity-60 disabled:bg-canvas disabled:cursor-not-allowed';
+const fieldLabel = 'block text-xs font-medium text-ink-soft mb-1';
 
 const modalNotice =
-  'flex items-start gap-2 bg-gray-50 border-2 border-black rounded-md shadow-brutal-xs px-3 py-2 text-[0.8rem] leading-snug';
+  'flex items-start gap-2 bg-canvas border border-line rounded-md px-3 py-2 text-[13px] leading-snug';
 
 const STATUS_BADGE_STYLE: Record<CronStatus, string> = {
-  enabled: 'bg-ok text-white',
-  disabled: 'bg-gray-200 text-ink-soft',
+  enabled: 'bg-ok/10 text-ok',
+  disabled: 'bg-hover text-ink-soft',
   executed: 'bg-brand text-ink',
 };
 
@@ -76,20 +75,6 @@ export type CronUpdateOutcome =
 /** The dialog painted over the page, if any. */
 export type CronModal = 'detail' | 'edit' | 'trash' | null;
 
-function networkMessage(e: unknown): string {
-  return e instanceof Error ? `Network error: ${e.message}` : 'Network error contacting gateway';
-}
-
-function responseErrorMessage(
-  error: components['schemas']['ErrorBody'] | undefined,
-  status: number,
-): string {
-  const message = error?.error;
-  return message !== null && message !== undefined && message.length > 0
-    ? message
-    : `HTTP Error ${status}`;
-}
-
 /**
  * Which slot paints a mutation failure. A modal's overlay covers the page-level
  * banner, so a failure raised while a modal is open has to render *inside* that
@@ -113,16 +98,14 @@ export function toggleActionFor(status: CronStatus): 'pause' | 'resume' | null {
   return null;
 }
 
-export async function fetchCronJobs(client: AdminClient, view: CronView): Promise<CronListOutcome> {
+export async function fetchCronJobs(client: AdminClient, view: CronView, signal?: AbortSignal): Promise<CronListOutcome> {
   try {
-    const { data, error, response } = await client.GET('/v1/cron', {
+    const result = queryResult(await client.GET('/v1/cron', {
       params: { query: { deleted: view === 'deleted' } },
-    });
-    if (response.status === 401) return { kind: 'unauthorized' };
-    if (error !== undefined || !response.ok) {
-      return { kind: 'failed', message: responseErrorMessage(error, response.status) };
-    }
-    return { kind: 'ok', items: data?.items ?? [] };
+      signal,
+    }));
+    if (result.kind !== 'ok') return result;
+    return { kind: 'ok', items: result.data.items };
   } catch (e) {
     return { kind: 'failed', message: networkMessage(e) };
   }
@@ -194,6 +177,10 @@ export async function updateCronJob(
 
 /** The edit modal's boxes. The patch is the diff between this and the job. */
 export interface CronEditForm {
+  command: string;
+  secretEnv: string;
+  workdir: string;
+  timeout: string;
   title: string;
   prompt: string;
   timezone: string;
@@ -223,6 +210,10 @@ function isoFromLocalInput(value: string): string | null {
 
 export function jobToEditForm(job: CronJob): CronEditForm {
   return {
+    command: job.preflight?.command ?? '',
+    secretEnv: job.preflight?.secret_env?.join(', ') ?? '',
+    workdir: job.preflight?.workdir ?? '',
+    timeout: String(job.preflight?.timeout_seconds ?? DEFAULT_CHECK_TIMEOUT),
     title: job.title,
     prompt: job.prompt,
     timezone: job.timezone,
@@ -235,9 +226,25 @@ export function jobToEditForm(job: CronJob): CronEditForm {
 /** A box left blank that the gateway would only refuse. Save stays disabled. */
 export function cronEditIncomplete(form: CronEditForm): boolean {
   if (!form.timezone.trim() || !form.prompt.trim()) return true;
+  if (form.scheduleKind === 'cron' && form.command.trim() && !validTimeout(form.timeout)) return true;
   return form.scheduleKind === 'cron'
     ? !form.expr.trim()
     : isoFromLocalInput(form.at) === null;
+}
+
+function validTimeout(timeout: string): boolean {
+  const n = Number(timeout);
+  return Number.isInteger(n) && n > 0 && n <= MAX_CHECK_TIMEOUT;
+}
+
+function preflightFromForm(form: CronEditForm): CronPreflight {
+  const names = form.secretEnv.split(/[,\s]+/).filter(Boolean);
+  return {
+    command: form.command,
+    secret_env: names.length > 0 ? names : undefined,
+    workdir: form.workdir || undefined,
+    timeout_seconds: Number(form.timeout),
+  };
 }
 
 function editedSchedule(initial: CronEditForm, form: CronEditForm): CronSchedule | null {
@@ -268,6 +275,12 @@ export function cronEditPatch(job: CronJob, form: CronEditForm): UpdateCronReque
   if (form.timezone.trim() !== initial.timezone) patch.timezone = form.timezone.trim();
   const schedule = editedSchedule(initial, form);
   if (schedule) patch.schedule = schedule;
+  if (form.scheduleKind === 'at' || !form.command.trim()) {
+    if (job.preflight) patch.preflight = null;
+  } else if (form.command !== initial.command || form.workdir !== initial.workdir
+    || form.timeout !== initial.timeout || form.secretEnv !== initial.secretEnv) {
+    patch.preflight = preflightFromForm(form);
+  }
   return patch;
 }
 
@@ -283,7 +296,6 @@ function formatTimestamp(iso: string | null | undefined): string {
 
 export function CronPage() {
   const isMock = useMockMode();
-  const [searchParams, setSearchParams] = useSearchParams();
   const client = useAdminClient();
   const { logout } = useAuth();
 
@@ -296,12 +308,8 @@ export function CronPage() {
 
   const [offset, setOffset] = useState(0);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
-  const [allItems, setAllItems] = useState<CronJob[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<CronJob | null>(null);
   const [editing, setEditing] = useState<CronJob | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [mutating, setMutating] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
@@ -329,35 +337,14 @@ export function CronPage() {
     setOffset(0);
   }, [debouncedFilter, statusFilter, channelFilter, scheduleKindFilter, pageSize, view]);
 
-  useEffect(() => {
-    let canceled = false;
-    async function fetchData() {
-      if (isMock) {
-        setAllItems(MOCK_CRONS.filter((job) => Boolean(job.deleted_at) === deletedView));
-        setLoading(false);
-        setError(null);
-        return;
-      }
-
-      setLoading(true);
-      setError(null);
-
-      const outcome = await fetchCronJobs(client, view);
-      if (canceled) return;
-      setLoading(false);
-      if (outcome.kind === 'unauthorized') {
-        logout();
-        return;
-      }
-      if (outcome.kind === 'failed') {
-        setError(outcome.message);
-        return;
-      }
-      setAllItems(outcome.items);
+  const load = useCallback(async (signal: AbortSignal): Promise<QueryResult<CronJob[]>> => {
+    if (isMock) {
+      return { kind: 'ok', data: MOCK_CRONS.filter((job) => Boolean(job.deleted_at) === (view === 'deleted')) };
     }
-    void fetchData();
-    return () => { canceled = true; };
-  }, [client, logout, refreshKey, isMock, view, deletedView]);
+    const result = await fetchCronJobs(client, view, signal);
+    return result.kind === 'ok' ? { kind: 'ok', data: result.items } : result;
+  }, [client, view, isMock]);
+  const { data: allItems = [], loading, error, refresh } = useAdminQuery(load);
 
   // Client-side filtering
   const filteredItems = allItems.filter(item => {
@@ -380,13 +367,9 @@ export function CronPage() {
   const availableChannels = Array.from(new Set(allItems.map(i => i.channel))).sort();
 
   // Client-side pagination
-  const items = filteredItems.slice(offset, offset + pageSize);
   const total = filteredItems.length;
-  const pageStart = items.length === 0 ? 0 : offset + 1;
-  const pageEnd = offset + items.length;
-  const hasPrev = offset > 0;
-  const hasNext = pageEnd < total;
-
+  const pageOffset = Math.min(offset, Math.max(0, Math.ceil(total / pageSize) - 1) * pageSize);
+  const items = filteredItems.slice(pageOffset, pageOffset + pageSize);
   const mutate = async (id: string, run: () => Promise<CronMutationOutcome>): Promise<void> => {
     if (isMock) {
       setMutationError(MOCK_BLOCKED);
@@ -408,7 +391,7 @@ export function CronPage() {
     // The row's status / list membership just changed server-side: drop the
     // detail modal's stale copy and refetch rather than patching in place.
     setSelected((cur) => (cur?.id === id ? null : cur));
-    setRefreshKey((k) => k + 1);
+    refresh();
   };
 
   const handleDelete = (id: string): Promise<void> => mutate(id, () => deleteCronJob(client, id));
@@ -439,7 +422,7 @@ export function CronPage() {
     // The edit answered with the job it produced, so the detail view behind this
     // modal takes it as-is; the list still refetches for the row.
     setSelected((cur) => (cur?.id === outcome.job.id ? outcome.job : cur));
-    setRefreshKey((k) => k + 1);
+    refresh();
   };
 
   const openEditor = (job: CronJob) => {
@@ -447,19 +430,9 @@ export function CronPage() {
     setEditing(job);
   };
 
-  const toggleMock = () => {
-    const newParams = new URLSearchParams(searchParams);
-    if (isMock) {
-      newParams.delete('mock');
-    } else {
-      newParams.set('mock', 'true');
-    }
-    setSearchParams(newParams);
-  };
-
   const statusBadge = (status: CronStatus) => (
     <span
-      className={`inline-flex items-center px-2 py-1 rounded-md text-[0.7rem] font-bold uppercase border-2 border-black shadow-brutal-xs ${STATUS_BADGE_STYLE[status]}`}
+      className={`status-badge ${STATUS_BADGE_STYLE[status]}`}
     >
       <span>{status}</span>
     </span>
@@ -471,58 +444,42 @@ export function CronPage() {
   ) => {
     if (schedule.kind === 'cron') {
       return (
-        <div className="flex items-center gap-2 font-mono text-[0.9rem]">
-          <RiTimeLine className="text-ink-soft text-lg shrink-0" />
-          <span>{schedule.expr}</span>
-          <span className="text-[0.7rem] text-ink-soft">({timezone})</span>
+        <div>
+          <code className="text-xs">{schedule.expr}</code>
+          <div className="text-xs text-ink-soft">{timezone}</div>
         </div>
       );
     }
-    return (
-      <div className="flex items-center gap-2 font-mono text-[0.9rem]">
-        <RiAlarmLine className="text-ink-soft text-lg shrink-0" />
-        <span>{formatTimestamp(schedule.time)}</span>
-      </div>
-    );
+    return formatTimestamp(schedule.time);
   };
 
   return (
     <div className="p-5 h-full flex flex-col overflow-hidden">
-      <div className="flex justify-between items-start mb-3">
-        <div>
-          <h2 className="text-[1.7rem] font-bold uppercase -tracking-[0.05em] mb-1">
-            CRON JOBS
-          </h2>
-        </div>
+      <div className="admin-header">
+        <h2>Cron jobs</h2>
         <div className="flex gap-3">
-          {import.meta.env.DEV && (
-            <Button
-              variant={isMock ? 'primary' : 'default'}
-              onClick={toggleMock}
-              className="!py-2 !px-4 !text-[0.9rem] h-10 w-[140px] justify-center gap-1.5"
-            >
-              {isMock ? 'Mock: ON' : 'Mock: OFF'}
-            </Button>
-          )}
+          {import.meta.env.DEV && <MockToggle />}
           <Button
-            onClick={() => setRefreshKey((k) => k + 1)}
-            disabled={loading || isMock}
-            className="!py-2 !px-4 !text-[0.9rem] h-10 w-[120px] justify-center gap-1.5"
+            onClick={refresh}
+            disabled={loading || isMock || mutating}
+            className="h-9"
           >
             <RiRefreshLine className="text-lg shrink-0" /> Refresh
           </Button>
         </div>
       </div>
 
-      <div className="flex items-center gap-3 mb-4">
+      <div className="flex flex-wrap items-center gap-2 mb-4">
         <SelectBox
           aria-label="Job list view"
+          disabled={mutating}
           value={view}
           onChange={(e: ChangeEvent<HTMLSelectElement>) => {
             setMutationError(null);
+            setChannelFilter('all');
             setView(e.target.value as CronView);
           }}
-          className="h-10 px-3 min-w-[160px]"
+          className="h-9 min-w-[160px]"
         >
           <option value="live">Live Jobs</option>
           <option value="deleted">Recycle Bin</option>
@@ -532,13 +489,14 @@ export function CronPage() {
           placeholder="Filter by ID or message..."
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
-          className="h-10"
+          className="h-9"
         />
 
         <SelectBox
+          aria-label="Job status"
           value={statusFilter}
           onChange={(e: ChangeEvent<HTMLSelectElement>) => setStatusFilter(e.target.value as any)}
-          className="h-10 px-3"
+          className="h-9"
         >
           <option value="all">All Status</option>
           <option value="enabled">Enabled</option>
@@ -547,9 +505,10 @@ export function CronPage() {
         </SelectBox>
 
         <SelectBox
+          aria-label="Schedule type"
           value={scheduleKindFilter}
           onChange={(e: ChangeEvent<HTMLSelectElement>) => setScheduleKindFilter(e.target.value as any)}
-          className="h-10 px-3"
+          className="h-9"
         >
           <option value="all">All Types</option>
           <option value="cron">Recurring (Cron)</option>
@@ -557,9 +516,10 @@ export function CronPage() {
         </SelectBox>
 
         <SelectBox
+          aria-label="Job channel"
           value={channelFilter}
           onChange={(e: ChangeEvent<HTMLSelectElement>) => setChannelFilter(e.target.value)}
-          className="h-10 px-3 min-w-[140px]"
+          className="h-9 min-w-[140px]"
         >
           <option value="all">All Channels</option>
           {availableChannels.map(ch => (
@@ -568,205 +528,165 @@ export function CronPage() {
         </SelectBox>
       </div>
 
-      {error !== null && (
-        <div className="mb-6 bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
-          {error}
-        </div>
-      )}
-
       {/* Row-level pause / resume have no modal of their own; the confirm, detail
           and edit modals each render their own copy of this while open, since a
           banner painted here would sit under their overlay. */}
       {errorSlot === 'page' && (
-        <div className="mb-6 bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
+        <div className="mb-6 bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
           {mutationError}
         </div>
       )}
 
-      <div className="flex-1 flex flex-col min-h-0 bg-white border-[3px] border-black rounded-md shadow-brutal">
-        <div className="flex-1 overflow-auto overscroll-none">
-          <table className="w-full border-separate border-spacing-0">
-            <thead>
-              <tr>
-                <th className={`${thCell} w-[150px]`}>ID</th>
-                <th className={`${thCell} w-[200px]`}>Title</th>
-                <th className={`${thCell} w-[140px]`}>Status</th>
-                <th className={`${thCell} w-[280px]`}>Schedule</th>
-                <th className={`${thCell} w-[120px]`}>Channel</th>
-                <th className={thCell}>Action</th>
-                <th className={`${thCell} w-[160px]`}>Created At</th>
-                <th className={`${thCell} w-[160px]`}>
-                  {deletedView ? 'Deleted At' : 'Next Trigger'}
-                </th>
-                <th className={`${thCell} w-[150px] text-right`}>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.length === 0 && !loading && (
-                <tr>
-                  <td
-                    colSpan={9}
-                    className="px-6 py-10 text-center text-ink-soft text-[0.9rem]"
-                  >
-                    {deletedView ? 'Recycle bin is empty.' : 'No cron jobs found.'}
-                  </td>
-                </tr>
-              )}
-              {items.map((job) => {
-                const cell = `px-6 py-4 align-middle border-b border-black`;
-                const toggle = toggleActionFor(job.status);
-                return (
-                  <tr key={job.id} className="hover:bg-gray-50">
-                    <td className={cell}>
-                      <code className="font-mono text-[0.85rem]">{job.id}</code>
-                    </td>
-                    <td className={cell}>
-                      {/* Jobs created before titles existed fall back to their prompt. */}
-                      <span className="text-[0.9rem] font-bold line-clamp-1">
-                        {job.title || job.prompt}
-                      </span>
-                    </td>
-                    <td className={cell}>{statusBadge(job.status)}</td>
-                    <td className={cell}>{scheduleDisplay(job.schedule, job.timezone)}</td>
-                    <td className={cell}>
-                      <span className="text-[0.9rem] font-bold uppercase tracking-wider">{job.channel}</span>
-                    </td>
-                    <td className={cell}>
-                      <div className="flex items-center gap-2">
-                        <RiChatSmile2Line className="text-brand shrink-0 text-lg" />
-                        <span className="text-[0.9rem] line-clamp-1">{job.prompt}</span>
-                      </div>
-                    </td>
-                    <td className={cell}>
-                      <div className="text-ink-soft text-[0.85rem] leading-snug">
-                        {formatTimestamp(job.created_at)}
-                      </div>
-                    </td>
-                    <td className={cell}>
-                      <div className="text-ink-soft text-[0.85rem] leading-snug">
-                        {formatTimestamp(deletedView ? job.deleted_at : job.next_trigger_at)}
-                      </div>
-                    </td>
-                    <td className={`${cell} text-right`}>
-                      <div className="inline-flex gap-1">
-                        <IconButton
-                          aria-label="View job detail"
-                          onClick={() => setSelected(job)}
-                        >
-                          <RiEyeLine />
-                        </IconButton>
-                        {deletedView ? (
-                          <IconButton
-                            aria-label="Restore cron job"
-                            title="Restore from the recycle bin"
-                            onClick={() => {
-                              void handleAction(job.id, 'restore');
-                            }}
-                            disabled={isMock || mutating}
-                            className="!border-ok !text-ok hover:!bg-ok/10"
-                          >
-                            <RiArrowGoBackLine />
-                          </IconButton>
-                        ) : (
-                          <>
-                            <IconButton
-                              aria-label="Edit cron job"
-                              title="Edit: prompt, title, schedule or timezone"
-                              onClick={() => openEditor(job)}
-                              disabled={isMock || mutating}
-                            >
-                              <RiPencilLine />
-                            </IconButton>
-                            {toggle && (
-                              <IconButton
-                                aria-label={toggle === 'pause' ? 'Pause cron job' : 'Resume cron job'}
-                                title={
-                                  toggle === 'pause'
-                                    ? 'Pause: stop firing until resumed'
-                                    : 'Resume: next trigger recomputed from now'
-                                }
-                                onClick={() => {
-                                  void handleAction(job.id, toggle);
-                                }}
-                                disabled={isMock || mutating}
-                              >
-                                {toggle === 'pause' ? <RiPauseLine /> : <RiPlayLine />}
-                              </IconButton>
-                            )}
-                            {/* A built-in job has a config switch and a
-                                pause button; the server refuses to delete
-                                it, so offering the affordance would only
-                                produce a 400. */}
-                            {job.builtin !== true && (
-                              <IconButton
-                                aria-label="Move cron job to recycle bin"
-                                title="Move to the recycle bin"
-                                onClick={() => {
-                                  setMutationError(null);
-                                  setPendingDeleteId(job.id);
-                                }}
-                                disabled={isMock || mutating}
-                                className="!border-err !text-err hover:!bg-err/10"
-                              >
-                                <RiDeleteBinLine />
-                              </IconButton>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    </td>
+      <div className="table-panel">
+        {error !== null ? (
+          <AdminLoadError title={deletedView ? "Couldn't load the recycle bin" : "Couldn't load cron jobs"} message={error} onRetry={refresh} />
+        ) : (
+          <>
+            <div className="flex-1 overflow-auto overscroll-none">
+              <table className="data-table table-fixed min-w-[850px]">
+                <thead>
+                  <tr>
+                    <th className="w-[18%]">Job</th>
+                    <th className="w-[86px] xl:w-[105px]">Status</th>
+                    <th className="w-[108px] xl:w-[168px]">Schedule</th>
+                    <th className="w-[74px] xl:w-[95px]">Channel</th>
+                    <th>Prompt</th>
+                    <th className="w-[94px] xl:w-[116px]">Created At</th>
+                    <th className="w-[94px] xl:w-[116px]">
+                      {deletedView ? 'Deleted At' : 'Next Trigger'}
+                    </th>
+                    <th className="w-[144px] xl:w-[164px] text-right">Actions</th>
                   </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                </thead>
+                <tbody>
+                  {items.length === 0 && !loading && (
+                    <tr>
+                      <td
+                        colSpan={8}
+                        className="px-6 py-10 text-center text-ink-soft text-sm"
+                      >
+                        {deletedView ? 'Recycle bin is empty.' : 'No cron jobs found.'}
+                      </td>
+                    </tr>
+                  )}
+                  {items.map((job) => {
+                    const toggle = toggleActionFor(job.status);
+                    return (
+                      <tr key={job.id}>
+                        <td>
+                          {/* Jobs created before titles existed fall back to their prompt. */}
+                          <span className="text-sm font-medium line-clamp-2" title={job.title || job.prompt}>
+                            {job.title || job.prompt}
+                          </span>
+                          <code className="block truncate text-xs text-ink-soft" title={job.id}>{job.id}</code>
+                        </td>
+                        <td>{statusBadge(job.status)}</td>
+                        <td>{scheduleDisplay(job.schedule, job.timezone)}</td>
+                        <td>
+                          <span className="text-sm font-medium">{job.channel}</span>
+                        </td>
+                        <td>
+                          <span className="line-clamp-2" title={job.prompt}>{job.prompt}</span>
+                        </td>
+                        <td>
+                          <div className="text-ink-soft text-[13px] leading-snug">
+                            {formatTimestamp(job.created_at)}
+                          </div>
+                        </td>
+                        <td>
+                          <div className="text-ink-soft text-[13px] leading-snug">
+                            {formatTimestamp(deletedView ? job.deleted_at : job.next_trigger_at)}
+                          </div>
+                        </td>
+                        <td className="text-right">
+                          <div className="inline-flex xl:gap-1 [&>button]:size-8">
+                            <IconButton
+                              aria-label="View job detail"
+                              onClick={() => setSelected(job)}
+                            >
+                              <RiEyeLine />
+                            </IconButton>
+                            {deletedView ? (
+                              <IconButton
+                                aria-label="Restore cron job"
+                                title="Restore from the recycle bin"
+                                onClick={() => {
+                                  void handleAction(job.id, 'restore');
+                                }}
+                                disabled={isMock || mutating}
+                                className="!border-ok !text-ok hover:!bg-ok/10"
+                              >
+                                <RiArrowGoBackLine />
+                              </IconButton>
+                            ) : (
+                              <>
+                                <IconButton
+                                  aria-label="Edit cron job"
+                                  title="Edit: prompt, title, schedule or timezone"
+                                  onClick={() => openEditor(job)}
+                                  disabled={isMock || mutating}
+                                >
+                                  <RiPencilLine />
+                                </IconButton>
+                                {toggle && (
+                                  <IconButton
+                                    aria-label={toggle === 'pause' ? 'Pause cron job' : 'Resume cron job'}
+                                    title={
+                                      toggle === 'pause'
+                                        ? 'Pause: stop firing until resumed'
+                                        : 'Resume: next trigger recomputed from now'
+                                    }
+                                    onClick={() => {
+                                      void handleAction(job.id, toggle);
+                                    }}
+                                    disabled={isMock || mutating}
+                                  >
+                                    {toggle === 'pause' ? <RiPauseLine /> : <RiPlayLine />}
+                                  </IconButton>
+                                )}
+                                {/* A built-in job has a config switch and a
+                                    pause button; the server refuses to delete
+                                    it, so offering the affordance would only
+                                    produce a 400. */}
+                                {job.builtin !== true && (
+                                  <IconButton
+                                    aria-label="Move cron job to recycle bin"
+                                    title="Move to the recycle bin"
+                                    onClick={() => {
+                                      setMutationError(null);
+                                      setPendingDeleteId(job.id);
+                                    }}
+                                    disabled={isMock || mutating}
+                                    className="!border-err !text-err hover:!bg-err/10"
+                                  >
+                                    <RiDeleteBinLine />
+                                  </IconButton>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
 
-        <div className="flex justify-between items-center px-4 py-3 border-t-2 border-black bg-white">
-          <span className="text-[0.85rem] text-ink-soft min-w-[200px]">
-            {loading ? (
-              <span className="flex items-center gap-2">
-                <RiLoader4Line className="animate-spin" /> Loading jobs...
-              </span>
-            ) : total === 0 ? (
-              deletedView ? 'Recycle bin is empty' : 'No cron jobs'
-            ) : (
-              `Showing ${pageStart} to ${pageEnd} of ${total.toLocaleString()} jobs`
-            )}
-          </span>
-          <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2">
-              <span className="text-[0.85rem] text-ink-soft whitespace-nowrap">Per page:</span>
-              <SelectBox
-                value={pageSize}
-                onChange={(e: ChangeEvent<HTMLSelectElement>) => setPageSize(Number(e.target.value))}
-                className="h-8 px-2"
-              >
-                {PAGE_SIZE_OPTIONS.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt}
-                  </option>
-                ))}
-              </SelectBox>
-            </div>
-            <div className="flex gap-2">
-              <Button
-                onClick={() => setOffset((o) => Math.max(0, o - pageSize))}
-                disabled={!hasPrev || loading}
-                className="!py-1 !px-3 !text-[0.85rem] h-8"
-              >
-                Prev
-              </Button>
-              <Button
-                onClick={() => setOffset((o) => o + pageSize)}
-                disabled={!hasNext || loading}
-                className="!py-1 !px-3 !text-[0.85rem] h-8"
-              >
-                Next
-              </Button>
-            </div>
-          </div>
-        </div>
+            <TablePagination
+              label="jobs"
+              empty={deletedView ? 'Recycle bin is empty' : 'No cron jobs'}
+              loading={loading}
+              offset={pageOffset}
+              count={items.length}
+              total={total}
+              pageSize={pageSize}
+              pageSizes={PAGE_SIZE_OPTIONS}
+              onPageSize={setPageSize}
+              onOffset={setOffset}
+            />
+          </>
+        )}
       </div>
 
       {selected && (
@@ -850,110 +770,158 @@ function CronDetailModal({
   onRestore?: () => void;
 }) {
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-6"
-      role="dialog"
-      aria-modal="true"
-      onClick={onClose}
-    >
-      <div
-        className="max-w-2xl w-full bg-white border-[3px] border-black rounded-md shadow-brutal overflow-hidden max-h-full flex flex-col"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <header className="shrink-0 flex items-center justify-between gap-6 px-6 py-4 border-b-2 border-black">
-          <div className="flex items-center gap-3 min-w-0">
-            <h3 className="font-bold uppercase tracking-wider shrink-0">Cron Job Detail</h3>
-            <code className="font-mono text-[0.9rem] bg-gray-100 px-2 py-0.5 rounded border border-black truncate">{job.id}</code>
-          </div>
-          <div className="flex items-center gap-4 shrink-0">
-            {onEdit && (
-              <button
-                type="button"
-                onClick={onEdit}
-                disabled={submitting}
-                className="text-[0.85rem] font-bold uppercase tracking-wider text-ink-soft hover:text-ink cursor-pointer inline-flex items-center gap-1"
-              >
-                <RiPencilLine className="text-base" /> Edit
-              </button>
-            )}
-            {onRestore && (
-              <button
-                type="button"
-                onClick={onRestore}
-                disabled={submitting}
-                className="text-[0.85rem] font-bold uppercase tracking-wider text-ok hover:text-ok/80 cursor-pointer inline-flex items-center gap-1"
-              >
-                <RiArrowGoBackLine className="text-base" /> Restore
-              </button>
-            )}
-            {onTrash && (
-              <button
-                type="button"
-                onClick={onTrash}
-                className="text-[0.85rem] font-bold uppercase tracking-wider text-err hover:text-err/80 cursor-pointer inline-flex items-center gap-1"
-              >
-                <RiDeleteBinLine className="text-base" /> Move to Bin
-              </button>
-            )}
+    <ModalDialog label="Cron job detail" busy={submitting} onDismiss={onClose}>
+      <header className="shrink-0 flex items-center justify-between gap-6 px-6 py-4 border-b border-line">
+        <div className="flex items-center gap-3 min-w-0">
+          <h3 className="font-medium shrink-0">Cron Job Detail</h3>
+          <code className="font-mono text-sm bg-hover px-2 py-0.5 rounded border border-line truncate">{job.id}</code>
+        </div>
+        <div className="flex items-center gap-4 shrink-0">
+          {onEdit && (
             <button
               type="button"
-              onClick={onClose}
-              className="text-[0.85rem] font-bold uppercase tracking-wider text-ink-soft hover:text-ink cursor-pointer"
+              onClick={onEdit}
+              disabled={submitting}
+              className="text-[13px] font-medium text-ink-soft hover:text-ink cursor-pointer inline-flex items-center gap-1"
             >
-              Close
+              <RiPencilLine className="text-base" /> Edit
             </button>
-          </div>
-        </header>
-        <div className="px-6 py-4 space-y-4 overflow-y-auto min-h-0">
-          {error !== null && (
-            <div className="bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
-              {error}
-            </div>
           )}
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className={fieldLabel}>User ID</label>
-              <div className="font-mono text-[0.9rem] break-all">{job.user_id}</div>
-            </div>
-            <div>
-              <label className={fieldLabel}>Channel</label>
-              <div className="font-bold uppercase text-[0.9rem]">{job.channel}</div>
-            </div>
-            <div>
-              <label className={fieldLabel}>Created At</label>
-              <div className="text-[0.9rem]">{formatTimestamp(job.created_at)}</div>
-            </div>
-            <div>
-              <label className={fieldLabel}>Last Triggered</label>
-              <div className="text-[0.9rem]">{formatTimestamp(job.last_triggered_at)}</div>
-            </div>
-            <div>
-              <label className={fieldLabel}>Timezone</label>
-              <div className="font-mono text-[0.9rem]">{job.timezone}</div>
-            </div>
-            {job.deleted_at !== null && job.deleted_at !== undefined && (
-              <div>
-                <label className={fieldLabel}>Deleted At</label>
-                <div className="text-[0.9rem]">{formatTimestamp(job.deleted_at)}</div>
-              </div>
-            )}
+          {onRestore && (
+            <button
+              type="button"
+              onClick={onRestore}
+              disabled={submitting}
+              className="text-[13px] font-medium text-ok hover:text-ok/80 cursor-pointer inline-flex items-center gap-1"
+            >
+              <RiArrowGoBackLine className="text-base" /> Restore
+            </button>
+          )}
+          {onTrash && (
+            <button
+              type="button"
+              onClick={onTrash}
+              disabled={submitting}
+              className="text-[13px] font-medium text-err hover:text-err/80 cursor-pointer inline-flex items-center gap-1"
+            >
+              <RiDeleteBinLine className="text-base" /> Move to Bin
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            data-initial-focus
+            disabled={submitting}
+            className="text-[13px] font-medium text-ink-soft hover:text-ink cursor-pointer"
+          >
+            Close
+          </button>
+        </div>
+      </header>
+      <div className="px-6 py-4 space-y-4 overflow-y-auto min-h-0">
+        {error !== null && (
+          <div role="alert" className="bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
+            {error}
           </div>
-
+        )}
+        <div className="grid grid-cols-2 gap-4">
           <div>
-            <label className={fieldLabel}>Prompt</label>
-            <div className="bg-gray-50 border-2 border-black rounded-md px-4 py-3 font-mono text-[0.9rem] break-words">
-              {job.prompt}
-            </div>
+            <label className={fieldLabel}>User ID</label>
+            <div className="font-mono text-sm break-all">{job.user_id}</div>
           </div>
-
-          {job.origin_session_id !== null && job.origin_session_id !== undefined && (
+          <div>
+            <label className={fieldLabel}>Channel</label>
+            <div className="font-medium text-sm">{job.channel}</div>
+          </div>
+          <div>
+            <label className={fieldLabel}>Created At</label>
+            <div className="text-sm">{formatTimestamp(job.created_at)}</div>
+          </div>
+          <div>
+            <label className={fieldLabel}>Last Triggered</label>
+            <div className="text-sm">{formatTimestamp(job.last_triggered_at)}</div>
+          </div>
+          <div>
+            <label className={fieldLabel}>Timezone</label>
+            <div className="text-sm">{job.timezone}</div>
+          </div>
+          {job.deleted_at !== null && job.deleted_at !== undefined && (
             <div>
-              <label className={fieldLabel}>Origin Session</label>
-              <code className="font-mono text-[0.85rem] break-all">{job.origin_session_id}</code>
+              <label className={fieldLabel}>Deleted At</label>
+              <div className="text-sm">{formatTimestamp(job.deleted_at)}</div>
             </div>
           )}
         </div>
+
+        <div>
+          <label className={fieldLabel}>Prompt</label>
+          <div className="bg-canvas border border-line rounded-md px-4 py-3 text-sm break-words">
+            {job.prompt}
+          </div>
+        </div>
+
+        {job.preflight && (
+          <div>
+            <div className={fieldLabel}>Bash preflight</div>
+            <pre className="admin-field whitespace-pre-wrap break-all">{job.preflight.command}</pre>
+            <p className="mt-1 text-xs text-ink-soft">
+              work/{job.preflight.workdir} · {job.preflight.timeout_seconds ?? DEFAULT_CHECK_TIMEOUT}s
+            </p>
+            {job.preflight.secret_env && (
+              <p className="mt-1 break-all text-xs text-ink-soft">
+                Vault secrets · {job.preflight.secret_env.join(', ')}
+              </p>
+            )}
+          </div>
+        )}
+
+        {job.origin_session_id !== null && job.origin_session_id !== undefined && (
+          <div>
+            <label className={fieldLabel}>Origin Session</label>
+            <code className="font-mono text-[13px] break-all">{job.origin_session_id}</code>
+          </div>
+        )}
       </div>
+    </ModalDialog>
+  );
+}
+
+function TestPreflight({ form, disabled }: { form: CronEditForm; disabled: boolean }) {
+  const client = useAdminClient();
+  const mock = useMockMode();
+  const { logout } = useAuth();
+  const [pending, setPending] = useState(false);
+  const [result, setResult] = useState<{ key: string; text: string } | null>(null);
+  const body = preflightFromForm(form);
+  const key = JSON.stringify(body);
+  async function runCheck() {
+    setPending(true);
+    setResult(null);
+    try {
+      const { data, error, response } = await client.POST('/v1/cron/preflight/test', { body });
+      if (response.status === 401) { logout(); return; }
+      const text = data
+        ? [data.decision, data.exit_code != null && 'exit ' + data.exit_code,
+            data.duration_ms + ' ms'].filter(Boolean).join(' · ') + (data.output != null ? '\n' + data.output : '')
+        : responseErrorMessage(error, response.status);
+      setResult({ key, text });
+    } catch (e) {
+      setResult({ key, text: networkMessage(e) });
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <div>
+      <Button type="button" onClick={() => void runCheck()}
+        disabled={disabled || mock || pending || !validTimeout(form.timeout)}>
+        {pending ? 'Testing…' : 'Test preflight'}
+      </Button>
+      {result?.key === key && (
+        <pre role="status" className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-md bg-canvas p-2 text-xs">
+          {result.text}
+        </pre>
+      )}
     </div>
   );
 }
@@ -985,208 +953,239 @@ function CronEditModal({
     setForm((f) => ({ ...f, [key]: value }));
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-6"
-      role="dialog"
-      aria-modal="true"
-      onClick={onClose}
-    >
-      <div
-        className="max-w-2xl w-full bg-white border-[3px] border-black rounded-md shadow-brutal overflow-hidden max-h-full flex flex-col"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <header className="shrink-0 flex items-center justify-between gap-6 px-6 py-4 border-b-2 border-black">
-          <div className="flex items-center gap-3 min-w-0">
-            <h3 className="font-bold uppercase tracking-wider shrink-0">Edit Cron Job</h3>
-            <code className="font-mono text-[0.9rem] bg-gray-100 px-2 py-0.5 rounded border border-black truncate">
-              {job.id}
-            </code>
+    <ModalDialog label="Edit cron job" busy={submitting} onDismiss={onClose}>
+      <header className="shrink-0 flex items-center justify-between gap-6 px-6 py-4 border-b border-line">
+        <div className="flex items-center gap-3 min-w-0">
+          <h3 className="font-medium shrink-0">Edit Cron Job</h3>
+          <code className="font-mono text-sm bg-hover px-2 py-0.5 rounded border border-line truncate">
+            {job.id}
+          </code>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          disabled={submitting}
+          className="text-[13px] font-medium text-ink-soft hover:text-ink cursor-pointer shrink-0"
+        >
+          Close
+        </button>
+      </header>
+
+      <div className="px-6 py-4 space-y-4 overflow-y-auto min-h-0">
+        {error !== null && (
+          <div role="alert" className="bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
+            {error}
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={submitting}
-            className="text-[0.85rem] font-bold uppercase tracking-wider text-ink-soft hover:text-ink cursor-pointer shrink-0"
-          >
-            Close
-          </button>
-        </header>
+        )}
 
-        <div className="px-6 py-4 space-y-4 overflow-y-auto min-h-0">
-          {error !== null && (
-            <div className="bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
-              {error}
-            </div>
-          )}
-
-          {job.status === 'disabled' && (
-            <div className={modalNotice}>
-              <RiPauseLine className="text-base shrink-0 mt-0.5 text-ink-soft" />
-              <span>
-                This job is <strong className="font-bold uppercase">paused</strong>, and saving keeps
-                it paused — an edit never restarts a job. Resume it when you want it running again.
-              </span>
-            </div>
-          )}
-          {job.status === 'executed' && (
-            <div className={modalNotice}>
-              <RiAlarmLine className="text-base shrink-0 mt-0.5 text-ink-soft" />
-              <span>
-                This one-shot has already fired. Give it a one-shot time in the future to arm it
-                again — it keeps its id and its past runs.
-              </span>
-            </div>
-          )}
-
-          {job.builtin === true && (
-            <div className="rounded-md border border-line bg-surface-2 px-3 py-2 text-[0.8rem] text-ink-soft">
-              This job is part of Baybo. Its schedule is yours to change; its name
-              and instruction are the runtime's, and the server refuses edits to
-              them. Switch it off for good in <code>baybo.json</code>.
-            </div>
-          )}
-
-          <div className="grid grid-cols-2 gap-4">
-            <div className="col-span-2">
-              <label className={fieldLabel} htmlFor="cron-edit-title">
-                Title
-              </label>
-              <input
-                id="cron-edit-title"
-                className={textInput}
-                value={form.title}
-                disabled={submitting || job.builtin === true}
-                onChange={(e) => set('title', e.target.value)}
-                placeholder="e.g. Morning digest"
-              />
-            </div>
-
-            <div>
-              <label className={fieldLabel} htmlFor="cron-edit-kind">
-                Schedule Type
-              </label>
-              <SelectBox
-                id="cron-edit-kind"
-                className="w-full h-10 !border-2 !text-[0.9rem]"
-                value={form.scheduleKind}
-                disabled={submitting}
-                onChange={(e: ChangeEvent<HTMLSelectElement>) =>
-                  set('scheduleKind', e.target.value as CronSchedule['kind'])
-                }
-              >
-                <option value="cron">Recurring (Cron)</option>
-                <option value="at">One-shot (At)</option>
-              </SelectBox>
-            </div>
-
-            <div>
-              <label className={fieldLabel} htmlFor="cron-edit-timezone">
-                Timezone
-              </label>
-              <input
-                id="cron-edit-timezone"
-                className={`${textInput} h-10`}
-                value={form.timezone}
-                disabled={submitting}
-                onChange={(e) => set('timezone', e.target.value)}
-                placeholder="e.g. Asia/Shanghai"
-              />
-            </div>
-
-            <div className="col-span-2">
-              {form.scheduleKind === 'cron' ? (
-                <>
-                  <label className={fieldLabel} htmlFor="cron-edit-expr">
-                    Cron Expression
-                  </label>
-                  <input
-                    id="cron-edit-expr"
-                    className={textInput}
-                    value={form.expr}
-                    disabled={submitting}
-                    onChange={(e) => set('expr', e.target.value)}
-                    placeholder="0 9 * * *"
-                  />
-                  <p className="mt-1 text-[0.75rem] text-ink-soft">
-                    Five fields, evaluated in the job's timezone.
-                  </p>
-                </>
-              ) : (
-                <>
-                  <label className={fieldLabel} htmlFor="cron-edit-at">
-                    Fires At
-                  </label>
-                  <input
-                    id="cron-edit-at"
-                    type="datetime-local"
-                    className={textInput}
-                    value={form.at}
-                    disabled={submitting}
-                    onChange={(e) => set('at', e.target.value)}
-                  />
-                  <p className="mt-1 text-[0.75rem] text-ink-soft">
-                    A single moment, in your local time. A time that has already passed is refused.
-                  </p>
-                </>
-              )}
-            </div>
+        {job.status === 'disabled' && (
+          <div className={modalNotice}>
+            <RiPauseLine className="text-base shrink-0 mt-0.5 text-ink-soft" />
+            <span>
+              This job is <strong className="font-medium">paused</strong>, and saving keeps
+              it paused — an edit never restarts a job. Resume it when you want it running again.
+            </span>
           </div>
+        )}
+        {job.status === 'executed' && (
+          <div className={modalNotice}>
+            <RiAlarmLine className="text-base shrink-0 mt-0.5 text-ink-soft" />
+            <span>
+              This one-shot has already fired. Give it a one-shot time in the future to arm it
+              again — it keeps its id and its past runs.
+            </span>
+          </div>
+        )}
 
-          <div>
-            <label className={fieldLabel} htmlFor="cron-edit-prompt">
-              Prompt
+        {job.builtin === true && (
+          <div className="rounded-md border border-line bg-surface-2 px-3 py-2 text-[13px] text-ink-soft">
+            This job is part of Baybo. Its schedule is yours to change; its name
+            and instruction are the runtime's, and the server refuses edits to
+            them. Switch it off for good in <code>baybo.json</code>.
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 gap-4">
+          <div className="col-span-2">
+            <label className={fieldLabel} htmlFor="cron-edit-title">
+              Title
             </label>
-            <textarea
-              id="cron-edit-prompt"
-              className={`${textInput} resize-y`}
-              rows={4}
-              value={form.prompt}
+            <input
+              id="cron-edit-title"
+              className="admin-field"
+              value={form.title}
               disabled={submitting || job.builtin === true}
-              onChange={(e) => set('prompt', e.target.value)}
-              placeholder="What the job should do when it fires"
+              onChange={(e) => set('title', e.target.value)}
+              placeholder="e.g. Morning digest"
             />
           </div>
 
-          {reschedules && job.status !== 'disabled' && (
-            <div className={modalNotice}>
-              <RiTimeLine className="text-base shrink-0 mt-0.5 text-ink-soft" />
-              <span>
-                The next fire time is recomputed from now — the runs this job missed are never made
-                up.
-              </span>
-            </div>
-          )}
+          <div>
+            <label className={fieldLabel} htmlFor="cron-edit-kind">
+              Schedule Type
+            </label>
+            <SelectBox
+              id="cron-edit-kind"
+              className="w-full h-10 !border !text-sm"
+              value={form.scheduleKind}
+              disabled={submitting}
+              onChange={(e: ChangeEvent<HTMLSelectElement>) =>
+                set('scheduleKind', e.target.value as CronSchedule['kind'])
+              }
+            >
+              <option value="cron">Recurring (Cron)</option>
+              <option value="at">One-shot (At)</option>
+            </SelectBox>
+          </div>
+
+          <div>
+            <label className={fieldLabel} htmlFor="cron-edit-timezone">
+              Timezone
+            </label>
+            <input
+              id="cron-edit-timezone"
+              className="admin-field h-10"
+              value={form.timezone}
+              disabled={submitting}
+              onChange={(e) => set('timezone', e.target.value)}
+              placeholder="e.g. Asia/Shanghai"
+            />
+          </div>
+
+          <div className="col-span-2">
+            {form.scheduleKind === 'cron' ? (
+              <>
+                <label className={fieldLabel} htmlFor="cron-edit-expr">
+                  Cron Expression
+                </label>
+                <input
+                  id="cron-edit-expr"
+                  className="admin-field"
+                  value={form.expr}
+                  disabled={submitting}
+                  onChange={(e) => set('expr', e.target.value)}
+                  placeholder="0 9 * * *"
+                />
+                <p className="mt-1 text-xs text-ink-soft">
+                  Five fields, evaluated in the job's timezone.
+                </p>
+              </>
+            ) : (
+              <>
+                <label className={fieldLabel} htmlFor="cron-edit-at">
+                  Fires At
+                </label>
+                <input
+                  id="cron-edit-at"
+                  type="datetime-local"
+                  className="admin-field"
+                  value={form.at}
+                  disabled={submitting}
+                  onChange={(e) => set('at', e.target.value)}
+                />
+                <p className="mt-1 text-xs text-ink-soft">
+                  A single moment, in your local time. A time that has already passed is refused.
+                </p>
+              </>
+            )}
+          </div>
         </div>
 
-        <footer className="shrink-0 flex items-center justify-end gap-2 px-6 py-3 border-t-2 border-black bg-canvas">
-          <span className="mr-auto text-[0.75rem] text-ink-soft font-mono">
-            {changed.length === 0 ? 'No changes yet' : `Sends only: ${changed.join(', ')}`}
-          </span>
-          <Button
-            type="button"
-            onClick={onClose}
-            disabled={submitting}
-            className="!py-1 !px-3 !text-[0.85rem] h-9"
-          >
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            onClick={() => onSave(patch)}
-            disabled={blocked}
-            className="!py-1 !px-3 !text-[0.85rem] h-9 gap-1.5"
-          >
-            {submitting ? (
-              <RiLoader4Line className="animate-spin text-base shrink-0" />
-            ) : (
-              <RiSaveLine className="text-base shrink-0" />
+        <div>
+          <label className={fieldLabel} htmlFor="cron-edit-prompt">
+            Prompt
+          </label>
+          <textarea
+            id="cron-edit-prompt"
+            className="admin-field resize-y"
+            rows={4}
+            value={form.prompt}
+            disabled={submitting || job.builtin === true}
+            onChange={(e) => set('prompt', e.target.value)}
+            placeholder="What the job should do when it fires"
+          />
+        </div>
+
+        {job.builtin !== true && form.scheduleKind === 'cron' && (
+          <fieldset className="space-y-3 border-t border-line pt-4" disabled={submitting}>
+            <div>
+              <label htmlFor="cron-preflight-command" className={fieldLabel}>Bash preflight (optional)</label>
+              <textarea id="cron-preflight-command" rows={2} className="admin-field font-mono resize-y"
+                placeholder="bash scripts/check.sh" value={form.command}
+                onChange={e => set('command', e.target.value)} />
+              <p className="mt-1 text-xs text-ink-soft">
+                Exit 10 skips the run. Exit 0 sends stdout to the agent. Errors also wake the agent.
+                Tests and scheduled checks run directly on the gateway host and can modify files and use the network. Clear the command to remove the check.
+              </p>
+            </div>
+            {form.command.trim() && (
+              <>
+                <div className="grid grid-cols-2 gap-4">
+                  <label className={fieldLabel}>Directory under work/
+                    <input className="admin-field mt-1" placeholder="." value={form.workdir}
+                      onChange={e => set('workdir', e.target.value)} />
+                  </label>
+                  <label className={fieldLabel}>Timeout (1–{MAX_CHECK_TIMEOUT} seconds)
+                    <input type="number" min={1} max={MAX_CHECK_TIMEOUT} className="admin-field mt-1"
+                      value={form.timeout} onChange={e => set('timeout', e.target.value)} />
+                  </label>
+                </div>
+                <label className={fieldLabel}>Vault secret names (optional)
+                  <input className="admin-field mt-1 font-mono" autoComplete="off" spellCheck={false}
+                    placeholder="MEMO_SERVER_URL, MEMO_ACCESS_TOKEN" value={form.secretEnv}
+                    onChange={e => set('secretEnv', e.target.value)} />
+                </label>
+                <p className="text-xs text-ink-soft">
+                  Enter names only, separated by commas. Tests and scheduled checks receive their current values as environment variables.
+                </p>
+                <TestPreflight form={form} disabled={submitting} />
+              </>
             )}
-            Save Changes
-          </Button>
-        </footer>
+          </fieldset>
+        )}
+        {job.preflight && form.scheduleKind === 'at' && (
+          <div className={modalNotice}>Saving a one-shot schedule removes the Bash preflight.</div>
+        )}
+
+        {reschedules && job.status !== 'disabled' && (
+          <div className={modalNotice}>
+            <RiTimeLine className="text-base shrink-0 mt-0.5 text-ink-soft" />
+            <span>
+              The next fire time is recomputed from now — the runs this job missed are never made
+              up.
+            </span>
+          </div>
+        )}
       </div>
-    </div>
+
+      <footer className="shrink-0 flex items-center justify-end gap-2 px-6 py-3 border-t border-line bg-canvas">
+        <span className="mr-auto text-xs text-ink-soft">
+          {changed.length === 0 ? 'No changes yet' : `Sends only: ${changed.join(', ')}`}
+        </span>
+        <Button
+          type="button"
+          onClick={onClose}
+          disabled={submitting}
+          className="!py-1 !px-3 !text-[13px] h-9"
+        >
+          Cancel
+        </Button>
+        <Button
+          type="button"
+          variant="primary"
+          onClick={() => onSave(patch)}
+          disabled={blocked}
+          className="!py-1 !px-3 !text-[13px] h-9 gap-1.5"
+        >
+          {submitting ? (
+            <RiLoader4Line className="animate-spin text-base shrink-0" />
+          ) : (
+            <RiSaveLine className="text-base shrink-0" />
+          )}
+          Save Changes
+        </Button>
+      </footer>
+    </ModalDialog>
   );
 }
 
@@ -1204,54 +1203,45 @@ function TrashConfirmModal({
   onConfirm: () => void;
 }) {
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-6"
-      role="dialog"
-      aria-modal="true"
-      onClick={onCancel}
-    >
-      <div
-        className="max-w-md w-full bg-white border-[3px] border-black rounded-md shadow-brutal overflow-hidden max-h-full flex flex-col"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <header className="shrink-0 px-6 py-4 border-b-2 border-black">
-          <h3 className="font-bold uppercase tracking-wider">Move to Recycle Bin</h3>
-        </header>
-        <div className="px-6 py-4 space-y-3 overflow-y-auto min-h-0">
-          <p className="text-[0.95rem]">
-            Move cron job{' '}
-            <code className="font-mono text-[0.85rem] bg-gray-100 px-1 rounded border border-black">
-              {id}
-            </code>
-            {' '}to the recycle bin? It stops firing and leaves this list, but the record is kept —
-            you can restore it from the Recycle Bin view.
-          </p>
-          {error !== null && (
-            <div className="bg-white border-[2px] border-err text-err rounded-md px-3 py-2 font-mono text-[0.85rem] break-words">
-              {error}
-            </div>
-          )}
-        </div>
-        <footer className="shrink-0 flex justify-end gap-2 px-6 py-3 border-t-2 border-black bg-canvas">
-          <Button
-            type="button"
-            onClick={onCancel}
-            disabled={submitting}
-            className="!py-1 !px-3 !text-[0.85rem] h-9"
-          >
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            onClick={onConfirm}
-            disabled={submitting}
-            className="!py-1 !px-3 !text-[0.85rem] h-9 gap-1.5 !bg-err !text-white !border-err hover:!bg-err/90"
-          >
-            {submitting && <RiLoader4Line className="animate-spin text-base shrink-0" />}
-            <RiDeleteBinLine className="text-base shrink-0" /> Move to Bin
-          </Button>
-        </footer>
+    <ModalDialog label="Move to recycle bin" compact busy={submitting} onDismiss={onCancel}>
+      <header className="shrink-0 px-6 py-4 border-b border-line">
+        <h3 className="font-medium">Move to Recycle Bin</h3>
+      </header>
+      <div className="px-6 py-4 space-y-3 overflow-y-auto min-h-0">
+        <p className="text-[0.95rem]">
+          Move cron job{' '}
+          <code className="font-mono text-[13px] bg-hover px-1 rounded border border-line">
+            {id}
+          </code>
+          {' '}to the recycle bin? It stops firing and leaves this list, but the record is kept —
+          you can restore it from the Recycle Bin view.
+        </p>
+        {error !== null && (
+          <div role="alert" className="bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
+            {error}
+          </div>
+        )}
       </div>
-    </div>
+      <footer className="shrink-0 flex justify-end gap-2 px-6 py-3 border-t border-line bg-canvas">
+        <Button
+          type="button"
+          onClick={onCancel}
+          disabled={submitting}
+          className="!py-1 !px-3 !text-[13px] h-9"
+        >
+          Cancel
+        </Button>
+        <Button
+          type="button"
+          onClick={onConfirm}
+          disabled={submitting}
+          variant="danger"
+          className="h-9 text-[13px]"
+        >
+          {submitting && <RiLoader4Line className="animate-spin text-base shrink-0" />}
+          <RiDeleteBinLine className="text-base shrink-0" /> Move to Bin
+        </Button>
+      </footer>
+    </ModalDialog>
   );
 }

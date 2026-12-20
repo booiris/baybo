@@ -36,7 +36,7 @@ final class SubagentReadStore: ObservableObject, TranscriptTarget {
     /// A long-pressed attachment awaiting the system share sheet.
     @Published var fileShare: FilePreview?
     /// A tapped image attachment, decoded and awaiting the full-screen viewer.
-    @Published var viewedImage: ViewedImage?
+    @Published var viewedImage: ImageGallery?
     /// A tapped video attachment, awaiting the full-screen player.
     @Published var videoPlayback: VideoPlayback?
 
@@ -103,6 +103,8 @@ final class SubagentReadStore: ObservableObject, TranscriptTarget {
             }
         }
     }
+
+    let toolCallLookup: ToolCallLookup? = nil
 
     func fetchHistory(beforeOrdinal: Int64?, limit: UInt32) {
         Task {
@@ -192,8 +194,8 @@ final class SubagentReadStore: ObservableObject, TranscriptTarget {
         media.shareFile(blobId: blobId, filename: filename, mimeType: mimeType)
     }
 
-    func viewImage(blobId: String, filename: String, mimeType: String) {
-        media.viewImage(blobId: blobId, filename: filename, mimeType: mimeType)
+    func viewImage(_ images: [ImageReference], selected: Int) {
+        media.viewImage(images, selected: selected)
     }
 
     func playVideo(blobId: String, filename: String, mimeType: String) {

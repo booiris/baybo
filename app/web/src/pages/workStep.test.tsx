@@ -24,6 +24,29 @@ const step = (over: Partial<WorkStep>): WorkStep => ({
   ...over,
 });
 
+describe('WorkStepView tool previews', () => {
+  it('shows only the tool name when Now has no input label', () => {
+    const { container } = render(
+      <WorkStepView step={step({
+        kind: 'tool', tool: 'Now', toolLabel: null, toolInput: {}, toolStatus: 'ok',
+        toolSummary: '{"local":"2026-12-19T11:15:44+08:00","timezone":"Asia/Shanghai"}',
+      })} />,
+    );
+    expect(container.textContent).toBe('Now');
+  });
+
+  it('keeps the Bash input label and error color without appending result text', () => {
+    const { container } = render(
+      <WorkStepView step={step({
+        kind: 'tool', tool: 'Bash', toolLabel: 'curl -fsSL example.com',
+        toolStatus: 'error', toolSummary: 'connection failed',
+      })} />,
+    );
+    expect(container.querySelector('.text-err')?.textContent).toContain('curl -fsSL example.com');
+    expect(container.textContent).not.toContain('connection failed');
+  });
+});
+
 describe('WorkStepView reasoning', () => {
   it('renders the reasoning trace as markdown, not raw text', () => {
     const { container } = render(

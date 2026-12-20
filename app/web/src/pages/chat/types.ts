@@ -4,11 +4,7 @@ export interface SessionSummary {
   session_id: string;
   created_at: string;
   last_active: string;
-  /** Local-only unread counter. Server doesn't surface this — the
-   *  sidebar derives it from incoming `Frame::SessionActivity`. Cleared
-   *  on navigation to the session. Always 0 on the row the user is
-   *  currently viewing because activity for foreground sessions
-   *  doesn't bump. */
+  /** Server read count, updated by live activity and navigation. */
   unread: number;
   /** Whether the user archived this conversation. Archived rows are kept in
    *  this list — they are the server's truth and an unarchive patch carries
@@ -18,8 +14,7 @@ export interface SessionSummary {
    *  `PUT /v1/chat/sessions/:id/archive` and converged here by
    *  `Frame::SessionUpdated` patches. */
   archived: boolean;
-  /** Whether the user pinned this session to the top of the chat list.
-   *  Pinned rows render in their own block above the regular list.
+  /** Pinned chats remain in their assigned folder and appear above Recent.
    *  Server-authoritative (the list endpoint's `pinned` field); toggled
    *  via `PUT /v1/chat/sessions/:id/pin` and kept in sync across tabs by
    *  `Frame::SessionUpdated` patches. */

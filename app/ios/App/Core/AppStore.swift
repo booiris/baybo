@@ -397,7 +397,11 @@ final class AppStore: ObservableObject {
         // merge, which needs no fixture at all.
         SessionIndex.shared.onSessionsRemoved = { [weak self] sessionIds in
             for sessionId in sessionIds {
-                self?.chatStores[sessionId]?.discardDraft()
+                if let store = self?.chatStores[sessionId] {
+                    store.sessionWasHidden()
+                } else {
+                    InterjectionQueue(outbox: OutboxStore(sessionId: sessionId)).sessionWasHidden()
+                }
             }
         }
         // The chat list's live unread/recency source: connection-global
@@ -725,7 +729,7 @@ final class AppStore: ObservableObject {
     /// listed for redelivery. Idempotent and cheap on the common path; only the
     /// active server namespace is inspected.
     private func resumeStrandedSends() {
-        for sessionId in OutboxStore.pendingSessionIds(in: SessionIndex.supportDirectory()) {
+        for sessionId in OutboxStore.recoverableSessionIds(in: SessionIndex.supportDirectory()) {
             chatStore(for: sessionId).resumePersistedSends()
         }
     }
@@ -1216,6 +1220,14 @@ final class AppStore: ObservableObject {
         }
     }
 
+    var canEditCronPreflight: Bool {
+        #if DEBUG
+            return !demoHomeMode
+        #else
+            return true
+        #endif
+    }
+
     /// Fetch the owner's live scheduled jobs for `CronJobsScreen`.
     ///
     /// Deliberately a plain async read that throws, not an optimistic mutation
@@ -1348,6 +1360,7 @@ final class AppStore: ObservableObject {
             let now = Date()
             return [
                 CronJobSummary(
+                    preflight: nil,
                     id: "demo-job",
                     title: "Morning brief",
                     prompt: "Summarize overnight CI and the open PRs",
@@ -1358,6 +1371,7 @@ final class AppStore: ObservableObject {
                     lastTriggeredAt: iso.string(from: now.addingTimeInterval(-21 * 3600)),
                     builtin: false),
                 CronJobSummary(
+                    preflight: nil,
                     id: "demo-job-paused",
                     title: "Weekly digest",
                     prompt: "Round up the week",
@@ -1368,6 +1382,7 @@ final class AppStore: ObservableObject {
                     lastTriggeredAt: nil,
                     builtin: false),
                 CronJobSummary(
+                    preflight: nil,
                     id: "demo-job-nameless",
                     title: "",
                     prompt: "Remind me to renew the TLS certificate",
@@ -1898,7 +1913,8 @@ final class AppStore: ObservableObject {
         // Least→most recently used: evict from the front (Array iterates a value
         // snapshot, so removing inside the loop is safe).
         for sessionId in chatStoreLRU where overflow > 0 {
-            guard let store = chatStores[sessionId], isEvictable(sessionId, store) else { continue }
+            guard let store = chatStores[sessionId], !store.needsLiveQueue,
+                  isEvictable(sessionId, store) else { continue }
             await evictStore(sessionId, store)
             overflow -= 1
         }

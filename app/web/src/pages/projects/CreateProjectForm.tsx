@@ -15,10 +15,9 @@ import {
 import { parallelIssueRunsHint, parseParallelIssueRuns } from './driverModel';
 import { writeLastProjectId } from './lastProject';
 
-export const fieldLabel = 'block text-[0.7rem] font-bold uppercase tracking-wider text-ink-soft mb-1';
+export const fieldLabel = 'block text-xs font-medium text-ink-soft mb-1';
 
-export const textInput =
-  'w-full px-3 py-2 bg-white border-2 border-black rounded-md shadow-brutal-xs font-mono text-[0.9rem] outline-none disabled:opacity-60 disabled:bg-canvas';
+export const textInput = 'admin-field';
 
 export function CreateProjectForm({ onDone }: { onDone?: () => void }) {
   const client = useAdminClient();
@@ -128,7 +127,7 @@ export function CreateProjectForm({ onDone }: { onDone?: () => void }) {
           }}
           placeholder="Leave empty to create one under work/"
         />
-        <p className="mt-1 text-[0.7rem] text-ink-soft leading-snug">
+        <p className="mt-1 text-xs text-ink-soft leading-snug">
           An absolute path to an existing git repository. Left empty, one is created and
           initialised for you.
         </p>
@@ -147,7 +146,7 @@ export function CreateProjectForm({ onDone }: { onDone?: () => void }) {
           }}
           placeholder="e.g. 5.00 — empty for no ceiling"
         />
-        <p className="mt-1 text-[0.7rem] text-ink-soft leading-snug">
+        <p className="mt-1 text-xs text-ink-soft leading-snug">
           {budgetHint(parseBudget(budget) ?? null)} You can change it later.
         </p>
       </div>
@@ -165,7 +164,7 @@ export function CreateProjectForm({ onDone }: { onDone?: () => void }) {
           }}
           placeholder="e.g. 2000000 — empty for no ceiling"
         />
-        <p className="mt-1 text-[0.7rem] text-ink-soft leading-snug">
+        <p className="mt-1 text-xs text-ink-soft leading-snug">
           {tokenBudgetHint(parseTokenBudget(tokenBudget) ?? null)} You can change it later.
         </p>
       </div>
@@ -183,12 +182,12 @@ export function CreateProjectForm({ onDone }: { onDone?: () => void }) {
           }}
           placeholder="Leave empty for the default"
         />
-        <p className="mt-1 text-[0.7rem] text-ink-soft leading-snug">
+        <p className="mt-1 text-xs text-ink-soft leading-snug">
           {parallelIssueRunsHint(parseParallelIssueRuns(parallelIssueRuns))} You can change it later.
         </p>
       </div>
       {error != null ? (
-        <div className="bg-white border-2 border-err text-err rounded-md px-3 py-2 font-mono text-[0.78rem] break-words">
+        <div className="bg-surface border border-err text-err rounded-md px-3 py-2 text-[13px] break-words">
           {error}
         </div>
       ) : null}

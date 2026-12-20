@@ -4,7 +4,7 @@
 
 The `query` crate is the read-only facade over `Session` / `Turn` / `Step` / `Span` / `Cost` for admin / CLI / UI consumers. `QueryApi` collapses session + turn + trace + cost reads behind a single error type (`QueryError`) so handlers don't match four different store error types.
 
-Fourteen endpoints today:
+Public queries on [`QueryApi`](../../crates/query/src/lib.rs) include the following operations.
 
 1. `load_session` — resolves lineage
 2. `list_turns` — turn summaries for a session
@@ -12,7 +12,7 @@ Fourteen endpoints today:
 4. `load_step` — Step + spans + span events
 5. `find_recoverable_turns` — recovery scan over non-terminal turns
 6. `list_active_subagents` — live Subagent-lineage children
-7. `lineage_tree` — ancestry + immediate descendants
+7. `lineage_tree` — descendants rooted at the requested session, bounded by `MAX_LINEAGE_DEPTH`
 8. `cost_summary` — `User` / `Session` / `Turn` / `TimeRange` scope
 9. `replay` — chronological Turn → Step → Span tree
 10. `list_session_summaries` — paginated, filtered per-session aggregates for the admin session browser
@@ -20,6 +20,9 @@ Fourteen endpoints today:
 12. `load_trace_overview` — a session's turn list + message log once, for the trace sidebar
 13. `load_turn_trace` — one turn's full `steps → spans → events` tree (follow-up to `load_trace_overview`)
 14. `trace_counts` — per-session `(turns, steps, spans)` tally via SQL counts (CLI `session show`)
+15. `load_lineage_overview` — flat descendants with parent span IDs and turn summaries for [subagent navigation](../webui.md#subagent-lineage)
+16. `load_tool_set` — look up the tool definitions for a recorded hash
+17. `load_span_input` — resolve one LLM call’s message references and tool set for the [context matrix](../webui.md#the-context-matrix)
 
 ## Design Decisions
 
@@ -36,6 +39,12 @@ Each underlying store has its own error type (`SessionError`, `TurnError`, `Trac
 The turn read path needs `TurnLifecycle::list_by_session` / `list_recoverable` / `session_turn_stats` (pre-sorted, status-filtered, grouped). Using the lifecycle facade rather than the raw store avoids duplicating the sort + filter logic in the query crate.
 
 ### `list_session_summaries` paginates before aggregating
+
+Search matches a session ID or stored title. Minimum turn count and latest
+status use the grouped turn stats. The five sort keys are last activity,
+creation date, turn count, latest status and session ID. Ties fall back to
+recent activity then session ID so pagination is deterministic. The fallback
+display title and span and token counts are computed only for the chosen page.
 
 The trace-browser listing must scale with page size, not total history. Everything needed pre-pagination — has-turns, latest turn's `status_kind`, turn count — comes from one session scan plus one grouped `TurnStore::session_turn_stats` query. Per-session aggregates that need further store reads (the full latest `TurnStatus`, span counts via `TraceStore::trace_counts_by_turn`, token totals via `CostStore::query_session`) run for the returned page only. The row title prefers `Session.title`; untitled rows derive a one-line, `MAX_SESSION_TITLE_LEN`-bounded fallback from the earliest text-bearing turn input already loaded for the page, so the list does not read full transcripts. Span counting never materialises span `data` blobs — those inline LLM/tool payloads run to hundreds of KB each, and the listing needs only the number.
 

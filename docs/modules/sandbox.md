@@ -3,11 +3,11 @@
 ## Overview
 
 The `sandbox` crate (`baybo-sandbox`) provides per-invocation OS-native
-isolation for tools that shell out. Today every tool runs in-process inside
-the gateway; without the sandbox, `BashTool` (the only `ExecCommand`-capable
-builtin) would spawn `sh -c <user-supplied>` with the gateway's full
-privileges. With the sandbox enabled, the spawn is wrapped by the platform's
-native isolation primitive: `bwrap` on Linux, `sandbox-exec` on macOS.
+isolation for shell commands. The [Bash policy](../permission.md#execution-model)
+selects the sandbox route when available. Native backends use `bwrap` on
+Linux and `sandbox-exec` on macOS. Docker is a fallback. A capability
+declaration alone does not guarantee isolation. [Recurring checks](cron.md#execution-and-authority)
+execute separately on the gateway host, including operator previews.
 
 What the crate provides:
 

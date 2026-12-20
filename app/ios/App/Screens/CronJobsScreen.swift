@@ -28,6 +28,7 @@ struct CronJobsScreen: View {
     /// it has and says so on the notice line instead — a pull-to-refresh with no
     /// signal must not empty the list it just showed.
     @State private var failed = false
+    @State private var editing: CronJobSummary?
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -53,6 +54,9 @@ struct CronJobsScreen: View {
         // interactive pop — this presence-only host re-enables the edge swipe.
         .background(PopGestureEnabler().frame(width: 0, height: 0))
         .task { await load() }
+        .sheet(item: $editing) { job in
+            CronPreflightSheet(job: job)
+        }
     }
 
     /// Back chevron + centered title over the shared paper veil — `ArchivedScreen`'s
@@ -106,6 +110,14 @@ struct CronJobsScreen: View {
                 .listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 0, trailing: 24))
                 // Not a full swipe: delete is destructive, and pause is a state
                 // flip on a thing that runs unattended — both want the tap.
+                .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                    if !job.builtin && appStore.canEditCronPreflight {
+                        Button { editing = job } label: {
+                            Label(lang.t("cronJobs.preflight"), systemImage: "terminal")
+                        }
+                        .tint(Theme.inkSoft)
+                    }
+                }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     let paused = job.status == .disabled
                     Button {
@@ -170,11 +182,12 @@ struct CronJobsScreen: View {
     }
 }
 
-extension CronJobSummary {
+extension CronJobSummary: Identifiable {
     /// A copy with a new run state. UniFFI records are immutable (`let` fields),
     /// so an optimistic flip mints one rather than mutating in place.
     func with(status: CronJobStatus, nextTriggerAt: String?) -> CronJobSummary {
         CronJobSummary(
+            preflight: preflight,
             id: id,
             title: title,
             prompt: prompt,
@@ -213,6 +226,12 @@ struct CronJobRowView: View {
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(Theme.ink)
                         .accessibilityHidden(true)
+                    if job.preflight != nil {
+                        Image(systemName: "terminal")
+                            .font(Theme.sys(13))
+                            .foregroundStyle(Theme.inkSoft)
+                            .accessibilityLabel(Text(verbatim: Lang.shared.t("cronJobs.preflight")))
+                    }
                     Text(verbatim: Self.headline(job))
                         .font(Theme.sys(15, weight: .bold))
                         .foregroundStyle(Theme.ink)
@@ -287,5 +306,107 @@ struct CronJobRowView: View {
         withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = withFraction.date(from: rfc3339) { return date }
         return ISO8601DateFormatter().date(from: rfc3339)
+    }
+}
+
+private struct CronPreflightSheet: View {
+    @EnvironmentObject private var appStore: AppStore
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var lang = Lang.shared
+    let job: CronJobSummary
+    @State private var command: String
+    @State private var directory: String
+    @State private var secretNames: String
+    @State private var timeout: Int
+    @State private var busy = false
+    @State private var result: String?
+
+    init(job: CronJobSummary) {
+        self.job = job
+        _command = State(initialValue: job.preflight?.command ?? "")
+        _directory = State(initialValue: job.preflight?.workdir ?? "")
+        _secretNames = State(initialValue: job.preflight?.secretEnv.joined(separator: ", ") ?? "")
+        _timeout = State(initialValue: Int(job.preflight?.timeoutSeconds ?? 15))
+    }
+
+    private var check: CronPreflight? {
+        guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return CronPreflight(
+            command: command, workdir: directory.isEmpty ? nil : directory,
+            timeoutSeconds: UInt64(timeout),
+            secretEnv: secretNames.split { $0 == "," || $0.isWhitespace }.map(String.init))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(lang.t("cronJobs.preflightCommand"), text: $command, axis: .vertical)
+                        .font(.body.monospaced())
+                        .lineLimit(2...8)
+                    TextField(lang.t("cronJobs.preflightDir"), text: $directory)
+                    TextField(lang.t("cronJobs.preflightSecrets"), text: $secretNames, axis: .vertical)
+                        .font(.body.monospaced())
+                    Stepper(value: $timeout, in: 1...60) {
+                        Text(verbatim: "\(lang.t("cronJobs.preflightTimeout")) · \(timeout)")
+                    }
+                } header: {
+                    Text(verbatim: CronJobRowView.headline(job))
+                } footer: {
+                    Text(verbatim: lang.t("cronJobs.preflightHint"))
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                Section {
+                    Button(lang.t("cronJobs.preflightTest")) {
+                        Task { await submit(test: true) }
+                    }
+                    .disabled(check == nil)
+                    if busy { ProgressView() }
+                    if let result {
+                        Text(verbatim: result).font(.footnote.monospaced()).textSelection(.enabled)
+                    }
+                }
+            }
+            .onChange(of: command) { result = nil }
+            .onChange(of: directory) { result = nil }
+            .onChange(of: secretNames) { result = nil }
+            .onChange(of: timeout) { result = nil }
+            .navigationTitle(lang.t("cronJobs.preflight"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(lang.t("common.cancel")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(lang.t("common.save")) { Task { await submit(test: false) } }
+                        .disabled(check == job.preflight)
+                }
+            }
+            .disabled(busy)
+        }
+        .tint(Theme.ink)
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func submit(test: Bool) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            if test {
+                guard let check else { return }
+                let preview = try await Baybo.client.chatTestCronPreflight(preflight: check)
+                let exit = preview.exitCode.map { " · exit \($0)" } ?? ""
+                result = "\(preview.decision)\(exit) · \(preview.durationMs) ms"
+                    + (preview.output.map { "\n" + $0 } ?? "")
+            } else {
+                try await Baybo.client.chatSetCronPreflight(jobId: job.id, preflight: check)
+                _ = try? await appStore.loadCronJobs()
+                dismiss()
+            }
+        } catch {
+            result = lang.t("cronJobs.preflightFailed")
+        }
     }
 }

@@ -136,6 +136,9 @@ export interface WireWorkStep {
   kind: 'reasoning' | 'prose' | 'tool' | 'status';
   text?: string;
   call_id?: string;
+  message_ordinal?: number;
+  tool_input?: unknown;
+  result_ordinal?: number;
   tool?: string;
   label?: string;
   status?: string;
@@ -209,6 +212,8 @@ export type Frame =
   | { kind: 'reasoning'; session_id: string; user_id?: string; text: string }
   | {
       kind: 'tool_started';
+      message_ordinal?: number;
+      tool_input?: unknown;
       session_id: string;
       user_id?: string;
       call_id: string;
@@ -217,6 +222,7 @@ export type Frame =
     }
   | {
       kind: 'tool_completed';
+      result_ordinal?: number;
       session_id: string;
       user_id?: string;
       call_id: string;

@@ -1,7 +1,17 @@
+use baybo_model::TurnId;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum TurnError {
+    #[error("turn {0} belongs to another request")]
+    IdentityConflict(TurnId),
+
+    #[error("turn {0} already has an execution owner")]
+    AlreadyRunning(TurnId),
+
+    #[error("turn {0} cancelled before execution")]
+    CancelledBeforeStart(TurnId),
+
     #[error("turn not found: {0}")]
     NotFound(String),
 

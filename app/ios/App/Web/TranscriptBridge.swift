@@ -14,6 +14,7 @@ import WebKit
 @MainActor
 final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomInsetSink {
     static let messageHandlerName = "baybo"
+    static let toolHandlerName = "toolCallDetail"
 
     private weak var store: (any TranscriptTarget)?			
     weak var webView: WKWebView? {
@@ -33,6 +34,7 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     /// WKWebView — which is the only way to observe a push that has no other
     /// effect on the Swift side.
     private(set) var pending: [String] = []
+    private var turnScript: String?
     /// Which conversation the mounted page is rendering. Held here rather than
     /// read off `store` because `store` is weak: the LRU can evict and
     /// deallocate a session's store while its transcript is still the page in
@@ -310,6 +312,17 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
         call("pushFrame", jsonLiteral(frameJson))
     }
 
+    // One WebKit task lets React retire the streamed answer and append the
+    // next user bubbles before the browser measures or paints an intermediate tail.
+    func pushReply(_ frameJson: String, advancingQueue advance: () -> Void) {
+        turnScript = ""
+        pushFrame(frameJson)
+        advance()
+        let script = turnScript
+        turnScript = nil
+        if let script, !script.isEmpty { deliver(script) }
+    }
+
     func setConnEpoch(_ epoch: Int) {
         call("setConnEpoch", String(epoch))
     }
@@ -322,7 +335,14 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     }
 
     func userSent(msgId: String, text: String, attachments: [AttachmentRef]) {
+        userSent(msgId: msgId, text: text, attachments: attachments, automatic: false)
+    }
+
+    func userSent(msgId: String, text: String, attachments: [AttachmentRef], automatic: Bool) {
+        // The previous document's bottom is no longer a keyboard animation target.
+        keyboardMotion?.reset()
         let payload: [String: Any] = [
+            "automatic": automatic,
             "msgId": msgId,
             "text": text,
             "attachments": attachments.map { ref in
@@ -413,12 +433,13 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     /// per keyboard/composer settle, at the animation START (SwiftUI geometry
     /// jumps to the target). The page commits its spacer height and the native
     /// scroll layer presents the keyboard motion.
-    func setComposerTop(_ minYInWindow: CGFloat, for target: any TranscriptTarget) {
+    func setComposerTop(_ minYInWindow: CGFloat, for target: any TranscriptTarget, tracksKeyboard: Bool = true) {
         // SwiftUI also measures the dock before its screen enters the window.
         // Only two positions of the same mounted dock describe real motion.
+        if target === store && !tracksKeyboard { keyboardMotion?.reset() }
         if target === store, let anchor = composerAnchors.object(forKey: target),
            let window = webView?.window, anchor.window === window, !anchor.bounds.isEmpty {
-            if positionedComposerAnchor === anchor, contentVisible,
+            if tracksKeyboard, positionedComposerAnchor === anchor, contentVisible,
                let old = composerTops[ObjectIdentifier(target)] {
                 keyboardMotion?.move(from: old, to: minYInWindow, with: anchor)
             }
@@ -601,6 +622,14 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
     private func call(_ method: String, _ argumentLiteral: String) {
         guard !crashBudget.parked else { return }
         let js = "window.baybo && window.baybo.\(method)(\(argumentLiteral));"
+        if turnScript != nil {
+            turnScript?.append(js)
+        } else {
+            deliver(js)
+        }
+    }
+
+    private func deliver(_ js: String) {
         guard ready, webView != nil else {
             pending.append(js)
             return
@@ -659,6 +688,37 @@ extension TranscriptBridge: TranscriptSurface {}
 
 // MARK: - Web → native
 
+extension TranscriptBridge: WKScriptMessageHandlerWithReply {
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping @MainActor (Any?, String?) -> Void
+    ) {
+        let unavailable = "Tool details unavailable"
+        guard message.frameInfo.isMainFrame, message.name == Self.toolHandlerName,
+            let body = message.body as? [String: Any]
+        else {
+            replyHandler(nil, unavailable)
+            return
+        }
+        Task {
+            let json = await toolCallDetail(body)
+            replyHandler(json, json == nil ? unavailable : nil)
+        }
+    }
+
+    func toolCallDetail(_ body: [String: Any]) async -> String? {
+        guard let sessionId = body["sessionId"] as? String,
+            let store, store.sessionId == sessionId, let lookup = store.toolCallLookup,
+            let callId = body["callId"] as? String,
+            let ordinal = body["messageOrdinal"] as? Int64
+        else { return nil }
+        let json = try? await lookup.fetch(
+            callId: callId, messageOrdinal: ordinal, resultOrdinal: body["resultOrdinal"] as? Int64)
+        return self.store === store ? json : nil
+    }
+}
+
 extension TranscriptBridge: WKScriptMessageHandler {
     nonisolated func userContentController(
         _ userContentController: WKUserContentController,
@@ -681,14 +741,28 @@ extension TranscriptBridge: WKScriptMessageHandler {
     }
 
     private func handle(type: String, body: [String: Any]) {
+        if let store, WebMediaDispatch.handle(type: type, body: body, target: store) { return }
         switch type {
         case "ready":
             NSLog("baybo: transcript bridge ready (session=%@)", store?.sessionId ?? "?")
             WebLifecycleLog.note(.transcript, "ready")
+            #if DEBUG
+                // Freeze the actual animation halfway through for the pixel assertion.
+                if ProcessInfo.processInfo.arguments.contains("-baybo-hold-copy-pill") {
+                    evaluate("""
+                        (() => {
+                            const style = document.createElement("style");
+                            style.textContent = ".copy-toast { animation-duration: 2s; animation-delay: -1s; animation-play-state: paused; }";
+                            document.head.appendChild(style);
+                        })();
+                        """)
+                }
+            #endif
             ready = true
             deliverInit()
             flushPending()
             (store as? ChatStore)?.publishQuestionPresentation()
+            (store as? ChatStore)?.publishDeferred()
             // Fresh pages reset CSS vars, so replay inset past the dedup.
             lastBottomInset = Int.min
             pushBottomInset()
@@ -754,82 +828,6 @@ extension TranscriptBridge: WKScriptMessageHandler {
             let before = (body["beforeOrdinal"] as? NSNumber)?.int64Value
             let limit = (body["limit"] as? NSNumber)?.uint32Value ?? 50
             store?.fetchHistory(beforeOrdinal: before, limit: limit)
-        case "requestBlob":
-            if let id = (body["id"] as? NSNumber)?.intValue,
-                let blobId = body["blobId"] as? String
-            {
-                store?.requestBlob(id: id, blobId: blobId)
-            }
-        case "queryFileState":
-            if let blobId = body["blobId"] as? String {
-                store?.queryFileState(blobId: blobId)
-            }
-        case "downloadFile":
-            if let blobId = body["blobId"] as? String {
-                store?.downloadFile(blobId: blobId)
-            }
-        case "previewFile":
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.previewFile(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "shareFile":
-            // A long-press on a downloaded file / audio / video card — raise
-            // the system share sheet on the materialised file.
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.shareFile(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "viewImage":
-            // A tap on an image bubble — decode the cached blob and present the
-            // full-screen zoomable viewer (images only; files use previewFile).
-            // Name + mime ride along so the viewer's share sheet can hand over the
-            // file under its real name.
-            if let blobId = body["blobId"] as? String {
-                store?.viewImage(
-                    blobId: blobId,
-                    filename: body["filename"] as? String ?? "",
-                    mimeType: body["mimeType"] as? String ?? "")
-            }
-        case "audioToggle":
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.audioToggle(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "audioSeek":
-            if let blobId = body["blobId"] as? String,
-                let position = (body["position"] as? NSNumber)?.doubleValue
-            {
-                store?.audioSeek(blobId: blobId, position: position)
-            }
-        case "queryAudioState":
-            if let blobId = body["blobId"] as? String {
-                store?.queryAudioState(blobId: blobId)
-            }
-        case "playVideo":
-            // A tap on a downloaded video tile — materialise and present the
-            // native full-screen player.
-            if let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.playVideo(blobId: blobId, filename: filename, mimeType: mimeType)
-            }
-        case "requestVideoPoster":
-            if let id = (body["id"] as? NSNumber)?.intValue,
-                let blobId = body["blobId"] as? String,
-                let filename = body["filename"] as? String,
-                let mimeType = body["mimeType"] as? String
-            {
-                store?.requestVideoPoster(
-                    id: id, blobId: blobId, filename: filename, mimeType: mimeType)
-            }
         case "retry":
             // The failed-bubble dot was tapped. The webview carries the payload
             // (so retry survives an eviction/relaunch that rebuilt the bubble);
@@ -871,10 +869,6 @@ extension TranscriptBridge: WKScriptMessageHandler {
             if (body["present"] as? Bool) ?? false {
                 subagentsPresent = true
             }
-        case "runState":
-            // The transcript's turn is/ isn't in flight — drives the composer's
-            // send↔stop button on the store this webview currently targets.
-            store?.setAgentRunning((body["running"] as? Bool) ?? false)
         case "htmlPreviewMaximized":
             htmlPreviewMaximized = (body["maximized"] as? Bool) ?? false
         case "openUrl":

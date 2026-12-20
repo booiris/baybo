@@ -1,5 +1,7 @@
 import { useState } from 'react';
 
+import { Button } from '../../components/Button';
+import { ModalDialog } from '../../components/ModalDialog';
 import { useAdminClient, useAuth } from '../../api/auth';
 import { setProjectArchived, updateProject } from './api';
 import type { Project } from './boardModel';
@@ -112,175 +114,158 @@ export function ProjectSettings({
   }
 
   return (
-    <div className="fixed inset-0 z-40 bg-black/40 flex items-start justify-center p-6 overflow-y-auto">
-      <div className="bg-surface border-[3px] border-black rounded-md shadow-brutal w-full max-w-md my-auto p-4 flex flex-col gap-3">
-        <h2 className="font-mono text-sm font-bold">Project settings</h2>
-
-        <div>
-          <label className={fieldLabel} htmlFor="settings-name">
-            Name
-          </label>
-          <input
-            id="settings-name"
-            className={textInput}
-            value={name}
-            disabled={archived}
-            onChange={(event) => {
-              setName(event.target.value);
-            }}
-          />
-        </div>
-
-        <div>
-          {/* A `<span>`, not a `<label>`: what it names is a ProseMirror
-              surface rather than a form control, and the editor carries the
-              same words as its own `aria-label`. */}
-          <span className={fieldLabel}>Description</span>
-          <div
-            className={`w-full min-h-[3.5rem] px-3 py-2 border-2 border-black rounded-md shadow-brutal-xs md-editor ${
-              archived ? 'bg-canvas opacity-60' : 'bg-white'
-            }`}
-          >
-            <MarkdownEditor
-              initialValue={project.description}
-              ariaLabel="Description"
-              placeholder="What this project is about"
-              editable={!archived}
-              onChange={setDescription}
-            />
-          </div>
-        </div>
-
-        <div>
-          <label className={fieldLabel} htmlFor="settings-budget">
-            Daily budget (USD)
-          </label>
-          <input
-            id="settings-budget"
-            className={textInput}
-            value={budget}
-            inputMode="decimal"
-            disabled={archived}
-            placeholder="e.g. 5.00 — empty for no ceiling"
-            onChange={(event) => {
-              setBudget(event.target.value);
-            }}
-          />
-          <p className="mt-1 text-[0.7rem] text-ink-soft leading-snug">
-            {budgetHint(parseBudget(budget) ?? null, spent?.burn_micros ?? 0)}
+    <>
+      <ModalDialog label="Project settings" busy={busy} onDismiss={onClose} dismissOnBackdrop={false}>
+        <header className="shrink-0 px-6 py-4 border-b border-line">
+          <h2 className="font-medium">Project settings</h2>
+          <p className="mt-1 text-xs text-ink-soft truncate" title={project.workdir}>
+            Working directory <code>{project.workdir}</code>
           </p>
-        </div>
-
-        <div>
-          <label className={fieldLabel} htmlFor="settings-token-budget">
-            Daily token budget (tokens)
-          </label>
-          <input
-            id="settings-token-budget"
-            className={textInput}
-            value={tokenBudget}
-            inputMode="numeric"
-            disabled={archived}
-            placeholder="e.g. 2000000 — empty for no ceiling"
-            onChange={(event) => {
-              setTokenBudget(event.target.value);
-            }}
-          />
-          <p className="mt-1 text-[0.7rem] text-ink-soft leading-snug">
-            {tokenBudgetHint(parseTokenBudget(tokenBudget) ?? null, spent?.burn_tokens ?? 0)}
-          </p>
-        </div>
-
-        <div>
-          <label className={fieldLabel} htmlFor="settings-parallel-issue-runs">
-            Parallel issue runs
-          </label>
-          <input
-            id="settings-parallel-issue-runs"
-            className={textInput}
-            value={parallelIssueRuns}
-            inputMode="numeric"
-            disabled={archived}
-            onChange={(event) => {
-              setParallelIssueRuns(event.target.value);
-            }}
-          />
-          <p className="mt-1 text-[0.7rem] text-ink-soft leading-snug">
-            {parallelIssueRunsHint(parseParallelIssueRuns(parallelIssueRuns))}
-          </p>
-        </div>
-
-        <div>
-          <label className="flex items-center gap-1.5 font-mono text-[0.78rem] cursor-pointer">
+        </header>
+        <fieldset disabled={busy} className="grid grid-cols-2 gap-5 overflow-y-auto min-h-0 px-6 py-5">
+          <div className="col-span-2">
+            <label className={fieldLabel} htmlFor="settings-name">
+              Name
+            </label>
             <input
-              type="checkbox"
-              checked={agentsMayMerge}
+              id="settings-name"
+              className={textInput}
+              value={name}
               disabled={archived}
               onChange={(event) => {
-                setAgentsMayMerge(event.target.checked);
+                setName(event.target.value);
               }}
             />
-            Agents may merge
-          </label>
-          <p className="mt-1 text-[0.7rem] text-ink-soft leading-snug">
-            {agentsMayMergeHint(agentsMayMerge)}
-          </p>
-        </div>
+          </div>
 
-        <p className="text-[0.7rem] text-ink-soft leading-snug break-words">
-          Working directory: <span className="font-mono">{project.workdir}</span> — set once, at
-          creation.
-        </p>
+          <div className="col-span-2">
+            {/* A `<span>`, not a `<label>`: what it names is a ProseMirror
+                surface rather than a form control, and the editor carries the
+                same words as its own `aria-label`. */}
+            <span className={fieldLabel}>Description</span>
+            <div
+              className={`w-full min-h-[3.5rem] px-3 py-2 border border-line rounded-xl focus-within:ring-2 focus-within:ring-accent/20 md-editor ${
+                archived ? 'bg-canvas opacity-60' : 'bg-surface'
+              }`}
+            >
+              <MarkdownEditor
+                initialValue={project.description}
+                ariaLabel="Description"
+                placeholder="What this project is about"
+                editable={!archived}
+                onChange={setDescription}
+              />
+            </div>
+          </div>
 
+          <div>
+            <label className={fieldLabel} htmlFor="settings-budget">
+              Daily budget (USD)
+            </label>
+            <input
+              id="settings-budget"
+              className={textInput}
+              value={budget}
+              inputMode="decimal"
+              disabled={archived}
+              placeholder="e.g. 5.00 — empty for no ceiling"
+              onChange={(event) => {
+                setBudget(event.target.value);
+              }}
+            />
+            <p className="mt-1 text-xs text-ink-soft leading-snug">
+              {budgetHint(parseBudget(budget) ?? null, spent?.burn_micros ?? 0)}
+            </p>
+          </div>
+
+          <div>
+            <label className={fieldLabel} htmlFor="settings-token-budget">
+              Daily token budget (tokens)
+            </label>
+            <input
+              id="settings-token-budget"
+              className={textInput}
+              value={tokenBudget}
+              inputMode="numeric"
+              disabled={archived}
+              placeholder="e.g. 2000000 — empty for no ceiling"
+              onChange={(event) => {
+                setTokenBudget(event.target.value);
+              }}
+            />
+            <p className="mt-1 text-xs text-ink-soft leading-snug">
+              {tokenBudgetHint(parseTokenBudget(tokenBudget) ?? null, spent?.burn_tokens ?? 0)}
+            </p>
+          </div>
+
+          <div>
+            <label className={fieldLabel} htmlFor="settings-parallel-issue-runs">
+              Parallel issue runs
+            </label>
+            <input
+              id="settings-parallel-issue-runs"
+              className={textInput}
+              value={parallelIssueRuns}
+              inputMode="numeric"
+              disabled={archived}
+              onChange={(event) => {
+                setParallelIssueRuns(event.target.value);
+              }}
+            />
+            <p className="mt-1 text-xs text-ink-soft leading-snug">
+              {parallelIssueRunsHint(parseParallelIssueRuns(parallelIssueRuns))}
+            </p>
+          </div>
+
+          <div>
+            <label className="flex items-center gap-1.5 text-[13px] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={agentsMayMerge}
+                disabled={archived}
+                onChange={(event) => {
+                  setAgentsMayMerge(event.target.checked);
+                }}
+              />
+              Agents may merge
+            </label>
+            <p className="mt-1 text-xs text-ink-soft leading-snug">
+              {agentsMayMergeHint(agentsMayMerge)}
+            </p>
+          </div>
+        </fieldset>
         {error !== null ? (
-          <p className="border-2 border-err text-err rounded-md px-2 py-1 font-mono text-[0.68rem] break-words">
-            {error}
-          </p>
+          <p role="alert" className="mx-6 mb-3 text-err text-sm break-words">{error}</p>
         ) : null}
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
+        <footer className="flex items-center gap-2 shrink-0 px-6 py-3 border-t border-line bg-canvas">
+          <Button
             type="button"
             disabled={busy}
+            className="h-9 text-[13px]"
             onClick={() => {
-              if (archived) {
-                void toggleArchive();
-                return;
-              }
-              setConfirmingArchive(true);
+              if (archived) void toggleArchive();
+              else setConfirmingArchive(true);
             }}
-            className={`border-2 rounded-md px-3 py-1 font-mono text-[0.68rem] disabled:opacity-50 ${
-              archived ? 'border-black bg-brand' : 'border-warn text-warn bg-surface'
-            }`}
           >
             {archived ? 'Unarchive' : 'Archive'}
-          </button>
-          <span className="font-mono text-[0.62rem] text-ink-soft">
-            {archived
-              ? 'An archived board is read-only. Its cards and history stay.'
-              : 'Archiving hides the board and stops it taking work. Nothing is deleted.'}
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="ml-auto border-2 border-black rounded-md px-3 py-1 font-mono text-[0.68rem] bg-surface"
-          >
+          </Button>
+          {archived ? <span className="text-xs text-ink-soft">Archived projects are read-only.</span> : null}
+          <Button type="button" onClick={onClose} disabled={busy} className="ml-auto h-9 text-[13px]">
             Close
-          </button>
+          </Button>
           {archived ? null : (
-            <button
+            <Button
               type="button"
+              variant="primary"
+              className="h-9 text-[13px]"
               disabled={busy || name.trim() === ''}
-              onClick={() => {
-                void save();
-              }}
-              className="border-2 border-black rounded-md px-3 py-1 font-mono text-[0.68rem] bg-brand disabled:opacity-50"
+              onClick={() => void save()}
             >
               {busy ? 'Saving…' : 'Save'}
-            </button>
+            </Button>
           )}
-        </div>
-      </div>
+        </footer>
+      </ModalDialog>
 
       {confirmingArchive ? (
         <ArchiveConfirm
@@ -295,7 +280,7 @@ export function ProjectSettings({
           }}
         />
       ) : null}
-    </div>
+    </>
   );
 }
 
@@ -314,42 +299,22 @@ function ArchiveConfirm({
   onConfirm: () => void;
 }) {
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Archive project"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-6"
-      onClick={onCancel}
-    >
-      <div
-        className="w-full max-w-sm bg-surface border-[3px] border-black rounded-md shadow-brutal p-4 flex flex-col gap-3"
-        onClick={(event) => {
-          event.stopPropagation();
-        }}
-      >
-        <h3 className="font-mono text-sm font-bold">Archive {name}?</h3>
-        <p className="font-mono text-[0.68rem] leading-snug text-ink-soft">
-          The board leaves the switcher and stops taking work — running cards finish, nothing new
-          starts. Its cards, runs and history stay, and you can unarchive it from here.
+    <ModalDialog label="Archive project" compact busy={busy} onDismiss={onCancel}>
+      <div className="overflow-y-auto px-6 py-5">
+        <h3 className="font-medium wrap-anywhere">Archive {name}?</h3>
+        <p className="mt-2 text-sm leading-relaxed text-ink-soft">
+          The board leaves the switcher. Running cards finish and new work stops.
+          You can unarchive the board with its cards and history intact.
         </p>
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="border-2 border-black rounded-md px-3 py-1 font-mono text-[0.68rem] bg-surface"
-          >
-            Never mind
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onConfirm}
-            className="border-2 border-warn bg-warn text-white rounded-md px-3 py-1 font-mono text-[0.68rem] font-bold disabled:opacity-50"
-          >
-            Archive it
-          </button>
-        </div>
       </div>
-    </div>
+      <footer className="flex justify-end gap-2 px-6 py-3 border-t border-line bg-canvas">
+        <Button type="button" onClick={onCancel} disabled={busy} className="h-9 text-[13px]">
+          Never mind
+        </Button>
+        <Button type="button" variant="primary" disabled={busy} onClick={onConfirm} className="h-9 text-[13px]">
+          Archive it
+        </Button>
+      </footer>
+    </ModalDialog>
   );
 }

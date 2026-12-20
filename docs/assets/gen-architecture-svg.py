@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate docs/assets/architecture.svg — regenerate with: python3 docs/assets/gen-architecture-svg.py"""
+"""Generate docs/assets/architecture.svg — regenerate with: uv run --project bench --no-sync python docs/assets/gen-architecture-svg.py"""
 
 W, H = 1400, 1452
 parts = []
@@ -98,14 +98,14 @@ box(366, 426, 306, 64, "AgentActor — one per session", ["priority mailbox · s
 box(702, 426, 336, 64, "SecurityGateway", ["sanitizes all LLM + tool I/O"], "runtime")
 box(48, 522, 288, 64, "AgentSupervisor", ["actor registry + idle reaper", "(actors only, never session rows)"], "runtime")
 box(366, 522, 306, 64, "AgentLoop", ["context → LLM → tools,", "one Turn per unit of work"], "runtime")
-box(702, 522, 336, 64, "ToolExecutor", ["approval gate · OS sandbox for shell"], "runtime", "crates/sandbox · crates/process")
+box(702, 522, 336, 64, "ToolExecutor", ["approvals · questions · Bash policy"], "runtime", "crates/human-ask · sandbox · process")
 box(48, 618, 288, 64, "ContextManager", ["transcript window · budget · compaction"], "runtime", "crates/context")
-box(366, 618, 306, 64, "LLM client pool", ["19 providers · retries · cost guard"], "runtime", "crates/llm")
+box(366, 618, 306, 64, "LLM client pool", ["provider registry · retries · cost guard"], "runtime", "crates/llm")
 box(702, 618, 336, 56, "Session state", ["SessionManager: get-or-create, folders"], "runtime", "crates/session")
 box(702, 702, 336, 48, "LLM provider APIs", ["Anthropic · OpenAI · Gemini · DeepSeek …"], "ext", dashed=True)
 
 band(1080, 382, 292, 404, "observability")
-box(1098, 426, 256, 64, "Turn", ["turn state machine + event bus"], "obs", "crates/turn")
+box(1098, 426, 256, 64, "Turn", ["delivery · lifecycle · exit tracking"], "obs", "crates/turn")
 box(1098, 518, 256, 64, "Trace", ["Session > Turn > Step > Span tree"], "obs", "crates/trace")
 box(1098, 610, 256, 64, "Cost", ["per-call spend, integer micro-USD"], "obs", "crates/cost")
 box(1098, 702, 256, 64, "Query", ["read-only analytics"], "obs", "crates/query")
@@ -133,7 +133,7 @@ xs = [48, 270, 492, 714, 936, 1158]
 box(xs[0], r1y, bw, 64, "tools", ["built-in tool set + MCP client"], "cap", "crates/tools")
 box(xs[1], r1y, bw, 64, "skills", ["SKILL.md packages, risk-assessed"], "cap", "crates/skills")
 box(xs[2], r1y, bw, 64, "subagent", ["spawn_subagent → child sessions"], "cap", "crates/subagent")
-box(xs[3], r1y, bw, 64, "cron", ["schedules → new sessions"], "cap", "crates/cron")
+box(xs[3], r1y, bw, 64, "cron", ["schedules · preflight · delivery"], "cap", "crates/cron")
 box(xs[4], r1y, bw, 64, "memory", ["built-in + pluggable memory"], "cap", "crates/memory")
 box(xs[5], r1y, bw, 64, "project", ["kanban boards · git worktrees"], "cap", "crates/project")
 box(xs[0], r2y, bw, 64, "task", ["planning checklist"], "cap", "crates/task")

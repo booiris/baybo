@@ -116,7 +116,7 @@ function CopyGlyph({ copied }: { copied: boolean }) {
   );
 }
 
-export function MarkdownCodeBlock({ code, language }: { code: string; language?: string | null }) {
+export function MarkdownCodeBlock({ code, language, caption }: { code: string; language?: string | null; caption?: string }) {
   const { t } = useTranslation();
   const streamingText = useContext(MarkdownStreamingContext);
   const shown = code.endsWith("\n") ? code.slice(0, -1) : code;
@@ -142,9 +142,9 @@ export function MarkdownCodeBlock({ code, language }: { code: string; language?:
     resetTimer.current = window.setTimeout(() => setCopiedCode(null), COPIED_RESET_MS);
   }, [shown]);
 
-  const label = language?.trim() ?? "";
+  const label = caption ?? language?.trim() ?? "";
   return (
-    <div className="md-code-block">
+    <div className="md-code-block" data-language={language}>
       {label === "" ? null : <span className="md-code-language">{label}</span>}
       <button
         type="button"

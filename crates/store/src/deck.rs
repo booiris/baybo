@@ -54,13 +54,9 @@ impl DeckSize {
             .join(",")
     }
 
-    /// Parse the `deck_cards.sizes` column back to a list, dropping unknown
-    /// tokens. An empty/blank column (a row migrated before the column
-    /// existed) yields `None` so the caller can fall back to `[size]` — the
-    /// honest "single-size, never adapted" default for a legacy card.
+    /// Parse a nonempty list of supported grid sizes.
     pub fn parse_list(s: &str) -> Option<Vec<DeckSize>> {
-        let parsed: Vec<DeckSize> = s.split(',').filter_map(DeckSize::parse).collect();
-        (!parsed.is_empty()).then_some(parsed)
+        s.split(',').map(DeckSize::parse).collect()
     }
 }
 
@@ -77,8 +73,7 @@ pub struct DeckCardRow {
     pub size: DeckSize,
     /// The grid sizes the card's `card.html` actually implements — the ⤢
     /// resize cycle is confined to these, and a single-entry list hides the
-    /// resize control. Refreshed from the manifest on every install/update;
-    /// a legacy card (installed before the field) reads back as `[size]`.
+    /// resize control. Refreshed from the manifest on every install/update.
     pub sizes: Vec<DeckSize>,
     /// Whether the card declares a full-screen maximized layout (the ⛶
     /// affordance). Refreshed from the manifest on install/update.

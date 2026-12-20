@@ -1623,11 +1623,11 @@ async fn issue_session(
                 channel: channel.clone(),
             },
             channel,
-            baybo_model::TriggerSource::Issue {
+            baybo_model::TriggerSource::Issue(baybo_model::IssueTrigger {
                 project_id: project,
                 issue_id: issue.id,
                 number,
-            },
+            }),
             None,
         )
         .await
@@ -1883,4 +1883,33 @@ async fn a_runs_transcript_opens_on_the_brief_the_card_gave_it() {
     .await;
     let rows = chat["transcript"].as_array().expect("transcript");
     assert_eq!(rows[0]["text"], "fix the retry");
+
+    let input = json!({"file_path": "/tmp/example"});
+    let ordinal = tg
+        .deps
+        .session_manager
+        .append_session_message(
+            &sid,
+            &baybo_model::ChatMessage::assistant(vec![baybo_model::ContentBlock::ToolUse {
+                id: "read".into(),
+                name: "Read".into(),
+                input: input.clone(),
+                signature: None,
+            }]),
+        )
+        .await
+        .unwrap();
+    let detail = get(
+        &router,
+        &format!("/v1/projects/{p}/issues/1/runs/1/tool-calls/read?message_ordinal={ordinal}"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(detail["input"], input);
+    get(
+        &router,
+        &format!("/v1/projects/{p}/issues/1/runs/9/tool-calls/read?message_ordinal={ordinal}"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
 }

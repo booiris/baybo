@@ -30,6 +30,7 @@ import UniformTypeIdentifiers
 ///   `ComposerStaging.maxStagedAttachments`.
 struct ComposerView: View {
     @ObservedObject var store: ChatStore
+    @ObservedObject private var queue: InterjectionQueue
     /// The SESSION's strip, not this frame's: the dock lives in `ChatScreen`'s
     /// `.safeAreaInset`, which every `fullScreenCover` over the chat (image
     /// viewer, video player) tears down and puts back.
@@ -42,10 +43,12 @@ struct ComposerView: View {
     private let availableHeight: CGFloat
     private let aboveKeyboard: Bool
     @State private var photoPicks: [PhotosPickerItem] = []
+    @State private var imagePaste = ComposerImagePaste()
     @FocusState private var focused: Bool
 
     init(store: ChatStore, attach: AttachMenu, availableHeight: CGFloat, aboveKeyboard: Bool) {
         _store = ObservedObject(wrappedValue: store)
+        _queue = ObservedObject(wrappedValue: store.interjections)
         _staging = ObservedObject(wrappedValue: store.staging)
         _attach = ObservedObject(wrappedValue: attach)
         self.availableHeight = availableHeight
@@ -54,7 +57,6 @@ struct ComposerView: View {
 
     /// `ComposerDraftUITests` addresses the field by this.
     static let fieldIdentifier = "composer.field"
-
 
     private var hasDraft: Bool {
         !staging.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -146,33 +148,54 @@ struct ComposerView: View {
         #endif
     }
 
-    @ViewBuilder private var messageControls: some View {
-        if store.queuedQuestionMessages > 0 {
-            Text(verbatim: String(format: lang.t("chat.queuedQuestionMessages"), store.queuedQuestionMessages))
-                .font(Theme.mono(12))
-                .foregroundStyle(Theme.inkSoft)
+    private var messageControls: some View {
+        let hasQueue = !queue.items.isEmpty
+        return VStack(spacing: 8) {
+            if hasQueue {
+                InterjectionPanel(
+                    store: store, queue: queue,
+                    compact: availableHeight < 400 || !store.pendingApprovals.isEmpty
+                )
+                .id(store.sessionId)
+            }
+            stagedAttachments
+            messageField(embedded: hasQueue)
         }
+        .padding(.vertical, hasQueue ? 4 : 0)
+        .background {
+            if hasQueue {
+                RoundedRectangle(cornerRadius: 29, style: .continuous)
+                    .fill(Theme.paper)
+                    .shadow(color: Theme.ink.opacity(0.10), radius: 14, y: 4)
+            }
+        }
+        .padding(.horizontal, hasQueue ? 14 : 0)
+    }
 
+    @ViewBuilder private var stagedAttachments: some View {
         if !staging.staged.isEmpty {
             StagedStrip(
                 items: staging.staged,
                 onRemove: { staging.remove($0) },
                 onRetry: { staging.retry($0) })
         }
+    }
 
-        // One ChatGPT-style pill: inline plus on the left, in-field send
-        // on the right — no satellite icon circles.
+    private func messageField(embedded: Bool) -> some View {
         ComposerPill(
             text: $staging.text,
-            placeholder: lang.t(store.hasPendingQuestion ? "chat.questionPlaceholder" : "chat.placeholder"),
+            placeholder: lang.t(store.queuesComposerMessages ? "queue.placeholder" : "chat.placeholder"),
             accessibilityLabel: lang.t("chat.placeholder"),
             fieldIdentifier: Self.fieldIdentifier,
             lineLimit: 1...6,
-            focused: $focused
+            focused: $focused,
+            embedded: embedded
         ) {
             AttachButton(attach: attach, pasteReady: staging.pasteReady)
         } trailing: {
             let showsStop = store.composerShowsStop(hasDraft: hasDraft)
+            let queueing = hasDraft && store.queuesComposerMessages
+                && !ChatCommand.isStop(staging.text)
             Button {
                 if showsStop {
                     store.stopAgent()
@@ -181,7 +204,7 @@ struct ComposerView: View {
                 }
             } label: {
                 ComposerSendCircle(
-                    systemName: showsStop ? "stop.fill" : "arrow.up",
+                    systemName: showsStop ? "stop.fill" : queueing ? "square.stack.fill" : "arrow.up",
                     glyphSize: showsStop ? 13 : 15,
                     filled: showsStop || hasDraft
                 )
@@ -189,9 +212,15 @@ struct ComposerView: View {
             }
             .disabled(!showsStop && !hasDraft)
             .accessibilityLabel(
-                Text(verbatim: Lang.shared.t(showsStop ? "chat.stop" : "chat.send")))
+                Text(verbatim: Lang.shared.t(showsStop ? "chat.stop" : queueing ? "queue.enqueue" : "chat.send")))
             .padding(.trailing, 6)
             .padding(.bottom, 6)
+        }
+        .onChange(of: focused) { _, active in
+            guard active, let input = FocusedTextInput.current as? UITextPasteConfigurationSupporting
+            else { return }
+            imagePaste.staging = staging
+            imagePaste.configure(input)
         }
     }
 
@@ -236,6 +265,13 @@ struct ComposerView: View {
         }
     }
     private func send() {
+        if ChatCommand.isStop(staging.text) {
+            store.stopAgent()
+            guard store.connState == .connected else { return }
+            if focused { clearField() } else { staging.text = "" }
+            staging.flushDraft()
+            return
+        }
         // The gate — a pick still uploading or failed holds the send — lives in
         // the staging machine, so both docks pass through the same one.
         guard let payload = staging.claimSend() else { return }

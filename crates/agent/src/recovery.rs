@@ -236,7 +236,8 @@ impl TurnRecovery {
                 .cancel_at(&turn.id, RECOVERY_CANCEL_REASON, Vec::new(), ended_at)
                 .await
             {
-                Ok(()) => summary.turns_cancelled += 1,
+                Ok(true) => summary.turns_cancelled += 1,
+                Ok(false) => {}
                 Err(error) => {
                     warn!(session_id = %turn.session_id, turn_id = %turn.id, %error, "failed to cancel recovered turn")
                 }
@@ -477,7 +478,7 @@ mod tests {
         LlmCallBegin, LlmCallInputs, SpanEvent, SpanEventKind, SpanKind, StepKind, ToolCallBegin,
     };
     use baybo_turn::test_support::MemoryTurnStore;
-    use baybo_turn::{TurnInput, TurnStatus, TurnStore};
+    use baybo_turn::{CancellationDetails, ContentInput, TurnInput, TurnStatus, TurnStore};
     use chrono::Duration;
 
     fn pending_step(turn_id: TurnId, started_at: DateTime<Utc>) -> Step {
@@ -559,9 +560,9 @@ mod tests {
         let mut turn = Turn::new(
             SessionId::from("s1"),
             TriggerKind::User,
-            TurnInput::UserChat {
+            TurnInput::UserChat(ContentInput {
                 content: vec![ContentBlock::Text("hi".into())],
-            },
+            }),
             None,
         );
         turn.status = TurnStatus::InProgress;
@@ -618,7 +619,7 @@ mod tests {
 
         let turn_after = lifecycle.get(&turn.id).await.unwrap().unwrap();
         assert_eq!(turn_after.ended_at, Some(tool_end));
-        assert!(matches!(turn_after.status, TurnStatus::Cancelled { .. }));
+        assert!(matches!(turn_after.status, TurnStatus::Cancelled(_)));
     }
 
     #[tokio::test]
@@ -737,10 +738,10 @@ mod tests {
         assert_eq!(turn_after.ended_at, Some(crash_at));
         assert!(matches!(
             turn_after.status,
-            TurnStatus::Cancelled {
+            TurnStatus::Cancelled(CancellationDetails {
                 reason: CancelReason::SystemCrash,
                 ..
-            }
+            })
         ));
     }
 
@@ -812,9 +813,9 @@ mod tests {
         let mut turn = Turn::new(
             SessionId::from("s1"),
             TriggerKind::User,
-            TurnInput::UserChat {
+            TurnInput::UserChat(ContentInput {
                 content: vec![ContentBlock::Text("hi".into())],
-            },
+            }),
             None,
         );
         turn.created_at = t0;
@@ -839,9 +840,9 @@ mod tests {
         let mut turn = Turn::new(
             SessionId::from("s1"),
             TriggerKind::User,
-            TurnInput::UserChat {
+            TurnInput::UserChat(ContentInput {
                 content: vec![ContentBlock::Text("hi".into())],
-            },
+            }),
             None,
         );
         turn.status = TurnStatus::Completed;
@@ -869,9 +870,9 @@ mod tests {
         let mut turn = Turn::new(
             SessionId::from("s1"),
             TriggerKind::User,
-            TurnInput::UserChat {
+            TurnInput::UserChat(ContentInput {
                 content: vec![ContentBlock::Text("hi".into())],
-            },
+            }),
             None,
         );
         turn.status = TurnStatus::Completed;

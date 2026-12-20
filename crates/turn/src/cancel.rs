@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub enum CancelReason {
     /// User typed a new message while a chat turn was still running. The
     /// running turn's partial output is preserved on
-    /// `TurnStatus::Cancelled.partial_artifacts`.
+    /// [`crate::CancellationDetails::partial_artifacts`].
     UserPreempt,
     /// The process or actor that owned this turn crashed before it could
     /// close the normal lifecycle path. Boot recovery and in-process actor

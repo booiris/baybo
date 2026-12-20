@@ -16,7 +16,7 @@ use baybo_channels::{AgentEvent, AgentOutput, NoticeLevel};
 use baybo_model::{
     BackgroundNotificationDelivery, ContentBlock, ControlEventKind, PendingBackgroundResult,
 };
-use baybo_turn::TurnInput;
+use baybo_turn::{ContentInput, TurnInput};
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 
@@ -772,7 +772,7 @@ impl AgentActor {
             is_cron_report.then(crate::runtime::cron_report_turn::CronReportTurn::new);
         let result = self
             .run_agent_loop(
-                TurnInput::SubagentNotification { content },
+                TurnInput::SubagentNotification(ContentInput { content }),
                 None,
                 response_tx,
                 None,

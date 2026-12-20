@@ -153,7 +153,7 @@ janitor sweep followed by a new inbound mints a fresh code.
               │◄────────────────── Frame::Notice ─────────┘
 ```
 
-The refusal path does **not** create an baybo session or a
+The refusal path does **not** create a Baybo session or a
 `channel_sessions` row. Nothing lands in sqlite for the user beyond
 the pending pairing itself.
 

@@ -456,6 +456,16 @@ with zero unread the Chats tab carries no badge, and `BadgeCenter.total` applies
 same archived filter `ChatListBuckets.items(from:)` does, so "the badge is empty" and
 "the walk has no stop" cannot disagree.
 
+## Scheduled job checks
+
+In the cron job list, swipe right on an editable recurring job and tap the
+terminal action. `CronJobsScreen` accepts a command, a directory relative to
+`work/`, a timeout and vault names separated by spaces or commas. Test runs
+the command on the gateway host with those secrets. It can have side effects
+even if you cancel the edit. Clear the command and save to remove the check.
+Built-in jobs have no edit action. A [skipped slot](../../../docs/modules/cron.md#bash-preflight-for-recurring-jobs)
+creates no chat row.
+
 ## Chat-list approval mark
 
 A conversation with a pending question or tool approval wears an

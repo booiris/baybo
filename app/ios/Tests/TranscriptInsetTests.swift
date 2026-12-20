@@ -90,6 +90,29 @@ struct TranscriptInsetTests {
         }
     }
 
+    @Test(arguments: [CGFloat(0), CGFloat(500)])
+    func aLongMessageDuringKeyboardMotionCannotShiftTheTranscriptOffscreen(initialBottom: CGFloat) {
+        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let scroll = UIScrollView(frame: window.bounds)
+        let dock = UIView(frame: CGRect(x: 0, y: 700, width: 400, height: 60))
+        window.addSubview(scroll)
+        window.addSubview(dock)
+        scroll.contentSize = CGSize(width: 400, height: window.bounds.height + initialBottom)
+        scroll.contentOffset.y = initialBottom
+        let motion = TranscriptKeyboardMotion(scroll: scroll)
+        defer { motion.reset() }
+        motion.move(from: 700, to: 400, with: dock)
+
+        // WebKit can deliver the new scroll offset before its content size.
+        scroll.contentOffset.y = initialBottom + 3 * window.bounds.height
+        #expect(scroll.layer.animationKeys()?.contains {
+            (scroll.layer.animation(forKey: $0) as? CABasicAnimation)?.keyPath == "bounds.origin.y"
+        } != true)
+        scroll.contentSize.height += 3 * window.bounds.height
+        #expect(scroll.contentOffset.y == scroll.contentSize.height - scroll.bounds.height)
+    }
+
     @Test func repeatedKeyboardChangesUseTheDockAnimationAndPreserveTheWebScrollOffset() throws {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
         let scroll = UIScrollView(frame: window.bounds)

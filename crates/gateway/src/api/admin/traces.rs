@@ -66,7 +66,7 @@ pub fn routes() -> OpenApiRouter<AdminState> {
     tag = "traces",
     params(TracesListQuery),
     responses(
-        (status = 200, description = "Paginated session summaries (newest active first)", body = TracesListResponse),
+        (status = 200, description = "Paginated session summaries (newest active first by default)", body = TracesListResponse),
         (status = 401, description = "Unauthorized", body = ErrorBody),
     )
 )]
@@ -78,7 +78,10 @@ async fn list_traces(
         status_kind: q.status.map(Into::into),
         since: q.since,
         until: q.until,
-        session_id_prefix: q.q.clone(),
+        search: q.q,
+        min_turns: q.min_turns,
+        sort: q.sort.map(Into::into).unwrap_or_default(),
+        ascending: q.ascending.unwrap_or_default(),
         kind: q.kind.map(Into::into),
     };
     let page = SessionSummaryPage {

@@ -675,14 +675,14 @@ impl ToolExecutor {
     }
 
     async fn issue_checkout(&self, trigger: &baybo_model::TriggerSource) -> Option<Checkout> {
-        let baybo_model::TriggerSource::Issue {
-            project_id, number, ..
-        } = trigger
-        else {
-            return None;
-        };
-        let workdir = self.board.as_ref()?.projects.workdir(project_id).await?;
-        let root = worktree::worktree_root(&self.workspace_paths, project_id, *number);
+        let issue = trigger.issue()?;
+        let workdir = self
+            .board
+            .as_ref()?
+            .projects
+            .workdir(&issue.project_id)
+            .await?;
+        let root = worktree::worktree_root(&self.workspace_paths, &issue.project_id, issue.number);
 
         let work_dir = self.workspace_root.clone();
         let root = self.bindable(&root, |p| admits_worktree(p, &work_dir))?;
@@ -2233,11 +2233,11 @@ mod tests {
 
         IssueRunFixture {
             executor,
-            trigger: baybo_model::TriggerSource::Issue {
+            trigger: baybo_model::TriggerSource::Issue(baybo_model::IssueTrigger {
                 project_id,
                 issue_id: baybo_model::IssueId::generate(),
                 number,
-            },
+            }),
             agent,
             worktree: worktree.canonicalize().expect("canonical worktree"),
             repo: repo_dir.path().canonicalize().expect("canonical repo"),

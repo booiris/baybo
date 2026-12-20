@@ -14,6 +14,10 @@ the channel sidecar bundles.
 
 ![Baybo module architecture and data flow](assets/architecture.svg)
 
+Regenerate the diagram from the repository root with
+`uv run --project bench --no-sync python docs/assets/gen-architecture-svg.py`
+after preparing the shared bench environment.
+
 The numbered arrows ①–⑦ in the diagram correspond one-to-one to the steps in
 ["The life of a message"](#the-life-of-a-message) below.
 
@@ -32,7 +36,7 @@ prompt, skill set, and long-term memory are all per-agent
 ## Layer model
 
 The workspace is ~40 crates; the domain crates are arranged in five layers, with a few
-helpers (`wire`, `device-proto`, the test/bench harnesses) outside the layer model
+helpers (`wire`, `device-proto`, `carrier`, the test/bench harnesses) outside the layer model
 (full crate index and dependency graph:
 [`modules/README.md`](modules/README.md)). The rule throughout: high cohesion,
 low coupling — crates interact via traits defined in the crate that owns the domain,
@@ -50,7 +54,7 @@ leak detection).
 **Capability and Governance** — `process` (sole owner of raw subprocess spawning),
 `llm` (provider registry), `tools` (the `Tool` trait, registry, and MCP client),
 `sandbox`, `skills` + `skills-assessor`, `subagent`, `task`, `search` (web search),
-`deck`, `project`, `cron`, `workspace`, `context` (the `ContextManager`: transcript ownership,
+[`human-ask`](modules/human-ask.md), `deck`, `project`, `cron`, `workspace`, `context` (the `ContextManager`: transcript ownership,
 token budget, compaction), `session` (the `SessionManager` facade). Domain crates own
 their own `Tool` impls and depend on `baybo-tools` only for the trait — never the
 reverse.
@@ -89,7 +93,9 @@ cross-crate feature, see [`modules/memory-builtin.md`](modules/memory-builtin.md
    results, `ActorStop` lowest), and every externally-triggered unit of work — a chat
    message, a cron fire, a `/compact`, a cron-result delivery — opens a **Turn**
    (`baybo-turn`): `Pending → InProgress → Completed | Failed | Cancelled`, with a
-   recoverable `Stuck ⇄ InProgress` detour.
+   recoverable `Stuck ⇄ InProgress` detour. For a [preallocated turn ID](modules/turn.md#delivery-and-ownership),
+   only the caller that wins the insert executes the body. A repeated delivery
+   with the same request reads the existing state.
 
 4. **Context + LLM call.** Per iteration, `AgentLoop`: reconciles the system prompt
    (assembled by `baybo-context` from the agent's persona files) and the skill
@@ -98,12 +104,11 @@ cross-crate feature, see [`modules/memory-builtin.md`](modules/memory-builtin.md
    through the cost-guarded client pool (with bounded retry/backoff); sanitizes the
    response through `SecurityGateway`; then dispatches any tool calls.
 
-5. **Tool execution.** `ToolExecutor` validates capability declarations, runs the
-   approval gate (per-channel, with `ApproveAlways` persisted onto the session),
-   reveals secret placeholders only at execution time, and gives
-   `ExecCommand`-declaring tools a fresh OS sandbox (`bwrap` / `sandbox-exec` /
-   Docker, workspace-scoped). Output is capped, scanned for injection, wrapped in a
-   `<tool_output>` envelope, and appended.
+5. **Tool execution.** `ToolExecutor` prepares arguments and checks resources.
+   The [ask ledger](modules/human-ask.md) records prompts before clients see
+   them. A cacheable `ApproveAlways` decision updates session grants. Bash
+   selects its route using the [permission policy](permission.md). Tool output
+   is capped, scanned for injection, wrapped and appended.
 
 6. **Stream reply out.** Replies and streaming deltas flow back through the
    `ChannelRegistry` to every attached surface — web, TUI, sidecars, and the device
@@ -127,7 +132,10 @@ join the running turn rather than preempting it; `/stop` is the only hard interr
   rows and transcripts are user-facing core data and are **never deleted** by the
   runtime — `hidden` is the user-facing removal affordance.
 - Boot-time recovery closes half-open trace rows and cancels non-terminal turns as
-  crashed; actor panics are contained per session by the supervisor.
+  crashed. The gateway [reloads pending asks](modules/human-ask.md#restart-survival).
+  The supervisor contains actor panics and waits for actors to save on shutdown.
+  A cancelled turn can still be unwinding. Callers that require [confirmed exit](modules/turn.md#cancellation-and-exit-confirmation)
+  use `wait_until_idle` on the same lifecycle.
 - Long-running work escapes the turn as a **background job**: a Bash command or
   subagent that outlives its timeout detaches, keeps running under the job pool, and
   its completion is delivered back through the priority mailbox as a new autonomous
@@ -143,6 +151,10 @@ The [crate-boundary rules](../CLAUDE.md) put policy in the owning domain.
 Give consumers narrow operations such as `finish_run`. The
 [boundary review](todo/crate-boundary-gate.md) tracks remaining direct store access.
 
+Session and turn metadata live in columns alongside narrower JSON payloads.
+Check [database compatibility](modules/storage.md#schema-baseline-and-migrations) before
+opening an older workspace. Transcript rows retain their own ordinals.
+
 Binary payloads (attachments, avatars) are stored as **blobs and passed by
 reference** (`BlobRef`) — raw bytes never ride the transcript, the trace, or the
 channel WebSocket (sidecars use a dedicated HTTP blob side-channel).
@@ -150,9 +162,9 @@ channel WebSocket (sidecars use a dedicated HTTP blob side-channel).
 ## Business events and current state
 
 **Keep one authority for each fact. Derive history before adding storage.**
-This is a design rule for changes across Baybo. The [shared Event Log](todo/event-log.md)
-is proposed infrastructure. Existing modules still use their own durable records
-and in-process notifications.
+This is a design rule for changes across Baybo. The [shared Event Log](modules/storage.md#business-event-log)
+provides SQLite persistence and independent readers. Existing domains still
+use their own durable records and in-process notifications.
 
 Start a schema review with the question the caller needs answered.
 
@@ -217,17 +229,19 @@ sanitized summaries (see Security below).
 
 - **Secret vault** — AES-256-GCM over SQLite, master key at `.key/encryption.key`.
   LLM keys, bot tokens, MCP credentials, and user secrets all live here; `baybo.json`
-  holds only references. Secrets enter a Bash command via explicit `secret_env`
-  injection, and outputs are scrubbed by exact match.
+  holds references. Bash tools and [cron checks](modules/cron.md#execution-and-authority)
+  can resolve named user secrets into the child environment via `secret_env`.
+  Preflight checks and previews run directly on the gateway host.
 - **Sanitization** — `SecurityGateway` (in `baybo-agent`) intercepts LLM responses and
   tool output: leak detection, injection detection, placeholder substitution. Plaintext
   leaves the system only at four audited reveal points (tool arguments at execution,
   tool-side LLM calls, child-process `secret_env` injection, and deck's host-mediated
   `ctx.fetch`); stream deltas, outgoing messages, trace, memory, and persistence all
   carry placeholder form.
-- **Sandbox + approvals** — the Bash tool runs under an OS sandbox where a backend is
-  available, governed by the `permission` mode (`auto` = AST pre-filter + LLM judge,
-  `manual` = human approves everything, `free`). Other tools carry their own gates;
+- **Sandbox + approvals** — [Bash permissions](permission.md) govern command
+  review and sandbox selection. `free` runs directly. An outer container or a
+  missing backend can also leave Bash without an inner sandbox. Other tools
+  apply their own gates. For example,
   writes to an agent's identity and memory files under `personas/`
   (`{SOUL,IDENTITY,USER}.md` and `memory/**`) are audited — git-committed — rather
   than approved.
@@ -258,7 +272,7 @@ sanitized summaries (see Security below).
 | Agent profiles | DB-backed personas binding sessions to `personas/<id>/` (identity, skills, memory, LLM pin) | [`modules/agent-profiles.md`](modules/agent-profiles.md) |
 | LLM providers | provider factory registry in `baybo-llm` | [`modules/llm.md`](modules/llm.md) |
 | Memory | one pluggable `Memory` trait (mem0 / OpenViking backends) alongside the built-in file memory | [`modules/memory.md`](modules/memory.md), [`modules/memory-builtin.md`](modules/memory-builtin.md) |
-| Scheduled work | cron jobs via conversational `Cron*` tools; every fire is a session + turn + trace | [`modules/cron.md`](modules/cron.md) |
+| Scheduled work | `Cron*` tools configure jobs. A preflight skip ends the slot before session creation. | [`modules/cron.md`](modules/cron.md) |
 | Live cards | agent-authored deck bundles (bun service + sandboxed iOS card) | [`modules/deck.md`](modules/deck.md) |
 | Agent teams | kanban boards with per-issue git worktrees and a run ledger | [`modules/project.md`](modules/project.md) |
 

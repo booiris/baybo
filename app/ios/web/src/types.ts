@@ -65,13 +65,15 @@ export type WireMessage = {
   attachments?: WireAttachment[];
 };
 
+export type ToolCallDetail = components["schemas"]["ChatToolCall"];
+
 /// One in-flight work step in a `Frame::SubscribeState` bundle — the wire
 /// mirror of the Rust `wire::WireWorkStep` (snake_case fields). `reasoning` /
 /// `prose` / `status` carry `text` (`status` is the progress observer's
 /// transient narration line); a `tool` step carries the call's id + display
 /// name/label and, once the call finished within the buffered turn, `status` +
 /// `summary`.
-export type WireWorkStepFrame = {
+export type WireWorkStepFrame = Pick<RestWorkStep, "message_ordinal" | "result_ordinal" | "tool_input"> & {
   kind: "reasoning" | "prose" | "tool" | "status";
   text?: string;
   call_id?: string;
@@ -102,6 +104,9 @@ export type RestWorkStep = {
   /// frames carry, so a reconstructed step has a real identity (see
   /// `workStepKey`). Absent on a row persisted before the gateway sent it.
   call_id?: string;
+  message_ordinal?: number;
+  result_ordinal?: number;
+  tool_input?: unknown;
   tool?: string;
   tool_label?: string;
   tool_status?: string;
@@ -169,14 +174,23 @@ export type WireApprovalCard = {
 /// variants the transcript renders and tolerate the rest.
 export type WireFrame =
   | QuestionPresentation
+  | { kind: "chat_deferred"; session_id: string; rows: { id: string; text: string }[] }
   | ({ kind: "message" } & WireMessage)
   | { kind: "answer_delta"; text: string }
   // The model's thinking trace, streamed like answer_delta but folded into the
   // turn's work block instead of the reply body.
   | { kind: "reasoning"; text: string }
-  | { kind: "tool_started"; call_id: string; tool: string; label?: string | null }
+  | {
+      kind: "tool_started";
+      call_id: string;
+      tool: string;
+      label?: string | null;
+      message_ordinal?: number;
+      tool_input?: unknown;
+    }
   | {
       kind: "tool_completed";
+      result_ordinal?: number;
       ask?: RestWorkStep["ask"];
       call_id: string;
       status: string;
@@ -319,6 +333,8 @@ export type ChatMsg = {
   // when the server echoes the message back. On restore a stale "sending" is
   // stripped (the leg is gone), but "failed" persists so the retry dot survives.
   sendState?: "sending" | "failed";
+  // The echo proves delivery, but only a durable row tells which turn took it.
+  pendingPlacement?: boolean;
   // A `role:"notice"` row that stands in for the gateway's `/stop`
   // acknowledgement: rendered as a compact "Stopped" indicator instead of the
   // raw multi-line notice text (which reads oddly as a bubble). `content` is
@@ -352,6 +368,9 @@ export type WorkStep =
   | {
       kind: "tool";
       callId: string;
+      messageOrdinal?: number;
+      resultOrdinal?: number;
+      input?: unknown;
       /// The tool's own name, kept beside the display `label` because the two
       /// are not the same string: the gateway's label is pulled from the call's
       /// INPUT (a path, a command, a subagent's errand), so nothing else on a
@@ -402,6 +421,7 @@ export type Row = ChatMsg | WorkRow;
 /// sentinel number); `oldestOrdinal` the scroll-up paging cursor.
 export type PersistedState = {
   messages: Row[];
+  toolDetailsChecked?: boolean;
   lastOrdinal: number | null;
   oldestOrdinal: number | null;
   hasMoreOlder: boolean;

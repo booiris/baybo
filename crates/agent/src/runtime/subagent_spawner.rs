@@ -11,7 +11,7 @@ use baybo_model::{
 };
 use baybo_session::SessionManager;
 use baybo_subagent::{SpawnedSubagent, SubagentRun};
-use baybo_turn::{CancelReason, TurnInput, TurnLifecycle, TurnOutput};
+use baybo_turn::{CancelReason, SpawnedInput, TurnInput, TurnLifecycle, TurnOutput, TurnSpec};
 use baybo_workspace::WorkspacePaths;
 use chrono::Utc;
 use futures::{FutureExt, StreamExt};
@@ -595,45 +595,30 @@ async fn run_external_agent_turn(
     session_manager: Arc<baybo_session::SessionManager>,
     turn_ctx: ExternalTurnCtx,
 ) -> SubagentResult {
-    let cancel = request.cancel.clone();
-    let initial_prompt = vec![ContentBlock::Text(request.task.clone())];
-    let turn = match turn_ctx
-        .lifecycle
-        .start_turn(
-            child_session_id.clone(),
-            turn_ctx.trigger_kind,
-            TurnInput::Spawned { initial_prompt },
-            Some(turn_ctx.parent_turn_id),
-        )
-        .await
-    {
-        Ok(j) => j,
+    let spec = TurnSpec {
+        session_id: child_session_id.clone(),
+        origin: turn_ctx.trigger_kind,
+        input: TurnInput::Spawned(SpawnedInput {
+            initial_prompt: vec![ContentBlock::Text(request.task.clone())],
+        }),
+        parent_turn_id: Some(turn_ctx.parent_turn_id),
+    };
+    let (turn_id, _guard) = match turn_ctx.lifecycle.begin_fresh(spec, &request.cancel).await {
+        Ok(started) => started,
         Err(e) => {
             return SubagentResult {
                 child_session_id,
                 final_content: None,
-                status: SubagentExitStatus::Failed {
-                    reason: format!("start subagent turn: {e}"),
+                status: if request.cancel.is_cancelled() {
+                    SubagentExitStatus::Cancelled
+                } else {
+                    SubagentExitStatus::Failed {
+                        reason: format!("start subagent turn: {e}"),
+                    }
                 },
             };
         }
     };
-    // Register the cancel token so an operator-issued turn cancel trips
-    // the run, then move Pending → InProgress.
-    let _cancel_guard = turn_ctx.lifecycle.register_running(turn.id, cancel);
-    if let Err(e) = turn_ctx.lifecycle.start(&turn.id).await {
-        let _ = turn_ctx
-            .lifecycle
-            .fail(&turn.id, format!("start: {e}"))
-            .await;
-        return SubagentResult {
-            child_session_id,
-            final_content: None,
-            status: SubagentExitStatus::Failed {
-                reason: format!("start subagent turn: {e}"),
-            },
-        };
-    }
 
     let (result, token_usage) =
         run_external_agent(agent, kind, request, child_session_id, session_manager).await;
@@ -645,8 +630,8 @@ async fn run_external_agent_turn(
     if let Some(usage) = token_usage {
         turn_ctx.cost_manager.record_external_tokens(
             &turn_ctx.user_id,
-            turn.session_id.clone(),
-            turn.id,
+            result.child_session_id.clone(),
+            turn_id,
             SpanId::default(),
             baybo_llm::CallReason::Chat,
             &format!("{} (external agent)", kind.as_str()),
@@ -663,7 +648,7 @@ async fn run_external_agent_turn(
             let _ = turn_ctx
                 .lifecycle
                 .complete(
-                    &turn.id,
+                    &turn_id,
                     // Subagent (Spawned) output — not a user turn, never pushed.
                     TurnOutput::Message {
                         content,
@@ -673,18 +658,18 @@ async fn run_external_agent_turn(
                 .await;
         }
         SubagentExitStatus::Failed { reason } => {
-            let _ = turn_ctx.lifecycle.fail(&turn.id, reason.clone()).await;
+            let _ = turn_ctx.lifecycle.fail(&turn_id, reason.clone()).await;
         }
         SubagentExitStatus::Timeout | SubagentExitStatus::ForegroundWaitElapsed => {
             let _ = turn_ctx
                 .lifecycle
-                .cancel(&turn.id, CancelReason::SubagentTimeout, vec![])
+                .cancel(&turn_id, CancelReason::SubagentTimeout, vec![])
                 .await;
         }
         SubagentExitStatus::Cancelled => {
             let _ = turn_ctx
                 .lifecycle
-                .cancel(&turn.id, CancelReason::ParentCancelled, vec![])
+                .cancel(&turn_id, CancelReason::ParentCancelled, vec![])
                 .await;
         }
     }
@@ -1015,7 +1000,9 @@ mod external_agent_cap_tests {
 #[cfg(test)]
 mod resume_validation_tests {
     use super::*;
-    use baybo_model::{ChannelType, SessionState, SpanId, TriggerSource, TurnId, User};
+    use baybo_model::{
+        ChannelType, CronTrigger, SessionState, SpanId, TriggerSource, TurnId, User,
+    };
     use chrono::Utc;
 
     fn mk_parent(id: &str) -> Session {
@@ -1065,13 +1052,13 @@ mod resume_validation_tests {
 
     fn mk_cron(id: &str, conversation: bool) -> Session {
         let mut s = mk_parent(id);
-        s.trigger = TriggerSource::Cron {
+        s.trigger = TriggerSource::Cron(CronTrigger {
             cron_job_id: "job-1".into(),
             origin_session_id: None,
             conversation,
             job_title: None,
             project_id: None,
-        };
+        });
         s
     }
 

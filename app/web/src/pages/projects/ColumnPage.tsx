@@ -7,8 +7,9 @@ import {
   useParams,
   useSearchParams,
 } from 'react-router-dom';
-import { RiAddLine, RiArchiveLine, RiArrowLeftLine, RiLoader4Line } from 'react-icons/ri';
+import { RiAddLine, RiArchiveLine, RiArrowLeftLine } from 'react-icons/ri';
 
+import { ProjectLoadState } from './ProjectLoadState';
 import { useAdminClient, useAuth } from '../../api/auth';
 import {
   fetchActiveRuns,
@@ -108,8 +109,13 @@ import { useBoardActivity } from './useBoardActivity';
 /// written, a Move sends `persistedOrder`, and the filter is the same URL
 /// vocabulary — so a narrowing survives the zoom in and back out.
 export function ColumnPage() {
-  const { pid, status: statusParam } = useParams<{ pid: string; status: string }>();
+  const { pid } = useParams<'pid'>();
   const projectId = pid ?? '';
+  return <ProjectColumn key={projectId} projectId={projectId} />;
+}
+
+function ProjectColumn({ projectId }: { projectId: string }) {
+  const { status: statusParam } = useParams<'status'>();
   const status: IssueStatus | null = (COLUMNS as readonly string[]).includes(statusParam ?? '')
     ? (statusParam as IssueStatus)
     : null;
@@ -192,7 +198,7 @@ export function ColumnPage() {
 
   // Below `sm` the stage bar is a scroller, and a scroller mounts at the
   // left. Arriving on a late stage — Done starts ~370px into a ~300px strip
-  // on a phone — showed four stages the operator is not on and no gold
+  // on a phone — showed four stages the operator is not on and no blue
   // segment at all. A no-op at `sm` and up, where the bar is a five-column
   // grid that does not scroll.
   //
@@ -331,19 +337,14 @@ export function ColumnPage() {
     setProfileOf(agentId);
   }, []);
 
-  const archived = useMemo(() => project?.archived_at_ms != null, [project]);
-
   if (status === null) {
     return <Navigate to={`/projects/${encodeURIComponent(projectId)}`} replace />;
   }
 
-  if (loading && project === null) {
-    return (
-      <div className="flex flex-1 items-center justify-center">
-        <RiLoader4Line className="text-3xl text-ink-soft animate-spin" />
-      </div>
-    );
+  if (project === null) {
+    return <ProjectLoadState title="Couldn't load this board" error={loading ? null : error} onRetry={refetch} />;
   }
+  const archived = project.archived_at_ms != null;
 
   const total = liveCount(board[status]);
   const tally = stageTally(board[status], activeRuns);
@@ -351,26 +352,24 @@ export function ColumnPage() {
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      <header className="h-12 shrink-0 px-5 border-b-2 border-black flex items-center gap-3 bg-canvas">
+      <header className="h-12 shrink-0 px-5 border-b border-line flex items-center gap-3 bg-canvas">
         <Link
           to={{ pathname: `/projects/${encodeURIComponent(projectId)}`, search: params.toString() }}
-          className="inline-flex shrink-0 items-center gap-1 font-mono text-[0.72rem] text-ink-soft hover:text-ink"
+          className="inline-flex shrink-0 items-center gap-1 text-xs text-ink-soft hover:text-ink"
         >
           <RiArrowLeftLine /> Board
         </Link>
         {archived ? (
-          <span className="inline-flex shrink-0 items-center gap-1 border-2 border-warn bg-warn/10 text-warn rounded-md px-2 py-0.5 font-mono text-[0.62rem] font-bold uppercase tracking-wider">
+          <span className="inline-flex shrink-0 items-center gap-1 border border-warn bg-warn/10 text-warn rounded-md px-2 py-0.5 text-[11px] font-medium">
             <RiArchiveLine /> Archived — read only
           </span>
         ) : null}
         <div className="ml-auto flex items-center gap-2">
-          {project === null ? null : (
-            <OverCeilingChip
-              project={project}
-              activity={activity}
-              held={activeRuns.filter((run) => run.status === 'held').length}
-            />
-          )}
+          <OverCeilingChip
+            project={project}
+            activity={activity}
+            held={activeRuns.filter((run) => run.status === 'held').length}
+          />
           <BoardFilterMenu
             filter={filter}
             team={team}
@@ -397,18 +396,18 @@ export function ColumnPage() {
           a column is a 210px queue whose name is a 10px label; opened to the
           full width it is the subject of the page, and the operator arrives
           here from four other stages that look exactly the same. */}
-      <div className="shrink-0 border-b-2 border-black bg-canvas">
+      <div className="shrink-0 border-b border-line bg-canvas">
         <div className="px-5 pt-5 pb-4 flex items-end justify-between gap-6">
           <div className="min-w-0 flex flex-col gap-1.5">
-            <span className="font-mono text-[0.6rem] font-bold uppercase tracking-[0.2em] text-ink-soft truncate">
-              {project?.name ?? 'Project'} · Stage {COLUMNS.indexOf(status) + 1} of {COLUMNS.length}
+            <span className="text-[11px] font-medium text-ink-soft truncate">
+              {project.name} · Stage {COLUMNS.indexOf(status) + 1} of {COLUMNS.length}
             </span>
-            <h1 className="font-mono text-[1.5rem] sm:text-[2rem] leading-none font-bold uppercase tracking-tight">
+            <h1 className="text-[1.5rem] sm:text-[2rem] leading-none font-medium tracking-tight">
               {COLUMN_LABEL[status]}
               {/* Which board's Backlog. On screen the eyebrow above says it,
                   but a reader jumping by heading lands here with nothing
                   before it. */}
-              <span className="sr-only"> — {project?.name ?? 'project'}</span>
+              <span className="sr-only"> — {project.name}</span>
             </h1>
             <StageStats tally={tally} />
           </div>
@@ -419,7 +418,7 @@ export function ColumnPage() {
 
               Sized **under** the heading it sits beside, not level with it.
               At the `<h1>`'s own 2rem, inside a 72px block with a 3px border
-              and a full `shadow-brutal`, the count was the loudest thing on
+              and a full `shadow-panel`, the count was the loudest thing on
               the page — a supporting figure outshouting the name of the
               thing it counts. It also grows with its digits rather than
               sitting in a fixed square, so a stage holding 120 cards does
@@ -430,7 +429,7 @@ export function ColumnPage() {
                 ? `${tally.live} live cards in ${COLUMN_LABEL[status]}`
                 : `${tally.live} live cards in ${COLUMN_LABEL[status]} — ${matched} match the filter`
             }
-            className="shrink-0 min-w-10 h-10 px-2 grid place-items-center border-2 border-black rounded-md bg-brand shadow-brutal-sm font-mono text-[1.05rem] font-bold tabular-nums"
+            className="shrink-0 min-w-10 h-10 px-2 grid place-items-center border border-line rounded-md bg-brand shadow-card text-[1.05rem] font-medium tabular-nums"
           >
             {tally.live}
           </span>
@@ -448,7 +447,7 @@ export function ColumnPage() {
               keeps the segments inside the rounded border either way. */}
           <div
             ref={stageBar}
-            className="flex overflow-x-auto sm:grid sm:grid-cols-5 sm:overflow-hidden border-2 border-black rounded-md shadow-brutal-sm"
+            className="flex overflow-x-auto sm:grid sm:grid-cols-5 sm:overflow-hidden border border-line rounded-md shadow-card"
           >
             {COLUMNS.map((tab) => {
               const live = liveCount(view[tab]);
@@ -462,7 +461,7 @@ export function ColumnPage() {
                     search: params.toString(),
                   }}
                   aria-current={here ? 'page' : undefined}
-                  className={`shrink-0 sm:shrink flex items-center justify-between gap-2 px-3 py-2 border-r-2 border-black last:border-r-0 font-mono text-[0.62rem] font-bold uppercase tracking-wider transition-colors ${
+                  className={`shrink-0 sm:shrink flex items-center justify-between gap-2 px-3 py-2 border-r border-line last:border-r-0 text-[11px] font-medium transition-colors ${
                     here ? 'bg-brand text-ink' : 'bg-surface text-ink-soft hover:bg-brand/25'
                   }`}
                 >
@@ -475,11 +474,11 @@ export function ColumnPage() {
                     {!here && columnHasNews(board[tab]) ? (
                       <span
                         title={`Something new in ${COLUMN_LABEL[tab]}`}
-                        className="w-2 h-2 rounded-full border border-black bg-err"
+                        className="w-2 h-2 rounded-full border border-line bg-err"
                       />
                     ) : null}
                     <span
-                      className="rounded-full bg-ink text-brand text-[0.56rem] px-1.5 leading-[1.05rem] tabular-nums"
+                      className="rounded-full bg-accent text-white text-[11px] px-1.5 leading-[1.05rem] tabular-nums"
                       title={
                         live === whole
                           ? `${whole} live`
@@ -497,7 +496,7 @@ export function ColumnPage() {
       </div>
 
       {error != null ? (
-        <div className="m-4 bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
+        <div className="m-4 bg-err/5 border border-err/20 text-err rounded-xl px-4 py-3 text-sm break-words">
           {error}
         </div>
       ) : null}
@@ -560,7 +559,7 @@ export function ColumnPage() {
                 )}
               </div>
             ) : (
-              <p className="border-2 border-dashed border-black/30 rounded-md p-10 text-center font-mono text-[0.68rem] text-ink-soft leading-relaxed">
+              <p className="border border-dashed border-line rounded-md p-10 text-center text-xs text-ink-soft leading-relaxed">
                 {total === 0 && board[status].length === 0 ? (
                   <>
                     No issues in {COLUMN_LABEL[status]}
@@ -656,7 +655,7 @@ export function ColumnPage() {
 function StageStats({ tally }: { tally: StageTally }) {
   const quiet = tally.working === 0 && tally.unread === 0 && tally.failed === 0;
   return (
-    <div className="flex min-h-[1.05rem] items-center gap-3 font-mono text-[0.66rem] tabular-nums">
+    <div className="flex min-h-[1.05rem] items-center gap-3 text-xs tabular-nums">
       {quiet ? (
         <span className="text-ink-soft">Nothing waiting on you</span>
       ) : (
@@ -691,16 +690,16 @@ function BandHeader({ band }: { band: ReadingBand }) {
   return (
     <div
       title={band.note}
-      className="flex items-center gap-2.5 font-mono text-[0.62rem] font-bold uppercase tracking-[0.18em] text-ink-soft"
+      className="flex items-center gap-2.5 text-[11px] font-medium text-ink-soft"
     >
       {/* A heading, so a reader can jump band to band the way the eye does
           down the labels. */}
-      <h2 className="font-bold text-ink">{band.label}</h2>
-      <span className="rounded-full bg-ink text-brand text-[0.56rem] px-1.5 leading-[1.05rem] tabular-nums">
+      <h2 className="font-medium text-ink">{band.label}</h2>
+      <span className="rounded-full bg-accent text-white text-[11px] px-1.5 leading-[1.05rem] tabular-nums">
         {band.issues.length}
       </span>
       {band.key === 'news' ? (
-        <span aria-hidden className="w-2 h-2 rounded-full border border-black bg-err" />
+        <span aria-hidden className="w-2 h-2 rounded-full border border-line bg-err" />
       ) : null}
       {/* The rule runs the width of the grid it introduces, which is what
           makes three stacked grids read as three sections of one wall
@@ -776,7 +775,7 @@ function IssueTile({
       // the panel stayed hit-testable, and because a press then landed on
       // two different elements the `click` fired on their common ancestor —
       // so the option did nothing at all. The shadow alone is the hover.
-      className={`group relative flex flex-col border-2 border-black rounded-md bg-surface shadow-brutal-sm cursor-pointer transition-[box-shadow] hover:shadow-brutal ${
+      className={`group relative flex flex-col border border-line rounded-2xl bg-surface shadow-card cursor-pointer transition-[box-shadow] hover:shadow-panel ${
         cancelled ? 'opacity-55' : ''
       }`}
       onClick={() => {
@@ -791,8 +790,8 @@ function IssueTile({
         <span aria-hidden className={`absolute left-0 inset-y-2 w-[3px] ${priority.spine}`} />
       )}
 
-      <div className="flex items-center gap-2 pl-4 pr-2.5 pt-2 font-mono text-[0.6rem] text-ink-soft">
-        <span className="font-bold tabular-nums">#{issue.number}</span>
+      <div className="flex items-center gap-2 pl-4 pr-2.5 pt-2 text-[11px] text-ink-soft">
+        <span className="font-medium tabular-nums">#{issue.number}</span>
         {priority === null ? null : (
           <span className={`truncate ${priority.tone}`}>
             {priority.glyph} {PRIORITY_LABEL[issue.priority]}
@@ -834,7 +833,7 @@ function IssueTile({
           `preventDefault` would be wrong here, since the navigation is the
           link's own job. */}
       <p
-        className={`pl-4 pr-2.5 pt-1.5 font-mono text-[0.82rem] font-bold leading-snug line-clamp-2 ${
+        className={`pl-4 pr-2.5 pt-1.5 text-[13px] font-medium leading-snug line-clamp-2 ${
           cancelled ? 'line-through' : ''
         }`}
         title={issue.title}
@@ -916,7 +915,7 @@ function IssueTile({
               onPick={(picked) => {
                 onRelocate(issue, picked as IssueStatus);
               }}
-              triggerClassName={`${statusChipShape} pl-2 pr-0.5 border-black/25 text-ink-soft transition-colors group-hover:border-black group-hover:bg-canvas group-hover:text-ink focus-visible:border-black focus-visible:bg-canvas focus-visible:text-ink`}
+              triggerClassName={`${statusChipShape} pl-2 pr-0.5 border-line text-ink-soft transition-colors group-hover:border-accent/50 group-hover:bg-canvas group-hover:text-ink focus-visible:border-accent/50 focus-visible:bg-canvas focus-visible:text-ink`}
             >
               Move
             </Picker>

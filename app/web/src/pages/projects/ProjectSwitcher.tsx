@@ -84,7 +84,7 @@ export function ProjectSwitcher({
     <div className="relative" ref={root}>
       <button
         type="button"
-        className="inline-flex items-center gap-1.5 px-3 py-1 bg-surface border-2 border-black rounded-md shadow-brutal-xs font-mono text-[0.78rem] font-bold cursor-pointer active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
+        className="inline-flex items-center gap-1.5 px-3 py-1 bg-surface border border-line rounded-md text-[13px] font-medium cursor-pointer"
         onClick={() => {
           setOpen((value) => !value);
         }}
@@ -95,14 +95,14 @@ export function ProjectSwitcher({
             role="status"
             aria-label="Another board is waiting on you"
             title="Another board is waiting on you"
-            className="w-2 h-2 shrink-0 rounded-full border border-black bg-err"
+            className="w-2 h-2 shrink-0 rounded-full border border-line bg-err"
           />
         ) : null}
         <RiArrowDownSLine />
       </button>
 
       {open ? (
-        <div className="absolute left-0 top-[calc(100%+6px)] z-40 w-[320px] bg-surface border-2 border-black rounded-md shadow-brutal overflow-hidden">
+        <div className="absolute left-0 top-[calc(100%+6px)] z-40 w-[320px] bg-surface border border-line rounded-2xl shadow-panel overflow-hidden">
           {creating ? null : (
             <>
               <ul className="max-h-[300px] overflow-y-auto">
@@ -125,34 +125,34 @@ export function ProjectSwitcher({
                         onClick={() => {
                           setOpen(false);
                         }}
-                        className={`flex items-baseline gap-2 px-3 py-2 border-b border-black/20 font-mono text-[0.72rem] ${
-                          isCurrent ? 'bg-selected font-bold' : 'hover:bg-canvas'
+                        className={`flex items-baseline gap-2 px-3 py-2 border-b border-line text-xs ${
+                          isCurrent ? 'bg-selected font-medium' : 'hover:bg-canvas'
                         }`}
                       >
                         <span className="truncate">{project.name}</span>
                         {project.archived_at_ms == null ? null : (
-                          <span className="shrink-0 rounded border border-warn/50 bg-warn/10 text-warn px-1 font-mono text-[0.52rem] font-bold uppercase">
+                          <span className="shrink-0 rounded border border-warn/50 bg-warn/10 text-warn px-1 text-[11px] font-medium">
                             archived
                           </span>
                         )}
                         {stuck === null ? null : (
                           <span
                             title={stuckSummary(stuck)}
-                            className="shrink-0 rounded-full border-2 border-black bg-err text-white px-1.5 font-mono text-[0.55rem] font-bold leading-[0.85rem] tabular-nums"
+                            className="shrink-0 rounded-full border border-line bg-err text-white px-1.5 text-[11px] font-medium leading-[0.85rem] tabular-nums"
                           >
                             {stuck.approvals + stuck.failed + stuck.unread}
                           </span>
                         )}
-                        <span className="ml-auto shrink-0 flex items-baseline gap-2 text-[0.58rem] tabular-nums">
+                        <span className="ml-auto shrink-0 flex items-baseline gap-2 text-[11px] tabular-nums">
                           {live !== null && live.working > 0 ? (
-                            <span className="text-ok font-bold" title="Runs executing right now">
+                            <span className="text-ok font-medium" title="Runs executing right now">
                               ● {live.working} working
                             </span>
                           ) : (
                             <span className="text-ink-soft">idle</span>
                           )}
                           <span
-                            className={burn === 'ok' ? 'text-ink-soft' : 'text-warn font-bold'}
+                            className={burn === 'ok' ? 'text-ink-soft' : 'text-warn font-medium'}
                             title={BURN_NOTE[burn]}
                           >
                             {meter.text}
@@ -163,14 +163,14 @@ export function ProjectSwitcher({
                   );
                 })}
                 {visible.length === 0 ? (
-                  <li className="px-3 py-2 font-mono text-[0.7rem] text-ink-soft">
+                  <li className="px-3 py-2 text-xs text-ink-soft">
                     {projects.length === 0 ? 'No projects yet' : 'No live projects'}
                   </li>
                 ) : null}
               </ul>
               <button
                 type="button"
-                className="w-full text-left px-3 py-2.5 font-mono text-[0.72rem] font-bold cursor-pointer hover:bg-canvas"
+                className="w-full text-left px-3 py-2.5 text-xs font-medium cursor-pointer hover:bg-canvas"
                 onClick={() => {
                   setCreating(true);
                 }}
@@ -178,7 +178,7 @@ export function ProjectSwitcher({
                 ＋ New project…
               </button>
               {archivedCount > 0 ? (
-                <label className="flex items-center gap-1.5 px-3 py-2 border-t border-black/20 font-mono text-[0.66rem] text-ink-soft cursor-pointer">
+                <label className="flex items-center gap-1.5 px-3 py-2 border-t border-line text-xs text-ink-soft cursor-pointer">
                   <input
                     type="checkbox"
                     checked={showArchived}
@@ -199,19 +199,19 @@ export function ProjectSwitcher({
         // and a workdir path do not fit a dropdown, and the one field
         // people get wrong is the one with the longest explanation.
         <div
-          className="fixed inset-0 z-50 bg-black/40 flex items-start justify-center p-8 overflow-y-auto"
+          className="fixed inset-0 z-50 bg-ink/25 flex items-start justify-center p-8 overflow-y-auto"
           onClick={() => {
             setCreating(false);
           }}
         >
           <div
-            className="w-full max-w-lg my-auto bg-surface border-[3px] border-black rounded-md shadow-brutal"
+            className="w-full max-w-lg my-auto bg-surface border border-line rounded-2xl shadow-panel"
             onClick={(event) => {
               event.stopPropagation();
             }}
           >
-            <div className="flex items-center gap-2 px-4 py-2 border-b-2 border-black">
-              <h2 className="font-mono text-[0.78rem] font-bold">New project</h2>
+            <div className="flex items-center gap-2 px-4 py-2 border-b border-line">
+              <h2 className="text-[13px] font-medium">New project</h2>
               <button
                 type="button"
                 aria-label="Close"

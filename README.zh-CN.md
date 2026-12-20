@@ -25,11 +25,12 @@ UI、Telegram、微信或已配对的 iOS 应用与它对话——所有入口�
 
 - **多渠道** —— Web 面板、终端 UI、一次性 CLI、Telegram 与微信机器人,以及端到端
   加密的 iOS 客户端。新渠道通过 TypeScript sidecar SDK 接入。
-- **19 家 LLM 提供商** —— Anthropic、OpenAI(API key,或用 ChatGPT 订阅通过
+- **[21 个内置模型接入选项](docs/modules/llm.md#provider-registry-pattern)** —— Anthropic、OpenAI(API key,或用 ChatGPT 订阅通过
   Sign in with ChatGPT 登录 —— 走公开的 Responses API,无需 API key)、Gemini、DeepSeek、xAI、
-  Mistral、Groq、Ollama、llamafile 等;按会话切换模型、配置热重载。
+  OpenCode Zen 和 Go、Mistral、Groq、Ollama 等。支持按会话切换提供商和模型，以及配置热重载。
 - **工具与 MCP** —— 内置 `Read`/`Write`/`Edit`/`Bash`/`Grep`/`WebFetch`/`WebSearch`
   等工具,还可通过 `baybo mcp add` 接入任意 MCP 服务器。
+- **交互式聊天** —— 在 Web、终端和 iOS 聊天中回答结构化问题、审批工具调用。网关重启后仍可回答待处理的问题。详见[人工交互机制](docs/modules/human-ask.md)。
 - **可扩展的 agent** —— 带信任分级和 LLM 风险评估的声明式技能、类型化子代理配置、
   可委托给外部 `claude` / `codex` CLI,以及一组 agent 在 git worktree 中协作处理
   issue 的看板。
@@ -95,6 +96,9 @@ curl -fsSL https://raw.githubusercontent.com/booiris/baybo/master/install.sh | s
 后装进 `~/.local/bin`,上表中缺失的依赖会逐项提示。`--version <tag>` 可指定某个
 release,`--uninstall` 卸载。Intel Mac 请从源码构建。
 
+> **从源码升级已有工作区时**，请在启动新版本前核对 [SQLite 存储格式](docs/modules/storage.md#schema-baseline-and-migrations)。
+> 如果数据库仍保存完整的会话或回合快照，需要先离线转换。请保留旧版二进制文件和一致的工作区备份，便于回滚。
+
 ## 从源码构建
 
 ```bash
@@ -107,6 +111,11 @@ cargo build --release       # 产出 target/release/baybo
 `BAYBO_REQUIRE_SIDECARS=1` 可让这种情况直接构建失败。缺少 pnpm 时面板构建会硬失败;
 `BAYBO_SKIP_WEBUI=1` 跳过面板。把二进制放进 `PATH`:
 `cargo install --path crates/baybo`。
+
+如果 macOS 已通过 launchd 运行 `~/.local/bin/baybo`，每次本地构建 Release 版后，
+运行 `scripts/deploy-macos.sh` 更新网关。脚本使用 Apple Development 证书签名，
+确认后台进程可以访问工作区后再重启。首次切换签名时，系统可能再次请求访问外接盘。
+详见[本地签名与证书选择](docs/modules/gateway.md#signed-local-upgrades-on-macos)。
 
 ## 快速开始
 
@@ -141,7 +150,9 @@ baybo doctor              就绪检查:配置、存储、LLM 探活
 baybo llm …               LLM 提供商条目(status / probe / add / edit / default)
 baybo channel …           聊天机器人(list / add / remove)
 baybo mcp …               MCP 服务器(add / list / get / remove)
-baybo secret …            可注入 Bash 的保险库密钥
+baybo secret …            管理 Bash 和定时任务预检用的具名密钥
+baybo vault rotate        在网关停止后轮换加密密钥
+baybo device …            配对和管理移动设备
 baybo pair …              审批/吊销入站渠道用户
 baybo gateway …           守护进程生命周期 + 管理 token
 baybo skills …            查看技能
@@ -151,9 +162,9 @@ baybo completion <shell>  shell 补全
 ```
 
 另有一组运维命令族(`config`、`session`、`turn`、`cron`、`log`、`cost`)默认不在
-`--help` 中显示,设 `BAYBO_HELP_AGENT=1` 可列出。多数只读命令在任意聊天里也能以
-斜杠命令使用(`/status`、`/config show` 等);变更型需要 `--yes`。日志:
-`RUST_LOG=baybo=debug`,文件在 `<workspace>/logs/`,`baybo log main -f` 实时跟踪。
+`--help` 中显示,设 `BAYBO_HELP_AGENT=1` 可列出。请在 Shell 中运行这些命令。各客户端支持的[聊天快捷命令](docs/modules/cli.md#slash-integration)有所不同，Web 输入框提供 `/compact` 和 `/stop`。
+
+设置 `RUST_LOG=baybo=debug` 开启调试日志。日志保存在 `<workspace>/logs/`，可用 `baybo log main -f` 实时跟踪。
 
 ## 配置
 
@@ -221,8 +232,7 @@ docker compose exec baybo baybo gateway token show   # 面板登录 token
   沙箱约束。[`docs/external-agents.md`](docs/external-agents.md)
 - **MCP 服务器** —— `baybo mcp add` 写入 `<workspace>/config/.mcp.json`;工具以
   `<server>/<tool>` 形式暴露。[`docs/modules/tools.md`](docs/modules/tools.md)
-- **Cron 定时任务** —— 对话式创建;每次触发都是带 trace 的真实会话。
-  [`docs/modules/cron.md`](docs/modules/cron.md)
+- **Cron 定时任务** —— 周期任务可运行 [Bash 预检](docs/modules/cron.md#bash-preflight-for-recurring-jobs)，按名称注入保险库中的密钥。退出码 10 会跳过本次执行，不创建会话，也不调用模型。预检和预览都直接在网关主机上运行，请只使用可信脚本。
 - **记忆** —— 按 agent 的 markdown 记忆 + dream 任务,默认开启;mem0 或 OpenViking
   经 `baybo memory setup` 接入。
   [`docs/modules/memory-builtin.md`](docs/modules/memory-builtin.md)
@@ -257,7 +267,10 @@ docker compose exec baybo baybo gateway token show   # 面板登录 token
 ```bash
 cargo fmt
 cargo clippy --all --benches --tests --examples --all-features   # 零警告
+scripts/check-rustdoc.sh
 cargo nextest run --workspace
+scripts/check-ts-bindings.sh
+pnpm --filter baybo-web test
 pnpm --filter @baybo/channel-sdk test
 ```
 

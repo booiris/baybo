@@ -13,7 +13,7 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 pub struct SearchHit {
     pub session_id: SessionId,
     pub ordinal: i64,
-    /// The channel of the session holding this row, snapshotted at index time.
+    /// The channel of the session holding this row, resolved at query time.
     /// `subagent` marks a row from a subagent's own run rather than from the
     /// conversation that spawned it.
     pub channel: ChannelType,

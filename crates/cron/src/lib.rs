@@ -1,4 +1,5 @@
 mod error;
+mod preflight;
 mod scheduler;
 mod shutdown;
 #[cfg(any(test, feature = "test-support"))]
@@ -11,6 +12,7 @@ pub use baybo_model::{
 };
 pub use baybo_store::{CronFire, CronStore, ExecutionCompletion};
 pub use error::CronError;
+pub use preflight::PreflightRunner;
 pub use scheduler::{
     BuiltinJobSpec, CronDeliveryLedger, CronScheduler, CronTriggerEvent, NewCronJob, host_timezone,
 };

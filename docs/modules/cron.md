@@ -4,23 +4,136 @@
 
 The `cron` crate owns scheduled recurring work end-to-end: the `CronScheduler` (`scheduler.rs`) that ticks against the store, the `Shutdown` trait (`shutdown.rs`) used to bound the scheduler's tick loop, and `CronError`. The cron data types (`CronJob`, `CronExecution`, `CronStatus`, `CronSchedule`, `ExecutionStatus`, `ExecutionOutcome`, `PendingCronResult`) live in `baybo-model` (re-exported here for back-compat); the `CronStore` persistence trait lives in the `baybo-store` ports crate. It uses standard cron syntax (5-field expressions normalized to 6-field for the `cron` crate) for recurring jobs and an absolute UTC instant for one-shot jobs. The sqlite implementation of `CronStore` lives in `baybo-storage`; the LLM-invocable cron tools (`CronCreate` / `CronUpdate` / `CronDelete` / `CronPause` / `CronResume` / `CronList`, plus `report_nothing` for recurring fires) live in `baybo-cron::tools` (the crate depends on `baybo-tools` for the `Tool` trait). `baybo-agent` re-exports `CronScheduler` and `CronTriggerEvent` for assembly-layer consumers.
 
-CronJobs are bound to `user_id + channel` (not `session_id`) so they survive session expiration. Each fire mints a brand-new session in the agent layer — one trigger = one session — so the run sees a clean transcript and fresh `SessionState`. A `CronJob` also records its `origin_session_id`: the conversation it was created from, which for a one-shot is where the fire's result is reported back.
+Jobs belong to a user and channel. Each dispatched fire starts with a fresh session and transcript. For a one-shot job, `origin_session_id` identifies the conversation that receives the result. A recurring slot can end before dispatch when a preflight check skips it.
+
+## Bash preflight for recurring jobs
+
+A recurring job can decide whether a slot needs an agent before the router
+creates a session. For example, send this patch to `PATCH /v1/cron/{id}`.
+
+```json
+{
+  "preflight": {
+    "command": "bash check.sh",
+    "workdir": "queue",
+    "timeout_seconds": 15
+  }
+}
+```
+
+Put the script under `<workspace>/work/queue/check.sh`. An inline Bash
+command also works. This example checks a local queue file and sends its
+size to the agent only when data is available.
+
+```bash
+set -eu
+bytes=$(wc -c < pending.jsonl)
+if (( bytes == 0 )); then exit 10; fi
+printf 'Pending queue size in bytes = %s\n' "$bytes"
+```
+
+- Exit **10** consumes this slot as `Skipped`. No session, LLM request or
+  notification is created. The job advances even on a skip, so
+  `last_triggered_at` includes checks.
+- Exit **0** dispatches the ordinary task with stdout appended as untrusted
+  tool output. A check that finds work should leave the work for the agent.
+- Any other code, timeout, bad working directory or denied execution
+  dispatches the agent with the failure. On nonzero errors
+  stderr takes precedence over stdout. Both streams are drained with bounded
+  memory. Sensitive output is withheld and text passed on is capped at 8 KiB.
+  The stored job prompt stays unchanged.
+
+The check is an optional part of `cron_jobs.data`. Old rows need no migration.
+`CronCreate` and `POST /v1/cron` accept the object. On `PATCH`, omission
+preserves it, an object replaces it and null clears it. Strict tool schemas
+can fill unused fields with null, so `CronUpdate` treats null as unchanged
+and uses `clear_preflight: true` to remove a check explicitly.
+Clear the check when switching to a one-shot. Built-ins cannot have checks.
+Manual `trigger_now` bypasses the check. The web edit dialog and iOS job
+list (swipe right) can preview a check via `POST /v1/cron/preflight/test`.
+The body is the preflight object itself. A preview only runs the check.
+
+### Execution and authority
+
+Model requests to set or replace a check require a fresh, uncached
+`ExecCommand` approval. Cron tools keep vault placeholders unresolved.
+A referenced script is loaded each time and may change after approval.
+Both previews and scheduled checks run directly on the gateway host via
+`/bin/bash --noprofile --norc -c`. They have the gateway user's file and
+network access, including access outside the workspace. They inherit the
+gateway environment with `BASH_ENV` removed and `PWD` set to the working
+directory. Only configure trusted commands and scripts. Previews can
+have real side effects.
+
+### Moving a credentialed check to preflight
+
+Reuse the user Vault names from the Bash tool's `secret_env`. For example,
+if the script reads `MEMO_SERVER_URL` and `MEMO_ACCESS_TOKEN` from its
+environment, preview this object at `POST /v1/cron/preflight/test`.
+
+```json
+{
+  "command": "bash check.sh",
+  "workdir": "memo-archive",
+  "timeout_seconds": 30,
+  "secret_env": ["MEMO_SERVER_URL", "MEMO_ACCESS_TOKEN"]
+}
+```
+
+Once verified, use that object as the `preflight` field in a job patch.
+The web and iOS editors accept comma-separated names. Replacing a check
+replaces the entire list. Omit the list or use `[]` to remove all injections.
+Use `baybo secret add` to store a new user secret. MCP credential bags and
+redaction placeholders are outside this namespace.
+
+The approval lists the requested names. Each preview and scheduled check
+resolves them through the same `SecretAccess::resolve_env` as Bash, inside
+the timeout and after permission and directory checks. Rotation takes
+effect on the next invocation. Only the child process and its descendants
+receive the values. A missing or unusable secret returns `unavailable`
+without launching Bash and wakes the agent on a scheduled run.
+
+Names must be distinct, case-sensitive environment identifiers. The runner
+reserves `PWD`, `BAYBO_PROCESS_TOKEN`, `BASH_ENV`, `ENV`, `SHELLOPTS`,
+`BASHOPTS`, `LD_*` and `DYLD_*`. Jobs, execution snapshots and audit logs
+carry names only. The runner withholds output containing an injected value
+before truncation, including short values the leak detector would miss.
+Scripts must avoid printing transformed or partial secrets or writing
+credentials to files.
+
+### Scheduling and limits
+
+The optional starting directory must resolve inside `work/` and defaults
+to its root. Commands can use absolute paths. The timeout defaults to
+15 seconds and accepts 1–60. The shared process manager owns the process
+group and cleans it up on timeout or cancellation. Manual permission
+mode denies checks, so scheduled jobs fall back to the ordinary agent path.
+
+Up to eight scheduled checks run concurrently, with one in flight per job
+per scheduler. Excess jobs remain due, oldest first. A separate pool limits
+operator previews. Checks must tolerate repetition after a crash or when
+two schedulers see the same slot. After checking, the conditional execution
+insert checks the original job version and deduplicates the slot. An edit
+that raced the check discards the stale result. The execution snapshots
+the check and its result, including duration and exit code when available.
+A skip is terminal on insertion. Restart recovery only dispatches pending
+rows and reuses their saved results without rerunning the check.
 
 ## Where a fire's result goes
 
-The two schedule shapes have genuinely different notification stories, and the design leans into that rather than papering over it. Both are **deterministic**: no LLM inference sits in the delivery path, so the model can never digest a scheduled reminder into silence, and each fire costs exactly one inference.
+The two schedule shapes have genuinely different notification stories, and the design leans into that rather than papering over it. Both are **deterministic**: no LLM inference sits in the delivery path, so the model can never digest a scheduled reminder into silence, and delivery itself costs no additional inference.
 
 ### Recurring (`CronSchedule::Cron`) — the fire opens a conversation
 
-Every fire's fresh session is a **first-class conversation**: `TriggerSource::Cron { conversation: true }`, titled `{job title} · {M/d}` (the fire's date in the job's own timezone), listed in the chat sidebar, replyable, pinnable, and pushable. Being replyable has two consequences for its actor, and both are load-bearing: it is **registered** with the supervisor (an unregistered actor would let a reply fork a second actor over the same transcript), and it is **not stopped** when the fire ends (it is reclaimed by the idle reaper, like every other conversation's). Stopping it immediately would be worst exactly when it matters most — the moment after a notification lands is when a user is most likely to reply, and a reply that raced the stop would be routed into a mailbox nobody is reading, reported as delivered, and dropped. The fire's reply dispatches out through the channel exactly as before — the conversation *is* the notification, and the user can follow up in it ("expand on the third item"), because the fire's framed prompt and its reply are both right there in the transcript.
+Every fire's fresh session is a **first-class conversation**: `CronTrigger::conversation = true`, titled `{job title} · {M/d}` (the fire's date in the job's own timezone), listed in the chat sidebar, replyable, pinnable, and pushable. Being replyable has two consequences for its actor, and both are load-bearing: it is **registered** with the supervisor (an unregistered actor would let a reply fork a second actor over the same transcript), and it is **not stopped** when the fire ends (it is reclaimed by the idle reaper, like every other conversation's). Stopping it immediately would be worst exactly when it matters most — the moment after a notification lands is when a user is most likely to reply, and a reply that raced the stop would be routed into a mailbox nobody is reading, reported as delivered, and dropped. The fire's reply dispatches out through the channel exactly as before — the conversation *is* the notification, and the user can follow up in it ("expand on the third item"), because the fire's framed prompt and its reply are both right there in the transcript.
 
 The next fire still mints a **new** conversation; a fire never appends to a previous one (see the clean-transcript decision below).
 
 A fire that produces no reply — it failed, or it ran and said nothing — would otherwise leave a conversation that is empty when opened and, having dispatched nothing, never announced itself at all (clients learn a new conversation exists from the activity pulse the gateway derives from *channel dispatch*). So those outcomes publish the **same framed notification row** a one-shot delivers to its origin: `⏰ Scheduled task "…" failed:` or `It ran, but produced no output.`
 
-A `*/30 * * * *` job opens 48 conversations a day, so the fires are collapsed into one chat-list row — a **cron group** — rather than landing flat next to real conversations. The grouping is *derived*, not stored: every fire already carries `TriggerSource::Cron { cron_job_id }`, so clients group on it and the gateway supplies the label. No folder row is created; `sessions.folder_id` and the folder tree are **not** used. See [`docs/cron-groups.md`](../cron-groups.md), which also records why the obvious folder-row design was rejected — it stores the same fact twice and every mechanism that keeps the copies in sync has a way to leave behind a cron folder that no API can delete.
+A `*/30 * * * *` job with no skipped slots opens 48 conversations on a 24-hour day, so the fires are collapsed into one chat-list row — a **cron group** — rather than landing flat next to real conversations. The grouping is *derived*, not stored: every fire already carries `CronTrigger::cron_job_id`, so clients group on it and the gateway supplies the label. No folder row is created; `sessions.folder_id` and the folder tree are **not** used. See [`docs/cron-groups.md`](../cron-groups.md), which also records why the obvious folder-row design was rejected — it stores the same fact twice and every mechanism that keeps the copies in sync has a way to leave behind a cron folder that no API can delete.
 
-Grouping is not a mute: a noisy job still fires, still costs an inference, and still pushes. The group's badge can be cleared in bulk (`POST /v1/chat/sessions/read`), but a user who is tired of a job still deletes it.
+Grouping is not a mute: each dispatched job still runs its agent and may push. The group's badge can be cleared in bulk (`POST /v1/chat/sessions/read`), but a user who is tired of a job still deletes it.
 
 ### One-shot (`CronSchedule::At`) — the fire reports back to the conversation that scheduled it
 
@@ -172,9 +285,7 @@ Sessions are ephemeral (30-min default timeout). A cron job is a long-lived inte
 
 ### The visibility marker is on the trigger, not the `hidden` flag
 
-`TriggerSource::Cron` carries `conversation: bool` (and `origin_session_id`), both `#[serde(default)]`. The Router sets `conversation: true` only for recurring fires. Effects: new recurring fires are listed; one-shot workspaces are not; and **every session persisted before this field existed deserializes `false`** — so a backlog of historical fires stays out of the sidebar with no migration. `include_cron=true` remains the operator escape hatch that shows all of them.
-
-Rejected: marking one-shot fire sessions `hidden = true` at birth. `hidden` is the user's own "remove from my list" affordance; conflating the two would pollute un-hide semantics and admin views, and it would do nothing for legacy rows.
+The router sets `CronTrigger::conversation` to `true` for recurring fires and `false` for one-shot workspaces. The flag controls chat visibility independently of the user’s `hidden` setting. The `include_cron=true` filter also shows private workspaces.
 
 ### Pre-computed next_trigger_at
 
@@ -261,7 +372,7 @@ Three surfaces drive `update_job`: the `CronUpdate` tool, `PATCH /v1/cron/{id}` 
 
 ### Cron expressions are timezone-aware
 
-Each `CronJob` carries an IANA `timezone` field (e.g. `"Asia/Shanghai"`, `"UTC"`). Cron expressions are evaluated **in that timezone**: `0 9 * * *` with `timezone = "Asia/Shanghai"` fires at 09:00 Shanghai time daily, not 09:00 UTC. The scheduler uses `chrono-tz` to convert the current UTC instant into the target zone, asks the `cron` crate for the next match in that zone, and converts the result back to `DateTime<Utc>` for persistence and the storage index. `At { time }` carries an absolute UTC instant and ignores `timezone`. Old rows persisted before this field existed deserialize with `"UTC"` — preserving their original behavior. The timezone also dates a recurring fire's conversation title, so a job that fires at 07:30 Shanghai is filed under its own local day.
+Each `CronJob` carries an IANA `timezone` field (e.g. `"Asia/Shanghai"`, `"UTC"`). Cron expressions are evaluated **in that timezone**: `0 9 * * *` with `timezone = "Asia/Shanghai"` fires at 09:00 Shanghai time daily, not 09:00 UTC. The scheduler uses `chrono-tz` to convert the current UTC instant into the target zone, asks the `cron` crate for the next match in that zone, and converts the result back to `DateTime<Utc>` for persistence and the storage index. `At { time }` carries an absolute UTC instant and ignores `timezone`. The timezone also dates a recurring fire's conversation title, so a job that fires at 07:30 Shanghai is filed under its own local day.
 
 ### Schedule as a typed enum
 
@@ -280,7 +391,7 @@ A fire is delivered to the model as a *user* turn, so a bare prompt is ambiguous
 
 ### Every job has a title
 
-`CronCreate` requires a `title` — the creating model names the job, having the full conversation in context. It names the conversation a recurring fire opens, heads a one-shot's notification, and labels the job in `baybo cron list` and the admin cron page. Legacy rows (title-less) fall back to a truncated prompt via `CronJob::display_title`, so no surface renders an empty name.
+`CronCreate` requires a `title` — the creating model names the job, having the full conversation in context. It names the conversation a recurring fire opens, heads a one-shot's notification, and labels the job in `baybo cron list` and the admin cron page. Blank titles fall back to a truncated prompt via `CronJob::display_title`, so no surface renders an empty name.
 
 ### LLM-invocable cron tools live in baybo-cron
 
@@ -315,12 +426,12 @@ A fire owns when it ran and where the schedule goes next. It owns nothing the us
 
 Dropping the write-back whole costs that fire its `last_triggered_at` stamp: the job's "last run" under-reports a fire that a pause, a delete or a reschedule raced. That is deliberate and it is the cheap half of the trade — the fire itself is not lost (its `CronExecution` row is written before dispatch, so the history is intact and the fire's own conversation exists), and the alternative is to split the write-back so the stamp lands even when the slot moved, which re-opens exactly the hole the conditional write closes: a schedule the user has just replaced getting re-armed by the fire that was already in the air.
 
-Rejected: matching the blob text itself as the CAS. A stored blob that lacks a field a newer job carries (a title-less legacy row) does not re-serialize byte-identically, so its job would never advance again — a permanently dead schedule. `updated_at` as a version is the same class of fragility (an RFC3339 text comparison), and a dedicated version column would be a schema change to answer a question `status` and `next_trigger_at` already answer.
+Rejected: matching the blob text itself as the CAS. A stored blob that lacks a field a newer job carries (a row with an omitted optional field) does not re-serialize byte-identically, so its job would never advance again — a permanently dead schedule. `updated_at` as a version is the same class of fragility (an RFC3339 text comparison), and a dedicated version column would be a schema change to answer a question `status` and `next_trigger_at` already answer.
 
 ## Constraints
 
 - No dependency on `agent` or `storage`. Depends on `baybo-tools` (for the `Tool` trait the cron tools implement) and `baybo-store` (the `CronStore` contract), so `baybo-cron` is no longer a leaf — it mirrors `baybo-skills`, which also carries its own `tools` module. No cycle: nothing in `baybo-tools`'s dependency graph reaches back to `baybo-cron`.
-- Depends on: `baybo-model`, `baybo-store`, `baybo-tools`, `chrono`, `chrono-tz`, `cron`, `tokio`, `parking_lot`, `serde`, `serde_json`, `uuid`, `async-trait`, `thiserror`, `anyhow`, `tracing`
+- Depends on: `baybo-process`, `baybo-security`, `futures`, `iana-time-zone`, `baybo-model`, `baybo-store`, `baybo-tools`, `chrono`, `chrono-tz`, `cron`, `tokio`, `parking_lot`, `serde`, `serde_json`, `uuid`, `async-trait`, `thiserror`, `anyhow`, `tracing`
 - `test_support::InMemoryCronStore` (behind the `test-support` feature) backs the scheduler's own tests and the agent layer's delivery tests.
 
 ## Collaboration

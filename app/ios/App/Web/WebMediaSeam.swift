@@ -52,11 +52,15 @@ enum WebMediaDispatch {
             else { return true }
             target.shareFile(blobId: blobId, filename: filename, mimeType: mimeType)
         case "viewImage":
-            guard let blobId = body["blobId"] as? String else { return true }
-            target.viewImage(
-                blobId: blobId,
-                filename: body["filename"] as? String ?? "",
-                mimeType: body["mimeType"] as? String ?? "")
+            guard let selected = body["selected"] as? Int,
+                let items = body["images"] as? [[String: String]]
+            else { return true }
+            let images = items.compactMap { item -> ImageReference? in
+                guard let blobId = item["blobId"], let mimeType = item["mimeType"] else { return nil }
+                return ImageReference(blobId: blobId, filename: item["filename"] ?? "", mimeType: mimeType)
+            }
+            guard images.count == items.count, images.indices.contains(selected) else { return true }
+            target.viewImage(images, selected: selected)
         case "audioToggle":
             guard let blobId = body["blobId"] as? String,
                 let filename = body["filename"] as? String,
@@ -100,7 +104,7 @@ protocol WebMediaTarget: AnyObject {
     func downloadFile(blobId: String)
     func previewFile(blobId: String, filename: String, mimeType: String)
     func shareFile(blobId: String, filename: String, mimeType: String)
-    func viewImage(blobId: String, filename: String, mimeType: String)
+    func viewImage(_ images: [ImageReference], selected: Int)
     func playVideo(blobId: String, filename: String, mimeType: String)
     func requestVideoPoster(id: Int, blobId: String, filename: String, mimeType: String)
     func audioToggle(blobId: String, filename: String, mimeType: String)

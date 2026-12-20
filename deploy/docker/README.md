@@ -60,7 +60,13 @@ replaceable `baybo-cache` volume. A normal `docker compose down` keeps both
 volumes. Never use `docker compose down --volumes` for normal lifecycle
 operations: it deletes the session database and transcripts from `baybo-data`.
 
-Back up the data volume while Baybo is stopped:
+Before upgrading, check the [database layout](../../docs/modules/storage.md#schema-baseline-and-migrations).
+Full session or turn snapshots need offline conversion. Keep the previous
+image and its matching backup. The archive contains the vault key and private
+conversations, so keep it in protected storage.
+
+Back up while Baybo is stopped. The example uses the default volume name.
+If you set `BAYBO_DATA_VOLUME` in `.env`, substitute that name for `baybo-data`.
 
 ```bash
 docker compose stop baybo
@@ -72,6 +78,11 @@ docker compose start baybo
 ```
 
 ## Browser and sandbox notes
+
+[Scheduled checks and previews](../../docs/modules/cron.md#execution-and-authority)
+run in the gateway container. Paths and installed commands resolve there.
+A check can read mounted files and the gateway environment. Only use trusted
+scripts, including when testing a check from the dashboard.
 
 Set `BAYBO_BROWSER_ENABLE=true` before the first boot to enable browser tools.
 Chrome for Testing is downloaded into `baybo-cache` on first use. Chrome runs

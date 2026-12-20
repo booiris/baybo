@@ -8,6 +8,18 @@ use crate::binding::NOT_BOUND_MSG;
 use crate::direct::INVALID_TOKEN_CODE;
 use crate::transport::{NOT_CONNECTED_MSG, SESSION_CLOSED_MSG};
 
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum ToolCallSource {
+    Chat {
+        session_id: String,
+    },
+    ProjectRun {
+        project_id: String,
+        number: i64,
+        attempt: i64,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ConnectionLogStage {
     Lifecycle,
@@ -433,6 +445,24 @@ pub struct SessionModelPin {
     pub effort: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Record)]
+pub struct CronPreflight {
+    pub command: String,
+    pub workdir: Option<String>,
+    #[serde(default = "baybo_model::CronPreflight::default_timeout")]
+    pub timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, uniffi::Record)]
+pub struct CronPreflightPreview {
+    pub decision: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub output: Option<String>,
+}
+
 /// One RECURRING scheduled job, as the phone's cron list renders it — a
 /// read-only mirror of the gateway's `CronJob` DTO, minus what a list has no use
 /// for.
@@ -449,6 +479,7 @@ pub struct SessionModelPin {
 /// schedule is a bare `expr` and not a sum type — see `list_cron_jobs`.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct CronJobSummary {
+    pub preflight: Option<CronPreflight>,
     pub id: String,
     /// Short human name — **empty** on a row minted before the field existed, in
     /// which case clients fall back to the prompt. The fallback stays on the
@@ -567,6 +598,14 @@ pub struct MessageLookup {
     pub found: bool,
     /// Ordinal of the newest persisted row carrying the key, when found.
     pub ordinal: Option<i64>,
+}
+
+/// A single independently acknowledged row in a group sent after a reply.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ChatSendItem {
+    pub text: String,
+    pub msg_id: String,
+    pub attachments: Vec<AttachmentRef>,
 }
 
 /// A content-addressed attachment reference on an outbound message (already

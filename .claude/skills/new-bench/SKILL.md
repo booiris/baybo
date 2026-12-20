@@ -15,12 +15,12 @@ safe-to-merge, and consistent with the others on day one.
 
 | bench | shape | how baybo is driven | grader | isolation / build feature |
 | --- | --- | --- | --- | --- |
-| `bench/swe` | self-hosted Rust harness | **`docker run` per item**, `baybo prompt` inside each official eval image | official `swebench` Python harness (shelled out) | `bench-bash` feature + `sandbox.mode=none` · static musl |
+| `bench/swe` | self-hosted Rust harness | **`docker run` per item**, `baybo prompt` inside each official eval image | official `swebench` Python harness (shelled out) | `bench-bash` feature + `permission = free` · static musl |
 | `bench/memory` | self-hosted Rust harness | **`baybo gateway` once per arm**, concurrent `baybo prompt` over it | LLM-as-judge (`deepseek`) + deterministic F1 | `bench-readonly-memory` (Cargo feature) |
-| `bench/terminal-bench-2.0` | **adapter into an external official harness** (Harbor framework; no Rust crate, no fork) | `baybo prompt` via a `BaseInstalledAgent` (`upload_file`s musl + `baybo.json`) inside Harbor's task container | Harbor's own per-trial verifier (pytest → CTRF/`reward.txt`) | `bench-bash` feature + `sandbox.mode=none` · static musl |
+| `bench/terminal-bench-2.0` | **adapter into an external official harness** (Harbor framework; no Rust crate, no fork) | `baybo prompt` via a `BaseInstalledAgent` (`upload_file`s musl + `baybo.json`) inside Harbor's task container | Harbor's own per-trial verifier (pytest → CTRF/`reward.txt`) | `bench-bash` feature + `permission = free` · static musl |
 
 `reference.md` (next to this file) holds the copy-paste boilerplate: the
-`run-bench.sh` skeleton, the self-contained `baybo.json` shapes, the exact `baybo`
+`run.sh` skeleton, the self-contained `baybo.json` shapes, the exact `baybo`
 CLI contract for black-box driving, and the small tracked files
 (`.gitignore` / `.env.example` / `pyproject.toml` / `Cargo.toml` header).
 
@@ -43,18 +43,17 @@ valid framings, or there's a cost/scope tradeoff only the user can weigh.
    `memory`: a Rust crate + `run` bin) only when there's no official harness.
 3. **Isolation + build feature** — runs **inside a disposable container** (bwrap
    can't nest)? → build `--features bench-bash` (the off-by-default bench profile:
-   raw Bash, no uv, no work-dir jail, inherited cwd) and set `sandbox.mode = none`
+   raw Bash, no uv, no work-dir jail, inherited cwd) and set `permission = free`
    in the bench's `baybo.json` (+ static musl). The agent's own loop **writes state
    that contaminates the measurement** (e.g. memory)? → a fail-closed
    `bench-readonly-*` Cargo feature. (Both are fail-closed features per Invariant
-   2. `sandbox.mode = none` on its own — drop the OS sandbox but keep uv + the
-   work jail — is a plain config mode, used by neither alone.) Neither otherwise.
+   2.) Use the default policy for ordinary host runs.
 4. **Driving shape** — **default one-shot** (`baybo prompt` per item; `swe` /
    `terminal`). Use **gateway-once then prompt-per-item** (`memory`) only when many
    items share one long-lived baybo process/workspace.
 5. **Grader** — **default: shell out to the official grader** if one exists (most
    faithful). Else **LLM-as-judge** for open-ended NL answers (clone
-   `memory/judge.rs` + `llm.rs`); else a **deterministic** check. Oracle must hit
+   `bench/memory/src/judge.rs` + `llm.rs`); else a **deterministic** check. Oracle must hit
    ≈100% under it (Invariant 1).
 
 ---
@@ -76,18 +75,17 @@ These hold across all three benches. A new bench that drops one is wrong.
    memory ingest forced read-only (`bench-readonly-memory`) — gate it behind a
    Cargo feature that is **off by default** and, when absent, makes the bench
    config a **hard startup error, never a silent downgrade**. Declare it in the
-   root `Cargo.toml` `[features]`, forward to the owning crate(s), `#[cfg(feature
+   binary’s `crates/baybo/Cargo.toml` `[features]`, forward to the owning crate(s), `#[cfg(feature
    = "…")]` the code. That lock is what keeps the bench safe to merge to `master`
    with the hack uncompiled in every real build.
 
    The Bash bench profile (`bench-bash`: raw exec, no uv, no work-dir jail,
    inherited cwd) is exactly this — a behavior hack with no production meaning, so
-   it's a feature. **Where a *legitimate config axis* already models part of what
-   you need, use the config too, not another feature.** Dropping just the OS
-   sandbox is `sandbox.mode = none` (`crates/config/src/sandbox.rs`) — a
-   first-class, hot-reloadable mode real deployments may also pick — so a
-   container bench sets `none` in its `baybo.json` **and** builds `--features
-   bench-bash` (the feature lifts uv + the work jail on top).
+   it's a feature. The SWE and Terminal-Bench containers also set
+   `"permission": "free"`. This turns off Bash sandboxing and approval and
+   waives Write/Edit approval. It leaves the uv shim and working-directory
+   restrictions in place unless `bench-bash` is built. See
+   [permission policy](../../../docs/permission.md#execution-model).
 
 3. **Drive baybo as a black box.** Exec the `baybo` *binary* (`prompt` / `gateway` /
    `cost`); do **not** link baybo's agent/context/session/tool stack. The single
@@ -180,7 +178,7 @@ These hold across all three benches. A new bench that drops one is wrong.
     counts) and a real `trace/merged/` tree built with **hardlinks** — real files,
     zero extra disk, and the data outlives a later `rm` of a per-run `trace/<id>/`
     (copy-fallback only when cross-device). Run it **automatically at the end** of
-    `run-bench.sh` / `run.sh`, best-effort so a merge hiccup never masks the run's
+    `run.sh`, best-effort so a merge hiccup never masks the run's
     exit code. Benches with an **arm** dimension (`swe`, `memory`) merge *within* each
     arm and emit one scoreboard per arm — `results/merged-<arm>.json` +
     `trace/merged/<arm>/`; for a continuous metric (memory's f1) "best" = highest
@@ -195,7 +193,7 @@ These hold across all three benches. A new bench that drops one is wrong.
 bench/<name>/
   Cargo.toml          # publish=false, [lib] doctest=false, workspace deps; header: "NOT a CI target"
   README.md           # measures-what + faithfulness; arms table; the build feature + why; usage; caveats
-  run-bench.sh        # one-command driver: .env autoload → config block → preflight → dry-run → build → arms loop → jq table
+  run.sh        # one-command driver: .env autoload → config block → preflight → dry-run → build → arms loop → jq table
   .env.example        # the API key (BAYBO_API_KEY) + optional BAYBO_MODEL/BAYBO_BASE_URL overrides
   .gitignore          # /bench-out/ /results/ /runs/ /trace/ /.env  (+ __pycache__/)
   results/ runs/ bench-out/ trace/   # generated (gitignored): report · run env+artifacts · inputs · transcripts
@@ -232,10 +230,9 @@ into `results/` so the report sits where the other benches' does), `pyproject.to
 2. **`lib.rs` first** — the pure IR, framing, scope keys, metric, *with unit
    tests*. `cargo test -p baybo-bench-<name>` must pass with zero heavy deps.
 3. **The build feature** (for a behavior hack, per Invariant 2 — e.g. the Bash
-   bench profile rides the existing `bench-bash`) — root `[features]` → forward to
+   bench profile rides the existing `bench-bash`) — `crates/baybo/Cargo.toml` `[features]` → forward to
    owning crate → `cfg!(feature = "…")` / `#[cfg(feature)]` gate, off by default.
-   (Dropping *just* the OS sandbox is the `sandbox.mode = none` config, not a
-   feature; the full container profile is the feature.)
+   See `crates/baybo/Cargo.toml` for the existing feature forwarding.
 4. **`agent.rs`** — clone the driving module from the closest bench; change only
    the config section and the framing. Keep the response/cost parsers verbatim
    (they're stable and unit-tested).
@@ -246,9 +243,9 @@ into `results/` so the report sits where the other benches' does), `pyproject.to
 7. **`bin/run.rs`** — clap `Arm` enum (`Noop`/`Oracle`/`<Real>`), `--dry-run` that
    prints the plan with no spend, the noop/oracle branches that skip baybo
    entirely, bounded-concurrency real arm (`futures::stream::buffer_unordered`).
-8. **`run-bench.sh` + `.env.example` + `.gitignore` + `README.md`** — clone the
+8. **`run.sh` + `.env.example` + `.gitignore` + `README.md`** — clone the
    skeleton from `reference.md`; wire the arms list and the build command.
-9. **Validate offline first:** `DRY_RUN=1 … run-bench.sh`, then `noop`+`oracle`
+9. **Validate offline first:** `DRY_RUN=1 … run.sh`, then `noop`+`oracle`
    (no key) → oracle ≈100%. Only then point the real arm at a model.
 10. **`cargo fmt` + `cargo clippy --all --tests` (zero warnings) + `cargo test`.**
 
@@ -257,7 +254,7 @@ into `results/` so the report sits where the other benches' does), `pyproject.to
 ## Final checklist
 
 - [ ] `noop` + `oracle` + real arm; oracle ≈100% offline, no key needed for either floor/ceiling.
-- [ ] Bench-only *behavior hack* (if any) is a fail-closed, off-by-default Cargo feature (the Bash bench profile = `bench-bash`). Dropping just the OS sandbox is `sandbox.mode = none` config; a container bench uses both.
+- [ ] Bench-only *behavior hack* (if any) is a fail-closed, off-by-default Cargo feature (the Bash bench profile = `bench-bash`). SWE and Terminal-Bench also set `permission = free` inside disposable task containers.
 - [ ] baybo driven only via its binary (+ at most one concrete backend crate); no agent-stack linkage.
 - [ ] Self-contained `baybo.json` + minted key + `rate_limit.max_requests = 1_000_000`.
 - [ ] Cost = `i64` micro-USD from the ledger (`RUST_LOG=off`, poll on `calls`); latency/tokens/cost surfaced per item.
@@ -268,5 +265,5 @@ into `results/` so the report sits where the other benches' does), `pyproject.to
 - [ ] API key by name only — never in argv or written to disk.
 - [ ] `Cargo.toml`: `publish=false`, `[lib] doctest=false`, workspace deps, "NOT a CI target" header; `lib.rs` has unit tests and no heavy deps.
 - [ ] gitignore `bench-out/ results/ trace/ .env` (+ workspaces); Python (if any) is a `bench/` uv workspace member, `bench/uv.lock` re-locked and committed.
-- [ ] `run-bench.sh` (.env autoload, dry-run, jq floor→real→ceiling table) + `README.md` (arms table, the feature + why, caveats).
+- [ ] `run.sh` (.env autoload, dry-run, jq floor→real→ceiling table) + `README.md` (arms table, the feature + why, caveats).
 - [ ] `cargo fmt`/`clippy --all --tests` clean, `cargo test` green, repo `CLAUDE.md` style followed.

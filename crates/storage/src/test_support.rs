@@ -15,6 +15,7 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
+use crate::sqlite::blob::split_id;
 use baybo_store::StorageError;
 use baybo_store::blob::{
     BlobMeta, BlobReader, BlobStore, ByteStream, Result as BlobResult, SHA256_PREFIX,
@@ -173,7 +174,7 @@ impl BlobStore for MemoryBlobStore {
                     mime_type: b.mime_type.clone(),
                     size: b.bytes.len() as u64,
                     created_at: b.created_at,
-                    read_token: Some(b.read_token.clone()),
+                    read_token: b.read_token.clone(),
                 })
             }
             None => Err(StorageError::NotFound(format!("blob {blob_id}"))),
@@ -185,14 +186,6 @@ impl BlobStore for MemoryBlobStore {
         self.blobs.lock().remove(blob_id);
         Ok(())
     }
-}
-
-fn split_id(blob_id: &str) -> BlobResult<(&str, &str)> {
-    let hex_all = blob_id
-        .strip_prefix(SHA256_PREFIX)
-        .ok_or_else(|| StorageError::NotFound(format!("invalid blob_id {blob_id}")))?;
-    let (hex, token) = hex_all.split_once('.').unwrap_or((hex_all, ""));
-    Ok((hex, token))
 }
 
 // ---------------------------------------------------------------------------

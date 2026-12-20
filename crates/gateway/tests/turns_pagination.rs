@@ -10,7 +10,7 @@ use tower::ServiceExt;
 
 use baybo_gateway::test_support::{TEST_ADMIN_TOKEN, build_test_deps};
 use baybo_model::{ContentBlock, SessionId, TriggerKind};
-use baybo_turn::TurnInput;
+use baybo_turn::{ContentInput, CronInput, IssueRunInput, SpawnedInput, TurnInput};
 
 fn auth(req: Request<Body>) -> Request<Body> {
     let (mut parts, body) = req.into_parts();
@@ -26,19 +26,19 @@ async fn build_router_with_seeded_turns(sessions: &[(&str, TriggerKind, usize)])
     for (sid, trigger, count) in sessions {
         for _ in 0..*count {
             let input = match trigger {
-                TriggerKind::User => TurnInput::UserChat {
+                TriggerKind::User => TurnInput::UserChat(ContentInput {
                     content: vec![ContentBlock::Text("hi".into())],
-                },
-                TriggerKind::Cron => TurnInput::Cron {
+                }),
+                TriggerKind::Cron => TurnInput::Cron(CronInput {
                     action_payload: serde_json::json!({}),
-                },
-                TriggerKind::Issue => TurnInput::IssueRun {
+                }),
+                TriggerKind::Issue => TurnInput::IssueRun(IssueRunInput {
                     run_id: baybo_model::IssueRunId::generate(),
                     brief: vec![ContentBlock::Text("work".into())],
-                },
-                TriggerKind::Spawned => TurnInput::Spawned {
+                }),
+                TriggerKind::Spawned => TurnInput::Spawned(SpawnedInput {
                     initial_prompt: vec![ContentBlock::Text("task".into())],
-                },
+                }),
             };
             tg.deps
                 .turn_lifecycle

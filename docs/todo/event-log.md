@@ -1,11 +1,13 @@
 # Shared business Event Log
 
-**Design only.** Baybo has domain ledgers and live broadcasts today. This
-proposal applies the [persistence decision rule](../architecture.md#business-events-and-current-state)
-to a single workspace's SQLite database. [Personal Agent](personal-agent.md)
-is the first planned consumer. The [Work proposal](work.md#执行协议) describes
-how that consumer claims input and reconciles a worker Turn. All event names
-and schema names below are proposals.
+**Status.** Step 01 on `booiris/pa-01-event-log` implements the
+[SQLite log and scoped readers](../modules/storage.md#business-event-log)
+with a test producer. The [domain event definitions](../modules/storage.md#declaring-an-event)
+cover the examples below. The production workflows are still proposed.
+[Project settlement](work.md#implementation-plan) is the first planned producer.
+[Personal Agent](personal-agent.md) is the first planned consumer. The
+[Work proposal](work.md#execution-protocol) describes how it claims input
+and reconciles a worker Turn.
 
 ## One run, two readers
 
@@ -43,16 +45,11 @@ Keep token deltas, transient progress and tool internals in their existing
 paths. The [chat sync cursor](../sync-protocol.md), business event position,
 and a worker's input sequence measure different orders.
 
-| Proposed record | Contract |
-| --- | --- |
-| `event_log` | Append-only, with a monotonically increasing `seq` for committed order, stable `event_id`, event kind and schema version, source instance and deduplication key, subject type and ID, occurrence time, optional cause ID and typed payload. |
-| Consumer progress | One durable checkpoint per consumer, scope and subscription version. A new independent reader gets its own position. A domain that already commits equivalent progress may use that record. |
-
-Index the log by position and by subject plus position. Enforce uniqueness of
-the producer's scoped key for each logical fact. The same key and input return
-the original event. Conflicting data under that key fails. One request can
-produce several events, each with its own stable key. Wall clocks can disagree
-and positions can have gaps.
+Apply the [persistence decision rule](../architecture.md#business-events-and-current-state)
+before introducing another ledger. The [storage contract](../modules/storage.md#business-event-log)
+defines event identity, ordering, deduplication and checkpoints. One request
+can produce several facts, each with its own stable key. A domain that already
+commits equivalent progress may use that record.
 
 Store the minimum facts a projection needs, such as the outcome at settlement.
 Use scoped references for transcripts, results and attachments. Keep credentials,
@@ -65,7 +62,7 @@ historical fields must survive independently.
 
 1. **Commit the transition once.** The owning domain validates the operation
    and defines its event. Extend the relevant store operation so the
-   [SQLite adapter](../modules/storage.md#transaction-boundaries) writes both
+   [SQLite adapter](../modules/storage.md#publishing-inside-a-domain-write) writes both
    within one transaction. A lost conditional update emits nothing. If the
    append fails, roll back the transition. Give callers a domain operation
    and consumers a scoped reader. Keep raw store handles inside their owners.
@@ -98,11 +95,13 @@ and the one-shot delivery ledger. Only explicitly targeted schedules and
 authorized subscriptions qualify for automatic follow-up in the first version.
 Keep a single executor for each scheduled action.
 
-Record the first covered position for each producer. A new live subscription
-starts at its activation boundary and checks current state for races. Historical
-reports must disclose partial coverage or query the earlier authoritative
-records. Keep the existing recovery path until the replacement covers all
-outstanding work. Session rows and conversation history are always preserved.
+Record the first covered position for each producer. A new live rule must
+persist its activation boundary and check current state for races. Apply the
+[reader contract](../modules/storage.md#reading-and-acknowledging) to filter
+events before that boundary. Historical reports must disclose partial coverage
+or query the earlier authoritative records. Keep the existing recovery path
+until the replacement covers all outstanding work. Session rows and conversation
+history are always preserved.
 
 Verify rollback on append failure, racing producers, duplicate input, consumer
 restart on both sides of acknowledgement, slow and fast readers, schema

@@ -2908,6 +2908,7 @@ forwards_everything_else! {
     agent_opened_issues(project: &ProjectId) -> StoreResult<Vec<i64>>;
     events_since(issue: &IssueId, since: DateTime<Utc>) -> StoreResult<Vec<IssueEventRow>>;
     set_issue_branch(id: &IssueId, branch: &str) -> StoreResult<bool>;
+    run_by_attempt(issue: &IssueId, attempt: i64) -> StoreResult<Option<IssueRunRow>>;
     list_runs(issue: &IssueId) -> StoreResult<Vec<IssueRunRow>>;
     run_spend(issue: &IssueId) -> StoreResult<Vec<baybo_store::project::RunSpend>>;
     settled_run_facts(runs: &[baybo_model::IssueRunId])

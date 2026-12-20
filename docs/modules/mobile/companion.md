@@ -1,7 +1,8 @@
 # Mobile companion (iOS)
 
-The iOS companion app pairs a phone to a Baybo gateway and gives it two
-user-facing features:
+This guide covers pairing and notifications for the iOS companion. See the
+[iOS client guides](../../../app/ios/CLAUDE.md#docs) for chat, projects and
+Deck, and [direct carriers](direct-carriers.md) for transport selection.
 
 1. **Scan-to-connect** — pair the phone to a gateway by scanning a QR code. A
    mutual-confirm handshake establishes a device identity; both the phone user and
@@ -13,9 +14,9 @@ user-facing features:
    and the phone decrypts locally in a Notification Service Extension (NSE).
 
 The app is a **SwiftUI** app (`app/ios`) whose native screens wrap a host-testable
-Rust core exposed over UniFFI (`baybo-ios-ffi`, `app/ios/ffi` — its own Cargo
+Rust core exposed over UniFFI (`baybo-ios-ffi`, `app/ios/ffi` in the `app/ios` Cargo
 workspace); the protocol + crypto live in shared crates (`crates/wire`,
-`crates/device-proto`) so the phone and the gateway agree by construction.
+`crates/device-proto` and `crates/carrier`) so the phone and the gateway agree by construction.
 
 > The pairing handshake's **security model** (why it is safe against a hostile
 > relay) is its own document: [`pairing-security.md`](pairing-security.md).

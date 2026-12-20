@@ -6,8 +6,8 @@ use baybo_context::prompts::soul::{PersonaSources, PromptBudget, PromptShape, as
 use baybo_context::tokenizer::HeuristicTokenizer;
 use baybo_cron::{CronDeliveryLedger, CronTriggerEvent, ExecutionCompletion};
 use baybo_model::{
-    AgentBinding, AgentFramework, AgentProfileId, BuiltinCronJob, CronExecution, ExecutionOutcome,
-    PendingCronResult, Session, SessionId, TriggerSource, User,
+    AgentBinding, AgentFramework, AgentProfileId, BuiltinCronJob, CronExecution, CronTrigger,
+    ExecutionOutcome, PendingCronResult, Session, SessionId, TriggerSource, User,
 };
 use baybo_session::SessionManager;
 use baybo_turn::{TurnInputKind, TurnLifecycle, TurnLifecycleEvent, TurnPhase, TurnStatusKind};
@@ -275,7 +275,7 @@ impl Router {
             .create_bound_session_with_trigger(
                 user,
                 event.channel.clone(),
-                TriggerSource::Cron {
+                TriggerSource::Cron(CronTrigger {
                     cron_job_id: event.job_id.clone(),
                     origin_session_id: None,
                     conversation: true,
@@ -284,7 +284,7 @@ impl Router {
                     // work: it must not acquire the board's tools even when
                     // the job that woke it is bound to one.
                     project_id: None,
-                },
+                }),
                 Some(binding),
             )
             .await?)
@@ -533,13 +533,13 @@ impl Router {
             .create_bound_session_with_trigger(
                 user,
                 event.channel.clone(),
-                TriggerSource::Cron {
+                TriggerSource::Cron(CronTrigger {
                     cron_job_id: event.job_id.clone(),
                     origin_session_id: event.origin_session_id.clone(),
                     conversation,
                     job_title: Some(event.title.clone()),
                     project_id: event.project_id.clone(),
-                },
+                }),
                 match event.project_id.as_ref() {
                     Some(project) => self.lead_binding(project).await?,
                     None => {
@@ -1008,9 +1008,9 @@ impl CronResultWaiter {
         jobs.into_iter()
             .filter(|j| j.input_kind() == TurnInputKind::Cron)
             .find_map(|j| match j.status {
-                baybo_turn::TurnStatus::Failed { reason } => Some(reason),
-                baybo_turn::TurnStatus::Cancelled { reason, .. } => {
-                    Some(format!("cancelled ({reason:?})"))
+                baybo_turn::TurnStatus::Failed(detail) => Some(detail.reason),
+                baybo_turn::TurnStatus::Cancelled(detail) => {
+                    Some(format!("cancelled ({:?})", detail.reason))
                 }
                 _ => None,
             })
@@ -1177,9 +1177,7 @@ async fn resolve_origin(
             return None;
         }
     };
-    let unreadable_fire_workspace = matches!(session.trigger, TriggerSource::Cron { .. })
-        && !session.trigger.is_cron_conversation();
-    if unreadable_fire_workspace {
+    if session.trigger.is_private_cron_session() {
         return None;
     }
     Some(session)
@@ -1412,9 +1410,9 @@ mod tests {
                 .start_turn(
                     session.clone(),
                     baybo_model::TriggerKind::User,
-                    baybo_turn::TurnInput::UserChat {
+                    baybo_turn::TurnInput::UserChat(baybo_turn::ContentInput {
                         content: Vec::new(),
-                    },
+                    }),
                     None,
                 )
                 .await
@@ -2309,6 +2307,7 @@ mod tests {
 
     fn job(title: &str) -> CronJob {
         CronJob {
+            preflight: None,
             id: "cj-1".into(),
             user_id: "u1".into(),
             channel: ChannelType::tui(),
@@ -2377,13 +2376,13 @@ mod tests {
             .create_session_with_trigger(
                 user(),
                 ChannelType::tui(),
-                TriggerSource::Cron {
+                TriggerSource::Cron(CronTrigger {
                     cron_job_id: "cj-news".into(),
                     origin_session_id: Some(convo.id.clone()),
                     conversation: true,
                     job_title: Some("Daily news".into()),
                     project_id: None,
-                },
+                }),
             )
             .await
             .expect("create recurring fire conversation");
@@ -2402,13 +2401,13 @@ mod tests {
             .create_session_with_trigger(
                 user(),
                 ChannelType::tui(),
-                TriggerSource::Cron {
+                TriggerSource::Cron(CronTrigger {
                     cron_job_id: "cj-1".into(),
                     origin_session_id: Some(convo.id.clone()),
                     conversation: false,
                     job_title: None,
                     project_id: None,
-                },
+                }),
             )
             .await
             .expect("create one-shot fire session");

@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{
     ChatSearchGroup, ChatSearchHit, ChatSearchResults, ChatSessionSummary, ChatSubagentList,
-    ChatSubagentStatus, ChatSubagentSummary, CronJobStatus, CronJobSummary, DeckCardInfo,
-    DeckLayoutEntryInput, DeckSnapshotInfo, DeckView, HiredBy, IssueAttachmentInfo,
-    IssueAttachmentInput, IssueInfo, IssuePriority, IssueRunInfo, IssueStatus, LlmModelCatalog,
-    LlmModelInfo, ProjectActivity, ProjectAttention, ProjectInfo, RunStatus, RunTrigger,
-    SessionModelPin, SubIssueProgress, SubagentCursor, TeamMemberInfo,
+    ChatSubagentStatus, ChatSubagentSummary, CronJobStatus, CronJobSummary, CronPreflight,
+    CronPreflightPreview, DeckCardInfo, DeckLayoutEntryInput, DeckSnapshotInfo, DeckView, HiredBy,
+    IssueAttachmentInfo, IssueAttachmentInput, IssueInfo, IssuePriority, IssueRunInfo, IssueStatus,
+    LlmModelCatalog, LlmModelInfo, ProjectActivity, ProjectAttention, ProjectInfo, RunStatus,
+    RunTrigger, SessionModelPin, SubIssueProgress, SubagentCursor, TeamMemberInfo, ToolCallSource,
 };
 
 const PATH_CHAT_SESSIONS: &str = "/v1/chat/sessions";
@@ -198,6 +198,7 @@ struct CronJobsList {
 /// arrive, because the request asks for the live list.
 #[derive(Deserialize)]
 struct WireCronJob {
+    preflight: Option<CronPreflight>,
     id: String,
     /// Empty on rows minted before the field existed.
     #[serde(default)]
@@ -659,6 +660,7 @@ pub(crate) async fn list_cron_jobs<C: GatewayJsonClient + Sync>(
                 return None;
             };
             Some(CronJobSummary {
+                preflight: job.preflight,
                 id: job.id,
                 title: job.title,
                 prompt: job.prompt,
@@ -806,6 +808,32 @@ pub(crate) async fn restore_deck_card<C: GatewayJsonClient + Sync>(
     let path = format!("{PATH_DECK}/cards/{card_id}/restore");
     let card: WireDeckCard = client.post_json(&path, Vec::new()).await?;
     Ok(card.into_info())
+}
+
+pub(crate) async fn set_cron_preflight<C: GatewayJsonClient + Sync>(
+    client: &C,
+    job_id: String,
+    preflight: Option<CronPreflight>,
+) -> Result<(), String> {
+    validate_path_segment(&job_id, "job_id")?;
+    let path = format!("{PATH_CRON}/{job_id}");
+    let body = serde_json::to_vec(&serde_json::json!({"preflight":preflight}))
+        .map_err(|e| e.to_string())?;
+    let updated: WireCronJob = client.patch_json(&path, body).await?;
+    if updated.preflight != preflight {
+        return Err("The gateway did not save the preflight".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn test_cron_preflight<C: GatewayJsonClient + Sync>(
+    client: &C,
+    preflight: CronPreflight,
+) -> Result<CronPreflightPreview, String> {
+    let body = serde_json::to_vec(&preflight).map_err(|e| e.to_string())?;
+    client
+        .post_json_once(&format!("{PATH_CRON}/preflight/test"), body)
+        .await
 }
 
 /// Pause or resume a scheduled job (`POST /v1/cron/{id}/pause|resume`).
@@ -2033,6 +2061,37 @@ pub(crate) async fn retry_run<C: GatewayJsonClient + Sync>(
     Ok(wire.into())
 }
 
+pub(crate) async fn fetch_tool_call<C: GatewayJsonClient + Sync>(
+    client: &C,
+    source: ToolCallSource,
+    call_id: &str,
+    message_ordinal: i64,
+    result_ordinal: Option<i64>,
+) -> Result<String, String> {
+    let base = match source {
+        ToolCallSource::Chat { session_id } => {
+            validate_path_segment(&session_id, "session_id")?;
+            format!("{PATH_CHAT_SESSIONS}/{}", percent_encode(&session_id))
+        }
+        ToolCallSource::ProjectRun {
+            project_id,
+            number,
+            attempt,
+        } => run_path(&project_id, number, attempt)?,
+    };
+    if matches!(call_id, "" | "." | "..") {
+        return Err("invalid call_id".into());
+    }
+    let mut path = format!("{base}/tool-calls/{}", percent_encode(call_id));
+    let mut first = true;
+    append_query(&mut path, &mut first, "message_ordinal", message_ordinal);
+    if let Some(result) = result_ordinal {
+        append_query(&mut path, &mut first, "result_ordinal", result);
+    }
+    let detail: serde_json::Value = client.get_json(&path).await?;
+    serde_json::to_string(&detail).map_err(|e| format!("encode tool call: {e}"))
+}
+
 pub(crate) async fn fetch_run_transcript_page<C: GatewayJsonClient + Sync>(
     client: &C,
     project: String,
@@ -2078,9 +2137,13 @@ pub(crate) async fn fetch_run_transcript_baseline<C: GatewayJsonClient + Sync>(
 
 fn run_transcript_path(project: &str, number: i64, attempt: i64) -> Result<String, String> {
     Ok(format!(
-        "{}/runs/{attempt}/transcript",
-        issue_path(project, number)?
+        "{}/transcript",
+        run_path(project, number, attempt)?
     ))
+}
+
+fn run_path(project: &str, number: i64, attempt: i64) -> Result<String, String> {
+    Ok(format!("{}/runs/{attempt}", issue_path(project, number)?))
 }
 
 pub(crate) async fn fetch_issue_events<C: GatewayJsonClient + Sync>(
@@ -2345,7 +2408,7 @@ pub(crate) async fn download_blob_bytes<C: GatewayBlobClient + Sync>(
 }
 
 fn validate_path_segment(value: &str, name: &str) -> Result<(), String> {
-    if value.is_empty() || value.bytes().any(|b| matches!(b, b'/' | b'?' | b'#')) {
+    if matches!(value, "" | "." | "..") || value.bytes().any(|b| matches!(b, b'/' | b'?' | b'#')) {
         return Err(format!("invalid {name}"));
     }
     Ok(())
@@ -3222,9 +3285,47 @@ mod tests {
         );
     }
 
-    /// Both schedule kinds ride the same list — the user asked for every live
-    /// Every recurring job survives with its fields intact, and a one-shot is
-    /// dropped whole — never mangled into an expression, never counted.
+    #[tokio::test]
+    async fn cron_preflight_patch_and_test_send_only_the_check() {
+        let check = CronPreflight {
+            command: "bash check.sh".into(),
+            workdir: None,
+            timeout_seconds: 15,
+            secret_env: vec!["WATCH_TOKEN".into()],
+        };
+        let client = RecordingClient::new(r#"{"decision":"skip","duration_ms":11,"exit_code":10}"#);
+        let result = test_cron_preflight(&client, check.clone()).await.unwrap();
+        assert_eq!(result.exit_code, Some(10));
+        assert_eq!(client.only_call().path, "/v1/cron/preflight/test");
+        assert_eq!(
+            serde_json::from_str::<CronPreflight>(&client.only_call().body).unwrap(),
+            check
+        );
+        let client = RecordingClient::new(
+            r#"{"id":"j","prompt":"go","schedule":{"kind":"cron","expr":"0 9 * * *"},"timezone":"UTC","status":"enabled","preflight":{"command":"bash check.sh","secret_env":["WATCH_TOKEN"]}}"#,
+        );
+        set_cron_preflight(&client, "j".into(), Some(check.clone()))
+            .await
+            .unwrap();
+        let call = client.only_call();
+        assert_eq!(call.method, "PATCH");
+        assert_eq!(call.path, "/v1/cron/j");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&call.body).unwrap(),
+            serde_json::json!({"preflight":check})
+        );
+
+        let client = RecordingClient::new(
+            r#"{"id":"j","prompt":"go","schedule":{"kind":"cron","expr":"0 9 * * *"},"timezone":"UTC","status":"enabled"}"#,
+        );
+        set_cron_preflight(&client, "j".into(), None).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&client.only_call().body).unwrap(),
+            serde_json::json!({"preflight":null})
+        );
+    }
+
+    /// The gateway returns both kinds. Only recurring jobs belong in this list.
     #[tokio::test]
     async fn list_cron_jobs_carries_recurring_jobs_and_drops_one_shots() {
         let client = RecordingClient::new(
@@ -3993,6 +4094,45 @@ mod tests {
         let call = client.only_call();
         assert_eq!(call.path, "/v1/projects/p1/issues/12/approvals/call-7");
         assert_eq!(call.body, r#"{"decision":"deny"}"#);
+    }
+
+    #[tokio::test]
+    async fn tool_call_input_uses_the_declaring_row_and_an_opaque_call_id() {
+        let client =
+            RecordingClient::new(r#"{"call_id":"a/b?c","tool":"Read","input":{"path":"x"}}"#);
+        let source = ToolCallSource::Chat {
+            session_id: "s 1".into(),
+        };
+        let json = fetch_tool_call(&client, source, "a/b?c", 0, None)
+            .await
+            .expect("input");
+        assert_eq!(
+            client.only_call().path,
+            "/v1/chat/sessions/s%201/tool-calls/a%2Fb%3Fc?message_ordinal=0"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["input"]["path"],
+            "x"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_call_output_is_scoped_to_the_run_attempt() {
+        let client = RecordingClient::new(
+            r#"{"call_id":"a","tool":"Read","input":{},"result":{"output":"ok"}}"#,
+        );
+        let source = ToolCallSource::ProjectRun {
+            project_id: "p1".into(),
+            number: 12,
+            attempt: 3,
+        };
+        fetch_tool_call(&client, source, "a", 7, Some(9))
+            .await
+            .expect("output");
+        assert_eq!(
+            client.only_call().path,
+            "/v1/projects/p1/issues/12/runs/3/tool-calls/a?message_ordinal=7&result_ordinal=9"
+        );
     }
 
     #[tokio::test]

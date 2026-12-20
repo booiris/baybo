@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, render, renderHook, screen } from '@testing-library/react';
 
-import { AttachmentList, AttachmentTray, attachmentName, isImage, readyRequests } from './Attachments';
+import { AttachmentList, AttachmentTray, attachmentName, isImage, readyRequests, useAttachmentDraft } from './Attachments';
 import type { DraftAttachment, IssueAttachment } from './Attachments';
 
 vi.mock('../../api/auth', () => ({
@@ -38,6 +38,19 @@ describe('what the mime decides', () => {
     expect(attachmentName(stored({ filename: undefined }))).toBe('attachment');
     expect(attachmentName(stored({ filename: '   ' }))).toBe('attachment');
   });
+});
+
+it('releases local preview URLs when the draft unmounts during upload', () => {
+  const revoke = vi.spyOn(URL, 'revokeObjectURL');
+  try {
+    const { result, unmount } = renderHook(() => useAttachmentDraft('project'));
+    act(() => result.current.add([new File(['image'], 'preview.png', { type: 'image/png' })]));
+    const url = result.current.attachments[0].previewUrl;
+    unmount();
+    expect(revoke).toHaveBeenCalledWith(url);
+  } finally {
+    revoke.mockRestore();
+  }
 });
 
 describe('what a draft sends', () => {

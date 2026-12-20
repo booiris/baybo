@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use baybo_model::{AgentBinding, AgentProfileId, Session, SessionId, TriggerSource, TurnId, User};
+use baybo_model::{
+    AgentBinding, AgentProfileId, IssueTrigger, Session, SessionId, TriggerSource, TurnId, User,
+};
 use baybo_project::{IssueRunEvent, ProjectManager, RunOutcome, session_run_to_continue};
 use baybo_store::project::{IssueRunRow, RunStatus};
 use baybo_turn::{
@@ -140,11 +142,11 @@ impl Router {
             .create_bound_session_with_trigger(
                 user,
                 event.channel.clone(),
-                TriggerSource::Issue {
+                TriggerSource::Issue(IssueTrigger {
                     project_id: issue.project_id.clone(),
                     issue_id: issue.id.clone(),
                     number: issue.number,
-                },
+                }),
                 Some(binding),
             )
             .await?)
@@ -338,12 +340,12 @@ fn clip(reason: &str) -> String {
 /// Map the stored terminal status to the card's run outcome.
 fn outcome_of_status(status: &TurnStatus) -> RunOutcome {
     match status {
-        TurnStatus::Failed { reason } => failed_outcome(clip(reason)),
-        TurnStatus::Cancelled { reason, .. } => RunOutcome {
+        TurnStatus::Failed(detail) => failed_outcome(clip(&detail.reason)),
+        TurnStatus::Cancelled(detail) => RunOutcome {
             status: RunStatus::Cancelled,
-            error: cancel_note(*reason).map(str::to_owned),
+            error: cancel_note(detail.reason).map(str::to_owned),
             stopped_by_a_human: matches!(
-                reason,
+                detail.reason,
                 CancelReason::OperatorCancel | CancelReason::UserStopped
             ),
         },
@@ -411,6 +413,7 @@ mod tests {
         DEFAULT_MAX_PARALLEL_ISSUE_RUNS, IssueActor, IssuePriority, IssueStatus, IssueUpdate,
         ProjectRow, ProjectStore, ProjectUpdate, RunTrigger,
     };
+    use baybo_turn::{CancellationDetails, IssueRunInput, TurnInput, TurnReason};
     use baybo_workspace::WorkspacePaths;
 
     use super::*;
@@ -756,10 +759,10 @@ mod tests {
             .start_turn(
                 session.clone(),
                 baybo_model::TriggerKind::Issue,
-                baybo_turn::TurnInput::IssueRun {
+                TurnInput::IssueRun(IssueRunInput {
                     run_id: run.id.clone(),
                     brief: Vec::new(),
-                },
+                }),
                 None,
             )
             .await
@@ -1009,10 +1012,10 @@ mod tests {
             .start_turn(
                 session.clone(),
                 baybo_model::TriggerKind::Issue,
-                baybo_turn::TurnInput::IssueRun {
+                TurnInput::IssueRun(IssueRunInput {
                     run_id: first.id.clone(),
                     brief: Vec::new(),
-                },
+                }),
                 None,
             )
             .await
@@ -1114,10 +1117,10 @@ mod tests {
             .start_turn(
                 session.clone(),
                 baybo_model::TriggerKind::Issue,
-                baybo_turn::TurnInput::IssueRun {
+                TurnInput::IssueRun(IssueRunInput {
                     run_id: run.id.clone(),
                     brief: Vec::new(),
-                },
+                }),
                 None,
             )
             .await
@@ -1317,10 +1320,10 @@ mod tests {
             CancelReason::OperatorCancel,
             CancelReason::UserStopped,
         ] {
-            let outcome = outcome_of_status(&TurnStatus::Cancelled {
+            let outcome = outcome_of_status(&TurnStatus::Cancelled(CancellationDetails {
                 reason,
                 partial_artifacts: Vec::new(),
-            });
+            }));
             assert_eq!(outcome.status, RunStatus::Cancelled);
             assert_eq!(
                 outcome.error.is_some(),
@@ -1333,9 +1336,9 @@ mod tests {
 
     #[test]
     fn a_providers_failure_text_reaches_the_card_clipped() {
-        let outcome = outcome_of_status(&TurnStatus::Failed {
+        let outcome = outcome_of_status(&TurnStatus::Failed(TurnReason {
             reason: "x".repeat(5_000),
-        });
+        }));
         assert_eq!(outcome.status, RunStatus::Failed);
         let said = outcome
             .error
@@ -1343,9 +1346,9 @@ mod tests {
         assert_eq!(said.chars().count(), MAX_RUN_ERROR_CHARS + 1);
         assert!(said.ends_with('\u{2026}'), "and it is visibly cut");
 
-        let short = outcome_of_status(&TurnStatus::Failed {
+        let short = outcome_of_status(&TurnStatus::Failed(TurnReason {
             reason: "the model refused".to_owned(),
-        });
+        }));
         assert_eq!(short.error.as_deref(), Some("the model refused"));
     }
 

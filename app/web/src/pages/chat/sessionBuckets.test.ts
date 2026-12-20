@@ -1,10 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   bucketSessions,
-  collapsedByDefault,
   cronCollapseKey,
   cronGroupUnread,
-  resolveCollapsed,
   withoutArchived,
 } from './sessionBuckets';
 import type { SessionSummary } from './types';
@@ -33,7 +31,7 @@ function fire(id: string, jobId: string, overrides: Partial<SessionSummary> = {}
 
 describe('cron groups', () => {
   it('collapses every fire of one job into a single group, labelled by its title', () => {
-    const { cronGroups, uncategorized } = bucketSessions(
+    const { cronGroups, recent } = bucketSessions(
       [fire('f2', JOB_A), fire('f1', JOB_A), session('user-chat')],
       REACHABLE,
     );
@@ -42,7 +40,7 @@ describe('cron groups', () => {
     expect(cronGroups[0].title).toBe('Morning digest');
     // Incoming newest-first order is preserved inside the group.
     expect(cronGroups[0].sessions.map((s) => s.session_id)).toEqual(['f2', 'f1']);
-    expect(uncategorized.map((s) => s.session_id)).toEqual(['user-chat']);
+    expect(recent.map((s) => s.session_id)).toEqual(['user-chat']);
   });
 
   it('renders every row exactly once — a pinned fire escapes to the pinned block', () => {
@@ -64,13 +62,12 @@ describe('cron groups', () => {
   });
 
   it('leaves an unnameable fire flat rather than inventing a group name', () => {
-    const { cronGroups, uncategorized } = bucketSessions(
+    const { cronGroups, ungroupedFires } = bucketSessions(
       [session('orphan', { cron_job_id: JOB_A, folder_id: FOLDER })],
       REACHABLE,
     );
     expect(cronGroups).toEqual([]);
-    // Flat means uncategorized, not filed — folder_id stays ignored.
-    expect(uncategorized.map((s) => s.session_id)).toEqual(['orphan']);
+    expect(ungroupedFires.map((s) => s.session_id)).toEqual(['orphan']);
   });
 
   it('never emits a group with no visible members', () => {
@@ -112,11 +109,13 @@ describe('cron groups', () => {
   });
 });
 
-describe('folder and pin bucketing (unchanged behaviour)', () => {
-  it('lifts pinned rows out of the tree and falls unreachable folders back to uncategorized', () => {
-    const { pinned, chatsByFolder, uncategorized } = bucketSessions(
+describe('folder and pin views', () => {
+  it('keeps pins in their folder without duplicating them under Recent', () => {
+    const { recent, pinned, chatsByFolder } = bucketSessions(
       [
         session('p', { pinned: true, folder_id: FOLDER }),
+        fire('scheduled', JOB_A),
+        session('hidden-from-recent', { archived: true }),
         session('filed', { folder_id: FOLDER }),
         session('dangling', { folder_id: 'gone' }),
         session('loose'),
@@ -124,8 +123,8 @@ describe('folder and pin bucketing (unchanged behaviour)', () => {
       REACHABLE,
     );
     expect(pinned.map((s) => s.session_id)).toEqual(['p']);
-    expect(chatsByFolder.get(FOLDER)?.map((s) => s.session_id)).toEqual(['filed']);
-    expect(uncategorized.map((s) => s.session_id)).toEqual(['dangling', 'loose']);
+    expect(chatsByFolder.get(FOLDER)?.map((s) => s.session_id)).toEqual(['p', 'filed']);
+    expect(recent.map(s => s.session_id)).toEqual(['filed', 'dangling', 'loose']);
   });
 });
 
@@ -193,7 +192,7 @@ describe('archived rows', () => {
   // archived row even when handed one, so the predicate lives in the bucketer
   // rather than only at the call site.
   it('drops an archived row from every block, pin included', () => {
-    const { pinned, chatsByFolder, uncategorized } = bucketSessions(
+    const { pinned, chatsByFolder, recent } = bucketSessions(
       [
         session('p', { pinned: true, archived: true }),
         session('filed', { folder_id: FOLDER, archived: true }),
@@ -206,7 +205,7 @@ describe('archived rows', () => {
     // the pinned block.
     expect(pinned).toEqual([]);
     expect(chatsByFolder.size).toBe(0);
-    expect(uncategorized.map((s) => s.session_id)).toEqual(['kept']);
+    expect(recent.map((s) => s.session_id)).toEqual(['kept']);
   });
 
   it('emits no cron group when every fire of the job is archived', () => {
@@ -244,27 +243,3 @@ describe('archived rows', () => {
     expect(cronGroups.map((g) => g.jobId)).toEqual([JOB_B, JOB_A]);
   });
 });
-
-describe('collapse defaults', () => {
-  // The stored set records the DEVIATION from each kind's default, so the same
-  // membership means opposite things for the two kinds. If this ever reads as
-  // "the set of collapsed things", the cron default silently flips back.
-  it('collapses cron groups by default and expands folders by default', () => {
-    const none = new Set<string>();
-    expect(resolveCollapsed(none, cronCollapseKey('job-a'))).toBe(true);
-    expect(resolveCollapsed(none, 'folder-1')).toBe(false);
-  });
-
-  it('treats membership as the deviation, not the state', () => {
-    const deviating = new Set([cronCollapseKey('job-a'), 'folder-1']);
-    expect(resolveCollapsed(deviating, cronCollapseKey('job-a'))).toBe(false);
-    expect(resolveCollapsed(deviating, 'folder-1')).toBe(true);
-  });
-
-  it('classifies by the cron key prefix, not by lookup', () => {
-    expect(collapsedByDefault(cronCollapseKey('job-a'))).toBe(true);
-    expect(collapsedByDefault('folder-1')).toBe(false);
-    // A folder id that merely contains the word must not be mistaken for one.
-    expect(collapsedByDefault('my-cron-folder')).toBe(false);
-  });
-})

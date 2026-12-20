@@ -1,9 +1,9 @@
 //! `TurnInputKind`, `TurnInput`, `TurnOutput`.
 //!
-//! A turn carries three orthogonal descriptors, each with a single
+//! A turn carries two orthogonal descriptors, each with a single
 //! source of truth:
 //! - **input kind** ([`TurnInputKind`]) — what payload fed it; a
-//!   projection of [`TurnInput`]. Display / denormalisation only.
+//!   projection of [`TurnInput`].
 //! - **origin** ([`baybo_model::TriggerKind`], stored on `Turn`) — the
 //!   owning session's root trigger, recorded as-is at creation. Not
 //!   asserted against the payload: a maintenance turn runs inside a
@@ -13,9 +13,8 @@ use baybo_model::{ContentBlock, TurnId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// What payload fed this turn — a projection of [`TurnInput`]. Used for
-/// display and the denormalised `turns.kind` column only; behaviour
-/// branches on [`TurnInput`] itself, never on this.
+/// What payload fed this turn, projected from [`TurnInput`] for display
+/// and kind-level predicates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnInputKind {
@@ -70,57 +69,73 @@ impl TurnInputKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentInput {
+    pub content: Vec<ContentBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CronInput {
+    pub action_payload: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnedInput {
+    pub initial_prompt: Vec<ContentBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueRunInput {
+    pub run_id: baybo_model::IssueRunId,
+    pub brief: Vec<ContentBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeInput {
+    pub resumed_turn_id: TurnId,
+}
+
 /// What initially fed this turn.
 ///
-/// `Cron::action_payload` is an opaque trace blob written by the cron
+/// `CronInput::action_payload` is an opaque trace blob written by the cron
 /// router (currently `{cron_job_id, prompt}`). Kept as `Value` here so
 /// `baybo-turn` does not depend on `baybo-cron`, which would invert the
 /// layer order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnInput {
-    UserChat {
-        content: Vec<ContentBlock>,
-    },
-    Cron {
-        action_payload: Value,
-    },
+    UserChat(ContentInput),
+    Cron(CronInput),
     /// Delivery of a one-shot cron fire's result into the conversation that
     /// scheduled it. Runs **no inference** — the actor appends the framed
     /// result and dispatches it — but opens a real turn so the delivery has
     /// lifecycle, and so its `Completed { reply_ordinal }` edge drives the
     /// push dispatcher off the row it just appended (the same durable-row
     /// contract as a user turn). `content` is the notification as persisted.
-    CronNotification {
-        content: Vec<ContentBlock>,
-    },
+    CronNotification(ContentInput),
     /// User-requested foreground compaction (`/compact`). It opens a real turn
     /// so compression steps and spans have lifecycle, but it is not a chat
     /// turn and must not drive TurnState or push notifications.
     Compact,
-    Spawned {
-        initial_prompt: Vec<ContentBlock>,
-    },
+    Spawned(SpawnedInput),
     /// The parent session's autonomous turn reacting to one or more
     /// finished background subagents. Allowed under any root trigger
     /// (like `Spawned`); `content` is the synthesized XML notification.
-    SubagentNotification {
-        content: Vec<ContentBlock>,
-    },
+    SubagentNotification(ContentInput),
     /// One execution of a board issue. The run id rides in the payload so
     /// a session hosting several runs can still say which turn belongs to
     /// which — the reconcile path has no other way to tell them apart.
-    IssueRun {
-        run_id: baybo_model::IssueRunId,
-        brief: Vec<ContentBlock>,
-    },
+    IssueRun(IssueRunInput),
     /// Continuation of `resumed_turn_id`, the turn that parked on asks,
     /// after they were answered with no live actor to receive the answers.
     /// Which asks it applied is the ledger's to say (every unapplied ask of
     /// the session), not the payload's.
-    Resume {
-        resumed_turn_id: TurnId,
-    },
+    Resume(ResumeInput),
     /// A door's prelude settling the session's unapplied asks. No payload:
     /// what it settles is whatever the ledger holds when it runs.
     AskSettlement,
@@ -129,14 +144,14 @@ pub enum TurnInput {
 impl TurnInput {
     pub fn input_kind(&self) -> TurnInputKind {
         match self {
-            TurnInput::UserChat { .. } => TurnInputKind::UserChat,
-            TurnInput::Cron { .. } => TurnInputKind::Cron,
-            TurnInput::CronNotification { .. } => TurnInputKind::CronNotification,
+            TurnInput::UserChat(_) => TurnInputKind::UserChat,
+            TurnInput::Cron(_) => TurnInputKind::Cron,
+            TurnInput::CronNotification(_) => TurnInputKind::CronNotification,
             TurnInput::Compact => TurnInputKind::Compact,
-            TurnInput::Spawned { .. } => TurnInputKind::Spawned,
-            TurnInput::SubagentNotification { .. } => TurnInputKind::SubagentNotification,
-            TurnInput::IssueRun { .. } => TurnInputKind::IssueRun,
-            TurnInput::Resume { .. } => TurnInputKind::Resume,
+            TurnInput::Spawned(_) => TurnInputKind::Spawned,
+            TurnInput::SubagentNotification(_) => TurnInputKind::SubagentNotification,
+            TurnInput::IssueRun(_) => TurnInputKind::IssueRun,
+            TurnInput::Resume(_) => TurnInputKind::Resume,
             TurnInput::AskSettlement => TurnInputKind::AskSettlement,
         }
     }
@@ -154,11 +169,9 @@ pub enum TurnOutput {
     /// persisted `session_messages.ordinal` of that reply row, captured from the
     /// store append; it rides the `Completed` lifecycle event so the push
     /// dispatcher reads exactly this reply without a read-after-write poll.
-    /// `None` only when the turn ran with no durable store (ephemeral/test) or
-    /// for a legacy row persisted before this field existed.
+    /// `None` means no reply ordinal was recorded.
     Message {
         content: Vec<ContentBlock>,
-        #[serde(default)]
         ordinal: Option<i64>,
     },
     /// Structured payload (for tool-direct cron jobs, maintenance turns whose
@@ -172,23 +185,23 @@ mod tests {
 
     #[test]
     fn input_kind_matches_variant() {
-        let i = TurnInput::UserChat { content: vec![] };
+        let i = TurnInput::UserChat(ContentInput { content: vec![] });
         assert_eq!(i.input_kind(), TurnInputKind::UserChat);
 
-        let i = TurnInput::Cron {
+        let i = TurnInput::Cron(CronInput {
             action_payload: serde_json::json!({}),
-        };
+        });
         assert_eq!(i.input_kind(), TurnInputKind::Cron);
 
         let i = TurnInput::Compact;
         assert_eq!(i.input_kind(), TurnInputKind::Compact);
 
-        let i = TurnInput::Spawned {
+        let i = TurnInput::Spawned(SpawnedInput {
             initial_prompt: vec![],
-        };
+        });
         assert_eq!(i.input_kind(), TurnInputKind::Spawned);
 
-        let i = TurnInput::SubagentNotification { content: vec![] };
+        let i = TurnInput::SubagentNotification(ContentInput { content: vec![] });
         assert_eq!(i.input_kind(), TurnInputKind::SubagentNotification);
 
         assert_eq!(resume_input().input_kind(), TurnInputKind::Resume);
@@ -199,9 +212,9 @@ mod tests {
     }
 
     fn resume_input() -> TurnInput {
-        TurnInput::Resume {
+        TurnInput::Resume(ResumeInput {
             resumed_turn_id: TurnId::new(),
-        }
+        })
     }
 
     #[test]
@@ -225,23 +238,44 @@ mod tests {
     }
 
     #[test]
-    fn input_round_trips_through_serde() {
+    fn input_round_trips_through_serde_and_storage() {
+        use crate::Turn;
+        use baybo_model::{IssueRunId, SessionId, TriggerKind};
+
         for input in [
-            TurnInput::UserChat { content: vec![] },
-            TurnInput::Cron {
-                action_payload: serde_json::json!({"cron_job_id": "c1", "prompt": "run"}),
-            },
+            TurnInput::UserChat(ContentInput { content: vec![] }),
+            TurnInput::Cron(CronInput {
+                action_payload: serde_json::json!({"cron_job_id": "c1", "kind": "nested"}),
+            }),
+            TurnInput::CronNotification(ContentInput { content: vec![] }),
             TurnInput::Compact,
-            TurnInput::Spawned {
+            TurnInput::Spawned(SpawnedInput {
                 initial_prompt: vec![ContentBlock::Text("task".into())],
-            },
-            TurnInput::SubagentNotification { content: vec![] },
+            }),
+            TurnInput::SubagentNotification(ContentInput { content: vec![] }),
+            TurnInput::IssueRun(IssueRunInput {
+                run_id: IssueRunId::generate(),
+                brief: vec![],
+            }),
             resume_input(),
             TurnInput::AskSettlement,
         ] {
             let s = serde_json::to_string(&input).unwrap();
             let back: TurnInput = serde_json::from_str(&s).unwrap();
-            assert_eq!(back.input_kind(), input.input_kind());
+            assert_eq!(back, input);
+            let turn = Turn::new(SessionId::from("s"), TriggerKind::User, input, None);
+            let row = turn.to_row().unwrap();
+            let mut expected = serde_json::to_value(&turn.input).unwrap();
+            assert_eq!(
+                expected.as_object_mut().unwrap().remove("kind").unwrap(),
+                row.header.kind
+            );
+            assert_eq!(serde_json::from_str::<Value>(&row.input).unwrap(), expected);
+            assert_eq!(
+                serde_json::to_value(turn.input_kind()).unwrap(),
+                row.header.kind
+            );
+            assert_eq!(Turn::from_row(row).unwrap().input, turn.input);
         }
     }
 

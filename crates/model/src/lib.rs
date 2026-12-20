@@ -3,6 +3,7 @@ pub mod approval;
 mod control_event;
 mod cost;
 mod cron;
+pub mod event_log;
 mod external_agent;
 mod fingerprint;
 mod folder;
@@ -33,8 +34,8 @@ pub use approval::{
 pub use control_event::{ControlEvent, ControlEventKind, control_event_row_id};
 pub use cost::{CallReason, CostRecord, CostSummary, TimeRange};
 pub use cron::{
-    BuiltinCronJob, CronExecution, CronJob, CronJobPatch, CronSchedule, CronStatus,
-    ExecutionOutcome, ExecutionStatus, PendingCronResult,
+    BuiltinCronJob, CronExecution, CronJob, CronJobPatch, CronPreflight, CronSchedule, CronStatus,
+    ExecutionOutcome, ExecutionStatus, PendingCronResult, PreflightDecision, PreflightResult,
 };
 pub use external_agent::{
     BAYBO_BACKEND_TAG, ExternalAgentKind, SubagentBackend, SubagentBackendKind, SubagentBackendTag,
@@ -43,16 +44,17 @@ pub use fingerprint::FileFingerprint;
 pub use folder::{FolderId, FolderSummary, MAX_FOLDER_NAME_LEN};
 pub use governance::{ArtifactSource, TrustLevel};
 pub use ids::{
-    BackgroundGroupName, BackgroundHandle, CohortKey, CostRecordId, ParallelGroup, SessionId,
-    SpanId, StepId, TaskId, ToolSetHash, ToolSetHashParseError, TurnId,
+    AttemptId, BackgroundGroupName, BackgroundHandle, CohortKey, CostRecordId, EventId,
+    ParallelGroup, SessionId, SpanId, StepId, TaskId, ToolSetHash, ToolSetHashParseError, TurnId,
+    WorkId,
 };
 pub use llm_entry_name::LlmEntryName;
 pub use llm_pin::LlmPin;
 pub use message::{
     BlobRef, ChatMessage, ContentBlock, MediaBlock, MediaKind, MessageMetadata, MessageSource,
     Role, SHA256_PREFIX, TOOL_DENIED_INFIX, TOOL_DENIED_PREFIX, TOOL_OUTPUT_CLOSE_PREFIX,
-    TOOL_OUTPUT_OPEN_PREFIX, TOOL_RESULT_ERROR_PREFIX, ThinkingContent, ToolResultMeta,
-    blob_content_digest, prose_with_media,
+    TOOL_OUTPUT_OPEN_PREFIX, TOOL_RESULT_ERROR_PREFIX, ThinkingContent, ToolInput, ToolOutputSpill,
+    ToolResultMeta, blob_content_digest, inline_tool_input, prose_with_media,
 };
 pub use model_tier::ModelTier;
 pub use money::{MicroUsd, usd_decimal_option};
@@ -64,8 +66,8 @@ pub use project::{
 pub use security_types::{PlaceholderId, SecretKind};
 pub use session::{
     BackgroundNotificationDelivery, BackgroundNotificationGroup, BackgroundNotificationState,
-    ChannelType, Lineage, LineageKind, MAX_SESSION_TITLE_LEN, Session, SessionState, TriggerKind,
-    TriggerSource, User,
+    ChannelType, CronTrigger, IssueTrigger, Lineage, LineageKind, MAX_SESSION_TITLE_LEN, Session,
+    SessionState, TriggerKind, TriggerSource, User,
 };
 pub use spawn_protocol::{
     BACKGROUND_DISPATCH_YIELD_GUIDANCE, BACKGROUND_SUBAGENT_HANDLE_PREFIX, BackgroundJobKind,

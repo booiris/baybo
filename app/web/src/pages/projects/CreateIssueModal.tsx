@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 
+import { ModalDialog } from '../../components/ModalDialog';
 import { Button } from '../../components/Button';
 import { useAdminClient, useAuth } from '../../api/auth';
 import { createIssue } from './api';
@@ -34,7 +35,7 @@ import type { Portrait } from './portrait';
 /// buttons they were native `<select>`s drawing an operating-system menu in
 /// the middle of a hand-drawn modal.
 const pill =
-  'inline-flex items-center gap-1.5 border-2 border-black rounded-full px-2.5 py-1 font-mono text-[0.66rem] font-bold bg-surface hover:bg-brand/25';
+  'inline-flex items-center gap-1.5 border border-line rounded-full px-2.5 py-1 text-xs font-medium bg-surface hover:bg-brand/25';
 
 export function CreateIssueModal({
   projectId,
@@ -71,16 +72,6 @@ export function CreateIssueModal({
   const [stage, setStage] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') onClose();
-    }
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [onClose]);
 
   const picked = agents.find((agent) => agent.id === assignee);
   const files = useAttachmentDraft(projectId);
@@ -122,28 +113,25 @@ export function CreateIssueModal({
   }
 
   return (
-    <div
-      className="fixed inset-0 z-40 bg-black/40 flex items-start justify-center p-10 overflow-y-auto"
-      onClick={onClose}
-    >
+    <ModalDialog label="New issue" busy={submitting} onDismiss={onClose}>
       <div
-        className="w-full max-w-xl bg-surface border-[3px] border-black rounded-md shadow-brutal"
-        onClick={(event) => {
-          event.stopPropagation();
-        }}
+        className="flex min-h-0 flex-col"
         onKeyDown={(event) => {
+          if (!event.currentTarget.contains(event.target as Node)) return;
           if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
             void submit();
           }
         }}
       >
-        <div className="flex items-center gap-2 px-4 pt-3 pb-1 font-mono text-[0.66rem] text-ink-soft">
+        <div className="flex items-center gap-2 px-4 pt-3 pb-1 text-xs text-ink-soft">
           <span>New issue</span>
           <span>›</span>
-          <span className="font-bold text-ink">{COLUMN_LABEL[status]}</span>
+          <span className="font-medium text-ink">{COLUMN_LABEL[status]}</span>
           <button
             type="button"
             className="ml-auto cursor-pointer px-1"
+            disabled={submitting}
             onClick={onClose}
             aria-label="Close"
           >
@@ -151,18 +139,20 @@ export function CreateIssueModal({
           </button>
         </div>
 
-        <div className="px-4 pb-4 flex flex-col gap-3">
+        <fieldset disabled={submitting} className="px-4 py-3 flex min-h-0 min-w-0 flex-col gap-3 overflow-y-auto">
           <input
-            className="w-full bg-transparent font-mono text-[1.05rem] font-bold outline-none placeholder:text-ink-soft/60"
+            className="w-full bg-transparent text-[1.05rem] font-medium outline-none placeholder:text-ink-soft/60"
             placeholder="Issue title"
             value={title}
-            autoFocus
+            data-initial-focus
+            aria-label="Issue title"
             onChange={(event) => {
               setTitle(event.target.value);
             }}
           />
           <textarea
-            className="w-full min-h-[110px] bg-transparent font-sans text-[0.85rem] outline-none resize-y placeholder:text-ink-soft/60"
+            className="w-full min-h-[110px] bg-transparent font-sans text-[13px] outline-none resize-y placeholder:text-ink-soft/60"
+            aria-label="Description"
             placeholder="Add description…"
             value={description}
             onChange={(event) => {
@@ -185,7 +175,7 @@ export function CreateIssueModal({
               onPick={(next) => {
                 setStatus(next as IssueStatus);
               }}
-              triggerClassName={`${pill} !border-black ${STATUS_PILL[status]}`}
+              triggerClassName={`${pill} !border-line ${STATUS_PILL[status]}`}
             >
               {COLUMN_LABEL[status]}
             </Picker>
@@ -237,12 +227,12 @@ export function CreateIssueModal({
                 onPick={(next) => {
                   setParent(next === '' ? null : Number(next));
                 }}
-                triggerClassName="max-w-[10rem] hover:text-brand-hover"
+                triggerClassName="max-w-[10rem] hover:text-accent-hover"
               >
                 <span className="truncate">{parent == null ? 'Parent' : `#${parent}`}</span>
               </Picker>
               {parent == null ? null : (
-                <label className="inline-flex items-center gap-1 border-l border-black/25 pl-1.5">
+                <label className="inline-flex items-center gap-1 border-l border-line pl-1.5">
                   <span className="text-ink-soft">stage</span>
                   <input
                     type="number"
@@ -251,32 +241,32 @@ export function CreateIssueModal({
                     onChange={(event) => {
                       setStage(Math.max(0, Number(event.target.value)));
                     }}
-                    className="w-9 bg-transparent outline-none font-bold"
+                    className="w-9 bg-transparent outline-none font-medium"
                   />
                 </label>
               )}
             </span>
           </div>
           {needsAssignee ? (
-            <p className="font-mono text-[0.62rem] font-bold text-warn">
+            <p className="text-[11px] font-medium text-warn">
               In Progress needs an assignee — pick who is on it.
             </p>
           ) : willEnqueue ? (
             // Creating into In Progress with somebody on it starts an agent
             // and spends money. The modal says so before the button is
             // pressed rather than reporting it afterwards in a toast.
-            <p className="border-2 border-black bg-brand/25 rounded-md px-2 py-1 font-mono text-[0.62rem] font-bold">
+            <p className="border border-line bg-brand/25 rounded-md px-2 py-1 text-[11px] font-medium">
               ⚡ In Progress + @{picked?.handle ?? '?'} — creating this starts a run.
             </p>
           ) : null}
           {error != null ? (
-            <div className="bg-white border-2 border-err text-err rounded-md px-3 py-2 font-mono text-[0.75rem] break-words">
+            <div role="alert" className="bg-surface border border-err text-err rounded-md px-3 py-2 text-xs break-words">
               {error}
             </div>
           ) : null}
-        </div>
+        </fieldset>
 
-        <div className="flex items-center gap-3 px-4 py-3 border-t-2 border-black bg-canvas">
+        <div className="flex shrink-0 items-center gap-3 px-4 py-3 border-t border-line rounded-b-2xl bg-canvas">
           {/* The attach control the design spec's create-modal footer has
               always named. Paste and drop reach the same draft. */}
           <AttachButton
@@ -284,9 +274,10 @@ export function CreateIssueModal({
             disabled={submitting}
             full={files.attachments.length >= MAX_ISSUE_ATTACHMENTS}
           />
-          <label className="flex items-center gap-1.5 font-mono text-[0.66rem] text-ink-soft cursor-pointer">
+          <label className="flex items-center gap-1.5 text-xs text-ink-soft cursor-pointer">
             <input
               type="checkbox"
+              disabled={submitting}
               checked={keepOpen}
               onChange={(event) => {
                 setKeepOpen(event.target.checked);
@@ -295,7 +286,7 @@ export function CreateIssueModal({
             Continue create
           </label>
           <Button
-            className="ml-auto !px-4 !py-1.5 !text-[0.78rem]"
+            className="ml-auto !px-4 !py-1.5 !text-[13px]"
             variant="primary"
             disabled={submitting || title.trim().length === 0 || needsAssignee || uploading}
             onClick={() => {
@@ -306,6 +297,6 @@ export function CreateIssueModal({
           </Button>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }
