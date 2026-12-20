@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -7,13 +7,14 @@ import { sessionModelPin } from './modelPin';
 
 const primary = {
   name: 'primary',
+  available_efforts: ['low', 'medium', 'high'],
   provider: 'openai',
   model: 'standard',
   model_list: [{ model: 'mini' }, { model: 'standard' }, { model: 'mini' }],
 };
 const backup = { name: 'backup', provider: 'openai', model: 'mini' };
 
-function setup(current = sessionModelPin({}), items = [primary, backup]) {
+function setup(current = sessionModelPin({}), items: Parameters<typeof ModelPicker>[0]['catalog']['items'] = [primary, backup]) {
   const onSelect = vi.fn();
   const user = userEvent.setup();
   render(
@@ -97,6 +98,43 @@ describe('chat model picker', () => {
   it('hides a lone model when there is no pin to clear', () => {
     setup(sessionModelPin({}), [backup]);
     expect(screen.queryByRole('button')).toBeNull();
+  });
+
+  it('uses provider order for a single model and accepts a drag or an explicit level', async () => {
+    const { user, onSelect } = setup(sessionModelPin({}), [{
+      ...backup, available_efforts: ['off', 'high', 'max'], reasoning_effort: 'high',
+    }]);
+    await user.click(trigger());
+    const slider = screen.getByRole('slider', { name: 'Reasoning effort' });
+    expect(slider).toHaveAttribute('aria-valuetext', 'high');
+    expect(screen.queryByText('medium')).toBeNull();
+    slider.setPointerCapture = vi.fn();
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 1 });
+    fireEvent.change(slider, { target: { value: '1.25' } });
+    expect(slider).toHaveValue('1.25');
+    expect(slider).toHaveAttribute('aria-valuetext', 'high');
+    fireEvent.change(slider, { target: { value: '1.75' } });
+    expect(slider).toHaveValue('1.75');
+    expect(slider).toHaveAttribute('aria-valuetext', 'max');
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.pointerUp(slider, { pointerId: 1 });
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith({ llm: null, model: null, reasoning_effort: 'max' });
+    fireEvent.keyDown(slider, { key: 'ArrowLeft' });
+    expect(onSelect).toHaveBeenLastCalledWith({ llm: null, model: null, reasoning_effort: 'off' });
+  });
+
+  it('resets only effort and drops an incompatible level on provider change', async () => {
+    const { user, onSelect } = setup(
+      sessionModelPin({ last_llm: 'primary', last_model: 'mini', last_effort: 'high' }),
+      [primary, { ...backup, available_efforts: [] }],
+    );
+    await user.click(trigger());
+    await user.click(button(/^Default$/));
+    expect(onSelect).toHaveBeenCalledWith({ llm: 'primary', model: 'mini', reasoning_effort: null });
+    await user.click(button(/^backup$/));
+    expect(screen.queryByRole('slider')).toBeNull();
+    await user.click(button(/^mini$/));
+    expect(onSelect).toHaveBeenLastCalledWith({ llm: 'backup', model: 'mini', reasoning_effort: null });
   });
 
   it('can clear a stale model even after the catalog shrinks to one choice', async () => {

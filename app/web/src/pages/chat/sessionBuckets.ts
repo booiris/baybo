@@ -1,46 +1,7 @@
 import type { SessionSummary } from './types';
 
-// How the sidebar splits the flat, recency-ordered session list into the blocks
-// it renders: the lifted Pinned block, the derived cron groups, the per-folder
-// buckets, and the trailing Uncategorized bucket.
-//
-// Kept out of the component so the rules are testable without a DOM: every row
-// lands in exactly one bucket, and the precedence between pin / cron / folder
-// is the whole feature.
-
-/** Collapse-state keys are shared with folders (one localStorage set, see
- *  `folderStore`), so a cron group's key is namespaced — a cron job id and a
- *  folder id are different id spaces and must not alias. */
-const CRON_COLLAPSE_PREFIX = 'cron:';
-
 export function cronCollapseKey(jobId: string): string {
-  return `${CRON_COLLAPSE_PREFIX}${jobId}`;
-}
-
-/**
- * Does this key belong to a group that is collapsed until told otherwise?
- *
- * Cron groups are: a half-hourly job opens 48 conversations a day, and expanded
- * by default it buries every real chat under its own fires. Folders are the
- * opposite — the user made one, so it opens showing what is in it.
- *
- * The stored set therefore records the **deviation** from a kind's default, not
- * an absolute state: membership means collapsed for a folder and expanded for a
- * cron group. Everything that reads or writes it must go through this predicate,
- * or the two meanings drift.
- */
-export function collapsedByDefault(key: string): boolean {
-  return key.startsWith(CRON_COLLAPSE_PREFIX);
-}
-
-/** Resolve a group's actual state from the stored deviation set.
- *
- *  Named to avoid `isCollapsed` on purpose: that is exactly what a caller names
- *  its local boolean, and a shadowed import that is missed by a rename reads as
- *  a function — truthy, type-checking, and rendering nothing. This repo has no
- *  eslint and no component render tests, so the compiler is the only guard. */
-export function resolveCollapsed(deviations: ReadonlySet<string>, key: string): boolean {
-  return deviations.has(key) !== collapsedByDefault(key);
+  return `cron:${jobId}`;
 }
 
 /** A cron group: every visible fire of one recurring cron job, collapsed into
@@ -62,11 +23,12 @@ export interface CronGroup {
 }
 
 export interface SessionBuckets {
+  recent: SessionSummary[];
   pinned: SessionSummary[];
   /** Newest-group-first (by each group's newest member's `last_active`). */
   cronGroups: CronGroup[];
   chatsByFolder: Map<string, SessionSummary[]>;
-  uncategorized: SessionSummary[];
+  ungroupedFires: SessionSummary[];
 }
 
 function newestActive(sessions: SessionSummary[]): number {
@@ -78,54 +40,21 @@ function newestActive(sessions: SessionSummary[]): number {
   return newest;
 }
 
-/** The rows the chat list may draw: everything the server returned minus the
- *  archived ones.
- *
- *  Archiving is an iOS affordance; the web client only honours it. The list
- *  endpoint keeps returning archived rows (clients group them), and the patch
- *  that unarchives carries nothing but the flag — so the rows have to stay in
- *  the client's state or an unarchive from another device would have no row to
- *  land on. Filtering at the point of drawing is what keeps them out of sight.
- *
- *  `bucketSessions` applies the same predicate itself, so the sidebar is safe
- *  whatever it is handed; this is for the callers that pick a row rather than
- *  draw one — the cold-start anchor and the post-hide fallback, neither of
- *  which may land the user on a conversation with no row — and for the sidebar's
- *  own "is the list empty" reads.
- *
- *  Search needs no equivalent: `GET /v1/chat/search` excludes archived
- *  conversations server-side unless asked otherwise. */
 export function withoutArchived(sessions: SessionSummary[]): SessionSummary[] {
   return sessions.filter((s) => !s.archived);
 }
 
-/** Bucket the sidebar's sessions. Precedence, and every row lands in exactly
- *  one bucket:
- *
- *  1. `pinned` lifts the row out of everything else (a pinned cron fire escapes
- *     to the Pinned block rather than rendering inside its group — it would
- *     otherwise appear twice).
- *  2. A cron conversation (`cron_job_id`) groups by its job, and its
- *     `folder_id` is **ignored** — a fire can never be in a cron group and a
- *     user folder at once. A fire with no `cron_job_title` cannot be labelled,
- *     so it stays flat (Uncategorized) rather than inventing a name.
- *  3. Everything else buckets by `folder_id`, falling back to Uncategorized
- *     when that folder isn't reachable in the rendered tree.
- *
- *  A group with no visible members is never emitted, so an empty cron group
- *  cannot exist. Hidden rows never reach here (the list drops them); archived
- *  ones are dropped here, ahead of every rule above — matching iOS, where a
- *  pinned+archived row belongs to the archive and not to the pinned block, and
- *  making the sidebar safe against being handed an unfiltered list.
- */
+/** Each chat appears once on the home screen. Pins retain their folder membership.
+ *  Individually pinned cron fires still escape their job's group. */
 export function bucketSessions(
   sessions: SessionSummary[],
   reachableFolderIds: ReadonlySet<string>,
 ): SessionBuckets {
+  const recent: SessionSummary[] = [];
   const pinned: SessionSummary[] = [];
   const byJob = new Map<string, CronGroup>();
   const chatsByFolder = new Map<string, SessionSummary[]>();
-  const uncategorized: SessionSummary[] = [];
+  const ungroupedFires: SessionSummary[] = [];
 
   for (const s of sessions) {
     if (s.archived) {
@@ -133,10 +62,10 @@ export function bucketSessions(
     }
     if (s.pinned) {
       pinned.push(s);
-      continue;
+      if (s.cron_job_id !== undefined) continue;
     }
-    if (s.cron_job_id) {
-      if (s.cron_job_title) {
+    if (s.cron_job_id !== undefined) {
+      if (s.cron_job_title !== undefined && s.cron_job_title !== '') {
         const group = byJob.get(s.cron_job_id) ?? {
           jobId: s.cron_job_id,
           title: s.cron_job_title,
@@ -148,16 +77,15 @@ export function bucketSessions(
         group.sessions.push(s);
         byJob.set(s.cron_job_id, group);
       } else {
-        uncategorized.push(s);
+        ungroupedFires.push(s);
       }
       continue;
     }
-    if (s.folder_id && reachableFolderIds.has(s.folder_id)) {
+    if (!s.pinned) recent.push(s);
+    if (s.folder_id !== undefined && reachableFolderIds.has(s.folder_id)) {
       const arr = chatsByFolder.get(s.folder_id) ?? [];
       arr.push(s);
       chatsByFolder.set(s.folder_id, arr);
-    } else {
-      uncategorized.push(s);
     }
   }
 
@@ -178,7 +106,7 @@ export function bucketSessions(
     return diff !== 0 ? diff : a.jobId.localeCompare(b.jobId);
   });
 
-  return { pinned, cronGroups, chatsByFolder, uncategorized };
+  return { recent, pinned, cronGroups, chatsByFolder, ungroupedFires };
 }
 
 /** Unread across the members drawn *inside* the group. An escaped (pinned) fire

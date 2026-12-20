@@ -34,7 +34,7 @@
       "count": 36
     },
     "@typescript-eslint/strict-boolean-expressions": {
-      "count": 87
+      "count": 85
     }
   },
   "src/pages/chat/AttachmentImage.tsx": {
@@ -58,11 +58,6 @@
       "count": 1
     }
   },
-  "src/pages/chat/SessionSidebar.tsx": {
-    "@typescript-eslint/strict-boolean-expressions": {
-      "count": 6
-    }
-  },
   "src/pages/chat/inputHistory.ts": {
     "@typescript-eslint/strict-boolean-expressions": {
       "count": 1
@@ -79,11 +74,6 @@
     },
     "@typescript-eslint/strict-boolean-expressions": {
       "count": 15
-    }
-  },
-  "src/pages/chat/sessionBuckets.ts": {
-    "@typescript-eslint/strict-boolean-expressions": {
-      "count": 3
     }
   },
   "src/pages/cronActions.test.ts": {

@@ -25,7 +25,7 @@ vi.mock('../api/chatWs', async (importOriginal) => ({
   },
 }));
 
-function mount(path: string, create: () => Promise<Response>, empty = false) {
+function mount(path: string, create: () => Promise<Response>, count = 1, scheduled = false) {
   installMemoryLocalStorage();
   window.localStorage.setItem('baybo.admin.token', 'mock');
   window.localStorage.setItem('baybo.admin.base_url', 'http://localhost');
@@ -33,15 +33,22 @@ function mount(path: string, create: () => Promise<Response>, empty = false) {
     const url = new URL(req.url);
     if (url.pathname === '/v1/chat/sessions') {
       if (req.method === 'POST') return create();
-      return Response.json({ items: empty ? [] : [{
-        session_id: 'existing', title: 'Previous', created_at: '2026-01-01', last_active: '2026-01-01',
-      }] });
+      return Response.json({ items: Array.from({ length: count }, (_, i) => ({
+        session_id: i === 0 ? 'existing' : 'id-' + i,
+        title: i === 0 ? 'Previous' : 'Chat ' + i,
+        folder_id: 'work', created_at: '2026-01-01', last_active: '2026-01-01',
+        ...(scheduled ? { cron_job_id: 'job', cron_job_title: 'Daily report', unread_count: 3 } : {}),
+        pinned: i === 1, last_user_text: i === count - 1 ? 'Hidden preview' : '',
+      })) });
+    }
+    if (url.pathname === '/v1/chat/folders') {
+      return Response.json({ items: [{ id: 'work', name: 'Work', position: 0 }] });
     }
     if (url.pathname.endsWith('/models')) {
       return Response.json({
         items: [
-          { name: 'Main', provider: 'test', model: 'main-id' },
-          { name: 'Other', provider: 'test', model: 'regular', model_list: [{ model: 'fast' }] },
+          { name: 'Main', provider: 'test', model: 'main-id', available_efforts: ['low', 'high'] },
+          { name: 'Other', provider: 'test', model: 'regular', available_efforts: ['low', 'high'], model_list: [{ model: 'fast' }] },
         ],
         default_name: 'Main',
       });
@@ -81,7 +88,7 @@ afterEach(() => {
 
 it('opens a local draft on an empty account and waits for a nonempty send', async () => {
   const create = vi.fn(async () => Response.json({ session_id: 'first' }));
-  const input = mount('/chat', create, true);
+  const input = mount('/chat', create, 0);
   await screen.findByText('How can I help?');
   fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
   fireEvent.change(input, { target: { value: '  ' } });
@@ -179,4 +186,120 @@ it('changes the model within an existing entry and keeps the session effort', as
   expect(setModel).toHaveBeenCalledExactlyOnceWith('/v1/chat/sessions/existing/model', {
     llm: 'Other', model: 'regular', reasoning_effort: 'high',
   });
+});
+
+it('opens the local draft on /chat without reading the most recent filed conversation', async () => {
+  const create = vi.fn();
+  const input = mount('/chat', create);
+  const previous = await screen.findByRole('link', { name: /Previous/ });
+  expect(previous).not.toHaveAttribute('aria-current');
+  expect(screen.getByText('How can I help?')).toBeVisible();
+  expect(screen.queryByText('Work')).toBeNull();
+  fireEvent.change(input, { target: { value: 'keep me' } });
+  fireEvent.click(previous);
+  await waitFor(() => expect(input).toHaveValue(''));
+  fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+  expect(input).toHaveValue('keep me');
+  expect(create).not.toHaveBeenCalled();
+});
+
+it('expands folders in place, filters beyond the first page and returns via the title', async () => {
+  mount('/chat/existing', vi.fn(), 105);
+  const previous = await screen.findByRole('link', { name: /Previous/ });
+  expect(previous).toHaveAttribute('aria-current', 'page');
+  expect(screen.queryByText('Work')).toBeNull();
+  expect(screen.getByRole('region', { name: 'Pinned' })).toHaveTextContent('Chat 1');
+  expect(screen.getAllByText('Chat 1')).toHaveLength(1);
+  fireEvent.click(screen.getByText('Folders'));
+  expect(screen.queryByText('Uncategorized')).toBeNull();
+  expect(screen.queryByText('Chat 1')).toBeNull();
+  fireEvent.click(screen.getByText('Work'));
+  expect(screen.getByText('Chat 1')).toBeVisible();
+  expect(screen.queryByText('Chat 30')).toBeNull();
+  fireEvent.click(screen.getByText(/Show more/));
+  expect(screen.getByText('Chat 30')).toBeVisible();
+  expect(screen.queryByText('Chat 104')).toBeNull();
+  fireEvent.click(screen.getByText('Work'));
+  expect(screen.queryByText('Chat 30')).toBeNull();
+  const filter = screen.getByLabelText('Filter folders and chats');
+  fireEvent.change(filter, { target: { value: 'PREVIEW' } });
+  expect(screen.getByText('Chat 104')).toBeVisible();
+  expect(screen.queryByText('Chat 1')).toBeNull();
+  fireEvent.change(filter, { target: { value: '' } });
+  expect(screen.queryByText('Chat 104')).toBeNull();
+  fireEvent.click(screen.getByText('Folders'));
+  expect(screen.getByText('Chat 2')).toBeVisible();
+  expect(screen.getByText('Recent')).toBeVisible();
+});
+
+it('shows unread activity on Scheduled until opening the conversation', async () => {
+  mount('/chat', vi.fn(), 1, true);
+  const entry = await screen.findByText('Scheduled');
+  expect(entry.closest('button')?.querySelector('[title="3 unread messages"]')).not.toBeNull();
+  fireEvent.click(entry);
+  fireEvent.click(screen.getByText('Daily report'));
+  fireEvent.click(screen.getByText('Previous'));
+  fireEvent.click(screen.getByText('Scheduled'));
+  expect(screen.getByText('Recent')).toBeVisible();
+  expect(screen.queryByTitle('3 unread messages')).toBeNull();
+});
+
+it('reveals the hidden sidebar and selects the global search with the keyboard', async () => {
+  mount('/chat', vi.fn());
+  await screen.findByText('Recent');
+  const search = screen.getByLabelText('Search titles and messages');
+  fireEvent.click(screen.getByLabelText('Conversation sidebar'));
+  expect(search).not.toBeVisible();
+  fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+  expect(search).toHaveFocus();
+  fireEvent.change(search, { target: { value: 'x' } });
+  fireEvent.keyDown(search, { key: 'Escape' });
+  expect(screen.getByText('Recent')).toBeVisible();
+});
+
+it('saves an effort-only draft before dispatching the first message', async () => {
+  const input = mount('/chat', async () => Response.json({ session_id: 'first' }));
+  fireEvent.click(await screen.findByTitle('Switch the model for this conversation'));
+  fireEvent.change(screen.getByRole('slider'), { target: { value: '1' } });
+  fireEvent.keyDown(document, { key: 'Escape' });
+  setModel.mockResolvedValueOnce(Response.json({ last_effort: 'high' }));
+  fireEvent.change(input, { target: { value: 'hello' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+  expect(setModel).toHaveBeenCalledExactlyOnceWith('/v1/chat/sessions/first/model', {
+    llm: null, model: null, reasoning_effort: 'high',
+  });
+});
+
+it('holds the selected effort during a delayed save and rolls back only after failure', async () => {
+  mount('/chat/existing', vi.fn());
+  let respond!: (response: Response) => void;
+  const delay = () => new Promise<Response>(resolve => { respond = resolve; });
+  setModel.mockImplementationOnce(delay).mockImplementationOnce(delay);
+  const trigger = await screen.findByRole('button', { name: 'Model fast · Other' });
+  fireEvent.click(trigger);
+  const slider = screen.getByRole('slider');
+  slider.setPointerCapture = vi.fn();
+  fireEvent.pointerDown(slider, { button: 0, pointerId: 1 });
+  fireEvent.change(slider, { target: { value: '0' } });
+  expect(setModel).not.toHaveBeenCalled();
+  fireEvent.pointerUp(slider, { pointerId: 1 });
+  expect(slider).toHaveAttribute('aria-valuetext', 'low');
+  expect(trigger).toBeDisabled();
+  await waitFor(() => expect(setModel).toHaveBeenCalledExactlyOnceWith(
+    '/v1/chat/sessions/existing/model',
+    { llm: 'Other', model: 'fast', reasoning_effort: 'low' },
+  ));
+  await act(async () => respond(Response.json({
+    last_llm: 'Other', last_model: 'fast', last_effort: 'low',
+  })));
+  expect(trigger).toBeEnabled();
+  expect(slider).toHaveAttribute('aria-valuetext', 'low');
+
+  fireEvent.change(slider, { target: { value: '1' } });
+  await waitFor(() => expect(setModel).toHaveBeenCalledTimes(2));
+  expect(slider).toHaveAttribute('aria-valuetext', 'high');
+  await act(async () => respond(Response.json({ error: 'unavailable' }, { status: 503 })));
+  expect(trigger).toBeEnabled();
+  expect(slider).toHaveAttribute('aria-valuetext', 'low');
 });
