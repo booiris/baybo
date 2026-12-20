@@ -2,7 +2,7 @@
 
 **Status.** Step 01 on `booiris/pa-01-event-log` implements the
 [SQLite log and scoped readers](../modules/storage.md#business-event-log)
-with a test producer. The [typed event definitions](../../crates/model/src/event_log.rs)
+with a test producer. The [domain event definitions](../modules/storage.md#declaring-an-event)
 cover the examples below. The production workflows are still proposed.
 [Project settlement](work.md#implementation-plan) is the first planned producer.
 [Personal Agent](personal-agent.md) is the first planned consumer. The

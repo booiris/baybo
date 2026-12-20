@@ -2,38 +2,56 @@
 
 use async_trait::async_trait;
 use baybo_model::EventId;
-use baybo_model::event_log::{
-    BusinessEvent, EventKind, EventPosition, EventRef, EventScope, EventSubject,
-};
+use baybo_model::event_log::{EventPosition, EventRef, EventScope, EventSubject};
 use chrono::{DateTime, Utc};
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::StorageError;
 use crate::error::EventDecodeError;
 
 pub const MAX_EVENT_PAGE: usize = 256;
 
-/// Stable column values shared by producers and readers.
-pub struct EventSchema {
-    pub producer: &'static str,
-    pub kind: &'static str,
-    pub version: u32,
+/// One durable payload schema. The producer owns the stable names and
+/// supplies the same subject key used by scoped history queries.
+pub trait Event: Serialize + DeserializeOwned {
+    const PRODUCER: &'static str;
+    const KIND: &'static str;
+    const VERSION: u32;
+
+    fn subject(&self) -> EventSubject;
 }
 
-pub fn event_schema(kind: EventKind) -> EventSchema {
-    EventSchema {
-        producer: kind.producer(),
-        kind: kind.as_str(),
-        version: kind.schema_version(),
-    }
+macro_rules! domain_events {
+    ($producer:literal, $subject:ident($id:ident) {
+        $(
+            $name:ident(version = $version:literal) {
+                $($field:ident: $ty:ty,)*
+            }
+        )+
+    }) => {
+        $(
+            #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            pub struct $name {
+                $(pub $field: $ty,)*
+            }
+
+            const _: () = assert!($version > 0);
+
+            impl $crate::event_log::Event for $name {
+                const PRODUCER: &'static str = $producer;
+                const KIND: &'static str = stringify!($name);
+                const VERSION: u32 = $version;
+
+                fn subject(&self) -> baybo_model::event_log::EventSubject {
+                    $subject(&self.$id)
+                }
+            }
+        )+
+    };
 }
 
-pub fn subject_key(subject: &EventSubject) -> (&'static str, String) {
-    match subject {
-        EventSubject::IssueRun(id) => ("issue_run", id.to_string()),
-        EventSubject::Work(id) => ("work", id.to_string()),
-        EventSubject::CronJob(id) => ("cron_job", id.clone()),
-    }
-}
+pub(crate) use domain_events;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoggedEvent {
@@ -89,26 +107,22 @@ impl StoredEvent {
 
 impl LoggedEvent {
     /// Unrelated rows are skippable even if their payload is unreadable.
-    pub fn decode(&self, kind: EventKind) -> Result<Option<BusinessEvent>, EventDecodeError> {
-        let schema = event_schema(kind);
+    pub fn decode<E: Event>(&self) -> Result<Option<E>, EventDecodeError> {
         let body = &self.body;
-        if body.producer != schema.producer || body.kind != schema.kind {
+        if body.producer != E::PRODUCER || body.kind != E::KIND {
             return Ok(None);
         }
         let position = self.reference.position;
-        if body.schema_version != schema.version {
+        if body.schema_version != E::VERSION {
             return Err(EventDecodeError::UnsupportedVersion {
                 position,
                 version: body.schema_version,
             });
         }
         let invalid = || EventDecodeError::InvalidPayload { position };
-        let event: BusinessEvent = serde_json::from_str(&body.payload).map_err(|_| invalid())?;
-        let (subject_kind, subject_id) = subject_key(&event.subject());
-        if event.kind() != kind
-            || body.subject_kind != subject_kind
-            || body.subject_id != subject_id
-        {
+        let event = serde_json::from_str::<E>(&body.payload).map_err(|_| invalid())?;
+        let subject = event.subject();
+        if body.subject_kind != subject.kind || body.subject_id != subject.id {
             return Err(invalid());
         }
         Ok(Some(event))

@@ -1,10 +1,13 @@
-use baybo_model::event_log::{
-    BusinessEvent, CronEvent, EventKind, IssueRunOutcome, ProjectEvent, WorkEvent,
-};
 use baybo_model::{
     AttemptId, IssueEventId, IssueId, IssueRunId, ProjectId, SessionId, TurnId, WorkId,
 };
+use baybo_store::cron::{CronExecutionRecorded, cron_job_subject};
 use baybo_store::error::EventDecodeError;
+use baybo_store::project::{IssueRunOutcome, IssueRunSettled, issue_run_subject};
+use baybo_store::work::{
+    AttemptClaimed, AttemptEnded, NotificationRequested, WorkCompleted, WorkInputAssigned,
+    work_subject,
+};
 use chrono::{DateTime, Utc};
 use tempfile::tempdir;
 
@@ -17,35 +20,42 @@ fn scope() -> EventScope {
     EventScope("owner".into())
 }
 
-fn settlement(run: &str, outcome: IssueRunOutcome) -> BusinessEvent {
-    BusinessEvent::Project(ProjectEvent::IssueRunSettled {
+fn settlement(run: &str, outcome: IssueRunOutcome) -> IssueRunSettled {
+    IssueRunSettled {
         project_id: ProjectId::parse("p1").unwrap(),
         issue_id: IssueId::from("i1"),
         run_id: IssueRunId::from(run),
         timeline_id: IssueEventId::from("t1".to_owned()),
         outcome,
-    })
+    }
 }
 
-fn execution(job: &str) -> BusinessEvent {
-    BusinessEvent::Cron(CronEvent::ExecutionRecorded {
+fn execution(job: &str) -> CronExecutionRecorded {
+    CronExecutionRecorded {
         job_id: job.into(),
         execution_id: "e1".into(),
         scheduled_fire_time: DateTime::<Utc>::UNIX_EPOCH,
-    })
+    }
 }
 
-fn fact(key: &str) -> EventFact {
+fn envelope<E>(key: &str, event: E) -> EventFact<E> {
     EventFact {
         scope: scope(),
         dedup_key: key.into(),
         cause: None,
         occurred_at: DateTime::<Utc>::UNIX_EPOCH,
-        event: settlement("r1", IssueRunOutcome::Done),
+        event,
     }
 }
 
-async fn publish(store: &Store, event: EventFact) -> Result<EventRef, StorageError> {
+fn fact(key: &str) -> EventFact<IssueRunSettled> {
+    envelope(key, settlement("r1", IssueRunOutcome::Done))
+}
+
+async fn publish<E: Event + PartialEq + Send + Sync + 'static>(
+    store: &Store,
+    event: EventFact<E>,
+) -> Result<EventRef, StorageError> {
     let id = EventId::new();
     store
         .events
@@ -64,7 +74,7 @@ async fn publish(store: &Store, event: EventFact) -> Result<EventRef, StorageErr
 async fn decide(
     store: &Store,
     request: i64,
-    event: EventFact,
+    event: EventFact<IssueRunSettled>,
 ) -> Result<Option<EventRef>, StorageError> {
     let id = EventId::new();
     store
@@ -173,7 +183,7 @@ async fn racing_pools_share_one_identity_and_reject_different_facts() {
         (left, right),
         (Ok(_), Err(StorageError::Conflict(_))) | (Err(StorageError::Conflict(_)), Ok(_))
     ));
-    event.event = execution("j1");
+    let event = envelope(&event.dedup_key, execution("j1"));
     let third = publish(&b, event).await.unwrap();
     let rows = a
         .events
@@ -309,8 +319,7 @@ async fn replay_filters_before_limiting_and_freezes_the_upper_bound() {
     let store = Store::open(dir.path().join("db")).await.unwrap();
     let history = store.events.replay(scope());
     assert_eq!(history.head().await.unwrap(), START);
-    let mut wrong_type = fact("other-type");
-    wrong_type.event = execution("r1");
+    let wrong_type = envelope("other-type", execution("r1"));
     publish(&store, wrong_type).await.unwrap();
     let mut wrong_id = fact("other-id");
     wrong_id.event = settlement("other", IssueRunOutcome::Done);
@@ -343,7 +352,7 @@ async fn replay_filters_before_limiting_and_freezes_the_upper_bound() {
     assert_eq!(tail[0].cause, event.cause);
     assert_eq!(tail[0].occurred_at, event.occurred_at);
     assert_eq!(
-        tail[0].decode(EventKind::IssueRunSettled).unwrap(),
+        tail[0].decode::<IssueRunSettled>().unwrap(),
         Some(event.event)
     );
     assert!(
@@ -356,142 +365,185 @@ async fn replay_filters_before_limiting_and_freezes_the_upper_bound() {
 }
 
 #[tokio::test]
+async fn an_event_that_loses_a_field_cannot_enter_the_log() {
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+    struct Decision {
+        id: u64,
+        #[serde(skip)]
+        accepted: bool,
+    }
+
+    impl Event for Decision {
+        const PRODUCER: &'static str = "test";
+        const KIND: &'static str = "Decision";
+        const VERSION: u32 = 1;
+
+        fn subject(&self) -> EventSubject {
+            EventSubject::new("request", self.id)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().join("db")).await.unwrap();
+    let decision = Decision {
+        id: 1,
+        accepted: true,
+    };
+    assert!(matches!(
+        publish(&store, envelope("lossy", decision)).await,
+        Err(StorageError::Storage(_))
+    ));
+    assert_eq!(store.events.replay(scope()).head().await.unwrap(), START);
+}
+
+#[tokio::test]
+async fn a_new_domain_can_publish_and_decode_without_a_shared_registry() {
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+    struct DocumentReviewed {
+        document_id: u64,
+        accepted: bool,
+    }
+
+    impl Event for DocumentReviewed {
+        const PRODUCER: &'static str = "review";
+        const KIND: &'static str = "DocumentReviewed";
+        const VERSION: u32 = 2;
+
+        fn subject(&self) -> EventSubject {
+            EventSubject::new("document", self.document_id)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().join("db")).await.unwrap();
+    publish(&store, fact("one")).await.unwrap();
+    let review = || DocumentReviewed {
+        document_id: 42,
+        accepted: true,
+    };
+    let saved = publish(&store, envelope("one", review())).await.unwrap();
+    assert_eq!(
+        publish(&store, envelope("one", review())).await.unwrap(),
+        saved
+    );
+    let reader = store.events.subscribe(scope(), "reviewer".into(), 1);
+    let page = reader.pending(2).await.unwrap();
+    assert_eq!(page.events[0].decode::<DocumentReviewed>(), Ok(None));
+    assert_eq!(page.events[1].decode::<IssueRunSettled>(), Ok(None));
+    assert_eq!(
+        page.events[1].decode::<DocumentReviewed>(),
+        Ok(Some(review()))
+    );
+    let rows = store
+        .events
+        .replay(scope())
+        .read(START, saved.position, Some(&review().subject()), 1)
+        .await
+        .unwrap();
+    assert_eq!(rows, page.events[1..]);
+}
+
+async fn round_trip<E>(store: &Store, event: E, subject: &EventSubject)
+where
+    E: Event + Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static,
+{
+    let history = store.events.replay(scope());
+    let after = history.head().await.unwrap();
+    let fact = envelope(E::KIND, event);
+    let saved = publish(store, fact.clone()).await.unwrap();
+    assert_eq!(publish(store, fact.clone()).await.unwrap(), saved);
+    let page = history
+        .read(after, saved.position, Some(subject), 1)
+        .await
+        .unwrap();
+    assert_eq!(page[0].reference, saved);
+    assert_eq!(page[0].decode::<E>().unwrap(), Some(fact.event));
+}
+
+#[tokio::test]
 async fn all_event_kinds_round_trip_with_their_indexed_subjects() {
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path().join("db")).await.unwrap();
     let work_id = WorkId::new();
     let attempt_id = AttemptId::new();
     let turn_id = TurnId::new();
-    let work = EventSubject::Work(work_id);
-    let cases = [
-        (
-            settlement("r1", IssueRunOutcome::Cancelled),
-            EventKind::IssueRunSettled,
-            EventSubject::IssueRun(IssueRunId::from("r1")),
-        ),
-        (
-            BusinessEvent::Work(WorkEvent::InputAssigned {
-                work_id,
-                input_seq: 1,
-                source_event_id: EventId::new(),
-            }),
-            EventKind::WorkInputAssigned,
-            work.clone(),
-        ),
-        (
-            BusinessEvent::Work(WorkEvent::AttemptClaimed {
-                work_id,
-                attempt_id,
-                session_id: SessionId::from("worker"),
-                turn_id,
-                through_seq: 1,
-            }),
-            EventKind::AttemptClaimed,
-            work.clone(),
-        ),
-        (
-            BusinessEvent::Work(WorkEvent::AttemptEnded {
-                work_id,
-                attempt_id,
-                turn_id,
-            }),
-            EventKind::AttemptEnded,
-            work.clone(),
-        ),
-        (
-            BusinessEvent::Work(WorkEvent::Completed {
-                work_id,
-                result_version: 1,
-            }),
-            EventKind::WorkCompleted,
-            work.clone(),
-        ),
-        (
-            BusinessEvent::Work(WorkEvent::NotificationRequested {
-                work_id,
-                result_version: 1,
-                home_session_id: SessionId::from("home"),
-            }),
-            EventKind::NotificationRequested,
-            work,
-        ),
-        (
-            execution("j1"),
-            EventKind::CronExecutionRecorded,
-            EventSubject::CronJob("j1".into()),
-        ),
-    ];
-    let history = store.events.replay(scope());
-    let mut after = START;
-    for (index, (event, kind, subject)) in cases.into_iter().enumerate() {
-        let fact = EventFact {
-            event,
-            ..fact(&index.to_string())
-        };
-        let saved = publish(&store, fact.clone()).await.unwrap();
-        assert_eq!(publish(&store, fact.clone()).await.unwrap(), saved);
-        let page = history
-            .read(after, saved.position, Some(&subject), 1)
-            .await
-            .unwrap();
-        assert_eq!(page[0].reference, saved);
-        assert_eq!(page[0].decode(kind).unwrap(), Some(fact.event));
-        after = saved.position;
-    }
+    let work = work_subject(&work_id);
 
-    store
+    round_trip(
+        &store,
+        settlement("r1", IssueRunOutcome::Cancelled),
+        &issue_run_subject(&IssueRunId::from("r1")),
+    )
+    .await;
+    round_trip(
+        &store,
+        WorkInputAssigned {
+            work_id,
+            input_seq: 1,
+            source_event_id: EventId::new(),
+        },
+        &work,
+    )
+    .await;
+    round_trip(
+        &store,
+        AttemptClaimed {
+            work_id,
+            attempt_id,
+            session_id: SessionId::from("worker"),
+            turn_id,
+            through_seq: 1,
+        },
+        &work,
+    )
+    .await;
+    round_trip(
+        &store,
+        AttemptEnded {
+            work_id,
+            attempt_id,
+            turn_id,
+        },
+        &work,
+    )
+    .await;
+    round_trip(
+        &store,
+        WorkCompleted {
+            work_id,
+            result_version: 1,
+        },
+        &work,
+    )
+    .await;
+    round_trip(
+        &store,
+        NotificationRequested {
+            work_id,
+            result_version: 1,
+            home_session_id: SessionId::from("home"),
+        },
+        &work,
+    )
+    .await;
+    round_trip(&store, execution("j1"), &cron_job_subject("j1")).await;
+
+    let payload: String = store
         .events
         .pool
-        .interact("test.v1_names", assert_v1_names)
+        .interact("test.payload", |conn| {
+            Ok(conn.query_row(
+                "SELECT payload FROM event_log WHERE producer = ?1 AND kind = ?2",
+                [WorkCompleted::PRODUCER, WorkCompleted::KIND],
+                |row| row.get(0),
+            )?)
+        })
         .await
         .unwrap();
-}
-
-fn assert_v1_names(conn: &mut Connection) -> anyhow::Result<()> {
-    let mut stmt = conn.prepare(
-        r#"SELECT e.producer, e.kind, e.schema_version, e.subject_kind,
-                  domain.key AS domain_tag, variant.key AS variant_tag
-           FROM event_log e, json_each(e.payload) domain, json_each(domain.value) variant
-           ORDER BY e.seq"#,
-    )?;
-    let mut rows = stmt.query([])?;
-    for (producer, kind, subject, domain, variant) in [
-        (
-            "project",
-            "IssueRunSettled",
-            "issue_run",
-            "Project",
-            "IssueRunSettled",
-        ),
-        ("work", "WorkInputAssigned", "work", "Work", "InputAssigned"),
-        ("work", "AttemptClaimed", "work", "Work", "AttemptClaimed"),
-        ("work", "AttemptEnded", "work", "Work", "AttemptEnded"),
-        ("work", "WorkCompleted", "work", "Work", "Completed"),
-        (
-            "work",
-            "NotificationRequested",
-            "work",
-            "Work",
-            "NotificationRequested",
-        ),
-        (
-            "cron",
-            "CronExecutionRecorded",
-            "cron_job",
-            "Cron",
-            "ExecutionRecorded",
-        ),
-    ] {
-        let row = rows.next()?.unwrap();
-        assert_eq!(row.get::<_, String>("producer")?, producer);
-        assert_eq!(row.get::<_, String>("kind")?, kind);
-        assert_eq!(row.get::<_, u32>("schema_version")?, 1);
-        assert_eq!(row.get::<_, String>("subject_kind")?, subject);
-        assert_eq!(row.get::<_, String>("domain_tag")?, domain);
-        assert_eq!(row.get::<_, String>("variant_tag")?, variant);
-    }
-    assert!(rows.next()?.is_none());
-    Ok(())
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+        serde_json::json!({"work_id": work_id, "result_version": 1})
+    );
 }
 
 #[tokio::test]
@@ -503,10 +555,10 @@ async fn skipped_pages_advance_but_required_decode_failures_stop_only_their_read
         .pool
         .interact_write("test.future_events", |conn| {
             let tx = conn.transaction()?;
-            let payload = r#"{ "Project": { "IssueRunSettled": {
+            let payload = r#"{
                 "project_id":"p1", "issue_id":"i1", "run_id":"r1",
                 "timeline_id":"t1", "outcome":"done"
-            } } }"#;
+            }"#;
             let deep = format!("{}0{}", "[".repeat(150), "]".repeat(150));
             for (key, producer, kind, version, subject, data) in [
                 ("skip", "project", "FutureKind", 99, "r1", deep.as_str()),
@@ -541,11 +593,10 @@ async fn skipped_pages_advance_but_required_decode_failures_stop_only_their_read
         .unwrap();
 
     let reader = store.events.subscribe(scope(), "projection".into(), 1);
-    let required = EventKind::IssueRunSettled;
     for _ in 0..2 {
         let page = reader.pending(1).await.unwrap();
         let row = &page.events[0];
-        assert_eq!(row.decode(required), Ok(None));
+        assert_eq!(row.decode::<IssueRunSettled>(), Ok(None));
         assert!(
             reader
                 .acknowledge(page.checkpoint, row.reference.position)
@@ -555,7 +606,10 @@ async fn skipped_pages_advance_but_required_decode_failures_stop_only_their_read
     }
     let valid = reader.pending(1).await.unwrap();
     let row = &valid.events[0];
-    assert_eq!(row.decode(required).unwrap(), Some(fact("known").event));
+    assert_eq!(
+        row.decode::<IssueRunSettled>().unwrap(),
+        Some(fact("known").event)
+    );
     assert_eq!(publish(&store, fact("known")).await.unwrap(), row.reference);
     assert!(
         reader
@@ -566,24 +620,26 @@ async fn skipped_pages_advance_but_required_decode_failures_stop_only_their_read
     let pending = reader.pending(4).await.unwrap();
     let rows = &pending.events;
     assert_eq!(
-        rows[0].decode(required),
+        rows[0].decode::<IssueRunSettled>(),
         Err(EventDecodeError::UnsupportedVersion {
             position: rows[0].reference.position,
             version: 2,
         })
     );
-    for (row, kind) in [
-        (&rows[1], required),
-        (&rows[2], required),
-        (&rows[3], EventKind::AttemptClaimed),
-    ] {
+    for row in &rows[1..=2] {
         assert_eq!(
-            row.decode(kind),
+            row.decode::<IssueRunSettled>(),
             Err(EventDecodeError::InvalidPayload {
                 position: row.reference.position
             })
         );
     }
+    assert_eq!(
+        rows[3].decode::<AttemptClaimed>(),
+        Err(EventDecodeError::InvalidPayload {
+            position: rows[3].reference.position
+        })
+    );
     for key in ["future", "bad", "mismatch"] {
         assert!(matches!(
             publish(&store, fact(key)).await,
@@ -594,7 +650,7 @@ async fn skipped_pages_advance_but_required_decode_failures_stop_only_their_read
     let counter = store.events.subscribe(scope(), "count".into(), 1);
     let mut expected = START;
     for event in counter.pending(7).await.unwrap().events {
-        assert_eq!(event.decode(EventKind::CronExecutionRecorded), Ok(None));
+        assert_eq!(event.decode::<CronExecutionRecorded>(), Ok(None));
         assert!(
             counter
                 .acknowledge(expected, event.reference.position)

@@ -10,7 +10,7 @@ Contents:
 - **Session types**: `Session`, `User`, `ChannelType`, `SessionState`, `TriggerSource`, `CronTrigger`, `IssueTrigger`, `TriggerKind`, `Lineage`, `LineageKind`, `BackgroundNotificationState`, `BackgroundNotificationGroup`, `BackgroundNotificationDelivery`, `MAX_SESSION_TITLE_LEN`
 - **Memory types**: `MessageSource::RecalledMemory` (the framed recall-injection marker) + the `ChatMessage::recalled_memory` constructor
 - **Task types** (`task`): `Task`, `TaskStatus`, the `TASK_CREATE_TOOL_NAME` / `TASK_GET_TOOL_NAME` / `TASK_LIST_TOOL_NAME` / `TASK_UPDATE_TOOL_NAME` consts, and `TASK_MUTATING_TOOL_NAMES`
-- **[Business events](storage.md#business-event-log)** in [`event_log`](../../crates/model/src/event_log.rs) pair a scoped `EventFact` with a typed `BusinessEvent`. Its `Project`, `Work` and `Cron` variants wrap domain enums. Each supplies its own `EventKind` and `EventSubject`. `WorkId` and `AttemptId` distinguish a work item from one execution attempt. `EventRef` pairs the stable `EventId` with the database-local `EventPosition`.
+- **[Business events](storage.md#business-event-log)** in [`event_log`](../../crates/model/src/event_log.rs) use `EventFact<E>` to carry a domain payload with its scope, deduplication key, occurrence time and optional cause. `EventRef` pairs the stable `EventId` with the database-local `EventPosition`. `WorkId` and `AttemptId` distinguish a work item from one execution attempt.
 - **Control events**: `ControlEvent`, `ControlEventKind`
 - **Folder types**: `FolderId`, `FolderSummary`, `MAX_FOLDER_NAME_LEN`
 - **Agent-profile types**: `AgentProfileId`, `AgentFramework`, `BUILTIN_AGENT_PROFILE_ID`, `MAX_AGENT_PROFILE_NAME_CHARS`
@@ -34,30 +34,12 @@ Contents:
 
 ### Business event declarations
 
-Add each event once to [`business_events!`](../../crates/model/src/event_log.rs).
-The domain header names the outer variant, the payload enum and the stable
-producer. An entry under `Work(WorkEvent, "work")` looks like this.
-
-```rust
-InputAssigned => WorkInputAssigned(version = 1, subject = Work(work_id)) {
-    work_id: WorkId,
-    input_seq: u64,
-    source_event_id: EventId,
-}
-```
-
-This generates `WorkEvent::InputAssigned` and `EventKind::WorkInputAssigned`.
-`BusinessEvent::kind()` identifies the fact and `BusinessEvent::subject()`
-extracts the typed subject from the named field. The declaration must specify
-a positive version and a field compatible with the chosen `EventSubject`.
-The generated `EventKind` supplies `producer()`, `as_str()` and `schema_version()`
-to both [storage paths](storage.md#business-event-log).
-
-The indexed kind defaults to the Rust `EventKind` variant name. When renaming
-it, use `NewKind as "PreviousKind"` after the arrow to retain the stored name.
-Preserve JSON names separately with `#[serde(rename = "...")]` on the domain,
-payload variant or field. The SQLite tests check the persisted v1 names
-independently of the generated mappings.
+`EventFact<E>` is a data envelope. The [persistence contract](../../crates/store/src/event_log.rs)
+requires `E: Event` when appending a fact or decoding a row. Each domain
+defines its own payload and converts its typed ID to a shared `EventSubject`
+for publication and replay. A new domain can introduce a subject and payload
+without changing `model`. See [business event declarations](storage.md#declaring-an-event)
+for the stable names and versioning rules.
 
 ### The `<tool_output>` envelope lives here
 

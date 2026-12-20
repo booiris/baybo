@@ -5,8 +5,7 @@ use baybo_model::EventId;
 use baybo_model::event_log::{EventFact, EventPosition, EventRef, EventScope, EventSubject};
 use baybo_store::StorageError;
 use baybo_store::event_log::{
-    EventReplay, EventSubscription, LoggedEvent, MAX_EVENT_PAGE, PendingEvents, StoredEvent,
-    event_schema, subject_key,
+    Event, EventReplay, EventSubscription, LoggedEvent, MAX_EVENT_PAGE, PendingEvents, StoredEvent,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -52,15 +51,21 @@ const EVENT: RowDecoder<LoggedEvent> = RowDecoder {
         reason = "first production caller lands with Project settlement"
     )
 )]
-pub(super) fn append_in_tx(
+pub(super) fn append_in_tx<E: Event + PartialEq>(
     tx: &Transaction<'_>,
     proposed_id: EventId,
-    fact: &EventFact,
+    fact: &EventFact<E>,
 ) -> anyhow::Result<EventRef> {
     let occurred_at = to_us(fact.occurred_at);
-    let schema = event_schema(fact.event.kind());
-    let (subject_kind, subject_id) = subject_key(&fact.event.subject());
+    let subject = fact.event.subject();
     let payload = serde_json::to_string(&fact.event)?;
+    // Custom serde implementations can silently discard fields. A committed
+    // fact must decode to the value and subject used for a retry.
+    if !serde_json::from_str::<E>(&payload)
+        .is_ok_and(|decoded| decoded == fact.event && decoded.subject() == subject)
+    {
+        return Err(StorageError::Storage("event payload failed to round-trip".into()).into());
+    }
     let inserted = tx
         .query_row(
             r#"INSERT INTO event_log
@@ -71,12 +76,12 @@ pub(super) fn append_in_tx(
             params![
                 proposed_id.to_string(),
                 fact.scope.0,
-                schema.producer,
+                E::PRODUCER,
                 fact.dedup_key,
-                schema.kind,
-                schema.version,
-                subject_kind,
-                subject_id,
+                E::KIND,
+                E::VERSION,
+                subject.kind,
+                subject.id,
                 fact.cause.map(|id| id.to_string()),
                 occurred_at,
                 payload,
@@ -94,10 +99,10 @@ pub(super) fn append_in_tx(
     let mut stmt = tx
         .prepare("SELECT * FROM event_log WHERE scope = ?1 AND producer = ?2 AND dedup_key = ?3")?;
     let original =
-        EVENT.required(stmt.query(params![fact.scope.0, schema.producer, fact.dedup_key])?)?;
+        EVENT.required(stmt.query(params![fact.scope.0, E::PRODUCER, fact.dedup_key])?)?;
     if original.cause != fact.cause
         || to_us(original.occurred_at) != occurred_at
-        || original.decode(fact.event.kind()).ok().flatten().as_ref() != Some(&fact.event)
+        || !matches!(original.decode::<E>(), Ok(Some(event)) if event == fact.event)
     {
         return Err(StorageError::Conflict(format!(
             "different fact for event at position {}",
@@ -186,10 +191,7 @@ fn page(
            ORDER BY seq LIMIT ?4"#
     ))?;
     let rows = match subject {
-        Some(s) => {
-            let (kind, id) = subject_key(s);
-            stmt.query(params![scope.0, after.0, through.0, limit, kind, id])?
-        }
+        Some(s) => stmt.query(params![scope.0, after.0, through.0, limit, s.kind, s.id])?,
         None => stmt.query(params![scope.0, after.0, through.0, limit])?,
     };
     EVENT.complete(rows)

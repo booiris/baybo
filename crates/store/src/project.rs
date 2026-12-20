@@ -1,15 +1,40 @@
 //! Persistence interface for kanban projects and the issues on their board.
 
 use async_trait::async_trait;
-use baybo_model::event_log::IssueRunOutcome;
+use baybo_model::event_log::EventSubject;
 use baybo_model::{AgentProfileId, IssueEventId, IssueId, IssueRunId, ProjectId, SessionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::StorageError;
+use crate::event_log::domain_events;
 
 pub type Result<T> = std::result::Result<T, StorageError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueRunOutcome {
+    Done,
+    Failed,
+    Cancelled,
+}
+
+pub fn issue_run_subject(run_id: &IssueRunId) -> EventSubject {
+    EventSubject::new("issue_run", run_id)
+}
+
+domain_events! {
+    "project", issue_run_subject(run_id) {
+        IssueRunSettled(version = 1) {
+            project_id: ProjectId,
+            issue_id: IssueId,
+            run_id: IssueRunId,
+            timeline_id: IssueEventId,
+            outcome: IssueRunOutcome,
+        }
+    }
+}
 
 /// Which column an issue sits in. The set is fixed: entering
 /// [`IssueStatus::InProgress`] is the single execution trigger, so a
