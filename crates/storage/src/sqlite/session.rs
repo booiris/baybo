@@ -70,6 +70,14 @@ SELECT v.session_id, v.ordinal, v.created_at, v.role, v.content, v.source, v.pla
  ORDER BY v.session_id, v.ordinal
 "#;
 
+// SQLite needs the partial index predicate even when the bound key is nonempty.
+const PLATFORM_MSG_ORDINAL_SQL: &str = r#"
+    SELECT ordinal FROM session_messages
+     WHERE session_id = ?1 AND platform_msg_id = ?2
+       AND platform_msg_id <> ''
+     ORDER BY ordinal DESC LIMIT 1
+"#;
+
 fn lineage_kind_str(s: &Session) -> Option<&'static str> {
     s.lineage.as_ref().map(|l| match l.kind {
         LineageKind::Subagent => LINEAGE_KIND_SUBAGENT,
@@ -1317,10 +1325,7 @@ impl SessionStore for SqliteSessionStore {
                 move |conn| {
                     Ok(conn
                         .query_row(
-                            "SELECT ordinal FROM session_messages \
-                             WHERE session_id = ?1 AND platform_msg_id = ?2 \
-                             ORDER BY ordinal DESC \
-                             LIMIT 1",
+                            PLATFORM_MSG_ORDINAL_SQL,
                             rusqlite::params![sid, platform_msg_id],
                             |row| row.get::<_, i64>(0),
                         )
@@ -2544,6 +2549,27 @@ mod tests {
             "the conversation stays in the user's list"
         );
     }
+
+    #[test]
+    fn fresh_platform_msg_id_does_not_walk_the_session() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::sqlite::init_db(&mut conn).unwrap();
+        let rows = conn.execute(
+            r#"WITH RECURSIVE seq(n) AS (
+                   VALUES(0) UNION ALL SELECT n + 1 FROM seq WHERE n < 1023
+               )
+               INSERT INTO session_messages(session_id, ordinal, role, content, created_at, platform_msg_id)
+               SELECT 'chat', n, 'user', '[]', n, 'old-' || n FROM seq"#,
+            [],
+        ).unwrap();
+        let mut stmt = conn.prepare(PLATFORM_MSG_ORDINAL_SQL).unwrap();
+        let found = stmt.exists(["chat", "new"]).unwrap();
+        assert!(!found);
+        // Count SQLite instructions instead of timing a warm or cold cache.
+        let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        assert!((steps as usize) < rows, "{steps} VM steps for {rows} rows");
+    }
+
     #[tokio::test]
     async fn message_platform_msg_id_round_trips() {
         let tmpdir = tempfile::tempdir().unwrap();
@@ -3062,6 +3088,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(head, 3);
+
+        for (id, expected) in [
+            ("id-a", Some(0)),
+            ("id-b", Some(5)),
+            ("", None),
+            ("new", None),
+        ] {
+            assert_eq!(
+                store
+                    .find_message_ordinal_by_platform_msg_id(&session.id, id)
+                    .await
+                    .unwrap(),
+                expected,
+                "lookup {id:?} after compaction",
+            );
+        }
 
         assert!(
             store

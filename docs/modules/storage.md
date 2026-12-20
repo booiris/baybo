@@ -134,6 +134,14 @@ rendering decision keys on: `user`, `user_interjection`, `issue_brief`, `cron`,
 `user_interjection` renders as a genuine user turn — `ChatMessage::from_user`
 matches it alongside `user`), `platform_msg_id` (client send idempotency key — sync-redelivery dedup, optimistic-row reconciliation, and the outbox durability point lookup), `source_event_id` (nullable durable idempotency key for internal replayable events), and `superseded_by`.
 
+Subscribed sends and outbox recovery look up the newest ordinal for a
+client key. The covering index `idx_session_messages_platform_msg_id` on
+`(session_id, platform_msg_id, ordinal)` includes only nonempty keys.
+The lookup repeats `platform_msg_id <> ''` so SQLite can use the partial
+index even when the key is a bound parameter. The index permits duplicates
+because compaction may retain a key on both the original row and a copy.
+Superseded rows still prove durability.
+
 `source_event_id` is unique per session across the **full** transcript, including
 superseded rows. `append_session_message_idempotent` performs the row insert and
 key claim in one statement, returning `Inserted { ordinal }` or the original
