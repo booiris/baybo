@@ -115,9 +115,9 @@ Beyond those recorded gaps, planned work — all *todo*:
   to partition durable data.
 - **Attachment metadata** — the [media probe note](todo/blob-media-home.md)
   records when to reconsider which crate owns the probes.
-- **Shared business Event Log** — *design*. Commit business events with the
-  domain changes they describe. Support read-only replay and independent
-  consumers, starting with Personal Agent. See the [proposal](todo/event-log.md).
+- **Shared business Event Log** — *on a branch*. The [SQLite adapter](modules/storage.md#business-event-log)
+  supports transactional append, independent readers and read-only replay.
+  [Domain integration](todo/event-log.md#adoption-and-verification) starts with Project settlement.
 - **Crate-boundary enforcement** — *design*. The agent now uses
   `CronDeliveryLedger`. The remaining [CI check](todo/crate-boundary-gate.md)
   will flag new direct access to another domain's stores against a checked-in

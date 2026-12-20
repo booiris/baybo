@@ -162,9 +162,9 @@ channel WebSocket (sidecars use a dedicated HTTP blob side-channel).
 ## Business events and current state
 
 **Keep one authority for each fact. Derive history before adding storage.**
-This is a design rule for changes across Baybo. The [shared Event Log](todo/event-log.md)
-is proposed infrastructure. Existing modules still use their own durable records
-and in-process notifications.
+This is a design rule for changes across Baybo. The [shared Event Log](modules/storage.md#business-event-log)
+provides SQLite persistence and independent readers. Existing domains still
+use their own durable records and in-process notifications.
 
 Start a schema review with the question the caller needs answered.
 

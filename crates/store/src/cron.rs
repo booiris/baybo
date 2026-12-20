@@ -1,12 +1,28 @@
 use async_trait::async_trait;
+use baybo_model::event_log::EventSubject;
 use baybo_model::{
     CronExecution, CronJob, CronStatus, ExecutionOutcome, ExecutionStatus, SessionId,
 };
 use chrono::{DateTime, Utc};
 
 use crate::StorageError;
+use crate::event_log::domain_events;
 
 pub type Result<T> = std::result::Result<T, StorageError>;
+
+pub fn cron_job_subject(job_id: &str) -> EventSubject {
+    EventSubject::new("cron_job", job_id)
+}
+
+domain_events! {
+    "cron", cron_job_subject(job_id) {
+        CronExecutionRecorded(version = 1) {
+            job_id: String,
+            execution_id: String,
+            scheduled_fire_time: DateTime<Utc>,
+        }
+    }
+}
 
 /// Persistence interface for cron jobs and executions. Implemented by
 /// `baybo_storage::sqlite::SqliteCronStore`. The trait talks in the domain

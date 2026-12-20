@@ -1,14 +1,40 @@
 //! Persistence interface for kanban projects and the issues on their board.
 
 use async_trait::async_trait;
+use baybo_model::event_log::EventSubject;
 use baybo_model::{AgentProfileId, IssueEventId, IssueId, IssueRunId, ProjectId, SessionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::StorageError;
+use crate::event_log::domain_events;
 
 pub type Result<T> = std::result::Result<T, StorageError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueRunOutcome {
+    Done,
+    Failed,
+    Cancelled,
+}
+
+pub fn issue_run_subject(run_id: &IssueRunId) -> EventSubject {
+    EventSubject::new("issue_run", run_id)
+}
+
+domain_events! {
+    "project", issue_run_subject(run_id) {
+        IssueRunSettled(version = 1) {
+            project_id: ProjectId,
+            issue_id: IssueId,
+            run_id: IssueRunId,
+            timeline_id: IssueEventId,
+            outcome: IssueRunOutcome,
+        }
+    }
+}
 
 /// Which column an issue sits in. The set is fixed: entering
 /// [`IssueStatus::InProgress`] is the single execution trigger, so a
@@ -1056,10 +1082,16 @@ impl RunStatus {
     /// Whether this run is finished. Unsettled runs hold the per-issue
     /// dedupe slot and are what the boot sweep picks up.
     pub fn is_settled(self) -> bool {
-        matches!(
-            self,
-            RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled
-        )
+        self.outcome().is_some()
+    }
+
+    pub fn outcome(self) -> Option<IssueRunOutcome> {
+        match self {
+            Self::Held | Self::Queued | Self::Running => None,
+            Self::Done => Some(IssueRunOutcome::Done),
+            Self::Failed => Some(IssueRunOutcome::Failed),
+            Self::Cancelled => Some(IssueRunOutcome::Cancelled),
+        }
     }
 }
 
@@ -1293,6 +1325,20 @@ pub struct NewIssueRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_terminal_runs_have_settlement_outcomes() {
+        for status in [RunStatus::Held, RunStatus::Queued, RunStatus::Running] {
+            assert_eq!(status.outcome(), None);
+        }
+        for (status, outcome) in [
+            (RunStatus::Done, IssueRunOutcome::Done),
+            (RunStatus::Failed, IssueRunOutcome::Failed),
+            (RunStatus::Cancelled, IssueRunOutcome::Cancelled),
+        ] {
+            assert_eq!(status.outcome(), Some(outcome));
+        }
+    }
 
     #[test]
     fn comment_without_attachments_round_trips() {
