@@ -14,7 +14,7 @@ the execution determines what happens next.
 
 | Target | State at commit | Next step |
 | --- | --- | --- |
-| `CronTarget::Agent` (default) | `Pending` or `Skipped` | Send pending fires to the router, then mark dispatched. Recover pending snapshots on startup. |
+| `CronTarget::Agent` | `Pending` or `Skipped` | Send pending fires to the router, then mark dispatched. Recover pending snapshots on startup. |
 | `CronTarget::SuperAgent { work_id, schedule_revision }` | `Dispatched` | The log is the handoff. Work owns any later decision. |
 
 A Super Agent alarm skips Bash, Vault access, the trigger channel, session
@@ -69,14 +69,15 @@ See [the scheduler tests](../../crates/cron/src/scheduler.rs), including
 
 ### Rollout and rollback
 
-Upgrade readers first. [Ordinary rows](model.md#cron-targets) retain their
-original format and history is never backfilled. SQLite nests alarm snapshots
-under `targeted` because a legacy reader ignores unknown fields but requires
-a top-level schedule and prompt. Old binaries skip these unreadable rows on
-list scans and cannot service their deadlines. Keep a compatible reader for
-outstanding alarms, pause registration and transfer or pause commitments
-before a downgrade. Preserve executions and log positions. Never flatten an
-alarm into an ordinary job to restore compatibility.
+Jobs and executions share one [target format](model.md#cron-targets).
+Stop old writers and [prepare existing snapshots](storage.md#schema-baseline-and-migrations)
+before starting the new gateway. Old writers can omit the target on every
+insert or update. Startup performs no conversion or event backfill.
+
+Upgrade every reader before registering the first Super Agent alarm.
+An old binary can ignore the target and run an alarm as an ordinary prompt.
+Do not run it against a database containing Super Agent jobs or executions.
+Keep a target-aware binary available for rollback.
 
 ## Bash preflight for recurring jobs
 

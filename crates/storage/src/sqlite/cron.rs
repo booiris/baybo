@@ -29,38 +29,8 @@ impl SqliteCronStore {
     }
 }
 
-// Old readers ignore extra fields on a job. Nest event-only records so
-// those readers cannot accidentally deserialize one as an agent prompt.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(untagged)]
-enum Snapshot<T> {
-    Legacy(T),
-    Targeted { targeted: T },
-}
-
-fn encode<T: serde::Serialize>(value: &T, target: CronTarget) -> Result<String> {
-    let snapshot = match target {
-        CronTarget::Agent => Snapshot::Legacy(value),
-        CronTarget::SuperAgent { .. } => Snapshot::Targeted { targeted: value },
-    };
-    serde_json::to_string(&snapshot)
-        .map_err(|e| StorageError::Storage(format!("failed to serialize cron snapshot: {e}")))
-}
-
-fn decode<T: serde::de::DeserializeOwned>(
-    row: &rusqlite::Row<'_>,
-    target: impl Fn(&T) -> CronTarget,
-) -> anyhow::Result<T> {
-    let data: String = row.get("data")?;
-    match serde_json::from_str::<Snapshot<T>>(&data)? {
-        Snapshot::Legacy(value) if target(&value) == CronTarget::Agent => Ok(value),
-        Snapshot::Targeted { targeted } if !target(&targeted).uses_inference() => Ok(targeted),
-        _ => anyhow::bail!("cron target does not match snapshot format"),
-    }
-}
-
 fn job_from_row(row: &rusqlite::Row<'_>) -> anyhow::Result<CronJob> {
-    let mut job = decode(row, |job: &CronJob| job.target)?;
+    let mut job: CronJob = serde_json::from_str(&row.get::<_, String>("data")?)?;
     let deleted_us: Option<i64> = row.get("deleted_at")?;
     // The row-level `deleted_at` column is the source of truth — `delete` and
     // `restore` own it and `save` never writes it, so a caller holding a
@@ -85,7 +55,7 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> anyhow::Result<CronJob> {
 }
 
 fn execution_from_row(row: &rusqlite::Row<'_>) -> anyhow::Result<CronExecution> {
-    let mut exec = decode(row, |exec: &CronExecution| exec.target)?;
+    let mut exec: CronExecution = serde_json::from_str(&row.get::<_, String>("data")?)?;
     let status: String = row.get("status")?;
     // The row-level `status` column is the source of truth — `update_execution_status`
     // touches the column without rewriting `data`.
@@ -167,11 +137,13 @@ fn serialize_job(job: &CronJob) -> Result<String> {
         deleted_at: None,
         ..job.clone()
     };
-    encode(&job, job.target)
+    serde_json::to_string(&job)
+        .map_err(|e| StorageError::Storage(format!("failed to serialize cron job: {e}")))
 }
 
 fn serialize_execution(exec: &CronExecution) -> Result<String> {
-    encode(exec, exec.target)
+    serde_json::to_string(exec)
+        .map_err(|e| StorageError::Storage(format!("failed to serialize execution: {e}")))
 }
 
 fn stamp_fire(
@@ -730,7 +702,7 @@ mod tests {
     fn test_job(id: &str, user_id: &str, status: CronStatus) -> CronJob {
         let now = Utc::now();
         CronJob {
-            target: Default::default(),
+            target: CronTarget::Agent,
             preflight: None,
             id: id.to_string(),
             user_id: user_id.to_string(),
@@ -1735,11 +1707,8 @@ mod tests {
             let data: String = conn
                 .query_row(&format!("SELECT data FROM {table}"), [], |r| r.get(0))
                 .unwrap();
-            // Both legacy readers require top-level id, prompt and schedule.
             let value: serde_json::Value = serde_json::from_str(&data).unwrap();
-            assert!(value.get("id").is_none());
-            assert!(value.get("prompt").is_none());
-            assert!(value.get("schedule").is_none());
+            assert_eq!(value["target"], serde_json::to_value(job.target).unwrap());
             conn.execute(
                 &format!("UPDATE {table} SET data = ?1"),
                 [data.replace("super_agent_v1", "super_agent_v2")],
@@ -1757,41 +1726,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_cron_database_opens_without_backfill_and_publishes_new_ordinary_slots() {
+    async fn ordinary_snapshots_require_a_target_and_duplicate_slots_publish_once() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.db");
-        {
-            let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute_batch(r#"
-                CREATE TABLE cron_jobs (
-                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, status TEXT NOT NULL,
-                    next_trigger_at INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER,
-                    pinned INTEGER NOT NULL DEFAULT 0, builtin INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL
-                );
-                CREATE TABLE cron_executions (
-                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL, user_id TEXT NOT NULL,
-                    scheduled_fire_time INTEGER NOT NULL DEFAULT 0, triggered_at INTEGER NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending', completed_at INTEGER, notified_at INTEGER, data TEXT NOT NULL
-                );
-                INSERT INTO cron_jobs(id,user_id,status,next_trigger_at,data) VALUES ('job','owner','enabled',2000000,
-                    '{"id":"job","user_id":"owner","channel":"tui","title":"old","prompt":"ordinary",
-                      "schedule":{"kind":"cron","expr":"* * * * *"},"timezone":"UTC","status":"enabled",
-                      "next_trigger_at":"1970-01-01T00:00:02Z","created_at":"1970-01-01T00:00:00Z","updated_at":"1970-01-01T00:00:00Z"}');
-                INSERT INTO cron_executions(id,job_id,user_id,scheduled_fire_time,triggered_at,data) VALUES ('old','job','owner',1000000,1000000,
-                    '{"id":"old","job_id":"job","user_id":"owner","channel":"tui","prompt":"ordinary",
-                      "schedule":{"kind":"cron","expr":"* * * * *"},"status":"pending",
-                      "scheduled_fire_time":"1970-01-01T00:00:01Z","triggered_at":"1970-01-01T00:00:01Z"}');
-            "#).unwrap();
-        }
+        let path = dir.path().join("cron.db");
         let db = crate::Store::open(&path).await.unwrap();
         let replay = db.events.replay(cron_event_scope());
-        assert_eq!(replay.head().await.unwrap().0, 0);
-        let job = db.cron.get("job").await.unwrap().unwrap();
-        assert_eq!(job.target, CronTarget::Agent);
-        assert_eq!(
-            db.cron.load_execution("old").await.unwrap().target,
-            CronTarget::Agent
-        );
+        let job = test_job("job", "owner", CronStatus::Enabled);
+        db.cron.create(&job).await.unwrap();
         let exec = CronExecution::pending(&job, job.next_trigger_at.unwrap(), Utc::now());
         assert!(
             db.cron
@@ -1806,12 +1747,8 @@ mod tests {
             Err(StorageError::Conflict(_))
         ));
         assert_eq!(
-            db.cron
-                .list_executions_by_status(ExecutionStatus::Pending)
-                .await
-                .unwrap()
-                .len(),
-            2
+            db.cron.load_execution(&exec.id).await.unwrap().target,
+            CronTarget::Agent
         );
         let events = replay
             .read(Default::default(), replay.head().await.unwrap(), None, 10)
@@ -1826,6 +1763,31 @@ mod tests {
                 .execution_id,
             exec.id
         );
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for table in ["cron_jobs", "cron_executions"] {
+            let kind: String = conn
+                .query_row(
+                    &format!("SELECT json_extract(data, '$.target.kind') FROM {table}"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(kind, "agent_v1");
+            conn.execute(
+                &format!("UPDATE {table} SET data = json_remove(data, '$.target')"),
+                [],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            db.cron.get(&job.id).await,
+            Err(StorageError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            db.cron.load_execution(&exec.id).await,
+            Err(StorageError::Corrupt { .. })
+        ));
     }
 
     #[tokio::test]

@@ -44,11 +44,11 @@ for the stable names and versioning rules.
 ### Cron targets
 
 `CronJob.target` is copied into `CronExecution.target` by `CronExecution::pending`.
-An absent field means `CronTarget::Agent`, omitted when writing ordinary rows.
+Both snapshots require a top-level `target`. Ordinary fires use `{"kind":"agent_v1"}`.
 The event-only target uses `{"kind":"super_agent_v1","work_id":"<ULID>","schedule_revision":7}`.
 The revision is a `u64` owned by the scheduling work item. The tag version
 and schedule revision evolve independently of the business event version.
-Unknown tags, null and incomplete targets fail decoding. Only the execution
+Missing, null, unknown and incomplete targets fail decoding. Only the execution
 snapshot determines the [handoff](cron.md#durable-handoff-to-super-agent).
 The target stays out of create and patch requests and the public Cron DTOs.
 

@@ -119,12 +119,10 @@ impl CronSchedule {
     }
 }
 
-/// Only a missing target implies a legacy agent fire. New routes carry a
-/// version in their tag so unsupported versions fail decoding.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// A required, versioned destination for a job and each execution snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum CronTarget {
-    #[default]
     #[serde(rename = "agent_v1")]
     Agent,
     #[serde(rename = "super_agent_v1")]
@@ -158,7 +156,6 @@ pub struct CronJob {
     pub title: String,
     /// When this job fires. See [`CronSchedule`] for the two variants.
     pub schedule: CronSchedule,
-    #[serde(default, skip_serializing_if = "CronTarget::uses_inference")]
     pub target: CronTarget,
     /// Instruction for agent fires. Event-only targets can leave it empty.
     pub prompt: String,
@@ -457,7 +454,6 @@ pub struct CronExecution {
     #[serde(default)]
     pub timezone: String,
     pub schedule: CronSchedule,
-    #[serde(default, skip_serializing_if = "CronTarget::uses_inference")]
     pub target: CronTarget,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -619,7 +615,7 @@ mod tests {
 
     fn job_with_tz(tz: &str) -> CronJob {
         CronJob {
-            target: Default::default(),
+            target: CronTarget::Agent,
             preflight: None,
             id: "cj-fmt".to_string(),
             user_id: "u-1".to_string(),
@@ -667,7 +663,7 @@ mod tests {
     #[test]
     fn serde_round_trip_cron() {
         let job = CronJob {
-            target: Default::default(),
+            target: CronTarget::Agent,
             preflight: None,
             id: "cj-1".to_string(),
             user_id: "u-1".to_string(),
@@ -705,7 +701,7 @@ mod tests {
     fn serde_round_trip_at() {
         let fire_at = Utc::now();
         let job = CronJob {
-            target: Default::default(),
+            target: CronTarget::Agent,
             preflight: None,
             id: "cj-at".to_string(),
             user_id: "u-1".to_string(),
@@ -753,14 +749,18 @@ mod tests {
     }
 
     #[test]
-    fn targets_default_only_when_absent_and_preserve_the_fire_revision() {
+    fn snapshots_require_an_explicit_versioned_target() {
         let mut job = job_with_tz("UTC");
-        let legacy = serde_json::to_value(&job).unwrap();
-        assert!(legacy.get("target").is_none());
-        assert_eq!(
-            serde_json::from_value::<CronJob>(legacy).unwrap().target,
-            CronTarget::Agent
-        );
+        let ordinary = CronExecution::pending(&job, Utc::now(), Utc::now());
+        let mut definition = serde_json::to_value(&job).unwrap();
+        let mut snapshot = serde_json::to_value(&ordinary).unwrap();
+        assert_eq!(definition["target"], serde_json::json!({"kind":"agent_v1"}));
+        assert_eq!(snapshot["target"], definition["target"]);
+        definition.as_object_mut().unwrap().remove("target");
+        snapshot.as_object_mut().unwrap().remove("target");
+        assert!(serde_json::from_value::<CronJob>(definition).is_err());
+        assert!(serde_json::from_value::<CronExecution>(snapshot).is_err());
+
         let work_id = WorkId::new();
         job.target = CronTarget::SuperAgent {
             work_id,
@@ -836,11 +836,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_execution_row_deserializes_with_empty_delivery_ledger() {
-        // Rows persisted before the ledger existed must load, and must not
-        // look like they are awaiting delivery (no `completed_at`).
+    fn execution_without_a_delivery_ledger_is_not_awaiting_delivery() {
         let json = r#"{
             "id":"ce-old","job_id":"cj-old","user_id":"u-1","channel":"tui",
+            "target":{"kind":"agent_v1"},
             "schedule":{"kind":"at","time":"2025-01-01T00:00:00Z"},
             "prompt":"x",
             "scheduled_fire_time":"2025-01-01T00:00:00Z",

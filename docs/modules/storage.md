@@ -415,6 +415,14 @@ An empty title preserves the prompt preview. Use `UTC` for jobs that predate
 timezones and `false` for fire sessions that predate `trigger.conversation`.
 Store explicit project rules, blob read tokens, deck sizes and cost reasons.
 
+Cron jobs and executions require an explicit [target](model.md#cron-targets).
+For a database that only ever held ordinary Cron jobs, stop old writers
+and back up the database. Set the top-level `target` to `{"kind":"agent_v1"}`
+where it is missing in `cron_jobs.data` and `cron_executions.data`, including
+recycled jobs and historical executions. Verify every row before upgrading.
+For any database with experimental alarms, preserve each original work ID
+and revision. Never infer an execution's target from the current job.
+
 Issue run Turn inputs require `briefed_at`. Before switching binaries, stop
 old writers and back up the database. For settled runs whose original brief
 time was never recorded, use the Turn creation time as an approximation.
@@ -518,11 +526,9 @@ producer. The conditional ledger update, timeline entry and event share
 one transaction. Existing settlements are not backfilled.
 [Cron execution recording](cron.md#durable-handoff-to-super-agent) publishes
 `CronExecutionRecorded` v1 in the conditional insert transaction. Existing
-executions have no backfill. The `cron_jobs.data` and `cron_executions.data`
-columns retain the ordinary snapshot layout and wrap event-only snapshots
-under `targeted` to prevent silent inference on downgrade. No DDL or rewrite
-of existing rows is required. The [rollout constraints](cron.md#rollout-and-rollback)
-apply before enabling registration.
+executions have no event backfill. The `cron_jobs.data` and `cron_executions.data`
+columns store the model snapshots directly. The [rollout constraints](cron.md#rollout-and-rollback)
+apply before enabling registration or rolling back.
 
 The Super Agent adapter publishes Work events when called. Gateway dispatch
 and [additional producers](../todo/event-log.md#adoption-and-verification)
