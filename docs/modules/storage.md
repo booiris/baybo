@@ -460,6 +460,13 @@ complete at insertion and store 1.
 
 ### Super Agent work
 
+Worker roots use the existing session trigger discriminator and a typed
+`work_id` in the trigger payload. An upsert involving a Worker leaves the
+existing row intact so a racing Chat insert cannot replace the binding.
+Search and both dream candidate scans exclude these roots. A Worker Turn
+uses the existing input and final result storage, including payload
+offloading. No new columns, migrations or transcript copies are required.
+
 [`SqliteWorkStore`](../../crates/storage/src/sqlite/super_agent.rs) implements
 [`WorkStore`](../../crates/store/src/work.rs) for [Super Agent](super-agent.md).
 `work_items` is a strict table keyed by `(scope, work_id)`. All current

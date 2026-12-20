@@ -105,6 +105,31 @@ Use [cancellation and exit confirmation](turn.md#cancellation-and-exit-confirmat
 before releasing an execution slot. Chat `/stop` logs an unconfirmed exit
 and retains its bounded best-effort control-event anchoring behavior.
 
+### Restricted native Worker
+
+[Worker](../../crates/agent/src/runtime/worker.rs) is an on-demand executor for
+[claimed Work](super-agent.md#native-execution-and-step-06-handoff). The Turn
+guard serializes the single read-only inference. The Worker creates or
+verifies its own native root inside the guard. The normal Actor refuses
+hydration before restoring messages. The chat loop also refuses this input or
+trigger, and ToolExecutor refuses the trigger before looking up a tool.
+
+Every attempt constructs a new bounded brief from the goal, ordered frozen
+inputs and optional granted project summary. Each read checks the active
+claim and live policy. No model-directed lookup exists. A fresh policy check
+precedes the provider call and result write. Compacted transcript rows,
+persona files, skills, memory, tool approvals and background jobs have no
+path into this context. There is no transcript append, automatic compaction,
+push, title pass or progress observer. NeedInput ends the Turn.
+
+The built-in native profile takes the current default client from the live
+pool. One call fits every nonzero claim limit, including on a free plan.
+There is no repair loop or provider fallback in the Worker. Assembly must
+use the normal CostManager hooks. Step and LLM span use the ordinary scopes
+with session, Turn, span attribution and token counts. Input messages,
+output, tool arguments, reasoning and provider errors stay out of Trace.
+Cancellation races the read and inference futures inside the Turn scope.
+
 ### SpanRecorder lock strategy
 
 `SpanRecorder` exposes short-lived `begin_step`/`end_step` and `begin_span`/`end_span` (closed with a `LifecycleOutcome`). `AgentLoop` and `ToolExecutor` must never hold locks while waiting for LLM calls or tool execution.

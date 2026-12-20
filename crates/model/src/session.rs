@@ -155,15 +155,23 @@ pub enum TriggerSource {
     /// follow-up sees what the same agent did last time — and never listed
     /// in the chat surface: its transcript belongs to the issue.
     Issue(IssueTrigger),
+    SuperAgentWork {
+        work_id: crate::WorkId,
+    },
 }
 
 impl TriggerSource {
+    pub fn is_worker(&self) -> bool {
+        matches!(self, Self::SuperAgentWork { .. })
+    }
+
     /// Kind discriminator for this trigger.
     pub fn kind(&self) -> TriggerKind {
         match self {
             TriggerSource::User => TriggerKind::User,
             TriggerSource::Cron(_) => TriggerKind::Cron,
             TriggerSource::Issue(_) => TriggerKind::Issue,
+            Self::SuperAgentWork { .. } => TriggerKind::SuperAgentWork,
         }
     }
 
@@ -172,14 +180,14 @@ impl TriggerSource {
         match self {
             TriggerSource::Issue(issue) => Some(&issue.project_id),
             TriggerSource::Cron(cron) => cron.project_id.as_ref(),
-            TriggerSource::User => None,
+            Self::User | Self::SuperAgentWork { .. } => None,
         }
     }
 
     fn cron(&self) -> Option<&CronTrigger> {
         match self {
             Self::Cron(cron) => Some(cron),
-            Self::User | Self::Issue(_) => None,
+            Self::User | Self::Issue(_) | Self::SuperAgentWork { .. } => None,
         }
     }
 
@@ -200,7 +208,7 @@ impl TriggerSource {
         match self {
             TriggerSource::User => true,
             TriggerSource::Cron(_) => self.is_cron_conversation(),
-            TriggerSource::Issue(_) => false,
+            Self::Issue(_) | Self::SuperAgentWork { .. } => false,
         }
     }
 
@@ -218,7 +226,7 @@ impl TriggerSource {
     pub fn can_pin_its_own_llm(&self) -> bool {
         match self {
             TriggerSource::User | TriggerSource::Cron(_) => true,
-            TriggerSource::Issue(_) => false,
+            Self::Issue(_) | Self::SuperAgentWork { .. } => false,
         }
     }
 
@@ -226,7 +234,7 @@ impl TriggerSource {
     pub fn issue(&self) -> Option<&IssueTrigger> {
         match self {
             Self::Issue(issue) => Some(issue),
-            Self::User | Self::Cron(_) => None,
+            Self::User | Self::Cron(_) | Self::SuperAgentWork { .. } => None,
         }
     }
 
@@ -277,6 +285,7 @@ pub enum TriggerKind {
     Spawned,
     /// Work on a project board. See docs/todo/kanban.md.
     Issue,
+    SuperAgentWork,
 }
 
 impl TriggerKind {
@@ -286,6 +295,7 @@ impl TriggerKind {
             Self::Cron => "cron",
             Self::Spawned => "spawned",
             Self::Issue => "issue",
+            Self::SuperAgentWork => "super_agent_work",
         }
     }
 }

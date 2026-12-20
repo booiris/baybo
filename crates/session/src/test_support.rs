@@ -117,6 +117,9 @@ impl SessionStore for MemorySessionStore {
         // Flat columns are owned by targeted setters; preserve them across
         // stale actor saves.
         if let Some(existing) = data.get(&session.id) {
+            if existing.trigger.is_worker() || session.trigger.is_worker() {
+                return Ok(());
+            }
             to_store.hidden = existing.hidden;
             to_store.pinned = existing.pinned;
             to_store.archived = existing.archived;
@@ -571,6 +574,9 @@ impl SessionStore for MemorySessionStore {
             .iter()
             .filter_map(|(id, log)| {
                 let session = sessions.get(id);
+                if session.is_some_and(|s| s.trigger.is_worker() || s.trigger.is_issue_session()) {
+                    return None;
+                }
                 let watermark = cursors.get(id).copied();
                 let live = log.iter().filter(|m| !m.compaction_inserted);
                 // Mirrors the sqlite arms: an ordinal cursor once the

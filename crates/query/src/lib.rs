@@ -186,6 +186,7 @@ pub enum SessionKind {
     /// Work on a project board. Browsable in the trace viewer; never in
     /// the chat surface.
     Issue,
+    SuperAgentWork,
 }
 
 fn derive_session_kind(session: &Session) -> SessionKind {
@@ -199,6 +200,7 @@ fn derive_session_kind(session: &Session) -> SessionKind {
     match session.trigger {
         baybo_model::TriggerSource::Cron(_) => SessionKind::Cron,
         baybo_model::TriggerSource::Issue(_) => SessionKind::Issue,
+        baybo_model::TriggerSource::SuperAgentWork { .. } => SessionKind::SuperAgentWork,
         baybo_model::TriggerSource::User => SessionKind::User,
     }
 }
@@ -229,7 +231,10 @@ fn turn_input_text(input: &TurnInput) -> Option<String> {
                 .and_then(serde_json::Value::as_str)
                 .and_then(truncate_title_text);
         }
-        TurnInput::Compact | TurnInput::Resume(_) | TurnInput::AskSettlement => None,
+        TurnInput::SuperAgentRun(_)
+        | TurnInput::Compact
+        | TurnInput::Resume(_)
+        | TurnInput::AskSettlement => None,
     }?;
 
     let text = blocks
@@ -655,7 +660,10 @@ impl QueryApi {
             |r| r.id.to_string(),
             Step::from_row,
         );
-        Ok(TurnDetail { turn, steps })
+        Ok(TurnDetail {
+            turn: turn.into_public(),
+            steps,
+        })
     }
 
     // ── 4. load_step ───────────────────────────────────────────
@@ -1321,7 +1329,7 @@ impl QueryApi {
                 step_blocks.truncate(pos + 1);
             }
             turns.push(ReplayTurn {
-                turn,
+                turn: turn.into_public(),
                 steps: step_blocks,
             });
             if Some(turn_id) == truncate_after_turn {
@@ -1371,6 +1379,12 @@ impl QueryApi {
 
         let (session_messages, supersede_watermark): (Vec<SessionMessageRow>, Option<i64>) =
             match since_ordinal {
+                _ if summaries
+                    .iter()
+                    .any(|turn| turn.origin == TriggerKind::SuperAgentWork) =>
+                {
+                    (Vec::new(), None)
+                }
                 // The incremental page holds only a suffix, so the watermark
                 // needs its own (indexed MAX) query.
                 Some(since) => {
@@ -1485,7 +1499,7 @@ impl QueryApi {
             .ok_or_else(|| QueryError::NotFound(format!("turn {turn_id}")))?;
         let step_blocks = self.load_step_tree_for_turn(turn_id).await?;
         Ok(TurnTrace {
-            turn,
+            turn: turn.into_public(),
             steps: step_blocks,
         })
     }
@@ -3150,6 +3164,73 @@ mod tests {
         );
         let live = api.list_active_subagents(&parent).await.unwrap();
         assert_eq!(live, vec![active_child]);
+    }
+
+    #[tokio::test]
+    async fn worker_body_is_private_on_every_trace_export() {
+        let store = Arc::new(MemSessionStore::default());
+        let mut session = make_session("worker");
+        session.trigger = TriggerSource::SuperAgentWork {
+            work_id: baybo_model::WorkId::new(),
+        };
+        store.save(&session).await.unwrap();
+        let lifecycle = Arc::new(TurnLifecycle::new(Arc::new(MemoryTurnStore::new())));
+        let turn = lifecycle
+            .start_turn(
+                session.id.clone(),
+                session.trigger.kind(),
+                TurnInput::Compact,
+                None,
+            )
+            .await
+            .unwrap();
+        lifecycle.start(&turn.id).await.unwrap();
+        lifecycle
+            .complete(
+                &turn.id,
+                baybo_turn::TurnOutput::Structured {
+                    value: serde_json::json!({"body":"private"}),
+                },
+            )
+            .await
+            .unwrap();
+        let api = QueryApi::new(
+            store,
+            lifecycle.clone(),
+            Arc::new(MemoryTraceStore::new()),
+            Arc::new(MemoryCostStore::default()),
+        );
+        assert!(
+            api.load_turn(&turn.id)
+                .await
+                .unwrap()
+                .turn
+                .final_result
+                .is_none()
+        );
+        assert!(
+            api.load_turn_trace(&turn.id)
+                .await
+                .unwrap()
+                .turn
+                .final_result
+                .is_none()
+        );
+        assert!(
+            api.replay(&session.id, None).await.unwrap().turns[0]
+                .turn
+                .final_result
+                .is_none()
+        );
+        assert!(
+            lifecycle
+                .get(&turn.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .final_result
+                .is_some()
+        );
     }
 
     #[tokio::test]

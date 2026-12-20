@@ -388,6 +388,9 @@ impl AgentActor {
 
     /// Run the actor's message processing loop.
     async fn run(mut self, mut mailbox: mailbox::MailboxReceiver<AgentMessage>) {
+        if self.durable.session.trigger.is_worker() {
+            return;
+        }
         let session_id = self.durable.session.id.clone();
         info!(session_id = %session_id, "agent actor started");
 

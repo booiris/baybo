@@ -1081,7 +1081,7 @@ async fn list_sessions(
     let visible: Vec<Session> = scoped
         .into_iter()
         .filter(|s| query.include_hidden || !s.hidden)
-        .filter(|s| !s.trigger.is_issue_session())
+        .filter(|s| !s.trigger.is_issue_session() && !s.trigger.is_worker())
         .filter(|s| query.include_cron || !s.trigger.is_private_cron_session())
         .collect();
     // One grouped scan for every per-session aggregate the sidebar
@@ -3058,6 +3058,9 @@ async fn create_or_load_chat_session(
         }
         return Ok(existing);
     }
+    if sid.has_worker_prefix() {
+        return Err(GatewayError::NotFound(format!("chat session {session_id}")));
+    }
 
     let binding = resolve_agent_binding(state, requested_agent_id.as_deref()).await?;
     state
@@ -3156,7 +3159,7 @@ async fn load_scoped_chat_session(
         .await
         .map_err(|e| GatewayError::Internal(format!("load session: {e}")))?
         .ok_or_else(not_found)?;
-    if session.channel != chat_list_channel(authed) {
+    if session.trigger.is_worker() || session.channel != chat_list_channel(authed) {
         return Err(not_found());
     }
     Ok((sid, session))
@@ -3321,7 +3324,9 @@ pub(crate) fn broadcast_session_list_stale(state: &AdminState, channel: &Channel
 /// session is reached through its card and transcript, never through the
 /// global chat list.
 pub(crate) fn is_excluded_from_global_chat(session: &Session) -> bool {
-    session.trigger.is_issue_session() || session.trigger.is_private_cron_session()
+    session.trigger.is_worker()
+        || session.trigger.is_issue_session()
+        || session.trigger.is_private_cron_session()
 }
 
 async fn transcript_attachments(

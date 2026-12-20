@@ -142,8 +142,8 @@ impl Router {
     /// write tier refuses one agent's writes into another's — so a single
     /// fire could only ever tend whichever agent it happened to run as. The
     /// pass is therefore per agent: each fire is bound to that agent and is
-    /// shown only its own conversations. (Shown, not granted — the
-    /// transcript resolver enforces nothing; see `SessionTranscriptReader`.)
+    /// shown only its own conversations. The transcript resolver excludes
+    /// Worker roots but shares ordinary sessions across agents.
     /// They share one job, one schedule and one cron group, so what the user
     /// sees is still a single pass.
     ///
@@ -1177,7 +1177,7 @@ async fn resolve_origin(
             return None;
         }
     };
-    if session.trigger.is_private_cron_session() {
+    if session.trigger.is_worker() || session.trigger.is_private_cron_session() {
         return None;
     }
     Some(session)

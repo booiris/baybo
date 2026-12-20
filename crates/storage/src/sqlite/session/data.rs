@@ -38,10 +38,19 @@ struct StateRef<'a> {
     extra: &'a HashMap<String, Value>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerTrigger {
+    work_id: baybo_model::WorkId,
+}
+
 pub(super) fn encode(session: &Session) -> serde_json::Result<(&'static str, String)> {
     let json = match &session.trigger {
         TriggerSource::User => SessionData::encode_with(session, &Empty {}),
         TriggerSource::Cron(cron) => SessionData::encode_with(session, cron),
+        TriggerSource::SuperAgentWork { work_id } => {
+            SessionData::encode_with(session, &WorkerTrigger { work_id: *work_id })
+        }
         TriggerSource::Issue(issue) => SessionData::encode_with(session, issue),
     }?;
     Ok((session.trigger.kind().as_str(), json))
@@ -52,6 +61,11 @@ fn decode_data(kind: &str, json: &str) -> serde_json::Result<SessionData> {
         TriggerKind::User => SessionData::decode_with(json, |Empty {}| TriggerSource::User),
         TriggerKind::Cron => SessionData::decode_with(json, TriggerSource::Cron),
         TriggerKind::Issue => SessionData::decode_with(json, TriggerSource::Issue),
+        TriggerKind::SuperAgentWork => {
+            SessionData::decode_with(json, |WorkerTrigger { work_id }| {
+                TriggerSource::SuperAgentWork { work_id }
+            })
+        }
         TriggerKind::Spawned => Err(serde::de::Error::custom(
             "spawned sessions inherit their root trigger",
         )),

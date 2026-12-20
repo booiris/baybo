@@ -41,9 +41,20 @@ The same `User` has independent sessions on different channels. Sessions are key
 
 ### Trigger and lineage are orthogonal
 
-`Session.trigger: TriggerSource` records the **business source** that started this session (`User`, `Cron(CronTrigger)`, or `Issue(IssueTrigger)`). `Session.lineage: Option<Lineage>` records the **parent relationship** when the session was spawned from another (`Subagent`).
+`Session.trigger: TriggerSource` records the **business source** that started this session (`User`, `Cron(CronTrigger)`, `Issue(IssueTrigger)`, or `SuperAgentWork { work_id }`). `Session.lineage: Option<Lineage>` records the **parent relationship** when the session was spawned from another (`Subagent`).
 
 A spawned session's `trigger` is **inherited from the root** session (so a subagent spawned by a cron-triggered session has `trigger = Cron(...)`), making "is this work cron-driven?" an O(1) field read. `Lineage` separately records the direct parent.
+
+### Worker sessions
+
+`worker_root` takes the durable session ID allocated at Work creation.
+It binds the built-in native agent on an internal channel and verifies the
+root, Work, owner and agent on reentry. Ordinary get-or-create rejects
+reserved new IDs and persisted Worker triggers, including legacy IDs.
+Spawn, model changes, chat history and the virtual transcript reader
+exclude Worker roots independently of visibility flags. The restricted
+[executor](agent.md#restricted-native-worker) rebuilds its brief on each
+claim and never persists it to the conversation.
 
 ### Root-session ancestry
 

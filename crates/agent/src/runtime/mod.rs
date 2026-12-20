@@ -23,3 +23,4 @@ pub mod subagent_spawner;
 pub mod title;
 pub mod tool_executor;
 pub mod virtual_read;
+pub mod worker;

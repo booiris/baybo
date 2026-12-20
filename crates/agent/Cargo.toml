@@ -10,6 +10,7 @@ doctest = false
 test-support = []
 
 [dependencies]
+baybo-super-agent = { workspace = true }
 baybo-cron = { workspace = true }
 baybo-model = { workspace = true }
 baybo-human-ask = { workspace = true }

@@ -84,6 +84,9 @@ impl Router {
         // turn. Recognised before the rate-limit / cost gate so a stop always
         // lands. No `get_or_create`: nothing to stop on a session with no actor.
         if is_stop_command(&incoming.message.content) {
+            self.session_manager
+                .ensure_not_worker(&SessionId::from(session_id.as_str()))
+                .await?;
             // Carry the command text + send time so the persisted control events
             // record what the user did and when.
             self.handle_stop(
@@ -737,6 +740,28 @@ mod tests {
             _trigger_tx: trigger_tx,
             _response_rx: response_rx,
         }
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_chat_slash_stop_and_batches_even_without_a_reserved_prefix() {
+        let mut f = fixture(20, LeakDetector::new());
+        let sid = incoming("ordinary").message.session_id;
+        f.sessions
+            .worker_root(&sid, baybo_model::WorkId::new(), "owner")
+            .await
+            .unwrap();
+        for cmd in ["hello", "/compact", "/model", "/stop"] {
+            let mut input = incoming(cmd);
+            input.message.content = text(cmd);
+            assert!(f.router.route_incoming(input).await.is_err());
+        }
+        assert!(
+            f.router
+                .route_incoming_batch(vec![incoming("a"), incoming("b")])
+                .await
+                .is_err()
+        );
+        assert!(f.mailboxes.lock().is_empty());
     }
 
     /// The gate-rejection un-record, at the Router seam it lives on: the

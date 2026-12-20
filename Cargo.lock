@@ -394,6 +394,7 @@ dependencies = [
  "baybo-storage",
  "baybo-store",
  "baybo-subagent",
+ "baybo-super-agent",
  "baybo-tools",
  "baybo-trace",
  "baybo-turn",

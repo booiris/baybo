@@ -344,6 +344,11 @@ it registers.
 
 ### Gateway DTOs and shared model types
 
+Administrative trace labels include `super_agent_work` and
+`super_agent_run`. Turn DTOs withhold Worker output. Chat attachment,
+subscription and push exclude Worker roots. No public Worker dispatcher
+is installed.
+
 Route handlers call the manager `pub async fn` methods directly
 (`SessionManager`, `TurnLifecycle`, `CronScheduler`,
 `TraceStore`, `SkillRegistry`, `ToolRegistry`) and serialise into DTOs

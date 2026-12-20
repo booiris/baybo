@@ -48,6 +48,13 @@ display title and span and token counts are computed only for the chosen page.
 
 The trace-browser listing must scale with page size, not total history. Everything needed pre-pagination — has-turns, latest turn's `status_kind`, turn count — comes from one session scan plus one grouped `TurnStore::session_turn_stats` query. Per-session aggregates that need further store reads (the full latest `TurnStatus`, span counts via `TraceStore::trace_counts_by_turn`, token totals via `CostStore::query_session`) run for the returned page only. The row title prefers `Session.title`; untitled rows derive a one-line, `MAX_SESSION_TITLE_LEN`-bounded fallback from the earliest text-bearing turn input already loaded for the page, so the list does not read full transcripts. Span counting never materialises span `data` blobs — those inline LLM/tool payloads run to hundreds of KB each, and the listing needs only the number.
 
+### Worker visibility
+
+Worker sessions appear as `super_agent_work` in administrative traces.
+Turn detail, turn trace and replay (including CLI export) project Turns
+through `Turn::into_public` so private Worker results stay in storage.
+The overview omits Worker transcript rows.
+
 ### Trace trees assemble from batched reads
 
 `load_turn_trace` / `replay` / `load_step` build their `steps → spans → events` trees from grouped store queries — `TraceStore::list_spans_by_turn` (one JOIN through `steps`) and `TraceStore::list_span_events_for_spans` (one IN-list query for exactly the spans missing inline events) — and group in memory. Per-step / per-span store round-trips are off the table: a large turn's tree is a fixed handful of queries, not O(steps + spans) pool checkouts.

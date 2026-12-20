@@ -32,6 +32,14 @@ Contents:
 
 ## Design Decisions
 
+### Worker roots
+
+`TriggerSource::SuperAgentWork { work_id }` identifies an independent Work
+root. Its `TriggerKind` serializes as `super_agent_work`. It has no project
+or cron identity and cannot host detached jobs or model pins. A reserved
+`SessionId::new_worker()` prefix prevents a client taking a new ID before
+dispatch. The stored trigger determines isolation on recovery.
+
 ### Business event declarations
 
 `EventFact<E>` is a data envelope. The [persistence contract](../../crates/store/src/event_log.rs)

@@ -2,8 +2,9 @@
 
 **Status.** Step 03 implements [Super Agent work](../modules/super-agent.md)
 on the [shared log](event-log.md). Step 04 has delivered the
-[shared Turn lifecycle](../modules/turn.md#delivery-and-ownership). The restricted
-Worker and the persistent scheduler still need integration.
+[shared Turn lifecycle](../modules/turn.md#delivery-and-ownership). Step 05 connects
+claims to the [restricted native Worker](../modules/super-agent.md#native-execution-and-step-06-handoff).
+Only tests dispatch it today. Step 06 adds persistent scheduling and recovery.
 
 This plan covers work that spans turns, the first Super Agent execution contract
 and the order of delivery for one workspace, one long-running Gateway and SQLite.

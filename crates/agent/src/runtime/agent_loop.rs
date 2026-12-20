@@ -525,6 +525,7 @@ fn memory_recall_query(input: &TurnInput) -> Option<Vec<ContentBlock>> {
         // A resume continues a turn that already recalled; its "input" is an
         // answer to an ask, not a fresh user instruction.
         TurnInput::Compact
+        | TurnInput::SuperAgentRun(_)
         | TurnInput::Spawned(_)
         | TurnInput::SubagentNotification(_)
         | TurnInput::CronNotification(_)
@@ -952,6 +953,10 @@ impl AgentLoop {
         // other turn (see `AgentActor::dispatch_cron_prompt`).
         cron_report: Option<crate::runtime::cron_report_turn::CronReportTurn>,
     ) -> anyhow::Result<OutgoingMessage> {
+        anyhow::ensure!(
+            !session.trigger.is_worker() && !matches!(turn_input, TurnInput::SuperAgentRun(_)),
+            "worker requires restricted dispatch"
+        );
         self.refresh_active_llm();
         // Memory recall query (and write eligibility) for this turn — `None`
         // for kinds that don't participate (Spawned / notification).

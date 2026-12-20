@@ -166,7 +166,13 @@ impl SessionManager {
         binding: Option<AgentBinding>,
     ) -> Result<Session> {
         if let Some(session) = self.store.get(session_id).await? {
+            if session.trigger.is_worker() {
+                return Err(SessionError::NotFound(format!("session {session_id}")));
+            }
             return Ok(session);
+        }
+        if session_id.has_worker_prefix() {
+            return Err(SessionError::InvalidArgument("reserved session id".into()));
         }
         self.create_bound_session(
             session_id.clone(),
@@ -176,6 +182,59 @@ impl SessionManager {
             binding,
         )
         .await
+    }
+
+    /// Bind a preallocated Work root or verify its durable identity on reentry.
+    pub async fn worker_root(
+        &self,
+        id: &SessionId,
+        work_id: baybo_model::WorkId,
+        owner: &str,
+    ) -> Result<Session> {
+        let trigger = TriggerSource::SuperAgentWork { work_id };
+        let channel = ChannelType::from("super_agent_worker");
+        let session = match self.store.get(id).await? {
+            Some(session) => session,
+            None => {
+                self.create_bound_session(
+                    id.clone(),
+                    User {
+                        id: owner.to_owned(),
+                        name: None,
+                        channel: channel.clone(),
+                    },
+                    channel.clone(),
+                    trigger.clone(),
+                    Some(AgentBinding {
+                        agent_id: baybo_model::AgentProfileId::builtin(),
+                        framework: baybo_model::AgentFramework::Baybo,
+                    }),
+                )
+                .await?
+            }
+        };
+        if session.trigger != trigger
+            || session.root_session_id != *id
+            || session.lineage.is_some()
+            || session.channel != channel
+            || session.user.id != owner
+            || !session.state.agent_id_or_builtin().is_builtin()
+            || session.state.agent_framework != Some(baybo_model::AgentFramework::Baybo)
+        {
+            return Err(SessionError::InvalidState("worker binding conflict".into()));
+        }
+        Ok(session)
+    }
+
+    pub async fn ensure_not_worker(&self, id: &SessionId) -> Result<()> {
+        let reserved = match self.get(id).await? {
+            Some(session) => session.trigger.is_worker(),
+            None => id.has_worker_prefix(),
+        };
+        if reserved {
+            return Err(SessionError::NotFound(format!("session {id}")));
+        }
+        Ok(())
     }
 
     /// Mint a brand-new session with an explicit `TriggerSource`. Used
@@ -214,6 +273,11 @@ impl SessionManager {
             TriggerSource::User => "",
             TriggerSource::Cron(_) => "cron-",
             TriggerSource::Issue(_) => "issue-",
+            TriggerSource::SuperAgentWork { .. } => {
+                return Err(SessionError::InvalidArgument(
+                    "worker requires a claim".into(),
+                ));
+            }
         };
         let id = if prefix.is_empty() {
             SessionId::new()
@@ -241,6 +305,9 @@ impl SessionManager {
         parent: &Session,
         lineage: baybo_model::Lineage,
     ) -> Result<Session> {
+        if parent.trigger.is_worker() {
+            return Err(SessionError::InvalidState("worker cannot spawn".into()));
+        }
         let prefix = match lineage.kind {
             baybo_model::LineageKind::Subagent => "subagent-",
         };
@@ -276,17 +343,6 @@ impl SessionManager {
             "spawned subagent session"
         );
         Ok(session)
-    }
-
-    async fn create_session_with_id(
-        &self,
-        id: SessionId,
-        user: User,
-        channel: ChannelType,
-        trigger: TriggerSource,
-    ) -> Result<Session> {
-        self.create_bound_session(id, user, channel, trigger, None)
-            .await
     }
 
     /// The one creation path. `binding` is applied to `SessionState` before
@@ -329,7 +385,14 @@ impl SessionManager {
         // writer's binding in place and this one silently loses. Returning the
         // struct we just built would hand the caller an agent that the next
         // hydration will not use; read back what actually persisted.
-        let stored = self.store.get(&session.id).await?.unwrap_or(session);
+        let stored = self
+            .store
+            .get(&session.id)
+            .await?
+            .ok_or_else(|| SessionError::NotFound(format!("session {}", session.id)))?;
+        if stored.trigger.is_worker() != session.trigger.is_worker() {
+            return Err(SessionError::InvalidState("worker binding conflict".into()));
+        }
         debug!(session_id = %stored.id, "created new session");
         Ok(stored)
     }
@@ -340,21 +403,7 @@ impl SessionManager {
         user: User,
         channel: ChannelType,
     ) -> Result<Session> {
-        if let Some(session) = self.store.get(session_id).await? {
-            // Idle sessions are NOT deleted on access. Deleting the
-            // session row would cascade to `session_messages` and
-            // strand the still-existing `turns` / `steps` / `spans`
-            // rows pointing at ordinals that get reused by the new
-            // lifetime — trace replay then hydrates LLM spans against
-            // a different epoch's transcript and shows misleading
-            // content. Treat the expiry timeout as an in-memory
-            // signal only (router/supervisor evict the actor); the
-            // persisted history stays intact.
-            debug!(session_id = %session_id, "returning existing session");
-            return Ok(session);
-        }
-        debug!(session_id = %session_id, "session not found, creating new session");
-        self.create_session_with_id(session_id.clone(), user, channel, TriggerSource::User)
+        self.get_or_create_with_agent(session_id, user, channel, None)
             .await
     }
 
@@ -393,15 +442,25 @@ impl SessionManager {
         Ok(sessions)
     }
 
+    async fn require_transcript(&self, id: &SessionId) -> Result<()> {
+        if self
+            .store
+            .get(id)
+            .await?
+            .is_none_or(|s| s.trigger.is_worker())
+        {
+            return Err(SessionError::NotFound(format!("session {id}")));
+        }
+        Ok(())
+    }
+
     /// Return the active transcript for the session — non-superseded
     /// rows of the append-only `session_messages` log, in order.
     /// Errors with `SessionError::NotFound` if the session itself
     /// does not exist; an existing session with no turns yet returns
     /// an empty vector.
     pub async fn history(&self, session_id: &SessionId) -> Result<Vec<ChatMessage>> {
-        if self.store.get(session_id).await?.is_none() {
-            return Err(SessionError::NotFound(format!("session {session_id}")));
-        }
+        self.require_transcript(session_id).await?;
         self.store
             .load_active_session_messages(session_id)
             .await
@@ -440,9 +499,7 @@ impl SessionManager {
         session_id: &SessionId,
         from_ordinal: i64,
     ) -> Result<Vec<StoredMessage>> {
-        if self.store.get(session_id).await?.is_none() {
-            return Err(SessionError::NotFound(format!("session {session_id}")));
-        }
+        self.require_transcript(session_id).await?;
         // The store's bound is exclusive; this one is inclusive, because
         // "start at message N" is what the caller has.
         self.store
@@ -474,9 +531,7 @@ impl SessionManager {
         before_ordinal: Option<i64>,
         limit: usize,
     ) -> Result<Vec<(i64, DateTime<Utc>, ChatMessage)>> {
-        if self.store.get(session_id).await?.is_none() {
-            return Err(SessionError::NotFound(format!("session {session_id}")));
-        }
+        self.require_transcript(session_id).await?;
         self.store
             .load_active_session_messages_tail(session_id, before_ordinal, limit)
             .await
@@ -495,9 +550,7 @@ impl SessionManager {
         after_ordinal: i64,
         limit: usize,
     ) -> Result<Vec<(i64, DateTime<Utc>, ChatMessage)>> {
-        if self.store.get(session_id).await?.is_none() {
-            return Err(SessionError::NotFound(format!("session {session_id}")));
-        }
+        self.require_transcript(session_id).await?;
         self.store
             .load_active_session_messages_since(session_id, after_ordinal, limit)
             .await
@@ -514,9 +567,7 @@ impl SessionManager {
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<(i64, DateTime<Utc>)>> {
-        if self.store.get(session_id).await?.is_none() {
-            return Err(SessionError::NotFound(format!("session {session_id}")));
-        }
+        self.require_transcript(session_id).await?;
         self.store
             .compaction_boundaries(session_id)
             .await
@@ -830,6 +881,7 @@ impl SessionManager {
         session_id: &SessionId,
         llm: Option<&LlmEntryName>,
     ) -> Result<()> {
+        self.ensure_not_worker(session_id).await?;
         let updated = self.store.set_last_llm(session_id, llm).await?;
         if !updated {
             return Err(SessionError::NotFound(format!("session {session_id}")));
@@ -843,6 +895,7 @@ impl SessionManager {
     /// [`baybo_store::SessionStore::set_last_model`]. Returns
     /// `Err(NotFound)` when the session id is unknown.
     pub async fn set_last_model(&self, session_id: &SessionId, model: Option<&str>) -> Result<()> {
+        self.ensure_not_worker(session_id).await?;
         let updated = self.store.set_last_model(session_id, model).await?;
         if !updated {
             return Err(SessionError::NotFound(format!("session {session_id}")));
@@ -859,6 +912,7 @@ impl SessionManager {
         session_id: &SessionId,
         effort: Option<&str>,
     ) -> Result<()> {
+        self.ensure_not_worker(session_id).await?;
         let updated = self.store.set_last_effort(session_id, effort).await?;
         if !updated {
             return Err(SessionError::NotFound(format!("session {session_id}")));
@@ -1274,6 +1328,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(orphan.state.agent_id, None);
+    }
+
+    #[tokio::test]
+    async fn worker_prefix_reserves_new_ids_but_preserves_existing_user_sessions() {
+        let store = Arc::new(MemorySessionStore::new());
+        let mgr = SessionManager::new(store.clone(), Arc::new(MemorySessionFolderStore::new()));
+        let id = SessionId::new_worker();
+        assert!(mgr.ensure_not_worker(&id).await.is_err());
+        assert!(
+            mgr.get_or_create(&id, test_user(), ChannelType::tui())
+                .await
+                .is_err()
+        );
+        let mut legacy = mgr
+            .create_session(test_user(), ChannelType::tui())
+            .await
+            .unwrap();
+        legacy.id = id.clone();
+        legacy.root_session_id = id.clone();
+        store.save(&legacy).await.unwrap();
+        mgr.ensure_not_worker(&id).await.unwrap();
+        assert_eq!(
+            mgr.get_or_create(&id, test_user(), ChannelType::tui())
+                .await
+                .unwrap()
+                .id,
+            id
+        );
     }
 
     #[tokio::test]

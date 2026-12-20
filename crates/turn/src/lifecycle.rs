@@ -191,11 +191,12 @@ impl TurnLifecycle {
             Ok(()) => Ok(None),
             Err(StorageError::Conflict(_)) => {
                 let existing = self.load_turn(&turn.id).await?;
-                if existing.session_id != turn.session_id
-                    || existing.parent_turn_id != turn.parent_turn_id
-                    || existing.origin != turn.origin
-                    || existing.input != turn.input
-                {
+                if !existing.matches_identity(
+                    &turn.session_id,
+                    turn.origin,
+                    turn.parent_turn_id,
+                    &turn.input,
+                ) {
                     return Err(TurnError::IdentityConflict(turn.id));
                 }
                 Ok(Some(existing))

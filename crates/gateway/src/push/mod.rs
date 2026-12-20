@@ -495,7 +495,8 @@ impl PushDispatcher {
     /// the user is already holding somewhere else. Scoped off the chat API's
     /// own channel so the two cannot drift.
     fn is_pushable_session(session: &baybo_model::Session) -> bool {
-        session.channel == crate::api::admin::chat::chat_list_channel(None)
+        !session.trigger.is_worker()
+            && session.channel == crate::api::admin::chat::chat_list_channel(None)
     }
 
     /// True iff this terminal event might buzz a phone: a successfully-
@@ -1264,6 +1265,11 @@ mod tests {
     /// chat API enforces.
     #[test]
     fn only_owner_pool_sessions_are_worth_a_push() {
+        let mut worker = session_on(baybo_model::ChannelType::owner());
+        worker.trigger = baybo_model::TriggerSource::SuperAgentWork {
+            work_id: baybo_model::WorkId::new(),
+        };
+        assert!(!PushDispatcher::is_pushable_session(&worker));
         assert!(PushDispatcher::is_pushable_session(&session_on(
             baybo_model::ChannelType::owner()
         )));
@@ -1301,6 +1307,7 @@ mod tests {
             TurnInputKind::Compact,
             TurnInputKind::Spawned,
             TurnInputKind::SubagentNotification,
+            TurnInputKind::SuperAgentRun,
             TurnInputKind::AskSettlement,
         ] {
             assert!(!PushDispatcher::should_dispatch(&event(

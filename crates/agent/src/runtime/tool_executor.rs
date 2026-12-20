@@ -892,6 +892,18 @@ impl ToolExecutor {
         via_invoke: bool,
         pre_execute: PreExecuteGate,
     ) -> ExecutedTool {
+        if session_trigger.is_worker() {
+            return ExecutedTool {
+                output: Err(ToolError::Denied {
+                    tool: tool_name.into(),
+                    reason: "worker cannot invoke registered tools".into(),
+                }
+                .into()),
+                approval: None,
+                abandoned: false,
+                handed_over: None,
+            };
+        }
         debug!(tool = tool_name, "executing tool");
 
         let registration = self.tool_registry.get_with_manifest(tool_name);
@@ -2281,33 +2293,45 @@ mod tests {
             channel: baybo_model::ChannelType::tui(),
         };
 
-        let executed = fixture
-            .executor
-            .execute(
-                CAPTURE_TOOL,
-                json!({}),
-                &session_id,
-                &fixture.trigger,
-                &fixture.agent,
-                &user,
-                &Arc::new(Mutex::new(Vec::new())),
-                &recorder,
-                &step,
-                None,
-                "tool-use-1".to_owned(),
-                None,
-                None,
-                idle_tokens(),
-                None,
-                None,
-                TurnBackground::NONE,
-                true,
-                ReadTracker::default(),
-                None,
-                false,
-                PreExecuteGate::Ask,
-            )
-            .await;
+        let execute = async |trigger: &baybo_model::TriggerSource| {
+            fixture
+                .executor
+                .execute(
+                    CAPTURE_TOOL,
+                    json!({}),
+                    &session_id,
+                    trigger,
+                    &fixture.agent,
+                    &user,
+                    &Arc::new(Mutex::new(Vec::new())),
+                    &recorder,
+                    &step,
+                    None,
+                    "tool-use-1".to_owned(),
+                    None,
+                    None,
+                    idle_tokens(),
+                    None,
+                    None,
+                    TurnBackground::NONE,
+                    true,
+                    ReadTracker::default(),
+                    None,
+                    false,
+                    PreExecuteGate::Ask,
+                )
+                .await
+        };
+        let worker = baybo_model::TriggerSource::SuperAgentWork {
+            work_id: baybo_model::WorkId::new(),
+        };
+        let denied = execute(&worker).await;
+        assert!(matches!(
+            denied.output.unwrap_err().downcast_ref::<ToolError>(),
+            Some(ToolError::Denied { .. })
+        ));
+        assert!(fixture.seen.lock().is_none());
+        let executed = execute(&fixture.trigger).await;
         assert!(executed.output.is_ok(), "the capture tool ran");
 
         let seen = fixture.seen.lock().clone().expect("the tool saw a context");

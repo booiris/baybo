@@ -47,21 +47,8 @@ impl SessionTranscript for crate::SessionManager {
 /// hands out so a recurring pass over a long-lived conversation renders only
 /// what is new to it. See [`Self::named_session`].
 ///
-/// **Access control: none beyond the path shape.** Any session may read any
-/// session's transcript.
-///
-/// This was own-session-only, and briefly same-person-only, and neither
-/// survived contact with real data: one human routinely holds several
-/// `user.id`s on a single channel — the gateway's chat path collapses to
-/// `owner` while a paired phone stamps its own `device-…` id, and the two
-/// interleave daily — so keying on the caller's identity denied the dream
-/// pass most of the very conversations it exists to consolidate. Identity is
-/// not a boundary this system can currently draw;
-/// see `docs/todo/user-identity.md`.
-///
-/// Nothing replaces it, because today there is nothing to separate: the
-/// deployment serves one person. Drawing the boundary again is part of
-/// modelling identity properly, not something to re-approximate here.
+/// The session manager excludes Worker roots, including compacted rows.
+/// Ordinary transcripts remain shared within the single-owner installation.
 pub struct SessionTranscriptReader {
     transcript: Arc<dyn SessionTranscript>,
     workspace: WorkspacePaths,

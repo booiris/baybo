@@ -640,6 +640,7 @@ pub fn spawn_turn_state_projector(
             tokio::select! {
                 _ = cancel_token.cancelled() => break,
                 recv = events.recv() => match recv {
+                    Ok(ev) if ev.kind == baybo_turn::TurnInputKind::SuperAgentRun => continue,
                     Ok(ev) => {
                         project_turn_state(&turn_lifecycle, &sessions, &response_tx, &ev.session_id)
                             .await
