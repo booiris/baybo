@@ -385,40 +385,96 @@ async fn skipped_pages_advance_but_required_decode_failures_stop_only_their_read
 }
 
 #[tokio::test]
-async fn legacy_file_upgrades_idempotently_and_preserves_history() {
+async fn adding_the_log_preserves_existing_sessions_and_does_not_backfill() {
+    use baybo_model::{ChannelType, ChatMessage, ContentBlock, User};
+    use baybo_session::SessionManager;
+
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch(
-            r#"CREATE TABLE search_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-               INSERT INTO search_meta VALUES ('fixture', 'preserved');"#,
-        )
-        .unwrap();
-    let store = Store::open(&path).await.unwrap();
-    let first = publish(&store, fact("1")).await.unwrap();
-    drop(store);
-    for _ in 0..2 {
+    let message = ChatMessage::user(vec![ContentBlock::Text("before upgrade".into())]);
+    let session_id = {
         let store = Store::open(&path).await.unwrap();
-        assert_eq!(publish(&store, fact("1")).await.unwrap(), first);
+        let sessions = SessionManager::new(store.session.clone(), store.session_folder.clone());
+        let user = User {
+            id: "owner".into(),
+            name: None,
+            channel: ChannelType::tui(),
+        };
+        let session = sessions
+            .create_session(user, ChannelType::tui())
+            .await
+            .unwrap();
+        store
+            .session
+            .append_session_message(&session.id, &message)
+            .await
+            .unwrap();
+        assert!(store.session.set_hidden(&session.id, true).await.unwrap());
+
+        // Reconstruct the supported pre-log schema without copying the baseline DDL.
         store
             .event_pool
-            .interact_write("test.append_only", |conn| {
+            .interact_write("test.pre_log_schema", |conn| {
                 let tx = conn.transaction()?;
-                let value: String = tx.query_row(
-                    "SELECT value FROM search_meta WHERE key = 'fixture'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                assert_eq!(value, "preserved");
-                assert!(
-                    tx.execute("UPDATE event_log SET kind = 'changed'", [])
-                        .is_err()
-                );
-                assert!(tx.execute("DELETE FROM event_log", []).is_err());
+                tx.execute_batch("DROP TABLE event_checkpoints; DROP TABLE event_log;")?;
+                tx.commit()?;
                 Ok(())
             })
             .await
             .unwrap();
+        session.id
+    };
+    let store = Store::open(&path).await.unwrap();
+    let count: i64 = store
+        .event_pool
+        .interact("test.no_backfill", |conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM event_log", [], |row| row.get(0))?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let first = publish(&store, fact("1")).await.unwrap();
+    let reader = |s: &Store| s.event_subscription(scope(), "reader".into(), 1);
+    assert!(
+        reader(&store)
+            .acknowledge(START, first.position)
+            .await
+            .unwrap()
+    );
+    drop(store);
+    for _ in 0..2 {
+        let store = Store::open(&path).await.unwrap();
+        let restored = store.session.get(&session_id).await.unwrap().unwrap();
+        assert!(restored.hidden);
+        let messages = store
+            .session
+            .load_active_session_messages(&session_id)
+            .await
+            .unwrap();
+        assert_eq!(messages.as_slice(), std::slice::from_ref(&message));
+        assert_eq!(publish(&store, fact("1")).await.unwrap(), first);
+        let pending = reader(&store).pending(1).await.unwrap();
+        assert_eq!(pending.checkpoint, first.position);
+        assert!(pending.events.is_empty());
     }
+}
+
+#[tokio::test]
+async fn committed_events_reject_updates_and_deletes() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().join("db")).await.unwrap();
+    publish(&store, fact("1")).await.unwrap();
+    store
+        .event_pool
+        .interact_write("test.append_only", |conn| {
+            let tx = conn.transaction()?;
+            assert!(
+                tx.execute("UPDATE event_log SET kind = 'changed'", [])
+                    .is_err()
+            );
+            assert!(tx.execute("DELETE FROM event_log", []).is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

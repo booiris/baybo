@@ -1,6 +1,7 @@
 # Baybo Work design and implementation plan
 
-**Status.** Work and Personal Agent are proposals. Step 04 has delivered the
+**Status.** Work and Personal Agent are proposals. Step 01 has a
+[branch implementation](event-log.md) and step 04 has delivered the
 [shared Turn lifecycle](../modules/turn.md#delivery-and-ownership). The restricted
 Worker and the persistent scheduler still need integration.
 
@@ -333,16 +334,14 @@ flowchart TB
 
 ### Phase 1 — Durable state and execution guarantees
 
-**01 Shared Event Log and independent cursors** can start immediately.
+**01 Shared Event Log and independent cursors** is implemented on a branch.
 
-- Implement the [log contract](event-log.md) in `model / store / storage`.
-  Support scoped, versioned events, transactional append, pagination by position
-  and object, conditional acknowledgment of contiguous progress and read-only
-  replay. Use [existing migrations](../modules/storage.md#schema-baseline-and-migrations)
-  for new and upgraded databases.
-- Run two consumers at different speeds, pause one and restart. Test key
-  conflicts, concurrent append, rollback, replay without side effects, repeated
-  opening of old databases and unknown versions.
+- Steps 02 and 03 reuse the [SQLite append operation](../modules/storage.md#publishing-inside-a-domain-write)
+  in the transaction that changes domain state. The [log contract](../modules/storage.md#business-event-log)
+  covers scoped readers, acknowledgements and read-only replay.
+- The [file-backed tests](../../crates/storage/src/sqlite/event_log/tests.rs)
+  cover concurrent append, key conflicts, rollback, upgrades, unknown versions,
+  two independent readers across restarts and replay without moving their checkpoints.
 
 **02 Project produces the first live event** depends on 01 and can run alongside 03.
 

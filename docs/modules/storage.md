@@ -12,10 +12,14 @@ Its job is:
   `ChannelSessionStore`, `ChannelBotStore`, `ChannelPairingStore`,
   `DeviceStore`, `SkillRiskStore`, `AgentProfileStore`, `ProjectStore`,
   `DeckCardStore`, `HumanAskStore`) via sqlite
+- Provide [scoped business event readers](#business-event-log) and an append
+  operation for SQLite adapters inside their existing write transactions
 - Provide `Store` for dependency injection
 - Manage database schema initialization
 
-Because the trait contracts and their row/DTO types live in `baybo-store` (a leaf over `baybo-model`), `baybo-storage` no longer depends on any of the domain crates whose stores it implements — its normal dependencies are `baybo-store`, `baybo-model`, and `baybo-workspace`, whose path constants name the blob subdirectory on the `Store::open` path. `baybo-workspace` is itself a leaf with no `baybo-*` dependencies, so it opens no edge into a domain. `baybo-turn` and `baybo-trace` stay on as `dev-dependencies` alone, so the sqlite round-trip tests can build the rich `Turn` / `Step` / `Span` types and call their `to_row` / `from_row` helpers. Domain crates depend on `baybo-store` to *call* a store; the assembly layer wires in `baybo-storage`.
+Domain crates depend on `baybo-store` for persistence contracts. The assembly
+layer wires in `baybo-storage` and passes each caller the port it needs.
+See [dependency constraints](#constraints) for the test-only domain dependencies.
 
 ## Design Decisions
 
@@ -89,6 +93,7 @@ sqlite/blob.rs            → impl BlobStore                            (trait +
 sqlite/session_folder.rs  → impl SessionFolderStore                   (trait + SessionFolderRow from baybo-store)
 sqlite/task.rs            → impl TaskStore                            (trait + TaskPatch from baybo-store)
 sqlite/device.rs          → impl DeviceStore                          (trait + DeviceRow / DeviceStatus from baybo-store)
+sqlite/event_log.rs       → impl EventReplay and EventSubscription    (scoped ports from baybo_store::event_log)
 sqlite/agent_profile.rs   → impl AgentProfileStore                    (trait + AgentProfileRow / AgentProfileUpdate from baybo-store)
 sqlite/project.rs         → impl ProjectStore                         (trait + ProjectRow / IssueRow / IssueRunRow / IssueEventRow and their update/new types from baybo-store)
 sqlite/deck.rs            → impl DeckCardStore                        (trait + DeckCardRow / DeckSnapshotRow / DeckLayoutEntry / DeckSize from baybo-store; deck_cards + latest-N-pruned deck_snapshots)
@@ -448,11 +453,20 @@ complete at insertion and store 1.
 
 ### Business event log
 
-The [shared log](../todo/event-log.md) records facts that need ordered recovery
-or independent readers. The domain still owns its current state, authorization
-and conditional writes. This layer has a test producer. Production coverage
+The shared log records facts that need ordered recovery or independent readers.
+The domain owns its current state, authorization and conditional writes.
+Only the [test producer](../../crates/storage/src/sqlite/event_log/tests.rs)
+publishes events today. [Production coverage](../todo/event-log.md#adoption-and-verification)
 starts when each domain adopts the append operation. There is no backfill.
 
+On a fresh database or one that meets the [SQLite baseline](#schema-baseline-and-migrations),
+`init_db` creates the two tables with `CREATE TABLE IF NOT EXISTS`. This adds
+no columns to existing tables and leaves session rows and transcripts intact.
+Older layouts still require the offline preparation described in the baseline.
+
+Each [`EventFact`](../../crates/model/src/event_log.rs) identifies the scope,
+producer, deduplication key, kind, schema version and subject. It records the
+occurrence time, optional cause ID and sanitized JSON payload.
 `event_log.seq` orders committed events within one workspace database. Start
 at zero and use the returned positions. Other scopes and duplicate inserts
 can leave gaps. Neither `occurred_at` (Unix µs) nor the ULID `event_id` orders
@@ -460,8 +474,7 @@ the feed. Use the ID for causes and downstream idempotency. The scope and
 subject indexes support ordered scans. Update and delete triggers guard
 history. `event_checkpoints` stores the independent acknowledgement of each
 `(scope, consumer, subscription_version)`. Facts alone cannot tell which
-readers processed them. Both tables are additive in `init_db` for fresh and
-existing files. No existing column changes.
+readers processed them.
 
 #### Publishing inside a domain write
 
@@ -495,14 +508,17 @@ pub(super) fn append_in_tx(
    Reuse the original time on retries. The domain condition remains responsible
    for preventing duplicate domain effects.
 
-The [test producer `decide`](../../crates/storage/src/sqlite/event_log/tests.rs)
-shows a conditional update, append and a fallible follow-up write. Run
+The first production caller should remove the temporary `expect(dead_code)`
+on `append_in_tx`. The test producer `decide` shows a conditional update,
+append and a fallible follow-up write. Run
 `cargo nextest run -p baybo-storage sqlite::event_log` for the file-backed examples.
 
 #### Reading and acknowledging
 
-Assembly authorizes a scope and hands out only the resulting
+Assembly must authorize the scope before handing out a
 [`baybo_store::event_log`](../../crates/store/src/event_log.rs) port.
+Both readers return all producers and event kinds in that scope. Subject and
+kind filters select facts within it and confer no authority.
 `Store::event_subscription(scope, consumer, version)` binds a live reader.
 Use a nonempty consumer and positive subscription version. A new key starts
 at zero. To activate a live rule later, persist the activation boundary in
@@ -553,6 +569,9 @@ notifications.
 
 ### Deletion policy
 
+The [business event log](#business-event-log) is append-only. Advancing a
+checkpoint leaves the event available to other readers and to replay.
+
 For tables that are deletable, deletion is a plain `DELETE FROM` except for
 the cases below: no generic tombstone convention, no implicit revival
 semantics. Sessions are not in this category, and neither is `human_asks`, which is never deleted (see above). The one cadence-driven retention
@@ -586,7 +605,7 @@ CREATE TRIGGER IF NOT EXISTS agent_profiles_team_is_insert_only
     BEGIN SELECT RAISE(ABORT, '…'); END;
 ```
 
-This policy trigger earns its place by guarding the one column a *human* typed into prose that is already stored: `@dev-1` in a comment resolves through this row and nothing else. (The other schema triggers are mechanical `content_payloads.ref_count` maintenance.) It fires on the value, not on the column being mentioned, so a write-back of the same membership passes and `remove_from_team`'s `deleted_at` stamp never touches it. It is installed after the migration loop so a future additive migration may introduce a column used by an index or trigger before that schema object is created.
+This policy trigger earns its place by guarding the one column a *human* typed into prose that is already stored: `@dev-1` in a comment resolves through this row and nothing else. It fires on the value, not on the column being mentioned, so a write-back of the same membership passes and `remove_from_team`'s `deleted_at` stamp never touches it. It is installed after the migration loop so a future additive migration may introduce a column used by an index or trigger before that schema object is created.
 
 It is also half of an invariant that SQL alone cannot hold. The display name the handle was derived from is frozen in the same way and for the same reason, but it is a line in the agent's own `IDENTITY.md` — there is no name column here to constrain, deliberately (see [`agent-profiles.md`](agent-profiles.md)). That half is enforced inside the one writer of that file in each crate that has one; this is the half a trigger can keep.
 
@@ -595,8 +614,10 @@ It is also half of an invariant that SQL alone cannot hold. The display name the
 
 ## Constraints
 
-- Normal dependencies are `baybo-store` (trait contracts + row/DTO types), `baybo-model` (domain types), and `baybo-workspace` (path constants — a leaf with no `baybo-*` deps of its own, so it introduces no domain edge) — no domain crate; reverse edges from any domain crate back to `baybo-storage` do not exist. `baybo-turn` / `baybo-trace` are `dev-dependencies` only (round-trip tests)
-- Exposes trait objects externally, not concrete backend types
+- Production workspace dependencies are `baybo-store` for contracts, `baybo-model`
+  for shared types and `baybo-workspace` for paths. Tests also use `baybo-session`
+  for session fixtures and `baybo-turn` and `baybo-trace` for row round trips.
+- The `Store` bundle exposes trait objects. The `sqlite` module also exposes concrete adapters.
 - Assumes upper layers have already sanitized data before persistence
 
 ## Collaboration
@@ -607,5 +628,5 @@ It is also half of an invariant that SQL alone cannot hold. The display name the
 | `store`                                  | Owns every `*Store` trait contract + its row/DTO types; `storage` implements them and takes no domain dependency beyond this crate (+ `model`, + the `workspace` path leaf) |
 | `model` / `trace` / `turn`               | Provide domain types the sqlite impls round-trip (`trace` / `turn` are `dev-dependencies` only, for the round-trip tests) |
 | `context`                                | Owns `ContextManager`; pure in-memory                                                     |
-| `session`                                | Owns the `SessionManager` facade and calls `SessionStore` (whose trait lives in `baybo-store`); `storage` does **not** depend on `session` |
+| `session`                                | Owns the `SessionManager` facade and calls `SessionStore` from `baybo-store`. Storage tests use the manager to create persisted sessions. |
 | `agent`                                  | Injects stores into managers (TurnLifecycle, etc.); re-exports SessionManager |
