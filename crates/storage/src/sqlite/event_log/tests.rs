@@ -438,6 +438,60 @@ async fn all_event_kinds_round_trip_with_their_indexed_subjects() {
         assert_eq!(page[0].decode(kind).unwrap(), Some(fact.event));
         after = saved.position;
     }
+
+    store
+        .events
+        .pool
+        .interact("test.v1_names", assert_v1_names)
+        .await
+        .unwrap();
+}
+
+fn assert_v1_names(conn: &mut Connection) -> anyhow::Result<()> {
+    let mut stmt = conn.prepare(
+        r#"SELECT e.producer, e.kind, e.schema_version, e.subject_kind,
+                  domain.key AS domain_tag, variant.key AS variant_tag
+           FROM event_log e, json_each(e.payload) domain, json_each(domain.value) variant
+           ORDER BY e.seq"#,
+    )?;
+    let mut rows = stmt.query([])?;
+    for (producer, kind, subject, domain, variant) in [
+        (
+            "project",
+            "IssueRunSettled",
+            "issue_run",
+            "Project",
+            "IssueRunSettled",
+        ),
+        ("work", "WorkInputAssigned", "work", "Work", "InputAssigned"),
+        ("work", "AttemptClaimed", "work", "Work", "AttemptClaimed"),
+        ("work", "AttemptEnded", "work", "Work", "AttemptEnded"),
+        ("work", "WorkCompleted", "work", "Work", "Completed"),
+        (
+            "work",
+            "NotificationRequested",
+            "work",
+            "Work",
+            "NotificationRequested",
+        ),
+        (
+            "cron",
+            "CronExecutionRecorded",
+            "cron_job",
+            "Cron",
+            "ExecutionRecorded",
+        ),
+    ] {
+        let row = rows.next()?.unwrap();
+        assert_eq!(row.get::<_, String>("producer")?, producer);
+        assert_eq!(row.get::<_, String>("kind")?, kind);
+        assert_eq!(row.get::<_, u32>("schema_version")?, 1);
+        assert_eq!(row.get::<_, String>("subject_kind")?, subject);
+        assert_eq!(row.get::<_, String>("domain_tag")?, domain);
+        assert_eq!(row.get::<_, String>("variant_tag")?, variant);
+    }
+    assert!(rows.next()?.is_none());
+    Ok(())
 }
 
 #[tokio::test]

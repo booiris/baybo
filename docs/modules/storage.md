@@ -466,7 +466,9 @@ Older layouts still require the offline preparation described in the baseline.
 
 Each [`EventFact`](../../crates/model/src/event_log.rs) carries a scope,
 deduplication key, occurrence time, optional cause ID and one `BusinessEvent`.
-The variant determines the producer, kind, schema version and indexed subject.
+The [event declaration](model.md#business-event-declarations) determines the
+producer, kind, schema version and indexed subject. Append and decode share the
+generated kind metadata through `baybo_store::event_log::event_schema`.
 The SQLite adapter serializes the enum into the JSON payload. The v1 format
 uses externally tagged domain and event variants. Preserve these tags and
 field names when renaming Rust items. A breaking payload change requires a

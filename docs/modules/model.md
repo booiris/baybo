@@ -32,6 +32,33 @@ Contents:
 
 ## Design Decisions
 
+### Business event declarations
+
+Add each event once to [`business_events!`](../../crates/model/src/event_log.rs).
+The domain header names the outer variant, the payload enum and the stable
+producer. An entry under `Work(WorkEvent, "work")` looks like this.
+
+```rust
+InputAssigned => WorkInputAssigned(version = 1, subject = Work(work_id)) {
+    work_id: WorkId,
+    input_seq: u64,
+    source_event_id: EventId,
+}
+```
+
+This generates `WorkEvent::InputAssigned` and `EventKind::WorkInputAssigned`.
+`BusinessEvent::kind()` identifies the fact and `BusinessEvent::subject()`
+extracts the typed subject from the named field. The declaration must specify
+a positive version and a field compatible with the chosen `EventSubject`.
+The generated `EventKind` supplies `producer()`, `as_str()` and `schema_version()`
+to both [storage paths](storage.md#business-event-log).
+
+The indexed kind defaults to the Rust `EventKind` variant name. When renaming
+it, use `NewKind as "PreviousKind"` after the arrow to retain the stored name.
+Preserve JSON names separately with `#[serde(rename = "...")]` on the domain,
+payload variant or field. The SQLite tests check the persisted v1 names
+independently of the generated mappings.
+
 ### The `<tool_output>` envelope lives here
 
 `wrap_tool_output` sits beside the `TOOL_OUTPUT_{OPEN,CLOSE}_PREFIX` constants

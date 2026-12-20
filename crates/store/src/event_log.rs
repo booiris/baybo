@@ -11,7 +11,6 @@ use crate::StorageError;
 use crate::error::EventDecodeError;
 
 pub const MAX_EVENT_PAGE: usize = 256;
-const WORK: &str = "work";
 
 /// Stable column values shared by producers and readers.
 pub struct EventSchema {
@@ -21,26 +20,17 @@ pub struct EventSchema {
 }
 
 pub fn event_schema(kind: EventKind) -> EventSchema {
-    let (producer, kind) = match kind {
-        EventKind::IssueRunSettled => ("project", "IssueRunSettled"),
-        EventKind::WorkInputAssigned => (WORK, "WorkInputAssigned"),
-        EventKind::AttemptClaimed => (WORK, "AttemptClaimed"),
-        EventKind::AttemptEnded => (WORK, "AttemptEnded"),
-        EventKind::WorkCompleted => (WORK, "WorkCompleted"),
-        EventKind::NotificationRequested => (WORK, "NotificationRequested"),
-        EventKind::CronExecutionRecorded => ("cron", "CronExecutionRecorded"),
-    };
     EventSchema {
-        producer,
-        kind,
-        version: 1,
+        producer: kind.producer(),
+        kind: kind.as_str(),
+        version: kind.schema_version(),
     }
 }
 
 pub fn subject_key(subject: &EventSubject) -> (&'static str, String) {
     match subject {
         EventSubject::IssueRun(id) => ("issue_run", id.to_string()),
-        EventSubject::Work(id) => (WORK, id.to_string()),
+        EventSubject::Work(id) => ("work", id.to_string()),
         EventSubject::CronJob(id) => ("cron_job", id.clone()),
     }
 }
