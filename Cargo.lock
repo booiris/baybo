@@ -622,6 +622,7 @@ dependencies = [
  "baybo-model",
  "baybo-process",
  "baybo-security",
+ "baybo-storage",
  "baybo-store",
  "baybo-tools",
  "chrono",

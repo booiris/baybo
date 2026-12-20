@@ -358,11 +358,11 @@ converted before running this version.
 
 Fields difficult to fully structure (`SessionState.extra`, `Turn.input` / `Turn.final_result`) are stored as JSON. The trace stack stores the entire entity as a JSON `data` blob; queryable fields (`turn_id`, `step_id`, `started_at`, `ended_at`) surface as `GENERATED ALWAYS AS (json_extract(...)) VIRTUAL` columns SQLite keeps in lockstep with `data` automatically — no two-side write contract for the storage layer to enforce. The security requirement still applies: values must already be sanitized before persistence.
 
-For scheduled fires, `CronStore::record_execution_if_job_unchanged` checks the
-source job's schedule/lifecycle columns and `updated_at` version, then inserts
-the execution in one immediate transaction — so a stale pre-edit snapshot
-cannot record an execution carrying superseded prompt/title/timezone; a later
-tick retries from the current row.
+For manual and scheduled fires, `CronStore::record_execution_if_job_unchanged`
+checks the job's lifecycle, slot, target and `updated_at` against the snapshot.
+The execution, event and optional `CronFire` supplied by `baybo-cron` share
+one immediate transaction. With `None`, the job stays untouched even if the
+execution time differs from the planned slot. A stale snapshot writes nothing.
 
 ### Large JSON payloads use online zstd storage
 
@@ -414,6 +414,14 @@ Comments still omit empty attachments. Cron jobs require a title and timezone.
 An empty title preserves the prompt preview. Use `UTC` for jobs that predate
 timezones and `false` for fire sessions that predate `trigger.conversation`.
 Store explicit project rules, blob read tokens, deck sizes and cost reasons.
+
+Cron jobs and executions require an explicit [target](model.md#cron-targets).
+For a database that only ever held ordinary Cron jobs, stop old writers
+and back up the database. Set the top-level `target` to `{"kind":"agent_v1"}`
+where it is missing in `cron_jobs.data` and `cron_executions.data`, including
+recycled jobs and historical executions. Verify every row before upgrading.
+For any database with experimental alarms, preserve each original work ID
+and revision. Never infer an execution's target from the current job.
 
 Issue run Turn inputs require `briefed_at`. Before switching binaries, stop
 old writers and back up the database. For settled runs whose original brief
@@ -516,6 +524,12 @@ The domain owns its current state, authorization and conditional writes.
 [Project settlement](project.md#observing-a-run) is the first production
 producer. The conditional ledger update, timeline entry and event share
 one transaction. Existing settlements are not backfilled.
+[Cron execution recording](cron.md#durable-handoff-to-super-agent) publishes
+`CronExecutionRecorded` v1 in the conditional insert transaction. Existing
+executions have no event backfill. The `cron_jobs.data` and `cron_executions.data`
+columns store the model snapshots directly. The [rollout constraints](cron.md#rollout-and-rollback)
+apply before enabling registration or rolling back.
+
 The Super Agent adapter publishes Work events when called. Gateway dispatch
 and [additional producers](../todo/event-log.md#adoption-and-verification)
 remain pending.

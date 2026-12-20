@@ -3685,6 +3685,7 @@ async fn one_shot_cron_result_lands_in_the_scheduling_conversation() {
 
     // The execution ledger, as the waiter leaves it just before delivering.
     let turn = baybo_model::CronJob {
+        target: baybo_model::CronTarget::Agent,
         preflight: None,
         id: "cj-dinner".into(),
         user_id: harness.session.user.id.clone(),
@@ -3713,7 +3714,7 @@ async fn one_shot_cron_result_lands_in_the_scheduling_conversation() {
     assert!(
         harness
             .cron_store
-            .record_execution_if_job_unchanged(&execution, &turn)
+            .record_execution_if_job_unchanged(&execution, &turn, None)
             .await
             .expect("record execution")
     );
@@ -3851,6 +3852,7 @@ async fn replayed_cron_result_does_not_duplicate_the_notification() {
         .expect("append fire reply");
 
     let turn = baybo_model::CronJob {
+        target: baybo_model::CronTarget::Agent,
         preflight: None,
         id: "cj-1".into(),
         user_id: harness.session.user.id.clone(),
@@ -3875,7 +3877,7 @@ async fn replayed_cron_result_does_not_duplicate_the_notification() {
     assert!(
         harness
             .cron_store
-            .record_execution_if_job_unchanged(&execution, &turn)
+            .record_execution_if_job_unchanged(&execution, &turn, None)
             .await
             .unwrap()
     );
@@ -4072,6 +4074,7 @@ async fn a_cron_notification_that_cannot_be_persisted_is_not_marked_delivered() 
     let origin_id = harness.session.id.clone();
 
     let turn = baybo_model::CronJob {
+        target: baybo_model::CronTarget::Agent,
         preflight: None,
         id: "cj-1".into(),
         user_id: harness.session.user.id.clone(),
@@ -4096,7 +4099,7 @@ async fn a_cron_notification_that_cannot_be_persisted_is_not_marked_delivered() 
     assert!(
         harness
             .cron_store
-            .record_execution_if_job_unchanged(&execution, &turn)
+            .record_execution_if_job_unchanged(&execution, &turn, None)
             .await
             .unwrap()
     );
