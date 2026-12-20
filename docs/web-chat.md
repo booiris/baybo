@@ -331,9 +331,11 @@ composition first.
 
 ### Enter to send, Shift+Enter newline, textarea auto-grow
 
-`handleComposerKey` (~line 1741): a bare **Enter** (no Shift) calls `e.preventDefault()` and, if the trimmed draft is non-empty or any attachment is `ready`, calls `form.requestSubmit()` — firing `handleSend`, which decides send vs. park. **Shift+Enter** falls through to the textarea default and inserts a newline. Tab/Arrow keys feed slash-completion and input-history (separate section); Tab never moves focus out of the composer.
+`ComposerTextarea` leaves key events with the IME while it is composing. Otherwise `handleComposerKey` intercepts **Enter** and calls `form.requestSubmit()` if the trimmed draft is non-empty or any attachment is ready. `handleSend` decides whether to send or park the message. **Shift+Enter** inserts a newline. Tab and the arrow keys control slash completion and input history.
 
-The textarea is `rows={1}` and auto-grows in a `useLayoutEffect` keyed on `composer` (~line 1222): it resets `height` to `auto`, then sets it to `min(scrollHeight, 200)` px — single-line when idle, growing to a 200px cap for multi-paragraph drafts, then internal scroll. The placeholder reads `Message Baybo…  (Shift+Enter for newline)` when connected, else `Waiting for connection…`.
+Chat and project comments share `components/ComposerTextarea.tsx`. The textarea grows from one line to 200px, then scrolls. Browsers with `field-sizing: content` handle this during layout. Only the fallback resets the height and measures `scrollHeight` on each edit.
+
+Each edit, including intermediate pinyin, updates the controlled draft immediately. `SessionSidebar` and `ThreadRows` are memoized so those edits skip the conversation list and transcript. Keep their callbacks and the tool source context stable across draft changes. The loading indicator, queued messages and pending questions render outside `ThreadRows`.
 
 The textarea's third event is `onPaste` → `handleComposerPaste`, which turns a pasted image or file into a staged attachment; it lives with the rest of the attachment plumbing below (§ Attachments).
 

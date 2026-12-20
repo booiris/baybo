@@ -20,6 +20,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ToolCallHeader, ToolSourceContext, type ToolSource } from './chat/ToolCallDetail';
 import { ModalDialog } from '../components/ModalDialog';
 import { Button } from '../components/Button';
+import { ComposerTextarea } from '../components/ComposerTextarea';
 import { IconButton } from '../components/IconButton';
 import { uuid } from '../uuid';
 import ReactMarkdown, { type Components, type Options } from 'react-markdown';
@@ -577,6 +578,10 @@ export function ChatPage() {
   const navigate = useNavigate();
   const client = useAdminClient();
   const { baseUrl, token: adminToken } = useAuth();
+  const toolSource = useMemo(
+    () => (sessionId === undefined ? undefined : { client, sessionId }),
+    [client, sessionId],
+  );
   const queueStore = useQueueStore();
   const folderStore = useFolderStore();
   // Reactive interjection queue for the active session (drives the panel, the
@@ -671,10 +676,7 @@ export function ChatPage() {
   // in `draftStore`, keyed by session id and mounted above the router, so a
   // draft survives a switch, an LRU eviction of the transcript behind it, and a
   // trip to an admin page. Only sending it, or hiding the conversation, ends
-  // one. `composer` / `attachments` are the ACTIVE conversation's projection —
-  // shadowing the old tab-global state, so every read site downstream is
-  // unchanged and the layout effects keyed on `composer` still fire on a
-  // switch, resizing the box to the restored draft.
+  // one. Text and attachments always come from the same active draft.
   const drafts = useDrafts();
   const draftApi = useDraftApi();
   const draftKey = sessionId ?? newChatPath(newChatFolder ?? '');
@@ -1256,14 +1258,14 @@ export function ChatPage() {
   /** Manual retry from the failed-row affordance: same
    *  `platform_msg_id`, automatic-transmission budget reset. */
   const retryFailedSend = useCallback(
-    (sid: string, platformMsgId: string) => {
-      if (statusRef.current.state !== 'connected') return;
-      const entry = outbox.resetForManualRetry(sid, platformMsgId);
+    (platformMsgId: string) => {
+      if (sessionId === undefined || statusRef.current.state !== 'connected') return;
+      const entry = outbox.resetForManualRetry(sessionId, platformMsgId);
       if (!entry) return;
-      markSendRow(sid, platformMsgId, { pending: true, failed: false });
-      resendOutboxEntry(sid, entry);
+      markSendRow(sessionId, platformMsgId, { pending: true, failed: false });
+      resendOutboxEntry(sessionId, entry);
     },
-    [outbox, markSendRow, resendOutboxEntry],
+    [sessionId, outbox, markSendRow, resendOutboxEntry],
   );
 
   const registerSession = useCallback((sid: string) => {
@@ -2206,16 +2208,6 @@ export function ChatPage() {
     setHasNewBelow(false);
   }, []);
 
-  // Auto-grow the composer up to a cap. Keeps single-line idle state
-  // compact while still allowing multi-paragraph drafting.
-  useLayoutEffect(() => {
-    const ta = composerRef.current;
-    if (!ta) return;
-    ta.style.height = 'auto';
-    const max = 200;
-    ta.style.height = `${Math.min(ta.scrollHeight, max)}px`;
-  }, [composer]);
-
   // After a programmatic composer replace (history recall / slash completion),
   // place the caret at the requested offset. Runs only when a replace set the
   // target, so ordinary typing leaves the caret untouched. Refocuses so a
@@ -2962,11 +2954,6 @@ export function ChatPage() {
 
   const handleComposerKey = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
-      // An IME composition is active: let the textarea finalize the candidate.
-      // Must precede Enter — the Enter that commits a CJK candidate fires a
-      // keydown with isComposing=true and must NOT submit the half-composed
-      // draft (nor navigate history / hijack arrows).
-      if (e.nativeEvent.isComposing) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         const hasReady = attachments.some((a) => a.status === 'ready');
@@ -3393,7 +3380,7 @@ export function ChatPage() {
         pendingIds={pendingAskIds}
         creating={creating}
         loading={sessionsLoading}
-        onNewChat={() => handleNewChat()}
+        onNewChat={handleNewChat}
         onHide={handleHideSession}
         onTogglePin={handleTogglePin}
         onToggleCronPin={handleToggleCronPin}
@@ -3404,7 +3391,6 @@ export function ChatPage() {
         onMoveFolder={handleMoveFolder}
         onReorderFolders={handleReorderFolders}
         onDeleteFolder={handleDeleteFolder}
-        onNewChatInFolder={handleNewChat}
       />
 
       {/* Main column */}
@@ -3465,7 +3451,7 @@ export function ChatPage() {
             </div>
           ) : (
             <ThreadView
-              toolSource={sessionId !== undefined ? { client, sessionId } : undefined}
+              toolSource={toolSource}
               rows={currentView.transcript}
               onQuote={quoteMessage}
               turn={currentView.turn}
@@ -3475,13 +3461,7 @@ export function ChatPage() {
               compactionDividerBeforeKey={compactionDividerBeforeKey}
               flashRowKey={flashRowKey}
               contentRef={observeTranscriptContent}
-              onRetry={
-                sessionId === undefined
-                  ? undefined
-                  : (clientMsgId) => {
-                      retryFailedSend(sessionId, clientMsgId);
-                    }
-              }
+              onRetry={retryFailedSend}
               head={
               currentView.olderLoading ? (
                 <div className="flex justify-center py-2 text-ink-soft">
@@ -3581,7 +3561,7 @@ export function ChatPage() {
               />
             ) : null}
 
-            {showWelcome && createError !== null ? (
+            {showWelcome && !creating && createError !== null ? (
               <p role="alert" className="absolute top-full mt-3 w-full text-center text-sm text-err">
                 Couldn’t start chat. {createError} Your draft is saved. Try sending again.
               </p>
@@ -3677,7 +3657,7 @@ export function ChatPage() {
                   )}
                 </div>
               ) : null}
-              <textarea
+              <ComposerTextarea
                 ref={composerRef}
                 value={composer}
                 onChange={(e) =>
@@ -3701,9 +3681,8 @@ export function ChatPage() {
                       ? 'Queue a message until the question is resolved…'
                       : 'Message Baybo, / for commands…'
                 }
-                rows={1}
                 aria-label="Message Baybo"
-                className="block w-full px-3.5 pt-3 pb-2 text-sm bg-transparent resize-none focus:outline-none leading-6 placeholder:text-ink-soft"
+                className="block px-3.5 pt-3 pb-2 leading-6 placeholder:text-ink-soft"
               />
               <div className={`flex items-center justify-between gap-2 px-2 pb-2 ${showWelcome ? 'pt-8' : 'pt-4'}`}>
                 <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -6533,38 +6512,9 @@ export const MarkdownBody = memo(function MarkdownBody({
 /// passes none doesn't hand the loop a fresh Map every render.
 const NO_COMPACTION_DIVIDERS: ReadonlyMap<string, string> = new Map();
 
-/// The transcript itself: rows in, bubbles / work cards / dividers out.
-///
-/// Lifted out of the page because it has a second reader — the board's run
-/// panel (`pages/projects/RunTranscriptPanel`) shows a card's run as the
-/// conversation it was. Four decisions live in this loop (where the
-/// compaction divider lands, that a `/stop` echo is never painted, that
-/// adjacent acknowledgements collapse to one indicator, and where the
-/// cancelled-turn mark goes), and a board that re-derived any of them would
-/// be the second place that decides what a transcript looks like — which is
-/// the shape the iOS mirror is already in.
-///
 const NO_PENDING_ASKS: readonly PendingAsk[] = [];
 
-/// Everything live is the caller's: `head` takes the scroll-up affordance,
-/// `children` the composer-side chrome (deferred bubbles, the working
-/// indicator, an approval or question card). A read-only reader passes neither.
-export function ThreadView({
-  toolSource,
-  rows,
-  turn,
-  pendingAsks = NO_PENDING_ASKS,
-  baseUrl,
-  adminToken,
-  compactionDividerBeforeKey = NO_COMPACTION_DIVIDERS,
-  flashRowKey,
-  onRetry,
-  onQuote,
-  contentRef,
-  head,
-  children,
-}: {
-  toolSource?: ToolSource;
+interface ThreadRowsProps {
   rows: TranscriptRow[];
   /// Server-authoritative turn state, read only to tell a cancelled turn from
   /// a finished one. `null` where nothing has said yet.
@@ -6582,88 +6532,118 @@ export function ThreadView({
   /// thread, where the failed affordance has nothing to do.
   onRetry?: (clientMsgId: string) => void;
   onQuote?: (text: string) => void;
+}
+
+/// Everything live is the caller's: `head` takes the scroll-up affordance,
+/// `children` the composer-side chrome (deferred bubbles, the working
+/// indicator, an approval or question card). A read-only reader passes neither.
+export function ThreadView({
+  toolSource,
+  contentRef,
+  head,
+  children,
+  ...rowProps
+}: ThreadRowsProps & {
+  toolSource?: ToolSource;
   /// Observed for growth by the caller's bottom-edge hold.
   contentRef?: (node: Element | null) => void;
   head?: ReactNode;
   children?: ReactNode;
 }) {
-  const thread = (
-    <div ref={contentRef} className="flex flex-col gap-4 w-full max-w-thread mx-auto">
-      {head}
-      {rows.flatMap((row, i, arr) => {
-        const nodes: React.ReactNode[] = [];
-        // Boundary divider at the pre-compaction→post-compaction seam.
-        const dividerAt = compactionDividerBeforeKey.get(row.key);
-        if (dividerAt !== undefined) {
-          nodes.push(
-            <CompactionDivider key={`${row.key}-compaction`} at={dividerAt} />,
-          );
-        }
-        // `/stop`, aligned with iOS: the command echo is never painted,
-        // and its acknowledgement collapses to a compact "Stopped"
-        // indicator (adjacent ones — a live mark and its re-delivered
-        // durable notice — merge into one) rather than a verbose bar. The
-        // rows stay in the array so dedup / cancel-marking are unaffected.
-        const stopKind = stopRowKind(row);
-        if (stopKind === 'echo') return nodes;
-        if (stopKind === 'ack') {
-          // Collapse a run of adjacent acks to one indicator (a live mark
-          // and its re-delivered durable notice). `i > 0` guards the
-          // index; `arr` is non-empty here.
-          const prevIsAck = i > 0 && stopRowKind(arr[i - 1]) === 'ack';
-          if (!prevIsAck) {
-            nodes.push(<StoppedIndicator key={`${row.key}-stopped`} />);
-          }
-          return nodes;
-        }
-        const retryId = row.failed ? row.clientMsgId : undefined;
-        const ordinal = rowOrdinal(row.key);
-        nodes.push(
-          // The row's DOM identity, and the only thing a search jump
-          // has to aim at. Wrapped rather than pushed into
-          // `MessageBubble` because a bubble, a notice and a work card
-          // are three different roots; the tint is a full-band strip
-          // (not a ring on the bubble) for the same reason — it reads
-          // the same whichever of the three landed, and it cannot
-          // disturb the left/right alignment the roots own. `min-w-0`
-          // because a flex child defaults to `min-width:auto` and would
-          // refuse to shrink below its content, overflowing the band.
-          <div
-            key={row.key}
-            id={row.key}
-            data-ordinal={ordinal ?? undefined}
-            className={`min-w-0 rounded-md transition-colors duration-700 ${
-              row.key === flashRowKey ? 'bg-selected' : 'bg-transparent'
-            }`}
-          >
-            <MessageBubble
-              row={row}
-              onQuote={onQuote}
-              pendingAsks={pendingAsks}
-              adminToken={adminToken}
-              baseUrl={baseUrl}
-              onRetry={
-                retryId !== undefined && onRetry !== undefined
-                  ? () => {
-                      onRetry(retryId);
-                    }
-                  : undefined
-              }
-            />
-          </div>,
-        );
-        if (isCancelledWorkAt(arr, i, turn, pendingAsks)) {
-          nodes.push(
-            <CancelledTurnIndicator key={`${row.key}-cancelled`} />,
-          );
-        }
-        return nodes;
-      })}
-      {children}
-    </div>
+  return (
+    <ToolSourceContext.Provider value={toolSource}>
+      <div ref={contentRef} className="flex flex-col gap-4 w-full max-w-thread mx-auto">
+        {head}
+        <ThreadRows {...rowProps} />
+        {children}
+      </div>
+    </ToolSourceContext.Provider>
   );
-  return <ToolSourceContext.Provider value={toolSource}>{thread}</ToolSourceContext.Provider>;
 }
+
+// Chat and RunTranscriptPanel share the same row rules. Keep head and children
+// outside this boundary since ChatPage recreates them on every draft edit.
+const ThreadRows = memo(function ThreadRows({
+  rows,
+  turn,
+  pendingAsks = NO_PENDING_ASKS,
+  baseUrl,
+  adminToken,
+  compactionDividerBeforeKey = NO_COMPACTION_DIVIDERS,
+  flashRowKey,
+  onRetry,
+  onQuote,
+}: ThreadRowsProps) {
+  return rows.flatMap((row, i, arr) => {
+    const nodes: React.ReactNode[] = [];
+    // Boundary divider at the pre-compaction→post-compaction seam.
+    const dividerAt = compactionDividerBeforeKey.get(row.key);
+    if (dividerAt !== undefined) {
+      nodes.push(
+        <CompactionDivider key={`${row.key}-compaction`} at={dividerAt} />,
+      );
+    }
+    // `/stop`, aligned with iOS: the command echo is never painted,
+    // and its acknowledgement collapses to a compact "Stopped"
+    // indicator (adjacent ones — a live mark and its re-delivered
+    // durable notice — merge into one) rather than a verbose bar. The
+    // rows stay in the array so dedup / cancel-marking are unaffected.
+    const stopKind = stopRowKind(row);
+    if (stopKind === 'echo') return nodes;
+    if (stopKind === 'ack') {
+      // Collapse a run of adjacent acks to one indicator (a live mark
+      // and its re-delivered durable notice). `i > 0` guards the
+      // index; `arr` is non-empty here.
+      const prevIsAck = i > 0 && stopRowKind(arr[i - 1]) === 'ack';
+      if (!prevIsAck) {
+        nodes.push(<StoppedIndicator key={`${row.key}-stopped`} />);
+      }
+      return nodes;
+    }
+    const retryId = row.failed ? row.clientMsgId : undefined;
+    const ordinal = rowOrdinal(row.key);
+    nodes.push(
+      // The row's DOM identity, and the only thing a search jump
+      // has to aim at. Wrapped rather than pushed into
+      // `MessageBubble` because a bubble, a notice and a work card
+      // are three different roots; the tint is a full-band strip
+      // (not a ring on the bubble) for the same reason — it reads
+      // the same whichever of the three landed, and it cannot
+      // disturb the left/right alignment the roots own. `min-w-0`
+      // because a flex child defaults to `min-width:auto` and would
+      // refuse to shrink below its content, overflowing the band.
+      <div
+        key={row.key}
+        id={row.key}
+        data-ordinal={ordinal ?? undefined}
+        className={`min-w-0 rounded-md transition-colors duration-700 ${
+          row.key === flashRowKey ? 'bg-selected' : 'bg-transparent'
+        }`}
+      >
+        <MessageBubble
+          row={row}
+          onQuote={onQuote}
+          pendingAsks={pendingAsks}
+          adminToken={adminToken}
+          baseUrl={baseUrl}
+          onRetry={
+            retryId !== undefined && onRetry !== undefined
+              ? () => {
+                  onRetry(retryId);
+                }
+              : undefined
+          }
+        />
+      </div>,
+    );
+    if (isCancelledWorkAt(arr, i, turn, pendingAsks)) {
+      nodes.push(
+        <CancelledTurnIndicator key={`${row.key}-cancelled`} />,
+      );
+    }
+    return nodes;
+  });
+});
 
 function MessageBubble({
   row,

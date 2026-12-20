@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 import { botttsFace } from '../../components/botttsFace';
@@ -147,6 +147,17 @@ describe('Timeline', () => {
 
     expect(onComment).toHaveBeenCalledWith('look at the retry path', []);
     expect(box).toHaveValue('');
+  });
+
+  it('lets the IME commit a candidate without posting a comment', () => {
+    const onComment = renderTimeline([]);
+    const box = screen.getByPlaceholderText(/^Comment…/);
+    fireEvent.input(box, { target: { value: 'ni' }, isComposing: true });
+    fireEvent.keyDown(box, { key: 'Enter', isComposing: true });
+    expect(onComment).not.toHaveBeenCalled();
+    fireEvent.input(box, { target: { value: '你' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(onComment).toHaveBeenCalledExactlyOnceWith('你', []);
   });
 
   it('refuses to send whitespace', async () => {
