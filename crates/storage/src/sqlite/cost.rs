@@ -116,7 +116,7 @@ impl CostStore for SqliteCostStore {
         let key_expr = match key {
             CostGroupKey::Day => "strftime('%Y-%m-%d', timestamp / 1000000, 'unixepoch')",
             CostGroupKey::Model => "model",
-            CostGroupKey::Reason => "COALESCE(reason, '')",
+            CostGroupKey::Reason => "reason",
             CostGroupKey::ReasoningEffort => "COALESCE(reasoning_effort, '')",
         };
         self.pool
@@ -264,17 +264,14 @@ const COST: RowDecoder<CostRecord> = RowDecoder {
     table: "cost_records",
     key: "id",
     decode: |row| {
-        let reason: Option<String> = row.get("reason")?;
+        let reason: String = row.get("reason")?;
         Ok(CostRecord {
             user_id: row.get("user_id")?,
             session_id: SessionId::from(row.get::<_, String>("session_id")?),
             turn_id: row.get::<_, String>("turn_id")?.parse::<TurnId>()?,
             span_id: row.get::<_, String>("span_id")?.parse::<SpanId>()?,
-            // Legacy NULLs and unknown reason tags both use the default category.
-            reason: reason
-                .as_deref()
-                .and_then(CallReason::parse)
-                .unwrap_or_default(),
+            reason: CallReason::parse(&reason)
+                .ok_or_else(|| anyhow::anyhow!("unknown cost reason"))?,
             model: row.get("model")?,
             reasoning_effort: row.get("reasoning_effort")?,
             input_tokens: row.get::<_, i64>("input_tokens")?.try_into()?,

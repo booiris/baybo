@@ -69,7 +69,7 @@ pub struct AgentTestHarness {
     pub turn_store: Arc<MemoryTurnStore>,
     /// The same `TurnLifecycle` instance the actor drives. Exposed so a test
     /// can cancel the session's in-flight turn the way the Router's `/stop`
-    /// does (`list_active_chat_turns_by_session` → `cancel`), which trips the very
+    /// does (`active_chat_turn_ids` → `cancel`), which trips the very
     /// token the agent loop threads into the live LLM call.
     pub turn_lifecycle: Arc<TurnLifecycle>,
     pub cost_store: Arc<MemoryCostStore>,
@@ -1034,7 +1034,7 @@ mod tests {
     async fn actor_panic_closes_the_recorded_turn_step_and_span_in_sqlite() {
         use baybo_llm::{ChatRequest, LlmResponse, LlmStream, ModelInfo};
         use baybo_trace::{LifecycleOutcome, LifecycleState, Span, SpanKind, Step};
-        use baybo_turn::{CancelReason, TurnStatus};
+        use baybo_turn::{CancelReason, CancellationDetails, TurnStatus};
 
         struct PanickingLlm(StubLlm);
 
@@ -1094,10 +1094,10 @@ mod tests {
         };
         assert!(matches!(
             turn.status,
-            TurnStatus::Cancelled {
+            TurnStatus::Cancelled(CancellationDetails {
                 reason: CancelReason::SystemCrash,
                 ..
-            }
+            })
         ));
         let crashed = LifecycleState::Done(LifecycleOutcome::Cancelled {
             reason: CancelReason::SystemCrash,

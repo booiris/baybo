@@ -1,9 +1,9 @@
 # Cron groups — collapsing a job's fires into one chat-list row
 
-A recurring cron job mints a **brand-new session on every fire** (`agent/src/actor/router/cron.rs`
-`mint_fire_session`), and a recurring fire's session *is* a first-class conversation — listed,
-replyable, pushable. A `*/30 * * * *` job therefore opens **48 conversations a day**, and they land
-flat in the chat list next to real ones.
+Each dispatched recurring fire gets a new conversation in `mint_fire_session`.
+A half-hourly schedule can add 48 conversations in a day. A [preflight skip](modules/cron.md#bash-preflight-for-recurring-jobs)
+creates no session and never enters a group. A [silent report](modules/cron.md#a-recurring-fire-can-stay-silent)
+keeps its transcript in a hidden session.
 
 A **cron group** collapses all of one job's fires into a single list row. Tapping it opens a screen
 holding that job's history.
@@ -17,7 +17,7 @@ holding that job's history.
 A cron fire session already knows which job it belongs to. The grouping is **read** from it:
 
 ```rust
-TriggerSource::Cron { cron_job_id, origin_session_id, conversation, job_title }
+TriggerSource::Cron(CronTrigger { cron_job_id, origin_session_id, conversation, job_title, project_id })
 ```
 
 Two fields carry the feature, and neither needs a schema migration:
@@ -64,8 +64,7 @@ self-limiting and shrinks to zero.
 **Every row appears exactly once.** A fire renders *inside* its group iff
 `!archived && !hidden && !pinned`:
 
-- **Pinned** → escapes to the main list's pinned block. This matches web, where `s.pinned`
-  short-circuits before any folder grouping (`SessionSidebar.tsx`).
+- **Pinned** → appears in Pinned. Web excludes individually pinned fires from Scheduled and Recent.
 - **Archived** → escapes to the archived view on iOS; on web there is no such view, so the fire is
   simply not drawn (`withoutArchived` runs ahead of the bucketer — see
   [`web-chat.md`](web-chat.md) → *Archived conversations never render*). Either way it leaves the
@@ -194,15 +193,7 @@ Without this the feature is cosmetic: the noise is tucked into a drawer whose re
 
 ## Web
 
-The sidebar renders **two kinds of group**: real folders (draggable, deletable — unchanged) and cron
-groups (derived, immutable, not a drop target). That asymmetry is honest — one is user-organised, the
-other is machine-generated — and pretending they are the same thing is where every bug in the
-rejected design came from.
-
-No folder-CRUD guards, no greyed-out menu items, no new error surface. (Web's folder CRUD is
-fire-and-converge with `console.warn`-only error handling, so a server-side `403` on a cron folder
-would have shown up as *"I clicked Delete and nothing happened, with no message"*. A derived group
-produces no 403 because there is nothing to refuse.)
+The sidebar lists user folders in **Folders** and derived cron groups in **Scheduled**. Groups support pinning and expansion. The folder CRUD actions and drop targets only apply to user folders. Opening a conversation leaves the collapse state unchanged.
 
 ## Why nothing is stored
 

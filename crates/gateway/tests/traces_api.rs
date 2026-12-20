@@ -34,6 +34,7 @@ async fn build_router_with_lifecycle() -> (
     axum::Router,
     std::sync::Arc<dyn TraceStore>,
     std::sync::Arc<baybo_turn::TurnLifecycle>,
+    std::sync::Arc<baybo_agent::SessionManager>,
 ) {
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let trace_store = tg.deps.stores.trace.clone();
@@ -80,17 +81,23 @@ async fn build_router_with_lifecycle() -> (
     };
     let (admin_router, _spec) = baybo_gateway::api::admin::v1_router_and_spec();
     let router = admin_router
+        .layer(axum::Extension(std::sync::Arc::new(tg._tempdir)))
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
             auth_state,
             require_admin_token,
         ));
-    (router, trace_store, turn_lifecycle)
+    (
+        router,
+        trace_store,
+        turn_lifecycle,
+        tg.deps.session_manager.clone(),
+    )
 }
 
 /// The common case: only the router and the trace store are needed.
 async fn build_router() -> (axum::Router, std::sync::Arc<dyn TraceStore>) {
-    let (router, trace_store, _) = build_router_with_lifecycle().await;
+    let (router, trace_store, _, _) = build_router_with_lifecycle().await;
     (router, trace_store)
 }
 
@@ -202,9 +209,9 @@ async fn seed_llm_span(
         .start_turn(
             session_id.clone(),
             baybo_model::TriggerKind::User,
-            baybo_turn::TurnInput::UserChat {
+            baybo_turn::TurnInput::UserChat(baybo_turn::ContentInput {
                 content: vec![ContentBlock::Text("hi".into())],
-            },
+            }),
             None,
         )
         .await
@@ -300,7 +307,7 @@ async fn get_span_context(
 
 #[tokio::test]
 async fn a_span_context_splits_the_input_into_parts() {
-    let (router, trace_store, lifecycle) = build_router_with_lifecycle().await;
+    let (router, trace_store, lifecycle, _) = build_router_with_lifecycle().await;
     let session_id = baybo_model::SessionId::from("ctx-session");
     let span_id = seed_llm_span(&trace_store, &lifecycle, &session_id).await;
 
@@ -347,15 +354,15 @@ async fn a_tool_span_has_no_context_to_break_down() {
     // empty `segments` would render as "this call had no context".
     use baybo_trace::{LifecycleState, Span, SpanKind, Step, StepKind, ToolCallBegin};
 
-    let (router, trace_store, lifecycle) = build_router_with_lifecycle().await;
+    let (router, trace_store, lifecycle, _) = build_router_with_lifecycle().await;
     let session_id = baybo_model::SessionId::from("ctx-session-tool");
     let turn = lifecycle
         .start_turn(
             session_id.clone(),
             baybo_model::TriggerKind::User,
-            baybo_turn::TurnInput::UserChat {
+            baybo_turn::TurnInput::UserChat(baybo_turn::ContentInput {
                 content: vec![baybo_model::ContentBlock::Text("hi".into())],
-            },
+            }),
             None,
         )
         .await
@@ -410,10 +417,53 @@ async fn a_tool_span_has_no_context_to_break_down() {
 
 #[tokio::test]
 async fn an_unknown_span_id_is_a_404_and_a_malformed_one_a_400() {
-    let (router, _, _) = build_router_with_lifecycle().await;
+    let (router, _, _, _) = build_router_with_lifecycle().await;
     let (status, _) = get_span_context(&router, "s", &baybo_model::SpanId::new().to_string()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, _) = get_span_context(&router, "s", "not-a-ulid").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+async fn seed_trace_sessions(counts: &[usize]) -> axum::Router {
+    use baybo_model::{ChannelType, User};
+    let (router, trace_store, lifecycle, manager) = build_router_with_lifecycle().await;
+    for (index, &count) in counts.iter().enumerate() {
+        let user = User {
+            id: format!("trace-reader-{index}"),
+            name: None,
+            channel: ChannelType::owner(),
+        };
+        let session = manager
+            .create_session(user, ChannelType::owner())
+            .await
+            .unwrap();
+        manager
+            .set_title_if_absent(&session.id, &format!("Trace run {index}"))
+            .await
+            .unwrap();
+        for _ in 0..count {
+            seed_llm_span(&trace_store, &lifecycle, &session.id).await;
+        }
+    }
+    router
+}
+
+#[tokio::test]
+async fn trace_list_filters_and_sorts_across_pages() {
+    let router = seed_trace_sessions(&[3, 1, 2, 4]).await;
+    for (ascending, expected) in [(true, 2), (false, 4)] {
+        let req = auth(Request::builder()
+            .uri(format!("/v1/traces?sort=turn_count&ascending={ascending}&min_turns=2&q=TRACE%20RUN&limit=1"))
+            .body(Body::empty()).unwrap());
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let listing: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(listing["total"], 3);
+        assert_eq!(listing["items"].as_array().unwrap().len(), 1);
+        assert_eq!(listing["items"][0]["turn_count"], expected);
+    }
 }

@@ -42,7 +42,7 @@ and calls `Channel::attach(Connection)` (a lazy-install fallback only
 covers out-of-tree sidecar types declared via `baybo.json` or test
 fixtures that skipped boot). The `Sidecar` owns an outbound frame mpsc
 and spawns two tasks: a translator that converts
-[`SessionEvent`](baybo_channels::SessionEvent) → [`Frame`](baybo_channels::wire::Frame),
+[`SessionEvent`](../../crates/channels/src/types.rs) → [`Frame`](../../crates/wire/src/lib.rs),
 and a pump that drains the receiver onto the WS sink. Everything fans in
 to the same mpsc, so the pump is the single serialisation point onto the
 wire.
@@ -274,7 +274,7 @@ approval gate lives on the `Channel`, not the connection — the boot-time
 registry wiring installs a type-level gate into the shared
 `ApprovalGateMap`. A single pump task drains the receiver and writes each
 frame to the WS sink with
-[`rmp_serde::to_vec_named`](baybo_channels::wire::encode) —
+[`wire::encode`](../../crates/wire/src/lib.rs) (`rmp_serde::to_vec_named`) —
 everything fans *in* to the mpsc, the pump is the only thing that
 touches the socket. On disconnect `Sidecar::shutdown()` detaches the
 connection from the channel and drops the last `frame_tx` clones, so the
@@ -693,6 +693,32 @@ Any TCC grant is attributed to the binary's code signature. Release
 binaries are currently ad-hoc signed, so an upgrade is a new identity and
 the grant may need repeating; a Developer ID signature would carry it.
 
+### Signed local upgrades on macOS
+
+For a running per-user gateway at `~/.local/bin/baybo`, build from a trusted
+checkout and run the deployment script after each build.
+
+```sh
+pnpm install --frozen-lockfile
+BAYBO_REQUIRE_SIDECARS=1 cargo build --release --locked -p baybo
+scripts/deploy-macos.sh
+```
+
+The script signs a copy with the identifier `com.baybo.gateway`. If the login
+keychain has several Apple Development certificates, use
+`security find-identity -v -p codesigning` and set `BAYBO_MACOS_SIGN_IDENTITY`
+to the chosen certificate's 40-character fingerprint. Keep using the same
+identity. The first switch from ad hoc signing may require a new grant.
+Later deployments check that both signatures satisfy each other's
+[designated requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
+
+The previous process keeps serving during a one-shot launchd check of the
+signed executable with the installed agent's environment. Allow volume
+access if prompted. If the check fails or times out, the script restores the
+previous executable. The installed LaunchAgent plist stays unchanged.
+Running the public installer or copying a Cargo build directly over the
+signed binary replaces its signing identity.
+
 ### Service unit hardening — no restart-loop footgun
 
 Both unit files include a small restart delay (`RestartSec=2s` on
@@ -762,16 +788,17 @@ POST   /v1/turns/:id/cancel
 GET    /v1/background-jobs              long-running background job list
 
 GET    /v1/cron                         ?deleted=  live jobs; deleted=true serves the recycle bin
-POST   /v1/cron                         { schedule, user_id, channel?, text, timezone, origin_session_id? }
+POST   /v1/cron                         { schedule, user_id, channel?, text, timezone, origin_session_id?, preflight? }
+POST   /v1/cron/preflight/test          { command, workdir?, timeout_seconds?, secret_env? } → runs Bash on the gateway host with the named user secrets and returns the result
 GET    /v1/cron/:id                     resolves a job live or deleted
-PATCH  /v1/cron/:id                     { title?, prompt?, schedule?, timezone? } partial edit → 200 the edited job
+PATCH  /v1/cron/:id                     { title?, prompt?, schedule?, timezone?, preflight? } partial edit → 200 the edited job
 DELETE /v1/cron/:id                     move to the recycle bin: stops firing, leaves the list, row survives
 POST   /v1/cron/:id/pause               status → disabled, next trigger cleared
 POST   /v1/cron/:id/resume              status → enabled, next trigger recomputed from now (no backfill)
 POST   /v1/cron/:id/restore             out of the recycle bin, with the status it was deleted with
 PUT    /v1/cron/:id/pin                 { pinned } — lift this job's cron group to the chat list's Pinned block; 204
 
-GET    /v1/traces                       ?status=&since=&until=&limit=&cursor=  filtered session-summary list
+GET    /v1/traces                       ?q=&status=&kind=&since=&until=&min_turns=&sort=&ascending=&limit=&offset=  filtered session summaries
 GET    /v1/traces/:session_id           session overview (message log + turn summaries)
 GET    /v1/traces/:session_id/lineage   every subagent session descended from this one, flattened, each with its attach point and turn summaries
 GET    /v1/traces/:session_id/turns/:turn_id  per-turn step/span tree
@@ -811,6 +838,7 @@ GET    /v1/chat/sessions/:id/messages   ?platform_msg_id=  per-send durability p
 GET    /v1/chat/sessions/:id/subagents  this session's direct subagent children, ascending
 GET    /v1/chat/subagents/:id           a child's detail + transcript slice
 GET    /v1/chat/subagents/:id/sync      forward-recovery pull for a child transcript
+GET    /v1/chat/sessions/:id/usage      recorded model calls and tokens for this chat, including cached input
 PUT    /v1/chat/sessions/:id/model      pin this session's LLM (re-pins live actor; null ⇒ default-llm)
 PUT    /v1/chat/sessions/:id/pin        pin/unpin (lifts to the sidebar's Pinned block)
 PUT    /v1/chat/sessions/:id/title      rename the conversation; 204
@@ -1325,7 +1353,7 @@ crates/gateway/
     ├── cron_api.rs              # /v1/cron pause/resume, the recycle bin, and the in-place edit
     ├── device_channel_ws.rs     # device-token auth on /v1/channel-ws against the real ChannelServer
     ├── projects_api.rs          # /v1/projects/* boards, cards, moves, ceilings, team, runs
-    ├── traces_api.rs            # /v1/traces tool-set + span-context resolution (a routing test as much as a payload one)
+    ├── traces_api.rs            # /v1/traces list filtering and ordering, tool sets and span context
     ├── turns_pagination.rs      # /v1/turns cursor pagination + filters
     ├── llm_endpoint.rs          # /v1/llm* models/default/usage surface
     ├── logs_endpoint.rs         # /v1/logs + /v1/logs/stream SSE

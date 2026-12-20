@@ -1,13 +1,12 @@
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 
 /// Headless drive of the composer's attachment surface: the `+` panel and the
 /// staged strip.
 ///
-/// Staging FOR REAL is not reachable from a UI test — the system document
-/// picker and the photo picker both run out of process — so the strip is
-/// seeded by `-baybo-demo-compose` (one of each state) and the panel is driven
-/// by hand. Between them they cover the two halves the picker sits between.
+/// The system edit menu and keyboard use a real PNG. The attachment panel
+/// uses a demo clipboard so its custom Paste row needs no permission alert.
 final class ComposerAttachUITests: BayboUITestCase {
     private static let stagedFile = "staged-architecture-review-2026-Q3.pdf"
     private static let uploadingFile = "staged-landing-flow-capture.mp4"
@@ -140,21 +139,34 @@ final class ComposerAttachUITests: BayboUITestCase {
         attachScreenshot(app, name: "composer-plus-panel-jump")
     }
 
-    /// The one entry point staging is reachable through in-process, which makes
-    /// it the only end-to-end witness this suite has: the pickers both run out
-    /// of process, so every other case here stops at the panel or starts from a
-    /// seeded strip.
-    ///
-    /// Two claims, and the second is the one the design most likely gets wrong.
+    private func launchWithClipboardImage() -> (XCUIApplication, XCUIElement) {
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 60, height: 60)).pngData { ctx in
+            UIColor.red.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 60, height: 60))
+        }
+        UIPasteboard.general.setItems([[UTType.png.identifier: png]], options: [.localOnly: true])
+        let app = launch(["-baybo-open-chat"])
+        let field = app.descendants(matching: .any)["composer.field"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        return (app, field)
+    }
+
+    /// Calling paste(itemProviders:) directly bypasses the keyboard's eligibility check.
+    func testKeyboardSuggestion() throws {
+        guard #available(iOS 27, *) else { throw XCTSkip("Requires keyboard paste suggestions") }
+        let (app, field) = launchWithClipboardImage()
+        field.tap()
+        let paste = app.buttons["RecentPaste"].firstMatch
+        try XCTSkipUnless(paste.waitForExistence(timeout: 5), "Keyboard offered no paste suggestion")
+        paste.tap()
+        XCTAssertTrue(tile(app, Self.stagedImage).waitForExistence(timeout: 5))
+    }
+
     /// The Paste row is offered only when the clipboard holds an image, so it is
     /// the one row with no picker behind it — and `pickerBinding` retires
     /// `AttachMenu.pick` on a picker's DISMISSAL. A row that leaves `pick` set
     /// therefore works exactly ONCE and then goes dead, publishing no change on
     /// the second tap. Tapping it twice for two tiles is what pins that.
-    ///
-    /// `-baybo-demo-paste` swaps in a one-image clipboard (`DemoPasteboard`):
-    /// the real board cannot be seeded from a UI test, and without an image on
-    /// it the row does not exist to tap.
     func testPasteRowStagesAnImageEveryTime() {
         let app = launch(["-baybo-open-chat", Self.demoPasteArg])
         let photos = openPanel(app)
@@ -194,57 +206,17 @@ final class ComposerAttachUITests: BayboUITestCase {
         attachScreenshot(app, name: "composer-paste-staged")
     }
 
-    /// The one claim no unit test can make: that UIKit really does walk PAST the
-    /// SwiftUI text field, up the responder chain, to `AppDelegate` — which is
-    /// the entire mechanism behind long-press → Paste for an image.
-    ///
-    /// `ComposerPasteTargetTests` asks the delegate directly, so it would stay
-    /// green if the delegate were never reached (not in the chain at all, which
-    /// is what it was as an `NSObject`; or outranked by the field). Only driving
-    /// the system's own menu proves the walk.
-    ///
-    /// **The real clipboard must be emptied first, and that is not hygiene — it
-    /// is the precondition the mechanism runs on.** The walk only continues past
-    /// the field when the field DECLINES, i.e. when there is no text to paste.
-    /// Simulator.app syncs the host Mac's clipboard by default, so whatever the
-    /// developer last copied lands here: with text on the board the field takes
-    /// the paste, inserts it, and this case fails while the feature is fine.
-    /// (Found the hard way — it passed on a virgin device and failed on the same
-    /// device an hour later.) The runner shares the device pasteboard with the
-    /// app, so it can clear it directly; the app itself reads the injected
-    /// `-baybo-demo-paste` board, which is what still answers for the image.
-    ///
-    /// Per `docs/testing.md`, system chrome appearing is timing-dependent —
-    /// hence the existence assertion on the menu item before the tap, so a
-    /// missed menu fails here instead of passing vacuously.
-    func testLongPressPasteReachesTheResponderChain() throws {
-        UIPasteboard.general.items = []
-        let app = launch(["-baybo-open-chat", Self.demoPasteArg])
-        // The element TYPE SwiftUI picks for a vertical `TextField` is not
-        // contractual (it has been both across versions), so take whichever of
-        // the two is actually there.
-        XCTAssertTrue(
-            app.textFields.firstMatch.waitForExistence(timeout: 10)
-                || app.textViews.firstMatch.waitForExistence(timeout: 5),
-            "the composer field must exist")
-        let field =
-            app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
-
+    func testLongPressPasteStagesAnImage() {
+        let (app, field) = launchWithClipboardImage()
         field.press(forDuration: 1.0)
         let paste = app.menuItems[Self.pasteRow].firstMatch
         let fallback = app.buttons[Self.pasteRow].firstMatch
         let item = paste.waitForExistence(timeout: 5) ? paste : fallback
-        try XCTSkipUnless(
-            item.waitForExistence(timeout: 5),
-            "the system edit menu never appeared — chrome, not the feature")
-
+        XCTAssertTrue(item.waitForExistence(timeout: 5), "No Paste command for the clipboard PNG")
         item.tap()
-
-        let staged = tile(app, Self.stagedImage)
         XCTAssertTrue(
-            staged.waitForExistence(timeout: 5),
-            "the field declined the paste and nothing above it caught it — "
-                + "AppDelegate is not in the responder chain")
+            tile(app, Self.stagedImage).waitForExistence(timeout: 5),
+            "System Paste did not stage the clipboard PNG")
         attachScreenshot(app, name: "composer-paste-longpress")
     }
 

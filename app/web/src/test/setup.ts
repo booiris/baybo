@@ -19,6 +19,16 @@ let objectUrls = 0;
 URL.createObjectURL = () => `blob:test/${String(++objectUrls)}`;
 URL.revokeObjectURL = () => {};
 
+// jsdom has the dialog element but no top layer or native modal methods.
+if (typeof HTMLDialogElement.prototype.showModal !== 'function') {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+}
+
 afterEach(() => {
   cleanup();
 });

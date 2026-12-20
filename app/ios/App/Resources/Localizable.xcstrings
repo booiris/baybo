@@ -1928,10 +1928,16 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "自己填写" } }
       }
     },
-    "chat.questionPlaceholder": {
+    "queue.stopCommand": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Message, send later…" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "发消息，稍后送达" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Use the stop button instead of queuing /stop." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "停止指令不能排队，请使用输入框的停止按钮。" } }
+      }
+    },
+    "queue.editPaused": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reply finished. Tap play after editing to resume the queue." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "回复已结束，队列已暂停。修改后点播放按钮继续发送。" } }
       }
     },
     "chat.questionFailed": {
@@ -1940,10 +1946,106 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "回答发送失败：%@" } }
       }
     },
-    "chat.queuedQuestionMessages": {
+    "queue.waiting": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Queued messages: %d" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "待发送 %d 条" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Queued · %d" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "待发送 · %d" } }
+      }
+    },
+    "queue.paused": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Paused · %d" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已暂停 · %d" } }
+      }
+    },
+    "queue.all": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "View all" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "查看全部" } }
+      }
+    },
+    "queue.resume": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Resume sending" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "继续发送" } }
+      }
+    },
+    "queue.cancel": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Cancel send" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "取消发送" } }
+      }
+    },
+    "queue.confirmRemoval": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Remove" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "确认移除" } }
+      }
+    },
+    "queue.keep": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Keep message" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "保留消息" } }
+      }
+    },
+    "queue.close": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Close" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "关闭" } }
+      }
+    },
+    "queue.edit": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Edit message" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "修改消息" } }
+      }
+    },
+    "queue.save": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Save" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "保存" } }
+      }
+    },
+    "queue.search": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Search queue" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "搜索待发送消息" } }
+      }
+    },
+    "queue.reorder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reorder messages" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "调整发送顺序" } }
+      }
+    },
+    "queue.first": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Move to first" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "移到最前" } }
+      }
+    },
+    "queue.last": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Move to last" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "移到最后" } }
+      }
+    },
+    "queue.interject": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Interject" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "插话" } }
+      }
+    },
+    "queue.enqueue": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Queue message" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "加入队列" } }
+      }
+    },
+    "queue.placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Add to queue…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "补充消息…" } }
       }
     },
     "chat.previewAttachment": {
@@ -2673,6 +2775,142 @@
           "stringUnit": {
             "state": "translated",
             "value": "已暂停"
+          }
+        }
+      }
+    },
+    "cronJobs.preflight": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bash preflight"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bash 预检"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightCommand": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Command"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "命令"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightDir": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Directory under work/"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "work/ 下的目录"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightSecrets": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vault secret names only, comma-separated"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅填 Vault 凭据名称，用英文逗号分隔"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightTimeout": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Timeout (seconds)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "超时（秒）"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightHint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exit 10 skips this run. Exit 0 passes output to the agent. Errors also start the agent. Tests and scheduled checks run on the gateway host with file and network access. They receive the listed secrets as environment variables. Clear the command to remove the check."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出码 10 跳过本次执行，0 将输出交给助手。异常时也会唤醒助手。测试和定时预检都在网关主机上执行，可修改文件和联网，也会通过环境变量读取所列凭据。清空命令可移除预检。"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightTest": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test preflight"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "试跑预检"
+          }
+        }
+      }
+    },
+    "cronJobs.preflightFailed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t complete the preflight request. Check the directory, command and gateway version."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预检请求失败，请检查目录、命令和网关版本。"
           }
         }
       }

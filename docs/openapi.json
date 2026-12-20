@@ -6,7 +6,7 @@
     "license": {
       "name": ""
     },
-    "version": "0.2.0"
+    "version": "0.2.1"
   },
   "paths": {
     "/v1/agents": {
@@ -1349,7 +1349,7 @@
           {
             "name": "include_cron",
             "in": "query",
-            "description": "Include **every** cron-triggered session, not just the ones that are\nconversations in their own right. Defaults to false.\n\nA recurring fire opens a real conversation (`TriggerSource::Cron\n{ conversation: true }`) and is listed like any other. What this flag\nadmits is the rest: one-shot fire sessions — private workspaces whose\nresult is reported into the conversation that scheduled them — and\nhistorical fires from before that distinction existed. An operator\nescape hatch, not a chat-sidebar affordance.",
+            "description": "Include private cron workspaces, including one-shot fires and older\nfires without a conversation. Defaults to false. Recurring fires that\nopen a conversation are included by default.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -2236,6 +2236,87 @@
         }
       }
     },
+    "/v1/chat/sessions/{session_id}/tool-calls/{call_id}": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "operationId": "get_tool_call",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "call_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "message_ordinal",
+            "in": "query",
+            "description": "Ordinal of the assistant row that declared this call.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "result_ordinal",
+            "in": "query",
+            "description": "Include the matching persisted tool result when available.",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tool input and requested result from the transcript",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatToolCall"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session or call not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/chat/sessions/{session_id}/unhide": {
       "post": {
         "tags": [
@@ -2256,6 +2337,56 @@
         "responses": {
           "204": {
             "description": "Unhidden"
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/chat/sessions/{session_id}/usage": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "operationId": "session_usage",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recorded model calls and tokens across the session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSessionUsage"
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized",
@@ -2767,6 +2898,16 @@
                             "type": "boolean",
                             "description": "Whether this job's **cron group** — the chat-list row collapsing its\nfires — is pinned to the top of the list (`docs/cron-groups.md`).\n`#[serde(default)]` so it is not required on the wire (defaults false),\nmatching `cron_group_pinned` on the chat-list summary."
                           },
+                          "preflight": {
+                            "oneOf": [
+                              {
+                                "type": "null"
+                              },
+                              {
+                                "$ref": "#/components/schemas/CronPreflight"
+                              }
+                            ]
+                          },
                           "prompt": {
                             "type": "string"
                           },
@@ -2864,6 +3005,66 @@
           },
           "401": {
             "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/cron/preflight/test": {
+      "post": {
+        "tags": [
+          "cron"
+        ],
+        "operationId": "test_cron_preflight",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CronPreflight"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Run only the Bash check without saving or dispatching a job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreflightResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid preflight",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Preflight preview capacity reached",
             "content": {
               "application/json": {
                 "schema": {
@@ -6308,6 +6509,105 @@
         }
       }
     },
+    "/v1/projects/{project_id}/issues/{number}/runs/{attempt}/tool-calls/{call_id}": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "operationId": "issue_run_tool_call",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "attempt",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "call_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "message_ordinal",
+            "in": "query",
+            "description": "Ordinal of the assistant row that declared this call.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "result_ordinal",
+            "in": "query",
+            "description": "Include the matching persisted tool result when available.",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tool input and requested result from the run conversation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatToolCall"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run or call not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{project_id}/issues/{number}/runs/{attempt}/transcript": {
       "get": {
         "tags": [
@@ -6910,9 +7210,44 @@
             }
           },
           {
+            "name": "min_turns",
+            "in": "query",
+            "description": "Minimum number of turns in the session.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "Ordering applied before pagination. Defaults to last_active.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "last_active",
+                "created_at",
+                "turn_count",
+                "session_id",
+                "status"
+              ]
+            }
+          },
+          {
+            "name": "ascending",
+            "in": "query",
+            "description": "Sort ascending instead of the default descending order.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "q",
             "in": "query",
-            "description": "Case-insensitive substring on session id.",
+            "description": "Case-insensitive substring on session id or stored title.",
             "required": false,
             "schema": {
               "type": "string"
@@ -6948,7 +7283,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Paginated session summaries (newest active first)",
+            "description": "Paginated session summaries (newest active first by default)",
             "content": {
               "application/json": {
                 "schema": {
@@ -8531,6 +8866,39 @@
           }
         }
       },
+      "ChatSessionUsage": {
+        "type": "object",
+        "required": [
+          "calls",
+          "input_tokens",
+          "output_tokens",
+          "cached_input_tokens",
+          "cache_creation_input_tokens"
+        ],
+        "properties": {
+          "cache_creation_input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cached_input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "calls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "input_tokens": {
+            "type": "integer",
+            "description": "Includes cache reads and writes.",
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "ChatSessionsList": {
         "type": "object",
         "required": [
@@ -8683,6 +9051,52 @@
           }
         }
       },
+      "ChatToolCall": {
+        "type": "object",
+        "required": [
+          "call_id",
+          "tool",
+          "input"
+        ],
+        "properties": {
+          "call_id": {
+            "type": "string"
+          },
+          "input": {},
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChatToolResult"
+              }
+            ]
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "ChatToolResult": {
+        "type": "object",
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "elapsed_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "output": {
+            "type": "string"
+          }
+        }
+      },
       "ChatTranscriptItem": {
         "type": "object",
         "description": "One transcript row, flattened from `ChatMessage` into a shape the\nweb client can render without re-implementing the content-block\nmatcher. Two shapes ride this struct, discriminated by [`Self::kind`]:\na `Message` (user / final-assistant bubble) or a `Work` (reconstructed\ncollapsed work block for a tool-using turn — see\n`reconstruct_transcript_with_attachments`).",
@@ -8824,6 +9238,20 @@
           "kind": {
             "$ref": "#/components/schemas/WorkStepKind"
           },
+          "message_ordinal": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "result_ordinal": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "text": {
             "type": "string",
             "description": "Reasoning trace or mid-turn narration body. Empty for `tool` steps."
@@ -8835,6 +9263,7 @@
             ],
             "description": "Tool name, set when `kind == Tool`."
           },
+          "tool_input": {},
           "tool_label": {
             "type": [
               "string",
@@ -8954,6 +9383,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "preflight": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CronPreflight"
+              }
             ]
           },
           "project_id": {
@@ -9192,6 +9631,16 @@
             "type": "boolean",
             "description": "Whether this job's **cron group** — the chat-list row collapsing its\nfires — is pinned to the top of the list (`docs/cron-groups.md`).\n`#[serde(default)]` so it is not required on the wire (defaults false),\nmatching `cron_group_pinned` on the chat-list summary."
           },
+          "preflight": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CronPreflight"
+              }
+            ]
+          },
           "prompt": {
             "type": "string"
           },
@@ -9216,6 +9665,38 @@
             "type": "string"
           }
         }
+      },
+      "CronPreflight": {
+        "type": "object",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "Bash command or script invocation. Exit 10 skips this scheduled slot."
+          },
+          "secret_env": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "User Vault names to inject as environment variables for this check only."
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "workdir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Relative to the workspace work directory."
+          }
+        },
+        "additionalProperties": false
       },
       "CronSchedule": {
         "oneOf": [
@@ -11267,6 +11748,48 @@
           "declined:unbound"
         ]
       },
+      "PreflightDecision": {
+        "type": "string",
+        "enum": [
+          "run",
+          "skip",
+          "error",
+          "timeout",
+          "denied",
+          "unavailable",
+          "invalid_workdir"
+        ]
+      },
+      "PreflightResult": {
+        "type": "object",
+        "required": [
+          "decision",
+          "duration_ms"
+        ],
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/PreflightDecision"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "output": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ProjectDto": {
         "type": "object",
         "required": [
@@ -12194,6 +12717,17 @@
         "type": "object",
         "description": "`PATCH /v1/cron/{id}` body: a partial edit of the job's authored fields.\nEvery field is optional and named exactly as it is on [`CronJob`], so a\nclient patches by sending back the subset it changed on the job it fetched.\nAn absent field keeps the value the job already has, and a body that sets\nnothing at all is rejected — there is nothing to write, and answering with\nthe unchanged job would tell the user their edit landed.\n\nThe scheduler's own fields (`status`, `next_trigger_at`,\n`last_triggered_at`) are not patchable: they are derived from the schedule,\nor moved by `POST /v1/cron/{id}/{pause,resume}`.",
         "properties": {
+          "preflight": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CronPreflight",
+                "description": "Omit to preserve, send null to clear, or send the complete replacement."
+              }
+            ]
+          },
           "prompt": {
             "type": [
               "string",

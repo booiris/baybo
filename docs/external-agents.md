@@ -17,7 +17,7 @@ in-process baybo `AgentActor`. Two are registered today:
 > needs no `codex` binary, speaks the public Responses API in-process, and is
 > configured as an `llm[]` entry rather than under `external_agents.codex`.
 
-Both let an baybo subagent's task be handled by the external
+Both let a Baybo subagent's task be handled by the external
 agent's own autonomous loop without spending baybo's own per-token API
 credit.
 
@@ -175,17 +175,21 @@ treats it as a result signal only and does not double-write.
 
 ## Turn lifecycle + trace visibility
 
-`run_external_agent_turn` wraps each run in a `Spawned` turn
-(`TurnLifecycle::start_turn` → `start` → terminal transition), the same
-turn kind the in-process Baybo backend mints per turn. Without a turn the
-child session is invisible to the trace browser:
+`run_external_agent_turn` calls `TurnLifecycle::begin_fresh` with a
+`Spawned` input and the request's cancellation token. It holds the returned
+guard through the external run, cost recording and terminal write. An
+operator cancellation signals the token that the CLI driver watches to
+stop the subprocess. [Exit confirmation](modules/turn.md#cancellation-and-exit-confirmation)
+covers the local execution scope.
+
+The runner maps `Completed` to `complete(TurnOutput::Message)` and `Failed`
+to `fail`. Both `Timeout` and `ForegroundWaitElapsed` request cancellation
+with `SubagentTimeout`. `Cancelled` requests `ParentCancelled`. An earlier
+terminal write keeps its status and reason.
+
+The turn makes the child visible to the trace browser.
 `QueryApi::list_session_summaries` drops zero-turn sessions and
-`GET /v1/traces/{id}` 404s on them. The terminal `SubagentExitStatus`
-maps onto the turn: `Completed` → `complete(TurnOutput::Message)`,
-`Failed` → `fail`, `Timeout` → `cancel(SubagentTimeout)`, `Cancelled`
-→ `cancel(ParentCancelled)`. The run's cancel token is registered via
-`register_running`, so an operator-issued turn cancel trips the
-subprocess.
+`GET /v1/traces/{id}` returns 404 for them.
 
 External runs record **no step/span tree** — the agent's internal
 loop is opaque, and faking `LlmCall` spans would pollute cost /
@@ -345,7 +349,7 @@ Event mapping (vs claude's `stream-json`):
 - `item.completed { item: { type: "command_execution", … } }` →
   emit `Intermediate(Assistant ToolUse name="codex_shell")` followed by
   `Intermediate(Tool ToolResult)`. Name is codex-prefixed so transcript
-  readers don't confuse it with an baybo-audited tool call.
+  readers don't confuse it with a Baybo-audited tool call.
 - `item.completed { item: { type: "file_change", changes } }` →
   same `ToolUse` + `ToolResult` pair with `name="codex_file_change"`.
 - `turn.completed { usage }` → emit `Usage` + `FinalContent`.

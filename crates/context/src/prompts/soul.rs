@@ -577,28 +577,30 @@ mod tests {
 
     #[test]
     fn only_issue_triggers_select_the_card_run_shape() {
-        use baybo_model::{IssueId, ProjectId, SessionId, TriggerSource};
+        use baybo_model::{
+            CronTrigger, IssueId, IssueTrigger, ProjectId, SessionId, TriggerSource,
+        };
 
         let project_id = ProjectId::generate();
-        let issue = TriggerSource::Issue {
+        let issue = TriggerSource::Issue(IssueTrigger {
             project_id: project_id.clone(),
             issue_id: IssueId::from("issue-1"),
             number: 7,
-        };
-        let board_cron = TriggerSource::Cron {
+        });
+        let board_cron = TriggerSource::Cron(CronTrigger {
             cron_job_id: "cron-1".into(),
             origin_session_id: Some(SessionId::from("origin")),
             conversation: true,
             job_title: Some("Triage".into()),
             project_id: Some(project_id),
-        };
-        let ordinary_cron = TriggerSource::Cron {
+        });
+        let ordinary_cron = TriggerSource::Cron(CronTrigger {
             cron_job_id: "cron-2".into(),
             origin_session_id: None,
             conversation: true,
             job_title: Some("Digest".into()),
             project_id: None,
-        };
+        });
 
         assert_eq!(PromptShape::for_trigger(&issue), PromptShape::Issue);
         for trigger in [&TriggerSource::User, &board_cron, &ordinary_cron] {

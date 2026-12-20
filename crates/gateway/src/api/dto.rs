@@ -451,6 +451,7 @@ pub struct SendMessageResponse {
 /// string accepted by [`baybo_cron`].
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateCronRequest {
+    pub preflight: Option<baybo_model::CronPreflight>,
     pub schedule: String,
     pub user_id: String,
     #[serde(default)]
@@ -490,6 +491,13 @@ pub struct CreateCronRequest {
 /// or moved by `POST /v1/cron/{id}/{pause,resume}`.
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct UpdateCronRequest {
+    /// Omit to preserve, send null to clear, or send the complete replacement.
+    #[serde(
+        default,
+        deserialize_with = "baybo_model::CronPreflight::deserialize_patch"
+    )]
+    #[schema(value_type = Option<baybo_model::CronPreflight>, nullable)]
+    pub preflight: Option<Option<baybo_model::CronPreflight>>,
     pub title: Option<String>,
     pub prompt: Option<String>,
     /// The new schedule, in the same tagged shape [`CronJob`] reports:
@@ -571,21 +579,20 @@ impl From<baybo_turn::TurnStatus> for TurnStatus {
                 cancel_reason: None,
                 partial_artifacts: Vec::new(),
             },
-            baybo_turn::TurnStatus::Stuck { reason }
-            | baybo_turn::TurnStatus::Failed { reason } => Self {
-                kind,
-                reason: Some(reason),
-                cancel_reason: None,
-                partial_artifacts: Vec::new(),
-            },
-            baybo_turn::TurnStatus::Cancelled {
-                reason,
-                partial_artifacts,
-            } => Self {
+            baybo_turn::TurnStatus::Stuck(detail) | baybo_turn::TurnStatus::Failed(detail) => {
+                Self {
+                    kind,
+                    reason: Some(detail.reason),
+                    cancel_reason: None,
+                    partial_artifacts: Vec::new(),
+                }
+            }
+            baybo_turn::TurnStatus::Cancelled(detail) => Self {
                 kind,
                 reason: None,
-                cancel_reason: Some(reason.as_snake_case().to_string()),
-                partial_artifacts: partial_artifacts
+                cancel_reason: Some(detail.reason.as_snake_case().to_string()),
+                partial_artifacts: detail
+                    .partial_artifacts
                     .into_iter()
                     .map(|s| s.to_string())
                     .collect(),
@@ -742,6 +749,8 @@ impl From<CronSchedule> for baybo_cron::CronSchedule {
 /// Mirror of [`baybo_cron::CronJob`].
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CronJob {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<baybo_model::CronPreflight>,
     pub id: String,
     pub user_id: String,
     pub channel: ChannelType,
@@ -782,6 +791,7 @@ pub struct CronJob {
 impl From<baybo_cron::CronJob> for CronJob {
     fn from(v: baybo_cron::CronJob) -> Self {
         Self {
+            preflight: v.preflight,
             id: v.id,
             user_id: v.user_id,
             channel: v.channel.into(),
@@ -952,6 +962,28 @@ impl From<SessionKind> for baybo_query::SessionKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceSort {
+    LastActive,
+    CreatedAt,
+    TurnCount,
+    SessionId,
+    Status,
+}
+
+impl From<TraceSort> for baybo_query::SessionSummarySort {
+    fn from(sort: TraceSort) -> Self {
+        match sort {
+            TraceSort::LastActive => Self::LastActive,
+            TraceSort::CreatedAt => Self::CreatedAt,
+            TraceSort::TurnCount => Self::TurnCount,
+            TraceSort::SessionId => Self::SessionId,
+            TraceSort::Status => Self::Status,
+        }
+    }
+}
+
 /// `GET /v1/traces` query params. All fields are optional; `None`
 /// removes that constraint.
 #[derive(Debug, Deserialize, Default, utoipa::IntoParams)]
@@ -966,7 +998,14 @@ pub struct TracesListQuery {
     /// Exclusive upper bound on `last_active`.
     #[serde(default)]
     pub until: Option<DateTime<Utc>>,
-    /// Case-insensitive substring on session id.
+    /// Minimum number of turns in the session.
+    pub min_turns: Option<usize>,
+    /// Ordering applied before pagination. Defaults to last_active.
+    #[param(inline)]
+    pub sort: Option<TraceSort>,
+    /// Sort ascending instead of the default descending order.
+    pub ascending: Option<bool>,
+    /// Case-insensitive substring on session id or stored title.
     #[serde(default)]
     pub q: Option<String>,
     /// Filter on coarse trigger/lineage label.

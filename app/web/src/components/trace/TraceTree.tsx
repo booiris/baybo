@@ -5,17 +5,11 @@
  * and collapsed parents carry a red roll-up badge, so a complex trace is
  * navigable at a glance. See docs/todo/trace-tree-redesign.md.
  *
- * Rows carry an information-density layer (learned from the LangSmith / Langfuse
- * / Phoenix / Braintrust field survey): a per-kind colour stripe, an inline
- * latency bar scaled to the slowest sibling, rolled-up token badges, an optional
- * sibling-relative heat tint, and an optional inline I/O preview line — so the
- * tree reads like a table and rarely needs the detail panel.
- *
  * Filter state is owned by the page (controlled) so it can eager-load every
  * turn's step tree while a filter is active — a filter that searched only the
  * already-loaded turns would silently hide matches.
  */
-import { useMemo, useState } from 'react';
+import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   RiArrowDownSLine,
@@ -23,10 +17,14 @@ import {
   RiCornerDownLeftLine,
   RiExternalLinkLine,
   RiLoader4Line,
+  RiChat3Line,
+  RiNodeTree,
+  RiFlowChart,
+  RiBarChartHorizontalLine,
 } from 'react-icons/ri';
 import type {
   ExternalAgentKind,
-  LifecycleState,
+  Step,
   LineageSession,
   ReplayStep,
   SessionMessageRow,
@@ -36,8 +34,13 @@ import type {
   TurnTrace,
 } from '../../types/trace';
 import { resolveToolCallOutput } from '../../types/trace';
-import { Button } from '../Button';
 import { SearchBox } from '../SearchBox';
+import { FULL_VIEW, axisDuration, focusTime, pan, sessionWindow, timelinePosition, turnWindow, visibleBar } from './traceTimeline';
+import type { Viewport } from './traceTimeline';
+import { TimelineControls, TimelineRuler, useTimelineGestures } from './TimelineControls';
+import { TraceRows, type TraceBlock } from './TraceRows';
+import { traceSelector } from './scrollToAnchor';
+import { callBranches } from './traceGraph';
 import {
   CHILD_SESSION_VISUAL,
   durationMs,
@@ -47,7 +50,6 @@ import {
   OutcomeBadge,
   stepSummaryText,
   stepVisual,
-  stripeClass,
   sumLlmTokens,
   TRANSCRIPT_VISUALS,
   turnDurationMs,
@@ -59,9 +61,11 @@ import type { TraceForest } from './traceForest';
 import { sessionHasFailure, sessionIsLive } from './traceForest';
 import type { TranscriptNode } from './transcriptModel';
 import { buildTranscriptNodes, transcriptPreview, transcriptSearchText } from './transcriptModel';
-import type { TurnRollup } from './traceTreeModel';
+import type { JumpTarget, TurnRollup } from './traceTreeModel';
 import {
   attention,
+  findSpan,
+  findStep,
   isExternalAgentTurn,
   isTurnLive,
   partitionTranscript,
@@ -71,14 +75,18 @@ import {
 } from './traceTreeModel';
 
 const INDENT_TURN = 8;
-const INDENT_STEP = 26;
-const INDENT_SPAN = 46;
-const INDENT_CHILD_LINK = 60;
+const INDENT_STEP = INDENT_TURN + 16;
+const INDENT_SPAN = INDENT_STEP + 44;
+const INDENT_CHILD_LINK = INDENT_SPAN + 18;
 
 export interface TraceTreeProps {
   overview: TraceOverview;
+  jumpTarget: JumpTarget | null;
   turnTraces: Map<string, TurnTrace>;
   loadingTurns: Set<string>;
+  turnErrors: Map<string, string>;
+  onRetryTurn: (id: string) => void;
+  onVisible: (ids: Set<string>) => void;
   userToggles: Map<string, boolean>;
   /** Toggle a node's expansion. `currentlyOpen` is its displayed state, so the
    *  handler can flip it regardless of whether it was open by default. */
@@ -160,7 +168,7 @@ function RollupBadge({ count }: { count: number | null }) {
   return (
     <span
       title={count === null ? 'contains a failure' : `${count} failure${count === 1 ? '' : 's'} in subtree`}
-      className="shrink-0 inline-flex items-center gap-1 border-2 border-err rounded bg-err/10 px-1 py-px text-[0.6rem] font-bold uppercase tracking-wider text-err"
+      className="shrink-0 inline-flex items-center gap-1 rounded-full bg-err/10 px-2 py-0.5 text-[11px] font-medium text-err"
     >
       <span className="inline-block w-1.5 h-1.5 rounded-full bg-err" />
       {count === null ? 'fail' : count}
@@ -177,6 +185,7 @@ function Chevron({ open, onClick }: { open: boolean; onClick: () => void }) {
         onClick();
       }}
       className="shrink-0 flex items-center justify-center h-5 w-5 text-ink-soft hover:text-ink cursor-pointer"
+      aria-expanded={open}
       aria-label={open ? 'Collapse' : 'Expand'}
     >
       {open ? <RiArrowDownSLine /> : <RiArrowRightSLine />}
@@ -184,29 +193,44 @@ function Chevron({ open, onClick }: { open: boolean; onClick: () => void }) {
   );
 }
 
-// A compact one-char kind marker (bench-web style) — replaces the icon disc so
-// rows stay dense and the left colour stripe carries the kind cue.
-function Glyph({ ch, accent }: { ch: string; accent: string }) {
-  return <span className={`w-4 text-center font-mono text-[0.82rem] font-bold shrink-0 ${accent}`}>{ch}</span>;
-}
+const TimeAxis = createContext<{
+  range: NonNullable<ReturnType<typeof turnWindow>>;
+  view: Viewport;
+} | null>(null);
 
-// Latency bar scaled to the slowest sibling (Phoenix/Langfuse "the row is the
-// waterfall"): the slowest node in a group fills the track, the rest scale down.
-function LatencyBar({ ms, maxMs, outcome }: { ms: number | null; maxMs: number; outcome: LifecycleState }) {
-  const pct = ms != null && maxMs > 0 ? Math.max(3, Math.min(100, (ms / maxMs) * 100)) : 0;
-  const color =
-    outcome.outcome === 'failed' || outcome.outcome === 'cancelled'
-      ? 'bg-err/70'
-      : outcome.outcome === 'pending'
-        ? 'bg-info/60'
-        : 'bg-ink/25';
+function Timing({ node, color }: { node: Step | Span; color: string }) {
+  const axis = useContext(TimeAxis);
+  const ms = durationMs(node);
+  const position = axis && timelinePosition(node, axis.range);
+  const bar = position && visibleBar(position, axis.view);
+  const outcome = node.outcome.outcome;
+  const failed = outcome === 'failed' || outcome === 'cancelled';
+  const duration = formatDuration(ms);
+  if (!axis) {
+    return (
+      <div className="shrink-0 flex items-center gap-1">
+        {outcome !== 'ok' && <OutcomeBadge compact state={node.outcome} />}
+        <span className="font-mono text-[11px] text-ink-soft text-right w-14 shrink-0">{duration}</span>
+      </div>
+    );
+  }
+
+  const start = position ? `+${formatDuration(position.offset)}` : 'Start time unavailable';
+  const label = `${start} · ${duration} · ${outcome}`;
   return (
-    <span
-      className="hidden md:block w-20 lg:w-32 xl:w-48 h-1.5 rounded-full bg-black/10 relative shrink-0"
-      title={formatDuration(ms)}
-    >
-      <span className={`absolute left-0 top-0 h-full rounded-full ${color}`} style={{ width: `${pct}%` }} />
-    </span>
+    <div className="trace-timing" title={label} aria-label={label} role="img">
+      <div className="trace-time-grid">
+        {bar && (
+          <span
+            className={`trace-time-bar ${failed ? 'bg-err' : color} ${outcome === 'pending' ? 'animate-pulse' : ''}`}
+            style={{ left: `min(${bar.left * 100}%, 100% - 3px)`, width: `${bar.width * 100}%` }}
+          />
+        )}
+      </div>
+      <span className={`text-right tabular-nums text-[11px] ${failed ? 'text-err' : 'text-ink-soft'}`}>
+        {duration}
+      </span>
+    </div>
   );
 }
 
@@ -224,10 +248,9 @@ function heatTint(ms: number | null, maxMs: number, siblings: number): string {
   return '';
 }
 
-function rowShell(selected: boolean, stripe: string, tint: string, dim = false): string {
-  const bg = selected ? 'bg-selected text-ink' : `${tint || 'bg-transparent'} hover:bg-gray-50`;
-  const border = selected ? 'border-l-black' : stripe;
-  return `group w-full text-left flex items-center gap-2 pr-3 py-1.5 border-l-[3px] ${border} border-b border-b-black/10 cursor-pointer transition-[colors,opacity] ${bg} ${
+function rowShell(selected: boolean, tint: string, dim = false, timeline = false): string {
+  const bg = selected ? 'bg-selected text-ink' : `${tint || 'bg-transparent'} hover:bg-hover`;
+  return `group w-full text-left flex items-center gap-1.5 pr-2 ${timeline ? 'rounded-sm' : 'py-1.5 rounded-md'} cursor-pointer transition-colors tabular-nums ${bg} ${
     dim ? 'opacity-25' : ''
   }`;
 }
@@ -238,6 +261,7 @@ function rowInteractive(onSelect: () => void) {
     tabIndex: 0,
     onClick: onSelect,
     onKeyDown: (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.target !== e.currentTarget) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         onSelect();
@@ -246,25 +270,12 @@ function rowInteractive(onSelect: () => void) {
   };
 }
 
-function TokenBadge({ input, output }: { input: number; output: number }) {
-  if (input <= 0 && output <= 0) return null;
-  return (
-    <span className="shrink-0 hidden lg:inline-flex items-center gap-1 border border-black/25 rounded bg-white px-1 py-px text-[0.6rem] font-bold font-mono text-ink">
-      ↑{formatTok(input)} ↓{formatTok(output)}
-    </span>
-  );
-}
-
 // ── Span leaf row ────────────────────────────────────────────────────
 
 /** The `#3` / `3.2` / `3.2.1` position marker. Rendered as its own dim column so it
  *  reads as an index rather than as part of the title. */
 function OrderMark({ label }: { label: string }) {
-  return (
-    <span className="shrink-0 w-14 text-right font-mono text-[0.65rem] font-bold text-ink-soft tabular-nums">
-      {label}
-    </span>
-  );
+  return <span className="shrink-0 min-w-7 text-right text-[11px] text-ink-soft tabular-nums">{label}</span>;
 }
 
 function SpanRow({
@@ -276,7 +287,6 @@ function SpanRow({
   siblings,
   heat,
   dim,
-  indent,
   onSelect,
 }: {
   span: Span;
@@ -288,9 +298,9 @@ function SpanRow({
   siblings: number;
   dim: boolean;
   heat: boolean;
-  indent: number;
   onSelect: () => void;
 }) {
+  const timeline = useContext(TimeAxis) !== null;
   const visual = spanVisualOf(span);
   const ms = durationMs(span);
   const tokens = sumLlmTokens([span]);
@@ -300,9 +310,6 @@ function SpanRow({
   if (span.kind.kind === 'llm_call') {
     title = span.kind.begin.model_id;
     if (span.kind.result) {
-      // Usage stays in the always-visible subtitle rather than moving to the
-      // `TokenBadge` column: that column is `hidden lg:`, so a narrow window
-      // would drop a span's token figures entirely.
       const cached = tokens.cached + tokens.cacheCreate;
       const parts = [`${tokens.input.toLocaleString()} in / ${tokens.output.toLocaleString()} out`];
       if (cached > 0) parts.push(`${cached.toLocaleString()} cached`);
@@ -316,39 +323,45 @@ function SpanRow({
     title = span.kind.begin.tool_name;
     if (!span.kind.result) subtitle = 'in flight';
     else if (span.kind.result.success) subtitle = 'success';
-    else subtitle = span.outcome.outcome === 'failed' && span.outcome.reason ? `failed: ${span.outcome.reason}` : 'failed';
+    else
+      subtitle = span.outcome.outcome === 'failed' && span.outcome.reason ? `failed: ${span.outcome.reason}` : 'failed';
   }
 
   const tint = heat && !selected ? heatTint(ms, maxMs, siblings) : '';
 
   return (
-    <div {...rowInteractive(onSelect)} className={rowShell(selected, stripeClass(visual), tint, dim)} style={{ paddingLeft: indent }}>
-      <OrderMark label={order} />
-      <Glyph ch={visual.glyph} accent={visual.accent} />
+    <div
+      {...rowInteractive(onSelect)}
+      className={rowShell(selected, tint, dim, timeline)}
+      style={{ paddingLeft: timeline ? 44 : INDENT_SPAN }}
+      title={timeline ? `${order} · ${title} · ${subtitle}` : undefined}
+    >
+      {!timeline && <OrderMark label={order} />}
+      <span title={visual.label} className={`grid size-5 place-items-center rounded-md shrink-0 ${visual.bg}`}>
+        <visual.icon aria-label={visual.label} className={`text-sm ${visual.accent}`} />
+      </span>
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-bold text-[0.8rem] truncate">{title}</span>
+          <span className="font-medium text-[13px] truncate" title={timeline ? undefined : title}>
+            {title}
+          </span>
           {interjected && (
             <span
               title="A mid-turn user interjection was folded into this iteration's input"
-              className="shrink-0 inline-flex items-center gap-0.5 text-[0.6rem] font-bold uppercase tracking-wider text-warn border border-warn rounded px-1"
+              className="shrink-0 inline-flex items-center gap-0.5 text-[11px] font-medium text-warn bg-warn/10 rounded px-1"
             >
-              <RiCornerDownLeftLine className="text-[0.7rem]" />
+              <RiCornerDownLeftLine className="text-xs" />
             </span>
           )}
           {span.parallel_group != null && span.parallel_group !== '' && (
-            <span className="shrink-0 text-[0.6rem] font-bold uppercase tracking-wider text-warn border border-warn rounded px-1">
-              ‖
-            </span>
+            <span className="shrink-0 text-[11px] font-medium text-warn bg-warn/10 rounded px-1">‖</span>
           )}
         </div>
-        <div className="text-[0.7rem] text-ink-soft font-mono truncate">{subtitle}</div>
+        <div className={timeline ? 'sr-only' : 'text-[11px] text-ink-soft truncate'} title={subtitle}>
+          {subtitle}
+        </div>
       </div>
-      <div className="shrink-0 flex items-center gap-2">
-        <LatencyBar ms={ms} maxMs={maxMs} outcome={span.outcome} />
-        <OutcomeBadge state={span.outcome} />
-        <span className="text-[0.7rem] font-mono text-ink-soft w-14 text-right">{formatDuration(ms)}</span>
-      </div>
+      <Timing node={span} color={visual.cell} />
     </div>
   );
 }
@@ -365,7 +378,6 @@ function StepRow({
   siblings,
   heat,
   dim,
-  indent,
   onToggle,
   onSelect,
 }: {
@@ -379,31 +391,32 @@ function StepRow({
   siblings: number;
   dim: boolean;
   heat: boolean;
-  indent: number;
   onToggle: () => void;
   onSelect: () => void;
 }) {
+  const timeline = useContext(TimeAxis) !== null;
   const visual = stepVisual(rs.step.kind.kind);
   const summary = stepSummaryText(rs.step, rs.spans);
   const ms = durationMs(rs.step);
-  const tokens = sumLlmTokens(rs.spans);
   const tint = heat && !selected ? heatTint(ms, maxMs, siblings) : '';
 
   return (
-    <div {...rowInteractive(onSelect)} className={rowShell(selected, stripeClass(visual), tint, dim)} style={{ paddingLeft: indent }}>
+    <div
+      {...rowInteractive(onSelect)}
+      className={rowShell(selected, tint, dim, timeline)}
+      style={{ paddingLeft: timeline ? 4 : INDENT_STEP }}
+      title={timeline ? `${order} · ${summary}` : undefined}
+    >
       {hasSpans ? <Chevron open={open} onClick={onToggle} /> : <span className="shrink-0 w-5" />}
-      <OrderMark label={order} />
-      <Glyph ch={visual.glyph} accent={visual.accent} />
+      {!timeline && <OrderMark label={order} />}
+      <visual.icon aria-label={visual.label} className={`shrink-0 text-base ${visual.accent}`} />
       <div className="flex-1 min-w-0">
-        <div className="font-bold uppercase tracking-wide text-[0.78rem] truncate">{visual.label}</div>
-        <div className="text-[0.72rem] text-ink-soft font-mono truncate">{summary}</div>
+        <div className="font-medium text-[13px] truncate">{visual.label}</div>
+        <div className={timeline ? 'sr-only' : 'text-[11px] text-ink-soft truncate'} title={summary}>
+          {summary}
+        </div>
       </div>
-      <div className="shrink-0 flex items-center gap-2">
-        <TokenBadge input={tokens.input} output={tokens.output} />
-        <LatencyBar ms={ms} maxMs={maxMs} outcome={rs.step.outcome} />
-        <OutcomeBadge state={rs.step.outcome} />
-        <span className="text-[0.7rem] font-mono text-ink-soft w-14 text-right">{formatDuration(ms)}</span>
-      </div>
+      <Timing node={rs.step} color={visual.cell} />
     </div>
   );
 }
@@ -419,7 +432,6 @@ function TurnRow({
   open,
   rollup,
   interjections,
-  indent,
   onToggle,
   onSelect,
 }: {
@@ -431,7 +443,6 @@ function TurnRow({
   open: boolean;
   rollup: TurnRollup;
   interjections: number;
-  indent: number;
   onToggle: () => void;
   onSelect: () => void;
 }) {
@@ -440,16 +451,16 @@ function TurnRow({
   const live = isTurnLive(turn.turn_status_kind);
 
   return (
-    <div {...rowInteractive(onSelect)} className={rowShell(selected, 'border-l-brand', '')} style={{ paddingLeft: indent }}>
+    <div {...rowInteractive(onSelect)} className={rowShell(selected, '')} style={{ paddingLeft: INDENT_TURN }}>
       <Chevron open={open} onClick={onToggle} />
-      <Glyph ch="◆" accent="text-brand" />
+      <RiChat3Line className="shrink-0 text-base text-accent" />
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-bold text-[0.85rem]">{label}</span>
-          <span className="text-[0.72rem] text-ink-soft font-mono truncate">{turn.turn_status_kind}</span>
+          <span className="font-medium text-[13px]">{label}</span>
+          <span className="text-xs text-ink-soft truncate">{turn.turn_status_kind.replaceAll('_', ' ')}</span>
           {live && <RiLoader4Line className="shrink-0 text-info animate-spin text-xs" />}
         </div>
-        <div className="text-[0.7rem] text-ink-soft font-mono">
+        <div className="text-[11px] text-ink-soft">
           ↑{formatTok(tokens.input)} ↓{formatTok(tokens.output)}
         </div>
       </div>
@@ -457,15 +468,15 @@ function TurnRow({
         {interjections > 0 && (
           <span
             title="This turn folded in mid-turn user message(s) (steering)"
-            className="inline-flex items-center gap-0.5 border-2 border-black rounded bg-warn/15 px-1 py-px text-[0.6rem] font-bold text-warn"
+            className="inline-flex items-center gap-0.5 rounded-lg bg-warn/10 px-1 py-px text-[11px] font-medium text-warn"
           >
-            <RiCornerDownLeftLine className="text-[0.7rem]" />
+            <RiCornerDownLeftLine className="text-xs" />
             {interjections}
           </span>
         )}
         {loading && <RiLoader4Line className="text-ink-soft animate-spin text-xs" />}
         {rollup.hasFailure && <RollupBadge count={rollup.count} />}
-        <span className="text-[0.7rem] font-mono text-ink-soft w-14 text-right">{formatDuration(dur)}</span>
+        <span className="font-mono text-[11px] text-ink-soft min-w-14 whitespace-nowrap text-right">{formatDuration(dur)}</span>
       </div>
     </div>
   );
@@ -484,14 +495,12 @@ function TranscriptRow({
   selected,
   showPreview,
   dim,
-  indent,
   onSelect,
 }: {
   node: TranscriptNode;
   selected: boolean;
   showPreview: boolean;
   dim: boolean;
-  indent: number;
   onSelect: () => void;
 }) {
   const visual = TRANSCRIPT_VISUALS[node.kind];
@@ -500,27 +509,23 @@ function TranscriptRow({
 
   return (
     <div>
-      <div
-        {...rowInteractive(onSelect)}
-        className={rowShell(selected, stripeClass(visual), '', dim)}
-        style={{ paddingLeft: indent }}
-      >
-        <Glyph ch={visual.glyph} accent={visual.accent} />
+      <div {...rowInteractive(onSelect)} className={rowShell(selected, '', dim)} style={{ paddingLeft: INDENT_STEP }}>
+        <visual.icon aria-label={visual.label} className={`shrink-0 text-base ${visual.accent}`} />
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="font-bold text-[0.8rem] truncate">{node.title}</span>
+            <span className="font-medium text-[13px] truncate">{node.title}</span>
             {pending && <RiLoader4Line className="shrink-0 text-info animate-spin text-xs" />}
           </div>
           {!showPreview && preview !== '' && (
-            <div className="text-[0.7rem] text-ink-soft font-mono truncate">{preview.slice(0, 200)}</div>
+            <div className="text-xs text-ink-soft truncate">{preview.slice(0, 200)}</div>
           )}
         </div>
-        <span className="shrink-0 text-[0.7rem] font-mono text-ink-soft w-14 text-right">#{node.ordinal}</span>
+        <span className="shrink-0 text-xs text-ink-soft w-14 text-right">#{node.ordinal}</span>
       </div>
       {showPreview && preview !== '' && (
         <div
-          className="pr-3 pb-1.5 text-[0.68rem] text-ink-soft font-mono italic truncate border-b border-b-black/10"
-          style={{ paddingLeft: indent }}
+          className="pr-3 pb-1.5 text-xs text-ink-soft italic truncate border-b border-b-line"
+          style={{ paddingLeft: INDENT_STEP }}
           title={preview.slice(0, 400)}
         >
           {preview.slice(0, 160)}
@@ -537,40 +542,34 @@ function ChildSessionLink({
   child,
   failed,
   live,
-  indent,
   onOpen,
 }: {
   child: LineageSession;
   failed: boolean;
   live: boolean;
-  indent: number;
   onOpen: () => void;
 }) {
   const backend = child.external_agent != null ? externalAgentLabel(child.external_agent) : 'baybo';
   const turns = child.turns.length;
 
   return (
-    <div
-      {...rowInteractive(onOpen)}
-      className={rowShell(false, stripeClass(CHILD_SESSION_VISUAL), '')}
-      style={{ paddingLeft: indent }}
-    >
-      <Glyph ch="⧉" accent={CHILD_SESSION_VISUAL.accent} />
+    <div {...rowInteractive(onOpen)} className={rowShell(false, '')} style={{ paddingLeft: INDENT_CHILD_LINK }}>
+      <CHILD_SESSION_VISUAL.icon className={`shrink-0 text-base ${CHILD_SESSION_VISUAL.accent}`} />
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-bold text-[0.8rem] truncate">{child.subagent_type ?? 'subagent'}</span>
-          <span className="shrink-0 text-[0.6rem] font-bold uppercase tracking-wider text-brand border border-brand rounded px-1">
+          <span className="font-medium text-[13px] truncate">{child.subagent_type ?? 'subagent'}</span>
+          <span className="shrink-0 text-[11px] font-medium text-accent border border-brand rounded px-1">
             {backend}
           </span>
           {live && <RiLoader4Line className="shrink-0 text-info animate-spin text-xs" />}
         </div>
-        <div className="text-[0.7rem] text-ink-soft font-mono truncate">
+        <div className="text-xs text-ink-soft truncate">
           {turns} {turns === 1 ? 'turn' : 'turns'} · {child.session_id}
         </div>
       </div>
       <div className="shrink-0 flex items-center gap-2">
         {failed && <RollupBadge count={null} />}
-        <span className="text-[0.68rem] font-bold text-brand">Open trace</span>
+        <span className="text-xs font-medium text-accent">Open trace</span>
         <RiExternalLinkLine className="text-ink-soft" />
       </div>
     </div>
@@ -578,16 +577,27 @@ function ChildSessionLink({
 }
 
 // A compact toggle button for the density controls.
-function Toggle({ on, onClick, children, title }: { on: boolean; onClick: () => void; children: string; title: string }) {
+function Toggle({
+  on,
+  onClick,
+  children,
+  title,
+}: {
+  on: boolean;
+  onClick: () => void;
+  children: string;
+  title: string;
+}) {
   return (
-    <Button
-      variant={on ? 'primary' : 'default'}
+    <button
+      type="button"
+      aria-pressed={on}
       onClick={onClick}
-      className="!py-1 !px-2 !text-[0.72rem] h-8 shrink-0 whitespace-nowrap"
+      className="px-2 h-6 rounded-md text-xs font-medium text-ink-soft hover:bg-hover aria-pressed:bg-selected aria-pressed:text-accent"
       title={title}
     >
       {children}
-    </Button>
+    </button>
   );
 }
 
@@ -595,8 +605,15 @@ function Toggle({ on, onClick, children, title }: { on: boolean; onClick: () => 
 
 /** Everything a root trace subtree needs that doesn't vary per node. */
 interface TreeCtx {
+  timeline: boolean;
+  graph: boolean;
+  sessionAxis: ReturnType<typeof turnWindow>;
+  view: Viewport;
   turnTraces: Map<string, TurnTrace>;
   loadingTurns: Set<string>;
+  turnErrors: Map<string, string>;
+  onRetryTurn: (id: string) => void;
+  onVisible: (ids: Set<string>) => void;
   userToggles: Map<string, boolean>;
   onToggle: (id: string, currentlyOpen: boolean) => void;
   selectedTurnId: string | null;
@@ -644,15 +661,7 @@ function spanHostsVisibleChild(spanId: string, ctx: TreeCtx): boolean {
 /** The subagent sessions attached at one point in the tree (a span, or a turn
  *  when the spawning span wasn't recorded). Their traces stay on their own
  *  pages; the parent renders only these links. */
-function ChildSessionLinks({
-  children,
-  offset,
-  ctx,
-}: {
-  children: LineageSession[] | undefined;
-  offset: number;
-  ctx: TreeCtx;
-}) {
+function ChildSessionLinks({ children, ctx }: { children: LineageSession[] | undefined; ctx: TreeCtx }) {
   if (!children || children.length === 0) return null;
   return (
     <>
@@ -664,7 +673,6 @@ function ChildSessionLinks({
               child={child}
               failed={sessionHasFailure(ctx.forest, child.session_id, ctx.turnTraces)}
               live={sessionIsLive(ctx.forest, child.session_id)}
-              indent={offset + INDENT_CHILD_LINK}
               onOpen={() => ctx.onOpenSession(child.session_id)}
             />
           </div>
@@ -680,13 +688,11 @@ function SessionTurns({
   turns,
   messages,
   externalAgent,
-  offset,
   ctx,
 }: {
   turns: TraceTurnSummary[];
   messages: SessionMessageRow[];
   externalAgent: ExternalAgentKind | null | undefined;
-  offset: number;
   ctx: TreeCtx;
 }) {
   const labels = useMemo(() => turnLabels(turns), [turns]);
@@ -694,47 +700,25 @@ function SessionTurns({
   // split across its turns by timestamp once per session rather than per row.
   const transcripts = useMemo(() => partitionTranscript(messages, turns), [messages, turns]);
 
-  return (
-    <>
-      {turns.map((turn, i) => (
-        <TurnSubtree
-          key={turn.turn_id}
-          turn={turn}
-          turnOrder={i + 1}
-          label={labels[i].long}
-          transcriptRows={transcripts.get(turn.turn_id) ?? []}
-          messages={messages}
-          externalAgent={externalAgent}
-          offset={offset}
-          ctx={ctx}
-        />
-      ))}
-    </>
-  );
+  const rows: TraceBlock[] = [];
+  turns.forEach((turn, i) => {
+    appendTurn(rows, turn, i + 1, labels[i].long, transcripts.get(turn.turn_id) ?? [], messages, externalAgent, ctx);
+  });
+  return <TraceRows rows={rows} onVisible={ctx.onVisible} />;
 }
 
-// ── One turn, and everything under it ────────────────────────────────
-
-function TurnSubtree({
-  turn,
-  turnOrder,
-  label,
-  transcriptRows,
-  messages,
-  externalAgent,
-  offset,
-  ctx,
-}: {
-  turn: TraceTurnSummary;
-  turnOrder: number;
-  label: string;
-  transcriptRows: SessionMessageRow[];
-  messages: SessionMessageRow[];
-  externalAgent: ExternalAgentKind | null | undefined;
-  offset: number;
-  ctx: TreeCtx;
-}) {
+function appendTurn(
+  rows: TraceBlock[],
+  turn: TraceTurnSummary,
+  turnOrder: number,
+  label: string,
+  transcriptRows: SessionMessageRow[],
+  messages: SessionMessageRow[],
+  externalAgent: ExternalAgentKind | null | undefined,
+  ctx: TreeCtx,
+) {
   const trace = ctx.turnTraces.get(turn.turn_id);
+  const error = ctx.turnErrors.get(turn.turn_id);
   const loading = ctx.loadingTurns.has(turn.turn_id);
   const rollup = turnRollup(turn, trace);
 
@@ -743,9 +727,9 @@ function TurnSubtree({
   // renders immediately — including while it is still running, which is the
   // whole point of the marker.
   const external = isExternalAgentTurn(trace, turn.turn_status_kind, externalAgent);
-  const nodes = useMemo(() => (external ? buildTranscriptNodes(transcriptRows) : []), [external, transcriptRows]);
+  const nodes = external ? buildTranscriptNodes(transcriptRows) : [];
 
-  const maxStepMs = trace ? Math.max(1, ...trace.steps.map((rs) => durationMs(rs.step) ?? 0)) : 1;
+  const maxStepMs = ctx.heat && trace ? trace.steps.reduce((max, rs) => Math.max(max, durationMs(rs.step) ?? 0), 1) : 1;
   const turnChildren = ctx.forest.byTurn.get(turn.turn_id);
 
   let showAllChildren = false;
@@ -758,8 +742,7 @@ function TurnSubtree({
     // existed, so counting only the turn-attached fallback bucket missed
     // essentially all of them — a turn whose only match was its subagent got
     // filtered away with it.
-    const spanChildren =
-      trace?.steps.some((rs) => rs.spans.some((sp) => spanHostsVisibleChild(sp.id, ctx))) ?? false;
+    const spanChildren = trace?.steps.some((rs) => rs.spans.some((sp) => spanHostsVisibleChild(sp.id, ctx))) ?? false;
     const deepTurnChildren = (turnChildren ?? []).some((c) => ctx.childVisible(c));
     const turnDeep = deepSteps || deepTranscript || deepTurnChildren || spanChildren;
     // `!!trace` stands for "we know what is in this turn". An external turn is
@@ -767,10 +750,11 @@ function TurnSubtree({
     // make "failures only" render a failed external subagent as an empty row.
     const known = external || !!trace;
     const statusOnly = ctx.failuresOnly && !ctx.q && rollup.hasFailure && known && !deepSteps;
-    if (!(turnShallow || turnDeep || statusOnly || loading)) return null;
+    if (!(turnShallow || turnDeep || statusOnly || loading || error != null)) return;
     showAllChildren = statusOnly;
   }
 
+  const axis = ctx.timeline && !external ? (ctx.sessionAxis ?? turnWindow(turn, trace, Date.now())) : null;
   const turnOpen = resolveExpanded(turn.turn_id, ctx.userToggles, true);
   const turnSelected =
     ctx.selectedTurnId === turn.turn_id &&
@@ -778,203 +762,239 @@ function TurnSubtree({
     ctx.selectedSpanId == null &&
     ctx.selectedMessageId == null;
 
-  return (
-    <div data-turn-id={turn.turn_id}>
-      <TurnRow
-        turn={turn}
-        label={label}
-        trace={trace}
-        loading={loading}
-        selected={turnSelected}
-        open={turnOpen}
-        rollup={rollup}
-        interjections={ctx.interjectionCountByTurn.get(turn.turn_id) ?? 0}
-        indent={offset + INDENT_TURN}
-        onToggle={() => ctx.onToggle(turn.turn_id, turnOpen)}
-        onSelect={() => ctx.onSelectTurn(turn.turn_id)}
-      />
-      {turnOpen && (
-        <>
-          {loading && !trace && !external && (
-            <div
-              className="flex items-center gap-2 py-1.5 text-ink-soft text-[0.75rem] italic"
-              style={{ paddingLeft: offset + INDENT_STEP }}
-            >
-              <RiLoader4Line className="animate-spin" /> Loading turn…
-            </div>
-          )}
-
-          {external && (
-            <TranscriptBody
-              nodes={nodes}
-              live={isTurnLive(turn.turn_status_kind)}
-              turnId={turn.turn_id}
-              showAllChildren={showAllChildren}
-              offset={offset}
-              ctx={ctx}
-            />
-          )}
-
-          {!external && !!trace && trace.steps.length === 0 && (
-            <div
-              className="py-1.5 text-ink-soft text-[0.72rem] italic"
-              style={{ paddingLeft: offset + INDENT_STEP }}
-            >
-              {isTurnLive(turn.turn_status_kind) ? 'no steps recorded yet…' : 'no steps recorded'}
-            </div>
-          )}
-
-          {/* `stepIndex` / `spanIndex` are the position in the array the API
-              returned, which IS the stored order (`ORDER BY started_at` on both
-              queries) — so a filtered-out row does not renumber its siblings. */}
-          {trace?.steps.map((rs, stepIndex) => {
-            // A step that hosts a surviving subagent must stay, or the child
-            // is unreachable behind an ancestor the filter dropped.
-            const stepHostsChild = rs.spans.some((sp) => spanHostsVisibleChild(sp.id, ctx));
-            if (ctx.filtering && !showAllChildren && !ctx.matchers.stepVisible(rs) && !stepHostsChild) {
-              return null;
-            }
-            const hasSpans = rs.spans.length > 0;
-            const stepOpen = resolveExpanded(rs.step.id, ctx.userToggles, true);
-            const stepSelected =
-              ctx.selectedStepId === rs.step.id ||
-              (!stepOpen && ctx.selectedSpanId != null && rs.spans.some((s) => s.id === ctx.selectedSpanId));
-            const onStepClick = () =>
-              rs.spans.length === 1
-                ? ctx.onSelectSpan(turn.turn_id, rs.spans[0].id)
-                : ctx.onSelectStep(turn.turn_id, rs.step.id);
-            const maxSpanMs = Math.max(1, ...rs.spans.map((s) => durationMs(s) ?? 0));
-            return (
-              <div key={rs.step.id} data-step-id={rs.step.id}>
-                <StepRow
-                  rs={rs}
-                  order={`${turnOrder}.${stepIndex + 1}`}
-                  selected={stepSelected}
-                  open={stepOpen}
-                  hasSpans={hasSpans}
-                  maxMs={maxStepMs}
-                  siblings={trace.steps.length}
-                  heat={ctx.heat}
-                  dim={
-                    ctx.highlight != null && nodeGroup(stepVisual(rs.step.kind.kind), rs.step.outcome) !== ctx.highlight
-                  }
-                  indent={offset + INDENT_STEP}
-                  onToggle={() => ctx.onToggle(rs.step.id, stepOpen)}
-                  onSelect={onStepClick}
-                />
-                {stepOpen &&
-                  rs.spans.map((span, spanIndex) => {
-                    if (
-                      ctx.filtering &&
-                      !showAllChildren &&
-                      !ctx.matchers.spanMatch(span) &&
-                      !spanHostsVisibleChild(span.id, ctx)
-                    ) {
-                      return null;
-                    }
-                    const pv = ctx.preview ? spanPreview(span, messages) : null;
-                    return (
-                      <div key={span.id}>
-                        <SpanRow
-                          span={span}
-                          order={`${turnOrder}.${stepIndex + 1}.${spanIndex + 1}`}
-                          selected={ctx.selectedSpanId === span.id}
-                          interjected={ctx.interjectionSpanIds.has(span.id)}
-                          maxMs={maxSpanMs}
-                          siblings={rs.spans.length}
-                          heat={ctx.heat}
-                          dim={
-                            ctx.highlight != null &&
-                            nodeGroup(spanVisualOf(span), span.outcome, spanToolName(span)) !== ctx.highlight
-                          }
-                          indent={offset + INDENT_SPAN}
-                          onSelect={() => ctx.onSelectSpan(turn.turn_id, span.id)}
-                        />
-                        {pv != null && pv !== '' && (
-                          <div
-                            className="pr-3 pb-1.5 text-[0.68rem] text-ink-soft font-mono italic truncate border-b border-b-black/10"
-                            style={{ paddingLeft: offset + INDENT_SPAN }}
-                            title={pv.slice(0, 400)}
-                          >
-                            {pv.slice(0, 160)}
-                          </div>
-                        )}
-                        <ChildSessionLinks
-                          children={ctx.forest.bySpan.get(span.id)}
-                          offset={offset}
-                          ctx={ctx}
-                        />
-                      </div>
-                    );
-                  })}
+  rows.push({
+    key: turn.turn_id,
+    turnId: turn.turn_id,
+    selected: turnSelected,
+    height: axis && turnOpen ? 80 : 48,
+    render: () => (
+      <div data-turn-id={turn.turn_id} className={ctx.graph ? 'trace-graph-turn' : axis ? 'trace-time-turn' : 'trace-turn'}>
+        <TurnRow
+          turn={turn}
+          label={label}
+          trace={trace}
+          loading={loading}
+          selected={turnSelected}
+          open={turnOpen}
+          rollup={rollup}
+          interjections={ctx.interjectionCountByTurn.get(turn.turn_id) ?? 0}
+          onToggle={() => ctx.onToggle(turn.turn_id, turnOpen)}
+          onSelect={() => ctx.onSelectTurn(turn.turn_id)}
+        />
+        {turnOpen && (
+          <>
+            {axis && trace && trace.steps.length > 0 && (
+              <TimelineRuler axis={axis} view={ctx.view} />
+            )}
+            {error != null && (
+              <div className="ml-8 flex items-center gap-2 py-1 text-xs text-err">
+                <span className="truncate" title={error}>{trace ? 'Refresh failed' : 'Turn unavailable'} · {error}</span>
+                <button type="button" className="shrink-0 underline" onClick={() => ctx.onRetryTurn(turn.turn_id)}>
+                  Retry
+                </button>
               </div>
-            );
-          })}
+            )}
+            {loading && !trace && !external && (
+              <div
+                className="flex items-center gap-2 py-1.5 text-ink-soft text-xs italic"
+                style={{ paddingLeft: INDENT_STEP }}
+              >
+                <RiLoader4Line className="animate-spin" /> Loading turn…
+              </div>
+            )}
 
-          {/* Children whose spawning span was never recorded still belong to
-              the turn, so they attach here rather than disappearing. */}
-          <ChildSessionLinks children={turnChildren} offset={offset} ctx={ctx} />
-        </>
-      )}
-    </div>
-  );
-}
+            {external && nodes.length === 0 && (
+              <div
+                className="flex items-center gap-2 py-1.5 text-ink-soft text-xs italic"
+                style={{ paddingLeft: INDENT_STEP }}
+              >
+                {isTurnLive(turn.turn_status_kind)
+                  ? 'external agent · waiting for its first message…'
+                  : 'external agent · no transcript recorded'}
+              </div>
+            )}
 
-function TranscriptBody({
-  nodes,
-  live,
-  turnId,
-  showAllChildren,
-  offset,
-  ctx,
-}: {
-  nodes: TranscriptNode[];
-  live: boolean;
-  turnId: string;
-  showAllChildren: boolean;
-  offset: number;
-  ctx: TreeCtx;
-}) {
-  if (nodes.length === 0) {
-    return (
-      <div className="flex items-center gap-2 py-1.5 text-ink-soft text-[0.72rem] italic" style={{ paddingLeft: offset + INDENT_STEP }}>
-        {live && <RiLoader4Line className="animate-spin" />}
-        {live ? 'external agent · waiting for its first message…' : 'external agent · no transcript recorded'}
+            {!external && !!trace && trace.steps.length === 0 && (
+              <div className="py-1.5 text-ink-soft text-xs italic" style={{ paddingLeft: INDENT_STEP }}>
+                {isTurnLive(turn.turn_status_kind) ? 'no steps recorded yet…' : 'no steps recorded'}
+              </div>
+            )}
+          </>
+        )}
       </div>
-    );
+    ),
+  });
+  if (!turnOpen) return;
+
+  for (const node of nodes) {
+    if (ctx.filtering && !showAllChildren && (ctx.failuresOnly || (ctx.q && !transcriptText(node).includes(ctx.q))))
+      continue;
+    const visual = TRANSCRIPT_VISUALS[node.kind];
+    const selected = ctx.selectedMessageId === node.id && ctx.selectedTurnId === turn.turn_id;
+    rows.push({
+      key: turn.turn_id + '-' + node.id,
+      selected,
+      height: 48,
+      render: () => (
+        <TranscriptRow
+          node={node}
+          selected={selected}
+          showPreview={ctx.preview}
+          dim={ctx.highlight != null && visual.group !== ctx.highlight}
+          onSelect={() => ctx.onSelectMessage(turn.turn_id, node.id)}
+        />
+      ),
+    });
   }
-  return (
-    <>
-      {nodes.map((node) => {
-        if (ctx.filtering && !showAllChildren) {
-          // A transcript row has no outcome of its own, so "failures only"
-          // can only reach it through its turn's status (`showAllChildren`).
-          if (ctx.failuresOnly) return null;
-          if (ctx.q && !transcriptText(node).includes(ctx.q)) return null;
-        }
-        const visual = TRANSCRIPT_VISUALS[node.kind];
-        return (
-          <TranscriptRow
-            key={node.id}
-            node={node}
-            selected={ctx.selectedMessageId === node.id && ctx.selectedTurnId === turnId}
-            showPreview={ctx.preview}
-            dim={ctx.highlight != null && visual.group !== ctx.highlight}
-            indent={offset + INDENT_STEP}
-            onSelect={() => ctx.onSelectMessage(turnId, node.id)}
-          />
-        );
-      })}
-      {live && (
+  if (nodes.length > 0 && isTurnLive(turn.turn_status_kind)) {
+    rows.push({
+      key: 'live-' + turn.turn_id,
+      height: 28,
+      render: () => (
         <div
-          className="flex items-center gap-2 py-1.5 text-info text-[0.7rem] font-bold uppercase tracking-wider"
-          style={{ paddingLeft: offset + INDENT_STEP }}
+          className="flex items-center gap-2 py-1.5 text-info text-xs font-medium"
+          style={{ paddingLeft: INDENT_STEP }}
         >
           <RiLoader4Line className="animate-spin" /> running…
         </div>
-      )}
-    </>
-  );
+      ),
+    });
+  }
+  trace?.steps.forEach((rs, stepIndex) => {
+    // A step that hosts a surviving subagent must stay, or the child
+    // is unreachable behind an ancestor the filter dropped.
+    const stepHostsChild = ctx.filtering && rs.spans.some((sp) => spanHostsVisibleChild(sp.id, ctx));
+    if (ctx.filtering && !showAllChildren && !ctx.matchers.stepVisible(rs) && !stepHostsChild) {
+      return;
+    }
+    const hasSpans = rs.spans.length > 0;
+    const stepOpen = resolveExpanded(rs.step.id, ctx.userToggles, true);
+    const stepSelected =
+      ctx.selectedStepId === rs.step.id ||
+      (!stepOpen && ctx.selectedSpanId != null && rs.spans.some((s) => s.id === ctx.selectedSpanId));
+    const onStepClick = () =>
+      rs.spans.length === 1
+        ? ctx.onSelectSpan(turn.turn_id, rs.spans[0].id)
+        : ctx.onSelectStep(turn.turn_id, rs.step.id);
+    const maxSpanMs = ctx.heat ? rs.spans.reduce((max, span) => Math.max(max, durationMs(span) ?? 0), 1) : 1;
+    const visible = (span: Span) =>
+      !ctx.filtering || showAllChildren || ctx.matchers.spanMatch(span) || spanHostsVisibleChild(span.id, ctx);
+    const stepRow = () => (
+      <StepRow
+        rs={rs}
+        order={`${turnOrder}.${stepIndex + 1}`}
+        selected={stepSelected}
+        open={stepOpen}
+        hasSpans={hasSpans}
+        maxMs={maxStepMs}
+        siblings={trace.steps.length}
+        heat={ctx.heat}
+        dim={ctx.highlight != null && nodeGroup(stepVisual(rs.step.kind.kind), rs.step.outcome) !== ctx.highlight}
+        onToggle={() => ctx.onToggle(rs.step.id, stepOpen)}
+        onSelect={onStepClick}
+      />
+    );
+    const renderSpan = (span: Span, spanIndex: number) => {
+      const pv = ctx.preview ? spanPreview(span, messages) : null;
+      return (
+        <div key={span.id} data-span-id={span.id}>
+          <SpanRow
+            span={span}
+            order={`${turnOrder}.${stepIndex + 1}.${spanIndex + 1}`}
+            selected={ctx.selectedSpanId === span.id}
+            interjected={ctx.interjectionSpanIds.has(span.id)}
+            maxMs={maxSpanMs}
+            siblings={rs.spans.length}
+            heat={ctx.heat}
+            dim={
+              ctx.highlight != null && nodeGroup(spanVisualOf(span), span.outcome, spanToolName(span)) !== ctx.highlight
+            }
+            onSelect={() => ctx.onSelectSpan(turn.turn_id, span.id)}
+          />
+          {pv != null && pv !== '' && (
+            <div
+              className="pr-3 pb-1.5 text-xs text-ink-soft italic truncate border-b border-b-line"
+              style={{ paddingLeft: INDENT_SPAN }}
+              title={pv.slice(0, 400)}
+            >
+              {pv.slice(0, 160)}
+            </div>
+          )}
+          <ChildSessionLinks children={ctx.forest.bySpan.get(span.id)} ctx={ctx} />
+        </div>
+      );
+    };
+    if (ctx.graph) {
+      rows.push({
+        key: rs.step.id,
+        selected: stepSelected || rs.spans.some((sp) => sp.id === ctx.selectedSpanId),
+        height: stepOpen && hasSpans ? 175 : 90,
+        render: () => {
+          const roots = stepOpen ? callBranches(rs.spans, visible) : [];
+          return (
+            <div key={rs.step.id} data-step-id={rs.step.id} className="trace-graph-step">
+              <div className="trace-graph-branch">
+                <div className="trace-graph-root">{stepRow()}</div>
+                {roots.length > 0 && (
+                  <div className="trace-graph-fork">
+                    {roots.map(({ span, index, children }) => (
+                      <div className="trace-graph-branch" key={span.id}>
+                        {renderSpan(span, index)}
+                        {children.length > 0 && (
+                          <div className="trace-graph-fork">
+                            {children.map((child) => (
+                              <div className="trace-graph-branch" key={child.span.id}>
+                                {renderSpan(child.span, child.index)}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        },
+      });
+      return;
+    }
+    const time = axis && { range: axis, view: ctx.view };
+    rows.push({
+      key: rs.step.id,
+      selected: stepSelected,
+      height: time ? 32 : 48,
+      render: () => (
+        <TimeAxis.Provider value={time}>
+          <div className={time ? 'trace-time-row' : 'trace-turn'}>
+            <div data-step-id={rs.step.id}>{stepRow()}</div>
+          </div>
+        </TimeAxis.Provider>
+      ),
+    });
+    if (!stepOpen) return;
+    rs.spans.forEach((span, index) => {
+      if (!visible(span)) return;
+      rows.push({
+        key: span.id,
+        selected: span.id === ctx.selectedSpanId,
+        height: (time ? 32 : 48) + (ctx.preview ? 22 : 0),
+        render: () => (
+          <TimeAxis.Provider value={time}>
+            <div className={time ? 'trace-time-row' : 'trace-turn'}>{renderSpan(span, index)}</div>
+          </TimeAxis.Provider>
+        ),
+      });
+    });
+  });
+  if (turnChildren) {
+    rows.push({
+      key: 'children-' + turn.turn_id,
+      height: 48,
+      render: () => <ChildSessionLinks children={turnChildren} ctx={ctx} />,
+    });
+  }
 }
 
 export function TraceTree(props: TraceTreeProps) {
@@ -982,6 +1002,9 @@ export function TraceTree(props: TraceTreeProps) {
     overview,
     turnTraces,
     loadingTurns,
+    turnErrors,
+    onRetryTurn,
+    onVisible,
     userToggles,
     onToggle,
     selectedTurnId,
@@ -1006,6 +1029,55 @@ export function TraceTree(props: TraceTreeProps) {
   } = props;
 
   // Density controls — local UI state; they don't affect data loading.
+  const [mode, setMode] = useState<'Tree' | 'Timeline' | 'Graph'>('Tree');
+  const viewport = useRef<HTMLDivElement>(null);
+  const lastMode = useRef(mode);
+  useLayoutEffect(() => {
+    const changed = lastMode.current !== mode;
+    lastMode.current = mode;
+    if (!changed && mode !== 'Graph') return;
+    if (selectedTurnId == null || (selectedSpanId == null && selectedStepId == null)) return;
+    const selector = traceSelector({ turnId: selectedTurnId, spanId: selectedSpanId, stepId: selectedStepId });
+    viewport.current?.querySelector(selector)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [mode, selectedTurnId, selectedSpanId, selectedStepId]);
+  const timeline = mode === 'Timeline';
+  const [view, setView] = useState(FULL_VIEW);
+  const [session, setSession] = useState(false);
+  const [foldIdle, setFoldIdle] = useState(true);
+  const gestures = useTimelineGestures({ view, onChange: setView });
+  const sessionAxis = useMemo(
+    () => (timeline ? sessionWindow(overview.turns, turnTraces, Date.now(), foldIdle) : null),
+    [timeline, foldIdle, overview.turns, turnTraces],
+  );
+  const turn = overview.turns.find(t => t.turn_id === selectedTurnId);
+  const trace = turn && turnTraces.get(turn.turn_id);
+  const selected = selectedSpanId != null
+    ? findSpan(trace, selectedSpanId)?.span
+    : selectedStepId != null ? findStep(trace, selectedStepId)?.step : undefined;
+  const ownAxis = timeline && turn ? turnWindow(turn, trace, Date.now()) : null;
+  const axis = session ? sessionAxis : ownAxis;
+  const position = axis && turn && timelinePosition(selected ?? turn, axis);
+  // Keep the zoomed session window anchored when live time grows on a poll.
+  const duration = session && sessionAxis ? axisDuration(sessionAxis) : 0;
+  const lastDuration = useRef(duration);
+  useLayoutEffect(() => {
+    const previous = lastDuration.current;
+    lastDuration.current = duration;
+    if (previous > 0 && duration > 0 && previous !== duration) {
+      setView(old => old.zoom === 1 ? old : pan(old.zoom, old.start * previous / duration));
+    }
+  }, [duration]);
+
+  const lastJump = useRef(props.jumpTarget);
+  useLayoutEffect(() => {
+    const target = props.jumpTarget;
+    if (!target || lastJump.current === target) return;
+    // Router selection can commit a render after the overview button was pressed.
+    if (target.turnId !== selectedTurnId || target.spanId !== selectedSpanId ||
+        (target.spanId == null && target.stepId !== selectedStepId)) return;
+    lastJump.current = target;
+    if (position) setView(focusTime(position));
+  }, [props.jumpTarget, position, selectedTurnId, selectedSpanId, selectedStepId]);
   const [heat, setHeat] = useState(false);
   const [preview, setPreview] = useState(false);
 
@@ -1023,6 +1095,10 @@ export function TraceTree(props: TraceTreeProps) {
 
   const childVisibleCache = new Map<string, boolean>();
   const ctx: TreeCtx = {
+    timeline,
+    graph: mode === 'Graph',
+    sessionAxis: session ? sessionAxis : null,
+    view,
     childVisible: (child) => {
       const cached = childVisibleCache.get(child.session_id);
       if (cached !== undefined) return cached;
@@ -1034,6 +1110,9 @@ export function TraceTree(props: TraceTreeProps) {
     },
     turnTraces,
     loadingTurns,
+    turnErrors,
+    onRetryTurn,
+    onVisible,
     userToggles,
     onToggle,
     selectedTurnId,
@@ -1058,42 +1137,85 @@ export function TraceTree(props: TraceTreeProps) {
   };
 
   const subagents = forest.byId.size;
+  const turnCount = overview.turns.length;
 
   return (
-    <div className="flex-1 min-w-0 border-r-[3px] border-black bg-canvas flex flex-col z-10">
-      <div className="px-3 py-2 border-b-2 border-black bg-canvas flex flex-col gap-2">
+    <div className="@container flex-1 min-w-0 bg-surface flex flex-col z-10">
+      <div className="px-3 py-2 border-b border-line flex flex-col gap-1.5">
         <div className="flex items-center gap-2 flex-wrap">
           <SearchBox
-            className="h-8"
-            placeholder="Filter, or jump: #3 · 3.2 · 3.2.1 · an id"
+            className="h-8 min-w-0! @max-md:basis-full border-transparent! rounded-md! bg-canvas! focus-within:ring-1 focus-within:ring-accent"
+            aria-label="Filter or jump to a trace node"
+            placeholder="Search or jump…"
             value={filterRaw}
             onChange={(e) => onFilterRawChange(e.target.value)}
           />
+          <div className="flex p-0.5 rounded-lg bg-hover">
+            {(['Tree', 'Timeline', 'Graph'] as const).map((option) => (
+              <button
+                type="button"
+                key={option}
+                className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-xs text-ink-soft aria-pressed:bg-surface aria-pressed:text-ink aria-pressed:shadow-card"
+                aria-pressed={mode === option}
+                onClick={() => setMode(option)}
+              >
+                {option === 'Tree' ? (
+                  <RiNodeTree />
+                ) : option === 'Graph' ? (
+                  <RiFlowChart />
+                ) : (
+                  <RiBarChartHorizontalLine />
+                )}
+                {option}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-1">
           <Toggle on={failuresOnly} onClick={onToggleFailures} title="Show only the failure path">
             Failures
           </Toggle>
           <Toggle on={heat} onClick={() => setHeat((v) => !v)} title="Tint rows by latency, relative to their siblings">
             Heat
           </Toggle>
-          <Toggle on={preview} onClick={() => setPreview((v) => !v)} title="Show a one-line input/output preview under each span">
+          <Toggle
+            on={preview}
+            onClick={() => setPreview((v) => !v)}
+            title="Show a one-line input/output preview under each span"
+          >
             I/O
           </Toggle>
-        </div>
-        <div className="text-[0.62rem] font-bold uppercase tracking-wider text-ink-soft">
-          {overview.turns.length} {overview.turns.length === 1 ? 'turn' : 'turns'}
-          {subagents > 0 && ` · ${subagents} subagent${subagents === 1 ? '' : 's'}`}
-          {filtering && ' · filtered'}
+          <div className="ml-auto text-[11px] text-ink-soft">
+            {timeline ? (
+              <TimelineControls
+                view={view}
+                onChange={setView}
+                session={session}
+                foldIdle={foldIdle}
+                onFoldIdle={() => {
+                  setFoldIdle(value => !value);
+                  setView(FULL_VIEW);
+                }}
+                onFocus={position ? () => setView(focusTime(position)) : undefined}
+                onScope={next => {
+                  setSession(next);
+                  const range = next && sessionAxis && turn ? timelinePosition(turn, sessionAxis) : null;
+                  setView(range && range.width < 0.1 ? focusTime(range) : FULL_VIEW);
+                }}
+              />
+            ) : (
+              <>
+                {turnCount} {turnCount === 1 ? 'turn' : 'turns'}
+                {subagents > 0 && ` · ${subagents} subagent${subagents === 1 ? '' : 's'}`}
+                {filtering && ' · filtered'}
+              </>
+            )}
+          </div>
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto">
-        <SessionTurns
-          turns={overview.turns}
-          messages={messageLog}
-          externalAgent={overview.external_agent}
-          offset={0}
-          ctx={ctx}
-        />
+      <div ref={viewport} {...(timeline ? gestures : {})} className="flex-1 overflow-y-auto p-1.5">
+        <SessionTurns turns={overview.turns} messages={messageLog} externalAgent={overview.external_agent} ctx={ctx} />
       </div>
     </div>
   );

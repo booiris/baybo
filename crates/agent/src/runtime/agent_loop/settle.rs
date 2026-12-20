@@ -77,6 +77,7 @@ impl AgentLoop {
             }
             let work = settled_result(kind, phase, accesses, &resolution, &dispatch);
             calls.push(BatchCall {
+                elapsed_ms: None,
                 id: tool_call_id,
                 dispatch,
                 work,

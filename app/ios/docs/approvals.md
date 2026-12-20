@@ -2,9 +2,10 @@
 
 *The native tool-approval card and the pending-prompt queue behind it: `app/ios/App/Core/ChatApprovals.swift`, `ChatStore.approvalObserveFrame`, and `app/ios/App/Screens/ApprovalCardView.swift`.*
 
-A tool call whose declared resources aren't already granted blocks on the
-gateway's approval gate, which fans out `approval_requested` and waits for an
-answer with **no timeout**; the prompt survives a gateway restart.
+The gateway persists a prompt before sending `approval_requested` or
+`question_asked`. Questions and resumable approvals survive a gateway restart
+and have no deadline. A non-resumable approval during execution needs its
+live tool and expires after 30 minutes. See [restart recovery](../../../docs/modules/human-ask.md#restart-survival).
 
 ## Questions in the conversation
 
@@ -27,8 +28,8 @@ or tool completion retires the prompt. The transcript receives the pending
 call ID to hide the duplicate tool step. Completed steps expand in place to
 show the original questions, options, selections, and written answers.
 
-Messages typed while answering are parked in the session's persisted outbox.
-The first idle turn state with no pending question releases them in send order.
+Messages typed while answering join the session's [interjection queue](sync-and-outbox.md#interjection-queue).
+The user can edit or cancel them while a question is pending. Sending resumes after a normal reply.
 A typed `/stop` still goes to the live turn.
 
 ## Why the approval card is native

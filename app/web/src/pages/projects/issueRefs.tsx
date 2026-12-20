@@ -229,7 +229,7 @@ function IssueRef({
       to={issuePath(scope.projectId, number)}
       state={{ from: scope.here }}
       title={title}
-      className="font-bold text-info underline decoration-dotted underline-offset-2 hover:opacity-80"
+      className="font-medium text-info underline decoration-dotted underline-offset-2 hover:opacity-80"
     >
       {children}
     </Link>

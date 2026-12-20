@@ -180,10 +180,10 @@ impl SessionManager {
 
     /// Mint a brand-new session with an explicit `TriggerSource`. Used
     /// by the cron router so each fire gets an isolated session
-    /// (`TriggerSource::Cron { cron_job_id }` stamped at creation,
+    /// ([`baybo_model::CronTrigger::cron_job_id`] stamped at creation,
     /// continuity across fires deferred to long-term memory rather
     /// than a shared mutable transcript). The id is prefixed by trigger
-    /// kind (`cron-` / `system-`) so logs and admin listings can
+    /// kind (`cron-` / `issue-`) so logs and admin listings can
     /// recognize machine-triggered sessions at a glance; `User`
     /// sessions stay bare-UUID.
     pub async fn create_session_with_trigger(
@@ -212,8 +212,8 @@ impl SessionManager {
     ) -> Result<Session> {
         let prefix = match &trigger {
             TriggerSource::User => "",
-            TriggerSource::Cron { .. } => "cron-",
-            TriggerSource::Issue { .. } => "issue-",
+            TriggerSource::Cron(_) => "cron-",
+            TriggerSource::Issue(_) => "issue-",
         };
         let id = if prefix.is_empty() {
             SessionId::new()
@@ -449,6 +449,14 @@ impl SessionManager {
             .load_session_messages_with_supersede_since(session_id, from_ordinal.saturating_sub(1))
             .await
             .map_err(SessionError::from)
+    }
+
+    pub async fn display_message_at(
+        &self,
+        session_id: &SessionId,
+        ordinal: i64,
+    ) -> Result<Option<ChatMessage>> {
+        Ok(self.store.display_message_at(session_id, ordinal).await?)
     }
 
     /// Reverse-paginated slice of the active transcript: the
@@ -1123,10 +1131,6 @@ impl SessionManager {
     }
 
     pub async fn touch(&self, session_id: &SessionId) -> Result<()> {
-        // Targeted write (column + embedded blob field in one
-        // statement) — the per-message hot path never pays a full
-        // `get` + decode + re-serialize + `save` pair just to bump a
-        // timestamp.
         let updated = self.store.touch_last_active(session_id, Utc::now()).await?;
         if !updated {
             warn!(session_id = %session_id, "attempted to touch non-existent session");

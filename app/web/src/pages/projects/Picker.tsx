@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { RiArrowDownSLine } from 'react-icons/ri';
 
 import { useDismiss } from '../../components/useDismiss';
@@ -17,6 +17,7 @@ export type PickerOption = {
 /// How tall the panel is allowed to get, and how much room it needs below
 /// the trigger before it gives up and opens upward.
 const PANEL_MAX_PX = 260;
+const PANEL_GAP_PX = 4;
 
 /// A value you can press.
 ///
@@ -71,7 +72,7 @@ export function Picker({
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  const [above, setAbove] = useState(false);
+  const panel = useRef<HTMLDivElement | null>(null);
   const root = useRef<HTMLDivElement | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const current = options.find((option) => option.value === value);
@@ -79,6 +80,39 @@ export function Picker({
     setOpen(false);
   }, []);
   useDismiss({ open, root, trigger, onDismiss: close });
+
+  useLayoutEffect(() => {
+    const button = trigger.current;
+    const menu = panel.current;
+    if (!open || !button || !menu) return;
+    // The scrollable dialog body clips absolute children. Keep the menu
+    // inside the modal for focus handling, positioned against the viewport.
+    const dialog = button.closest('dialog');
+    const place = () => {
+      const box = button.getBoundingClientRect();
+      const below = window.innerHeight - box.bottom;
+      const above = below < PANEL_MAX_PX && box.top > below;
+      const gap = PANEL_GAP_PX;
+      const offset = above ? window.innerHeight - box.top : box.bottom;
+      const edge = dialog ? `${offset + gap}px` : `calc(100% + ${gap}px)`;
+      menu.style.top = above ? 'auto' : edge;
+      menu.style.bottom = above ? edge : 'auto';
+      menu.style.maxHeight = `${Math.min(PANEL_MAX_PX, (above ? box.top : below) - gap)}px`;
+      if (dialog) {
+        menu.style.position = 'fixed';
+        menu.style.right = 'auto';
+        menu.style.maxWidth = 'min(24rem, 100vw)';
+        menu.style.left = `${Math.min(box.left, window.innerWidth - menu.offsetWidth - gap)}px`;
+      }
+    };
+    place();
+    dialog?.addEventListener('scroll', place, true);
+    window.addEventListener('resize', place);
+    return () => {
+      dialog?.removeEventListener('scroll', place, true);
+      window.removeEventListener('resize', place);
+    };
+  }, [open]);
 
   return (
     <div ref={root} className={`relative inline-flex shrink-0 ${className}`}>
@@ -91,12 +125,6 @@ export function Picker({
         title={title}
         disabled={disabled}
         onClick={() => {
-          if (!open) {
-            const box = trigger.current?.getBoundingClientRect();
-            // Both panes this sits in scroll, so a panel opened near the foot
-            // of one is clipped rather than scrolled to.
-            setAbove(box != null && window.innerHeight - box.bottom < PANEL_MAX_PX);
-          }
           setOpen((showing) => !showing);
         }}
         className={`inline-flex items-center gap-0.5 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${triggerClassName}`}
@@ -106,10 +134,8 @@ export function Picker({
       </button>
       {open ? (
         <div
-          style={{ maxHeight: PANEL_MAX_PX }}
-          className={`absolute right-0 z-30 min-w-[170px] overflow-y-auto overscroll-contain border-2 border-black rounded-md bg-surface shadow-brutal py-1 ${
-            above ? 'bottom-[calc(100%+4px)]' : 'top-[calc(100%+4px)]'
-          } ${panelClassName}`}
+          ref={panel}
+          className={`absolute right-0 z-30 min-w-[170px] wrap-anywhere overflow-y-auto overscroll-contain border border-line rounded-2xl bg-surface shadow-panel py-1 ${panelClassName}`}
         >
           {options.map((option) => {
             const picked = option.value === value;
@@ -119,9 +145,10 @@ export function Picker({
                 type="button"
                 onClick={() => {
                   setOpen(false);
+                  trigger.current?.focus();
                   if (!picked) onPick(option.value);
                 }}
-                className={`flex w-full items-center gap-2 px-2 py-1 text-left font-mono text-[0.66rem] cursor-pointer hover:bg-brand/35 ${
+                className={`flex w-full items-center gap-2 px-2 py-1 text-left text-xs cursor-pointer hover:bg-brand/35 ${
                   picked ? 'bg-brand/20' : ''
                 }`}
               >

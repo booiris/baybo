@@ -28,12 +28,15 @@ with per-call cost accounting.
 - **Multi-channel** — web dashboard, terminal UI, one-shot CLI, Telegram and WeChat
   bots, and an end-to-end-encrypted iOS companion app. New channels plug in through a
   TypeScript sidecar SDK.
-- **19 LLM providers** — Anthropic, OpenAI (API key, or your ChatGPT plan via
+- **[21 built-in LLM provider options](docs/modules/llm.md#provider-registry-pattern)** — Anthropic, OpenAI (API key, or your ChatGPT plan via
   Sign in with ChatGPT — the public Responses API, no API key), Gemini,
-  DeepSeek, xAI, Mistral, Groq, Ollama, llamafile, and more; per-session model
-  switching, live config reload.
+  DeepSeek, OpenCode Zen and Go, xAI, Mistral, Groq, Ollama and more.
+  Switch provider and model per session or reload configuration live.
 - **Tools & MCP** — built-in `Read`/`Write`/`Edit`/`Bash`/`Grep`/`WebFetch`/`WebSearch`
   and friends, plus any MCP server via `baybo mcp add`.
+- **Interactive chat** — answer structured questions and review tool approvals in
+  web, terminal and iOS chat. Pending questions survive a gateway restart.
+  [How human prompts work](docs/modules/human-ask.md)
 - **Extensible agents** — declarative skills with trust tiers and an LLM risk assessor,
   typed subagent profiles, delegation to external `claude` / `codex` CLIs, kanban boards
   where a team of agents works issues in git worktrees.
@@ -99,6 +102,10 @@ into `~/.local/bin`, and warns about anything missing from the table above.
 `--version <tag>` pins a release, `--uninstall` removes it. Intel Macs: build
 from source.
 
+> **Upgrading an existing workspace from source?** Check the [SQLite layout](docs/modules/storage.md#schema-baseline-and-migrations)
+> before starting the new binary. Databases with full session or turn snapshots
+> need offline conversion. Keep the old binary and a consistent workspace backup for rollback.
+
 ## Build from source
 
 ```bash
@@ -111,6 +118,12 @@ Without bun the sidecar bundles are embedded empty (Telegram/WeChat won't start)
 `BAYBO_REQUIRE_SIDECARS=1` turns that into a hard build error. Without pnpm the
 dashboard build fails hard; `BAYBO_SKIP_WEBUI=1` skips it. Put the binary on your
 `PATH`: `cargo install --path crates/baybo`.
+
+On macOS, run `scripts/deploy-macos.sh` after each local release build to
+update a running launchd gateway at `~/.local/bin/baybo`. It signs the binary
+with your Apple Development certificate and checks workspace access before
+restarting. The first signed upgrade may prompt for volume access.
+[Local signing and certificate selection](docs/modules/gateway.md#signed-local-upgrades-on-macos)
 
 ## Quick start
 
@@ -145,7 +158,9 @@ baybo doctor              readiness checks: config, storage, LLM probe
 baybo llm …               LLM provider entries (status / probe / add / edit / default)
 baybo channel …           chat bots (list / add / remove)
 baybo mcp …               MCP servers (add / list / get / remove)
-baybo secret …            vault secrets the agent can inject into Bash
+baybo secret …            named secrets for Bash and cron checks
+baybo vault rotate        rotate the encryption key with the gateway stopped
+baybo device …            pair and manage companion devices
 baybo pair …              approve/revoke inbound channel users
 baybo gateway …           daemon lifecycle + admin token
 baybo skills …            inspect skills
@@ -155,10 +170,12 @@ baybo completion <shell>  shell completions
 ```
 
 More operator families (`config`, `session`, `turn`, `cron`, `log`, `cost`) are hidden
-from `--help` unless `BAYBO_HELP_AGENT=1` is set. Most read-only commands also work
-inside any chat as slash commands (`/status`, `/config show`, …); mutating ones need
-`--yes`. Logs: `RUST_LOG=baybo=debug`, files in `<workspace>/logs/`,
-`baybo log main -f` to tail.
+from `--help` unless `BAYBO_HELP_AGENT=1` is set. Run these commands in a shell.
+[Chat shortcuts](docs/modules/cli.md#slash-integration) vary by client. The web
+composer offers `/compact` and `/stop`.
+
+Set `RUST_LOG=baybo=debug` for debug logging. Follow the main log in
+`<workspace>/logs/` with `baybo log main -f`.
 
 ## Configuration
 
@@ -227,8 +244,9 @@ relay + APNs push sender ([`remote-host/DEPLOY.md`](remote-host/DEPLOY.md)).
   outside Baybo's sandbox. [`docs/external-agents.md`](docs/external-agents.md)
 - **MCP servers** — `baybo mcp add` writes `<workspace>/config/.mcp.json`; tools
   surface as `<server>/<tool>`. [`docs/modules/tools.md`](docs/modules/tools.md)
-- **Cron jobs** — created conversationally; each fire is a real session with a trace.
-  [`docs/modules/cron.md`](docs/modules/cron.md)
+- **Cron jobs** — recurring jobs can run a [Bash preflight](docs/modules/cron.md#bash-preflight-for-recurring-jobs)
+  with named vault secrets. Exit code 10 skips the run before any session or LLM call.
+  Checks and previews run directly on the gateway host. Use trusted scripts only.
 - **Memory** — per-agent markdown memory with a dream job, on by default; mem0 or
   OpenViking via `baybo memory setup`.
   [`docs/modules/memory-builtin.md`](docs/modules/memory-builtin.md)
@@ -263,7 +281,10 @@ relay + APNs push sender ([`remote-host/DEPLOY.md`](remote-host/DEPLOY.md)).
 ```bash
 cargo fmt
 cargo clippy --all --benches --tests --examples --all-features   # zero warnings
+scripts/check-rustdoc.sh
 cargo nextest run --workspace
+scripts/check-ts-bindings.sh
+pnpm --filter baybo-web test
 pnpm --filter @baybo/channel-sdk test
 ```
 

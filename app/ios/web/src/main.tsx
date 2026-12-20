@@ -16,6 +16,7 @@ import "katex/dist/katex.min.css";
 import i18n from "./i18n";
 import "./styles.css";
 import { hasNativeBridge, onInit, onLanguage, postReady } from "./bridge";
+import { ToolSession } from "./ToolCall";
 import { Transcript } from "./Transcript";
 
 onLanguage((lang) => void i18n.changeLanguage(lang));
@@ -28,14 +29,16 @@ onInit((payload) => {
   }
   root.render(
     <React.StrictMode>
-      <Transcript
-        key={payload.sessionId}
-        sessionId={payload.sessionId}
-        restored={payload.restoredState}
-        initialConnEpoch={payload.connEpoch}
-        initialBottomInset={payload.bottomInset}
-        expandUnansweredTail={payload.expandUnansweredTail}
-      />
+      <ToolSession value={window.webkit?.messageHandlers?.toolCallDetail ? payload.sessionId : undefined}>
+        <Transcript
+          key={payload.sessionId}
+          sessionId={payload.sessionId}
+          restored={payload.restoredState}
+          initialConnEpoch={payload.connEpoch}
+          initialBottomInset={payload.bottomInset}
+          expandUnansweredTail={payload.expandUnansweredTail}
+        />
+      </ToolSession>
     </React.StrictMode>,
   );
 });

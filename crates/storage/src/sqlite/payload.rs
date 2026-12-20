@@ -10,21 +10,25 @@ use sha2::{Digest, Sha256};
 const MIN_PAYLOAD_BYTES: usize = 1024;
 
 const ZSTD_LEVEL: i32 = 3;
-const PAYLOAD_PREFIX: &str = "sha256:";
-const OWNER_REFERENCES: &[(&str, &str)] = &[
-    ("session_messages", "content_payload_hash"),
-    ("turns", "data_payload_hash"),
-    ("steps", "data_payload_hash"),
-    ("spans", "data_payload_hash"),
-    ("span_events", "data_payload_hash"),
-    ("llm_tool_sets", "data_payload_hash"),
+pub(super) const PAYLOAD_HASH_LEN: usize = 32;
+pub(super) type PayloadHash = [u8; PAYLOAD_HASH_LEN];
+
+// Trigger suffixes keep existing names stable when a table gains another payload.
+const OWNER_REFERENCES: &[(&str, &str, &str)] = &[
+    ("session_messages", "content_payload_hash", ""),
+    ("turns", "data_payload_hash", ""),
+    ("turns", "result_payload_hash", "_result"),
+    ("steps", "data_payload_hash", ""),
+    ("spans", "data_payload_hash", ""),
+    ("span_events", "data_payload_hash", ""),
+    ("llm_tool_sets", "data_payload_hash", ""),
 ];
 
 /// A text value prepared for an owning row plus the shared payload table.
 /// `payload` is present only when zstd won the size comparison.
 pub(super) struct EncodedText {
     pub(super) inline: String,
-    pub(super) hash: Option<String>,
+    pub(super) hash: Option<PayloadHash>,
     payload: Option<Vec<u8>>,
     original_size: usize,
 }
@@ -53,9 +57,7 @@ impl EncodedText {
         }
         let compressed_projection = compressed_projection(&text)?;
 
-        let mut digest = Sha256::new();
-        digest.update(text.as_bytes());
-        let hash = format!("{PAYLOAD_PREFIX}{}", hex::encode(digest.finalize()));
+        let hash: PayloadHash = Sha256::digest(text.as_bytes()).into();
         Ok(Self {
             inline: compressed_projection,
             hash: Some(hash),
@@ -81,7 +83,7 @@ impl EncodedText {
         };
         conn.execute(
             "INSERT OR IGNORE INTO content_payloads \
-             (hash, codec, original_size, data) VALUES (?1, 'zstd', ?2, ?3)",
+             (hash, original_size, data) VALUES (?1, ?2, ?3)",
             rusqlite::params![hash, self.original_size as i64, payload],
         )?;
         Ok(())
@@ -133,16 +135,16 @@ pub(super) fn read_text(row: &rusqlite::Row<'_>, column: &str) -> rusqlite::Resu
 /// count update run in the same SQLite transaction; a mutable span/turn can
 /// therefore release its previous body without scanning every owner table.
 pub(super) fn install_refcount_triggers(conn: &rusqlite::Connection) -> anyhow::Result<()> {
-    for (table, column) in OWNER_REFERENCES {
+    for &(table, column, suffix) in OWNER_REFERENCES {
         conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS payload_ref_{table}_insert \
+            "CREATE TRIGGER IF NOT EXISTS payload_ref_{table}{suffix}_insert \
                  AFTER INSERT ON {table} \
                  WHEN NEW.{column} IS NOT NULL \
              BEGIN \
                  UPDATE content_payloads SET ref_count = ref_count + 1 \
                   WHERE hash = NEW.{column}; \
              END; \
-             CREATE TRIGGER IF NOT EXISTS payload_ref_{table}_update \
+             CREATE TRIGGER IF NOT EXISTS payload_ref_{table}{suffix}_update \
                  AFTER UPDATE OF {column} ON {table} \
                  WHEN OLD.{column} IS NOT NEW.{column} \
              BEGIN \
@@ -153,7 +155,7 @@ pub(super) fn install_refcount_triggers(conn: &rusqlite::Connection) -> anyhow::
                  DELETE FROM content_payloads \
                   WHERE hash = OLD.{column} AND ref_count = 0; \
              END; \
-             CREATE TRIGGER IF NOT EXISTS payload_ref_{table}_delete \
+             CREATE TRIGGER IF NOT EXISTS payload_ref_{table}{suffix}_delete \
                  AFTER DELETE ON {table} \
                  WHEN OLD.{column} IS NOT NULL \
              BEGIN \
@@ -170,7 +172,7 @@ pub(super) fn install_refcount_triggers(conn: &rusqlite::Connection) -> anyhow::
 /// Remove a candidate inserted by an idempotent owner write that lost its race.
 pub(super) fn delete_unreferenced(
     conn: &rusqlite::Connection,
-    hash: &str,
+    hash: &PayloadHash,
 ) -> anyhow::Result<usize> {
     Ok(conn.execute(
         "DELETE FROM content_payloads AS payload \
@@ -216,12 +218,7 @@ mod tests {
         let second = EncodedText::prepare(text, "[]".into()).expect("prepare");
         assert_eq!(first.inline, "[]");
         assert_eq!(first.hash, second.hash);
-        assert!(
-            first
-                .hash
-                .as_deref()
-                .is_some_and(|h| h.starts_with(PAYLOAD_PREFIX))
-        );
+        assert_eq!(first.hash.as_ref().map(|h| h.len()), Some(PAYLOAD_HASH_LEN));
     }
 
     #[test]

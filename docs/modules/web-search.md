@@ -53,7 +53,7 @@ config validation.
 
 | Provider | Request/auth | Domain filter | Freshness | Operational notes |
 |---|---|---|---|---|
-| `tavily` | `POST /search`, bearer token | native | native `time_range` | Default provider; publication age is usually absent outside news results. |
+| `tavily` | `POST /search`, bearer token | native | native `time_range` | Selected in the example configuration. Publication age is usually absent outside news results. |
 | `brave` | `GET /res/v1/web/search`, `X-Subscription-Token` | `site:` hints | `pd`/`pw`/`pm`/`py` | Query is capped at 400 characters and 50 words; oversized filter hints are omitted. |
 | `searxng` | `GET <base_url>/search`, no key | `site:` hints | `day`/`month`/`year` | Requires `base_url` and JSON output enabled in SearXNG. A week maps to `month`; suspended engines are logged. |
 
@@ -65,15 +65,21 @@ search-quality benchmarks.
 ## Configuration
 
 ```json
-"web_search": {
-  "enabled": false,
-  "provider": "tavily",
-  "max_results": 8,
-  "blocked_domains": []
+{
+  "web_search": {
+    "enabled": false,
+    "provider": "tavily",
+    "max_results": 8,
+    "blocked_domains": []
+  }
 }
 ```
 
-Search is opt-in. `max_results`, `country`, `language`, and
+Search is opt-in. With no `provider` configured, the default is `noop`.
+Even with `enabled: true`, `noop` registers no tool. Choose a provider above
+and configure its credentials or endpoint before enabling search.
+
+`max_results`, `country`, `language`, and
 `blocked_domains` are deployment settings, not model arguments. Locale values
 are forwarded verbatim because provider vocabularies differ: for example,
 Brave expects a two-letter country code while Tavily expects a lowercase

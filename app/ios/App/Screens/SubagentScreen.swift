@@ -85,7 +85,7 @@ struct SubagentScreen: View {
             ShareSheet(url: share.url)
         }
         .fullScreenCover(item: $store.viewedImage) { viewed in
-            ImageViewer(content: viewed.content, url: viewed.url) { store.viewedImage = nil }
+            ImageViewer(gallery: viewed) { store.viewedImage = nil }
         }
         .fullScreenCover(item: $store.videoPlayback) { playback in
             VideoPlayerScreen(url: playback.url)

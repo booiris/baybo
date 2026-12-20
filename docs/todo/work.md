@@ -1,395 +1,510 @@
-# Baybo Work 设计与实施计划
+# Baybo Work design and implementation plan
 
-**状态　设计提案，尚未实现。** 适用范围是单 workspace、单常驻 Gateway 和 SQLite。
-本文定义跨轮工作的语义、Personal 首版的执行契约和交付顺序。
-[Personal Agent](personal-agent.md) 负责产品行为、权限及交互，
-[Event Log](event-log.md) 负责通用事件、消费进度与回放。
+**Status.** Work and Personal Agent are proposals. Step 01 has a
+[branch implementation](event-log.md) and step 04 has delivered the
+[shared Turn lifecycle](../modules/turn.md#delivery-and-ownership). The restricted
+Worker and the persistent scheduler still need integration.
 
-**建议先统一概念，由 Personal 实现第一条完整路径。** 判断是否需要 Work，可以问一个问题。
-所有 Turn 都结束、后台作业都退出后，Baybo 还需要记住并继续推进什么？已有领域对象能承担这份责任时，
-直接使用它。首版不新增全局 `baybo-work`、统一任务队列或跨模块工作表。
+This plan covers work that spans turns, the first Personal execution contract
+and the order of delivery for one workspace, one long-running Gateway and SQLite.
+[Personal Agent](personal-agent.md) describes user interactions and permissions.
+The [Event Log](event-log.md) defines shared events, consumer progress and replay.
 
-- 想判断功能放在哪一层，读[概念与边界](#概念与边界)。
-- 想实现 Rust 和 SQLite，读[状态与数据](#状态与数据)、[执行协议](#执行协议)和[恢复与停止](#恢复与停止)。
-- 想安排开发，读[实现拆分](#实现拆分)和[上线与验收](#上线与验收)。
+Start with a common vocabulary and implement the first complete path in Personal.
+To decide whether a feature needs Work, ask what Baybo still owes the user after
+every Turn and background job has ended. If an existing domain object owns that
+obligation, use it. The first release needs no global `baybo-work` crate, shared
+task queue or cross-domain work table.
 
-## 跟进一次看板运行
+- For ownership decisions, see [Concepts and boundaries](#concepts-and-boundaries).
+- For Rust and SQLite, see [State and data](#state-and-data), the
+  [execution protocol](#execution-protocol) and [recovery and stopping](#recovery-and-stopping).
+- For delivery planning, see the [implementation plan](#implementation-plan)
+  and [rollout and acceptance](#rollout-and-acceptance).
 
-用户说“帮我盯着移动端 #42 这次运行。失败就分析原因，成功不用说，18 点还没结束就提醒我。”
-确认具体 `run_id` 和授权后，Personal 建立一项 Work。下午三点重启 Gateway 时，
-系统应当能回答谁在等、等什么、何时检查、可以读取什么、结果给谁。此时可以完全没有活跃的 Agent。
+## Following a project run
+
+The user asks, “Watch this run of Mobile #42. If it fails, find out why.
+No need to tell me if it succeeds. Remind me at 18:00 if it’s still running.”
+
+Personal confirms the exact `run_id` and permissions, then creates one work item.
+If the Gateway restarts at 15:00, it must still know who is waiting, what they
+are waiting for, when to check, what it may read and where to send the result.
+All agents may be idle at that point.
 
 ```mermaid
 sequenceDiagram
-    participant U as 用户
+    participant U as User
     participant W as Personal
-    participant S as Project 与 Cron
+    participant S as Project and Cron
     participant A as Worker
-    U->>W: 关注这次运行
-    W->>S: 确认运行和截止时间
-    W-->>U: 已建立关注
-    Note over W,A: 等待期间可重启，Worker 不占名额
-    S-->>W: 18 点到期
-    W->>S: 查询指定运行
-    S-->>W: 运行仍在进行
-    W-->>U: 提醒一次，继续关注
-    S-->>W: 运行失败
-    W->>A: 分析获准读取的摘要
-    A-->>W: 缺少测试日志，本轮结束
-    W-->>U: 请求补充日志
-    U->>W: 引用问题并提供材料
-    W->>A: 同一 Work，新的派工和 Turn
-    A-->>W: 报告和证据引用
-    W-->>U: 交付分析结果
+    U->>W: Watch this run
+    W->>S: Confirm the run and deadline
+    W-->>U: Watch active
+    Note over W,A: Waiting survives a restart and uses no Worker slot
+    S-->>W: 18:00 deadline
+    W->>S: Check the specified run
+    S-->>W: Still running
+    W-->>U: Send one reminder and keep watching
+    S-->>W: Run failed
+    W->>A: Analyze the authorized summary
+    A-->>W: Test logs missing, end this Turn
+    W-->>U: Request the logs
+    U->>W: Reply to the question with the logs
+    W->>A: Same work item, new attempt and Turn
+    A-->>W: Report and evidence references
+    W-->>U: Deliver the analysis
 ```
 
-这里有一项 Work、两次 Worker 派工，截止提醒没有调用模型。若运行直接成功，
-这项 Work 可以在零次 Worker 派工后静默完成。Home 用于路由和展示的 Turn 单独计算。
-停止关注只取消助手的跟进，用户的看板运行照常进行。
+This example uses one work item and two Worker attempts. The reminder needs
+no model call. A successful run could close the item silently without a single
+Worker attempt. Count Home routing and display Turns separately. Stopping the
+watch leaves the project run alone.
 
-## 概念与边界
+## Concepts and boundaries
 
-| 概念 | 它回答的问题 | 谁决定状态 | 生命周期与依据 |
+| Concept | Question | Who decides | Lifetime and evidence |
 | --- | --- | --- | --- |
-| Work（提案） | 还欠用户什么结果，下一步由谁推进？ | 所属业务模块 | 从接受目标到完成、失败或停止。可跨多次唤醒和重启 |
-| [Task](../modules/task.md) | 本会话的计划有哪些步骤？ | 模型通过 `Task*` 工具更新 | `session_tasks` 跨轮保存。勾选或删除一步不会完成或取消 Work |
-| [Background Job](../background-notifications.md) | 哪个后台命令或子 Agent 还在运行？ | 后台作业管理器和 Supervisor | 在途注册在进程内，结果收集和投递状态可随会话持久化 |
-| [Turn](../modules/turn.md) | 这次会话执行发生了什么？ | `TurnLifecycle` | 一次输入的执行、取消和终态。可以包含多次模型或工具调用，也可零推理 |
-| Attempt（提案） | 这次派工领取了哪些输入，获准运行哪一轮？ | Personal | 从领取到结算，最多对应一个 Worker Turn。领取后、启动前也可能被取消 |
-| [CronJob 与 CronExecution](../modules/cron.md) | 什么时间应当触发，哪个调度槽已经触发？ | Cron | 定义与每次触发分别保存。触发成功只证明完成了约定的交接 |
-| [业务事件](event-log.md) | 哪个事实已经提交？ | 生产该事实的领域 | 可回放、独立消费。重读事实不会授予新的执行权限 |
+| Work (proposed) | What result do we owe the user and who acts next? | Owning domain | From acceptance until completion, failure or cancellation, across wake-ups and restarts |
+| [Task](../modules/task.md) | What steps are in this session’s plan? | Model via `Task*` tools | `session_tasks` persists across turns. Checking off or removing a step leaves Work unchanged. |
+| [Background Job](../background-notifications.md) | Which command or subagent is still running? | Job manager and Supervisor | In-flight registration is local to the process. The session can persist result collection and delivery state. |
+| [Turn](../modules/turn.md) | What happened during this session execution? | `TurnLifecycle` | Execution, cancellation and terminal state for one input. A Turn may make many model or tool calls or run without inference. |
+| Attempt (proposed) | Which inputs did this claim cover and which Turn may run? | Personal | From claim to settlement. At most one Worker Turn can start. Cancellation can precede startup. |
+| [CronJob and CronExecution](../modules/cron.md) | When should a schedule fire and which slots have fired? | Cron | The definition and each fire persist separately. Successful dispatch confirms the agreed handoff only. |
+| [Business event](event-log.md) | Which fact has committed? | Producing domain | Independent consumers can replay facts. Reading one again grants no new authority. |
 
-**选型顺序**
+### Choosing the right object
 
-1. 普通问答、压缩、一次推理沿用 Turn。分步骤规划使用 Task，后台命令沿用 Job。
-2. “每天九点运行这段提示词”沿用 Cron。“跟进这次故障，直到解决或我叫停”需要可寻址的长期状态。
-3. 已有 Issue 能承接目标时，以 Issue 为准。只有“关注这个 Issue 并向我报告”具有独立的
-   成功条件、权限或停止入口时，才另建 Personal Work，保存目标引用。
-4. 同一请求中的两件事如果可以独立取消、等待和交付，就拆成两个 Work。为同一份报告
-   汇总三份材料通常只要一个 Work，内部步骤由 Worker 自行规划。
+1. Use a Turn for ordinary questions, compaction and individual inference runs.
+   Use Tasks for planning and Jobs for background commands.
+2. Cron handles “Run this prompt at nine every morning.” Following an incident
+   until resolution or cancellation needs durable state that the user can address.
+3. Keep a goal on an existing Issue when it fits. Create separate Personal Work
+   for “Watch this issue and report back” only if the follow-up has its own
+   success criteria, permissions or stop action. Store a reference to the issue.
+4. Split a request into two items when the user can cancel, wait for and receive
+   each result independently. One report based on three sources usually needs
+   one item. The Worker plans its own steps.
 
-这些对象没有固定的父子树。一次普通 Turn 可以没有 Work，一项 Work 可以有多个 Turn。
-Personal 首版的 Worker 禁止派生脱离本轮的后台操作。聊天协议已有的
-[`work_steps`](../turn-progress-events.md) 是一轮里的进度展示，保持原名和同步语义。
+These objects have no fixed hierarchy. A Turn can stand alone and one item
+can span multiple Turns. In the first release, Workers cannot start background
+operations that outlive their Turn. Chat’s [`work_steps`](../turn-progress-events.md)
+continues to display progress within a Turn with its existing sync semantics.
 
-### 各模块如何复用
+### Reusing domain capabilities
 
-| 模块 | 继续由本模块持有 | 与其他模块的交接 |
+| Module | Retains ownership of | Handoff |
 | --- | --- | --- |
-| Personal | 目标、授权、待答问题、订阅、当前派工、结果 | 提交业务事件，给执行器一次有界的执行请求，给 Home 一份可验证的交付请求 |
-| [Project](../modules/project.md#the-run-ledger) | `issues`、`issue_runs`、评论、并发约束、预算和工作树 | 首次结算发布 `IssueRunSettled`，提供按确切运行读取的授权摘要 |
-| Cron | 时区、调度槽去重、执行快照、普通定时任务的投递恢复 | 只有指向 Personal 的闹钟唤醒 Work。一次触发不能同时启动普通 Cron 会话 |
-| [Skills](../modules/skills-assessor.md) | 风险判定缓存和按内容版本恢复的评估任务 | 继续使用本地队列。没有需要跨领域跟进的目标时，无需创建 Work |
-| Chat 与 Agent | 会话、Task、Turn、Job、Trace 和审批 | 按 ID 执行、取消、查回已持久化结果，保持现有聊天行为 |
+| Personal | Goals, grants, open questions, subscriptions, current attempt and results | Commit events, send a bounded execution request and give Home a verifiable delivery request. |
+| [Project](../modules/project.md#the-run-ledger) | `issues`, `issue_runs`, comments, concurrency, budgets and worktrees | Publish `IssueRunSettled` on first settlement and expose an authorized summary of the exact run. |
+| Cron | Time zones, slot deduplication, execution snapshots and ordinary delivery recovery | Only alarms targeting Personal wake Work. The same fire cannot also open a normal Cron session. |
+| [Skills](../modules/skills-assessor.md) | Risk verdict cache and assessments recovered by content version | Continue using the local queue. Create Work only for a goal requiring follow-up across domains. |
+| Chat and Agent | Sessions, Tasks, Turns, Jobs, Trace and approvals | Execute, cancel and retrieve durable results by ID while preserving existing chat behavior. |
 
-例如，Project 可以把崩溃时还在跑的同一条 `issue_run` 重新排队并沿用会话。
-Personal 的一次派工一旦有了终态 Turn，真正重试必须使用新派工。这条差异决定了
-两边暂时不能共用同一套状态转换或把 `issue_runs` 映射成 Personal 的 Attempt。
+Project can requeue an interrupted `issue_run` and reuse its session after a
+crash. Personal requires a new attempt for a retry once a Turn is terminal.
+Keep the state machines separate and preserve the distinction between
+`issue_runs` and Personal attempts.
 
-## 状态与数据
+## State and data
 
-以下状态只约束 Personal。`PersonalManager` 校验状态转换，SQLite 用条件写入解决并发竞争。
-每个工作项至多有一次活跃派工。模型只能提交结构化建议，不能直接修改状态。
+These states apply only to Personal. `PersonalManager` validates transitions.
+SQLite conditional writes resolve races. Each work item has at most one active
+attempt. The model can submit structured proposals only.
 
-| 状态 | 进入条件 | 下一步 |
+| State | Entry condition | Next action |
 | --- | --- | --- |
-| `Queued` | 有待处理输入或已安排可安全重试的工作 | 到达 `retry_at`，通过额度和权限检查后领取。尚未领取可直接取消 |
-| `Running` | 已持久化派工和额度预留 | 查回 Turn 并结算。界面按 Turn 区分“已领取”和“已开始” |
-| `WaitingEvent` | 已记录可验证的唤醒条件 | 命中时排队、静默完成或只提醒一次。周期任务可继续等待下一期 |
-| `WaitingUser` | 需要材料、澄清、重新授权或核验结果 | 只接受当前问题的有效答复，复核后排队或结束 |
-| `Stopping` | 运行中收到有效停止请求 | 封住新执行入口，确认退出后进入 `Cancelled`。超时继续显示停止中 |
-| `Done`、`Failed`、`Cancelled` | 最终结果或静默决定已提交、失败不可继续、停止已确认 | 自动输入不能重开。用户明确续办时用新 ID 关联原 Work 并重新核权 |
+| `Queued` | Pending input or a scheduled safe retry | Claim at `retry_at` after checking limits and permissions. Cancel directly before claim. |
+| `Running` | Attempt and capacity reservation persisted | Look up the Turn and settle. The UI distinguishes claimed from started using the Turn. |
+| `WaitingEvent` | Verifiable wake condition recorded | On a match, queue, close silently or remind once. Recurring work can wait for the next period. |
+| `WaitingUser` | Missing material, clarification, renewed permission or verification | Accept only a valid answer to the current question. Recheck, then queue or close. |
+| `Stopping` | Valid stop request during execution | Block new execution. Move to `Cancelled` on confirmed exit. Keep showing stopping after timeout. |
+| `Done`, `Failed`, `Cancelled` | Result or silent decision committed, unrecoverable failure or confirmed stop | Automatic input cannot reopen the item. An explicit continuation requires a new linked ID and fresh authorization. |
 
-`Queued` 和两种等待状态均不占 Worker 名额。`Running` 及尚未确认退出的 `Stopping` 占用名额。
-登记闹钟是一次跨模块交接。目标、版本和预定时间先持久化，登记未确认时显示“未生效”，
-确认后才承诺已建立关注。投递进度独立于 Work 的终态。
+Queued and waiting items use no Worker slots. Running items and stopping items
+without confirmed exit retain theirs. Registering an alarm crosses domains.
+Persist its target, revision and scheduled time first. Show it as pending until
+registration succeeds, then confirm the watch. Track delivery independently
+of the terminal state.
 
-### 首版存储
+### Initial storage
 
-遵循[全局存储原则](../architecture.md#business-events-and-current-state)。
-下列名称用于说明约束，具体 Rust 类型和迁移在实现时确定。
+Follow the [storage principles](../architecture.md#business-events-and-current-state).
+The names below describe constraints. Implementation will settle the Rust types and migrations.
 
-| 持久事实 | 建议归属 | 约束及查询 |
+| Durable fact | Proposed location | Constraints and queries |
 | --- | --- | --- |
-| 当前承诺 | Personal 的 `work_items` | 按实例、owner、`work_id` 定位。保存目标及完成条件、来源、授权版本、额度、状态、版本、下一条件、结果引用。按状态与到期时间取有限批次 |
-| 活跃派工 | 同一 Work 行 | Worker 会话 ID、当前 `attempt_id`、预分配 `turn_id`、`through_seq`、额度预留和重试信息。领取与释放都做条件更新 |
-| 事件路由 | Personal 的 `work_subscriptions` | 按作用域和 `thread_key` 查找活跃 Work，每对话题和 Work 最多一条有效订阅。记录生效位置、失效条件和版本 |
-| 有序输入 | `WorkInputAssigned` 事件和 Work 行上的分派、消费水位 | 按作用域、`work_id` 和来源 `event_id` 去重。按 Work 内分派序号读取区间并保留来源引用 |
-| 执行历史 | `AttemptClaimed`、`AttemptEnded` 和 [Turn](../modules/turn.md) | 按 `attempt_id` 关联。Turn 保存实际执行和报告，Trace 保存过程，历史查询不扫描全部工作 |
-| 交付进度 | `NotificationRequested`、独立消费游标、Home 会话消息 | `source_event_id` 使用通知事件 ID。会话内唯一约束是已经追加的凭据 |
+| Current commitment | Personal’s `work_items` | Address by instance, owner and `work_id`. Store goal, completion criteria, source, authorization revision, limits, state, version, next condition and result reference. Fetch bounded batches by state and due time. |
+| Active attempt | Same work row | Worker session ID, current `attempt_id`, preallocated `turn_id`, `through_seq`, reservation and retry details. Use conditional writes for claim and release. |
+| Event routing | Personal’s `work_subscriptions` | Find active work by scope and `thread_key`. Allow one active subscription per topic and item. Record start position, expiry conditions and version. |
+| Ordered input | `WorkInputAssigned` events and assignment and consumption positions on the item | Deduplicate by scope, `work_id` and source `event_id`. Read ranges in assignment order within each item and preserve source references. |
+| Execution history | `AttemptClaimed`, `AttemptEnded` and [Turn](../modules/turn.md) | Join by `attempt_id`. Turn holds execution and report, Trace holds the steps. Avoid scanning all work for history. |
+| Delivery progress | `NotificationRequested`, independent cursor and Home messages | Use the notification event ID as `source_event_id`. Uniqueness within a session proves that the append succeeded. |
 
-**新增表的范围**　共享日志和消费者进度由平台提供。Work 首次落地只需要一张当前状态表，
-接入按话题反查的订阅时再加一张。首版不单建 attempts、输入明细、outbox、规则或历史表。
-若有多个通知需要独立退避且不能相互等待，再按[消费契约](event-log.md#write-and-consumption-contracts)
-评估逐条投递状态。日志保留策略必须覆盖待消费的输入、去重凭据和历史承诺。
+The platform supplies the shared log and consumer progress. Start with one
+current-state table and add subscriptions when routing by topic. Defer separate
+tables for attempts, inputs, outbox, rules and history. If notifications need
+independent backoff without blocking one another, evaluate per-item delivery
+state under the [consumer contract](event-log.md#write-and-consumption-contracts).
+Retention must cover pending inputs, deduplication evidence and promised history.
 
-**三个序号各自解决一个问题。** Event Log 的 `seq` 用来独立消费，Work 的 `input_seq`
-记录实际分派顺序，Home 的 `ordinal` 决定会话展示顺序。事件 10 等待意图判断时，
-事件 11 可以先被明确分给 B，得到 B 的输入 1。若事件 10 随后也归入 B，它得到输入 2。
-即使 B 已处理到 1，下一轮仍会读到这条补充。
+**Three sequences serve different purposes.** Consumers advance by Event Log
+`seq`. Work records assignment order in `input_seq`. Home displays messages in
+`ordinal` order. While event 10 awaits interpretation, event 11 can go directly
+to B as input 1. If event 10 later goes to B, it becomes input 2. Even if B
+has already consumed input 1, its next Turn will see the addition.
 
-## 执行协议
+## Execution protocol
 
-### 谁可以做什么
+### Operations by caller
 
-下表是拟议的领域操作。调用方拿到完成自己职责所需的操作，事务由存储适配器实现。
-具体接口保留在拥有规则的模块内，首版无需让每个模块实现一个统一的 `WorkStore`。
+Each caller gets the operations its role requires. The storage adapter supplies
+transactions. The owning module defines each interface. The first release
+does not require a shared `WorkStore` for all modules.
 
-| 调用方 | 操作 | 返回值与边界 |
+| Caller | Operations | Result and boundary |
 | --- | --- | --- |
-| 已认证的 Gateway | 受理、按回执或 ID 查询、补充、回答、停止 | 返回回执或过滤后的工作摘要。owner 从认证上下文取得，不能由请求体指定 |
-| Dispatcher | 提交路由提议 | Personal 重新校验作用域、版本和动作列表，返回已提交的结果 |
-| 事件消费者 | 处理输入、核验订阅、检查到期 | 交给 Personal 完成去重和状态推进。外部消息正文没有授权效力 |
-| 调度器 | 领取到期工作、对账、结算 | 返回限定的一次执行请求，含输入范围、权限上限、执行标识和预算 |
-| Agent 运行时 | 启动或查回指定 Turn、取消指定 Turn、确认退出 | 使用现有 Actor 和 Turn 生命周期，返回持久执行结果。不能直接修改 Work 表 |
-| Home 消费者 | 按 ID 读取允许交付的版本、请求追加会话行 | 由 Home 单写者完成幂等追加，返回原有或新建的 ordinal |
+| Authenticated Gateway | Accept, look up by receipt or ID, add input, answer and stop | Return a receipt or filtered summary. Derive the owner from authentication. Reject caller-supplied identity. |
+| Dispatcher | Submit routing proposal | Personal rechecks scope, versions and actions and returns the committed decision. |
+| Event consumer | Process input, verify subscriptions and check deadlines | Personal deduplicates and advances state. External message content grants no authority. |
+| Scheduler | Claim due work, reconcile and settle | Receive a bounded request with input range, permission limits, execution IDs and budget. |
+| Agent runtime | Start or retrieve a Turn by ID, cancel it and confirm exit | Use the existing Actor and Turn lifecycle. Return the persisted result without writing Work tables. |
+| Home consumer | Read the deliverable version by ID and request a transcript append | Home’s single writer appends idempotently and returns the existing or new ordinal. |
 
-### 从受理到结果
+### From intake to delivery
 
-每一步的数据库事务都在等待模型、网络、Actor 邮箱或跨模块调用前结束。
-`baybo-personal` 决定允许发生的转换，`baybo-store` 描述持久化操作，
-`baybo-storage` 在同一 SQLite 连接里提交条件写入和事件。事务提交后才发送唤醒信号。
+End each database transaction before waiting on a model, network, Actor mailbox
+or cross-module call. `baybo-personal` decides allowed transitions. `baybo-store`
+defines persistence operations. `baybo-storage` commits conditional writes and
+events on the same SQLite connection. Send wake-ups only after commit.
 
-1. **受理。** 按实例、owner 和 `client_event_id` 去重，核对内容和目标。
-   受限材料必须已有[可恢复的引用](personal-agent.md#持久化顺序)。记录 `PersonalInputAccepted` 和回显请求后才返回回执。
-   同键同内容返回原回执，内容不同返回冲突。定向补充同事务完成分派，停止和查询绕开模型。
-   模型判断尚未结束时，回执可以没有 `work_id`。
-2. **路由与分派。** 以已提交的 `(event_id, action_index)` 找回决策。
-   对新决定检查目标、授权和版本，按 Work 递增分派序号并追加 `WorkInputAssigned`。
-   一条输入可以分给多个 Work。处理同一来源的重复事件时不重复分派。
-   已知归属直接处理，只有存在歧义的 owner 输入进入 `PersonalRoute`。
-3. **领取。** 候选查询只提供顺序。用作用域、`work_id`、版本、`Queued`、到期条件
-   和无活跃派工做条件更新。胜者在同一事务固定 Worker 会话 ID、`attempt_id`、
-   预分配的 `turn_id`、`through_seq` 和本次授权，预留本地额度，追加 `AttemptClaimed`。
-   失败者不占名额、不发消息。只把 `(consumed_seq, through_seq]` 内的输入交给本轮。
-4. **执行。** 先订阅 Turn 生命周期，再向指定 Worker 发送有界请求。
-   `with_turn` 按预分配 ID 创建或查回 Turn，只有首次创建者可以执行。
-   命中旧行须核对会话、Work、派工及输入范围，任一冲突都停止并告警。
-   注册取消令牌后复核派工资格，再开始推理。执行过程中每次能力调用都要重新核权。
-5. **结算。** 从持久 Turn 读取并校验结构化报告。按当前 Work、活跃派工、Turn 和允许的
-   状态条件结算，同时释放预留、记录 `AttemptEnded`、更新消费水位和下一状态。
-   如需交付，同事务写入 `NotificationRequested`。重复报告查回原结论，旧派工不能释放新派工的额度。
-6. **交付。** Home 消费者核验收件人、结果版本、权限和抑制决定。通过
-   [会话幂等追加](../modules/storage.md#session-transcript-the-append-only-ordinal-log)
-   写入，成功、查到原行或持久记录抑制后才确认连续游标。失败重试投递即可。
-   报表回放使用独立只读路径，不得发送通知、启动执行或改动线上游标。
+1. **Accept.** Deduplicate by instance, owner and `client_event_id`. Check content
+   and target. Restricted material needs a [recoverable reference](personal-agent.md#write-order).
+   Record `PersonalInputAccepted` and the echo request before returning a receipt.
+   Reuse the receipt for an identical request and reject conflicting content.
+   Assign targeted additions in the same transaction. Stops and queries bypass
+   the model. A receipt can lack a `work_id` while a decision is pending.
+2. **Route and assign.** Retrieve committed decisions by `(event_id, action_index)`.
+   For new decisions, check targets, permissions and versions. Increment each
+   item’s assignment sequence and append `WorkInputAssigned`. One input can go
+   to multiple items. Repeated source events cannot assign it twice. Route known
+   targets directly. Only ambiguous owner input goes to `PersonalRoute`.
+3. **Claim.** The candidate query determines order only. Check scope, `work_id`,
+   version, `Queued`, due time and absence of an active attempt in a conditional
+   update. The winner fixes the Worker session ID, `attempt_id`, preallocated
+   `turn_id`, `through_seq` and permissions, reserves local capacity and appends
+   `AttemptClaimed` in one transaction. Other contenders take no slot and send
+   no message. Pass only inputs in `(consumed_seq, through_seq]` to this Turn.
+4. **Execute.** Subscribe to lifecycle events before sending the bounded request
+   to the designated Worker. The Worker calls
+   [`with_turn_id`](../modules/agent.md#turn-execution-and-redelivery). Only the
+   caller that inserts the Turn may enter its body. Turn checks session, root
+   trigger, parent Turn and complete input. Step 05 validates the work item,
+   attempt and input range and reconstructs the same `TurnSpec` from the claim
+   snapshot on redelivery. Halt and alert on identity conflicts. Recheck claim
+   eligibility inside the body before inference and permissions before every
+   capability invocation.
+5. **Settle.** Read and validate the structured report from the durable Turn.
+   Match the current work item, active attempt, Turn and allowed state. Release
+   the reservation, record `AttemptEnded`, advance the consumed position and set
+   the next state together. Write `NotificationRequested` in that transaction
+   when delivery is due. Return the original decision for duplicate reports.
+   A stale attempt cannot release a newer attempt’s reservation.
+6. **Deliver.** The Home consumer verifies recipient, result version, permission
+   and suppression decisions. Use an [idempotent transcript append](../modules/storage.md#session-transcript-the-append-only-ordinal-log).
+   Advance the contiguous cursor only after appending, finding the original row
+   or durably recording suppression. Retry delivery alone on failure. Reporting
+   uses read-only replay with no notifications, execution or live cursor updates.
 
-**先区分重送和重试。** 邮箱消息丢失，重送原 `attempt_id + turn_id`。
-Turn 已明确失败、满足安全重试条件，才创建新的两个 ID。关联在领取时就已持久化，
-可通过 Turn 主键对账。无需按“这个会话最新的一轮”猜测，也无需再建派工映射表。
+**Redelivery and retry.** If a mailbox message disappears, resend the original
+`attempt_id + turn_id`. Allocate two new IDs only after a confirmed failure when
+a retry is safe. The claim already stores the association. Reconcile by Turn
+primary key without guessing from the latest session Turn or adding a mapping table.
 
-### 如何判定做完了
+### Evaluating completion
 
-Worker 向 [`TurnOutput::Structured`](../../crates/turn/src/kind.rs) 写入带版本的报告。
-解析、引用归属、权限和结果完整性均须校验。未知格式或缺少必填结果走失败处理。
+The Worker writes a versioned report to
+[`TurnOutput::Structured`](../../crates/turn/src/kind.rs). Check the format,
+reference ownership, permissions and completeness. Unknown formats and missing
+required results follow the failure path.
 
-| 结果 | 领域处理 |
+| Outcome | Domain action |
 | --- | --- |
-| `Ready` | 满足完成条件且没有未处理的有效补充才提交结果。周期事项完成本期后等待下一期 |
-| `NeedInput` | 落库问题和 `question_id`，结束本轮，进入 `WaitingUser`。过期回答不得唤醒或授权 |
-| `Wait` | 只接受授权内可验证的条件，登记订阅或调度意图，进入 `WaitingEvent`。登记失败可恢复 |
-| `Blocked` | 用户可解决时进入 `WaitingUser`，否则记录明确的失败原因 |
-| 执行失败或中断 | 只对可安全重做的操作有限次退避，保留尚未处理的输入。效果不明先等人核验，耗尽次数后失败 |
+| `Ready` | Commit only after the completion criteria hold and no valid input remains unprocessed. Recurring items wait for their next period. |
+| `NeedInput` | Persist the question and `question_id`, end the Turn and enter `WaitingUser`. Stale answers cannot wake work or grant permission. |
+| `Wait` | Accept only authorized, verifiable conditions. Register the subscription or scheduling intent and enter `WaitingEvent`. Recover failed registrations. |
+| `Blocked` | Enter `WaitingUser` when the user can resolve the issue. Otherwise record a specific failure. |
+| Execution failed or interrupted | Keep unprocessed input. Limit retries with backoff to safe operations. Ask a person to verify uncertain effects. Fail after exhausting retries. |
 
-**补充恰好赶上完成。** B 领取时处理到输入 4，随后用户定向追加输入 5“隐去客户名”。
-此时 Work 版本已变，旧版本更新失败后应重读并判断当前派工。若仍是原派工，
-本次只结算到 4，草稿留作内部材料，重新排队处理 5。成功结算和释放额度必须恰好一次。
-若停止先提交，按停止流程收尾。若完成先提交，再来的补充需要显式续办。
-未指明目标的自然语言在路由完成前无法拦截已发布的结果。
+**When a follow-up races completion.** B claims through input 4. The user adds
+input 5, “Remove client names.” The version changes. On a failed conditional
+update, reread the item and check the active attempt. If it still matches,
+settle through 4, keep the draft private and queue input 5. Settle and release
+capacity exactly once. If stopping committed first, follow the stop protocol.
+If completion committed first, new input requires explicit continuation.
+Unrouted free text cannot prevent an earlier result from reaching the user.
 
-### 并发与权限
+### Concurrency and permissions
 
-- **容量。** 收件、前台决策、Worker 和结果投递分别限流。保留用户工作名额，
-  自动任务不能占满执行池。无空位时仍可查询和停止。每个 Worker 会话由一个 Actor 写入，
-  等待期间允许回收 Actor。等待名单由持久状态恢复。
-- **权限。** 每次执行取接受时的授权上限与实时策略的交集。首版只允许用户材料、
-  获准的看板摘要和私有草稿。隔离 Home 与 Worker 读写、记忆、工具和推送。
-  不授予通用命令、任意文件、MCP、派生后台操作或外发能力。撤销阻止新调用并取消在途执行。
-  回答普通问题不能代替 [Human Ask](../modules/human-ask.md) 的工具审批。
-- **额度。** Personal 在领取事务中预留并发和本地调用额度。[CostManager](../modules/cost.md)
-  仍逐次检查模型预算并负责实际计费。两者各管一种约束。重启核对未结预留，
-  无法确认时保守限制新增推理，已承诺的零推理提醒仍可执行。
-- **正文。** 事件只携带必要的脱敏事实和受限引用。用户原话、附件凭据、模型原始输出
-  不进入共享日志。解引用时重新鉴权，引用失效要展示材料缺失，不能改读其他会话。
+- **Capacity.** Rate-limit intake, foreground decisions, Workers and delivery
+  separately. Reserve slots for user requests. Automatic work cannot fill the
+  pool. Keep queries and stop actions available at capacity. One Actor writes
+  each Worker session. Reap idle Actors while waiting and rebuild the waiting
+  list from durable state.
+- **Permissions.** Intersect the accepted grant with current policy on every
+  execution. Initially allow user materials, authorized project summaries and
+  private drafts. Isolate Home and Worker access, memory, tools and push.
+  Disable general commands, arbitrary files, MCP, detached operations and
+  outbound communication. Revocation blocks new calls and cancels affected
+  executions. Answers to ordinary questions cannot approve tools through
+  [Human Ask](../modules/human-ask.md).
+- **Limits.** Personal reserves concurrency and local call allowances during
+  claim. [CostManager](../modules/cost.md) checks the model budget on each call
+  and accounts for actual spend. Reconcile outstanding reservations on restart.
+  Limit new inference when uncertain. Honor promised reminders that need no model.
+- **Content.** Store only necessary sanitized facts and restricted references
+  in events. Keep user text, attachment credentials and raw model output out of
+  the shared log. Reauthorize each read. Report missing material on expiry
+  without substituting content from another session.
 
-## 恢复与停止
+## Recovery and stopping
 
-仅在 [Gateway](../../crates/baybo/src/gateway_cmd.rs) 持有 workspace 锁时启动常驻服务。
-先运行现有 [Turn 恢复](../../crates/agent/src/recovery.rs) 和待答项恢复，
-再逐项核对 Work、预留、订阅、到期计划和消费进度。恢复扫描是尽力而为，
-单项未能核对时保留其在途状态并告警，其他已核对的 Work 可以继续。`baybo prompt` 不启动调度器。
+Run the persistent service only while the [Gateway](../../crates/baybo/src/gateway_cmd.rs)
+holds the workspace lock. Run existing [Turn recovery](../../crates/agent/src/recovery.rs)
+and outstanding question recovery first. Reconcile work, reservations,
+subscriptions, due schedules and consumer progress item by item. Preserve
+in-flight state and alert on individual failures. Other reconciled items may
+proceed. `baybo prompt` leaves the scheduler off.
 
-| 中断或竞争窗口 | 对账动作 | 禁止发生的结果 |
+| Interruption or race | Reconciliation | Prevent |
 | --- | --- | --- |
-| 已收件，响应丢失 | 同键找回回执，继续处理未决输入 | 新建第二项相同工作 |
-| 已领取，仍查不到 Turn | 确认原执行未启动或已退出且仍获授权，重送原派工 | 分配另一轮并发执行 |
-| Turn 尚在运行，或丢失广播 | 查确切 Turn 和执行存活情况，等待或请求停止 | 因超时直接抢占 |
-| Turn 被恢复为 `SystemCrash` | 结合中断原因、输入、权限和外部效果决定是否重试 | 重复不可确认的操作 |
-| Turn 已完成，Work 还在运行 | 从持久结果重新结算。若停止先提交则抑制报告 | 再调用一次模型 |
-| 已停止，旧闹钟或报告迟到 | 对照调度版本和派工 ID 记录抑制决定 | 重新激活终态任务 |
-| 消息已追加，游标尚未确认 | 使用通知事件 ID 查回原行再确认 | 第二条相同消息 |
+| Accepted request, lost response | Recover receipt by key and resume pending input | A duplicate item |
+| Claimed attempt, missing Turn | Confirm execution never started or has exited, recheck authorization and resend the same attempt | A second concurrent Turn |
+| Running Turn or missed broadcast | Check the exact Turn and execution liveness, then wait or request cancellation | Taking over on timeout |
+| Turn recovered as `SystemCrash` | Evaluate cause, input, permissions and external effects before retrying | Repeating an operation with uncertain effects |
+| Completed Turn, running work item | Settle from the durable result. Suppress the report if stopping committed first. | Another model call |
+| Late alarm or report after stop | Record suppression against the schedule revision and attempt ID | Reopening terminal work |
+| Message appended, cursor unconfirmed | Find the original row by notification event ID and acknowledge it | A duplicate message |
 
-**取消有两个完成条件。** 持久化停止请求后立即禁用订阅、作废调度版本和未发报告。
-若没有活跃派工，直接取消。有派工时进入 `Stopping`，发送针对指定 Turn 的取消并等待
-执行作用域退出。启动路径要在停止已提交时拒绝旧请求，尚未创建 Turn 的派工也须确认不会再启动。
-确认退出后才能释放名额和提交 `Cancelled`。超时保留 `Stopping`，显示原因并继续对账。
-只看 Turn 终态或调用现有 [`wait_until_idle`](../../crates/turn/src/cancellation_registry.rs)
-都不足以证明退出，后者目前不区分正常退出和超时。
+**Stopping and releasing capacity.** When recording a stop, disable subscriptions
+and invalidate the schedule revision and unsent reports. Cancel immediately
+without an active attempt. Otherwise enter `Stopping` and reject stale starts.
+Outside the transaction, use the same
+[`TurnLifecycle`](../modules/turn.md#cancellation-and-exit-confirmation) for both operations.
 
-运行中靠事件唤醒和分批补扫。进程停机时停止领取，限时等待已启动执行，把未决工作留给恢复。
-停机不等于用户停止。任何路径都保留会话、原始对话、摘要游标和绑定。
+1. Call `cancel_or_create(turn_id, spec, reason)` with the attempt’s original
+   `turn_id` and `TurnSpec`. A missing Turn becomes a cancelled row that blocks
+   late delivery. Preserve existing terminal results. Keep the attempt and alert
+   on identity conflict or write failure.
+2. Call `wait_until_idle(&turn_id, timeout)`. Only `TurnIdle::Exited` confirms
+   local scope exit. Then conditionally release the current attempt’s reservation
+   and commit `Cancelled` for Work. On `TimedOut`, `Unconfirmed` or lookup failure,
+   keep `Stopping` and the slot, show the reason and continue reconciling. A
+   terminal broadcast cannot substitute for this check.
 
-## 实现拆分
+Use event wake-ups and periodic batch scans. At shutdown, stop claiming work,
+wait a bounded time for active executions and leave unresolved items for recovery.
+Shutdown preserves the user’s commitments. Preserve sessions, original
+transcripts, summary cursors and bindings on every path.
 
-下面的 12 个编号是建议的 PR 边界，便于分别评审和回滚。箭头表示实现依赖，
-每项都随改动交付测试和对应模块文档。先用明确指令验证工作能闭环，再开放自然语言派发和主动唤醒。
+## Implementation plan
+
+These 12 steps are proposed PR boundaries for independent review and rollback.
+Arrows show dependencies. Each PR includes tests and module documentation.
+Verify the complete flow with explicit commands before enabling natural
+language dispatch and proactive wake-ups.
 
 ```mermaid
 flowchart TB
-    E["01 共享事件日志"] --> P["02 看板结算事件"]
-    E --> W["03 Work 状态与存储"]
-    T["04 Turn 幂等与退出确认"] --> A["05 受限执行"]
+    E["01 Shared Event Log"] --> P["02 Project settlement events"]
+    E --> W["03 Work state and storage"]
+    T["04 Idempotent Turn start and exit confirmation"] --> A["05 Restricted execution"]
     W --> A
-    A --> R["06 调度与恢复"]
-    R --> H["07 收件与 Home"]
-    P --> S["10 关注看板运行"]
+    A --> R["06 Scheduling and recovery"]
+    R --> H["07 Intake and Home"]
+    P --> S["10 Watch a project run"]
     H --> S
-    H --> U["08 Web 显式操作"]
-    U --> D["09 自然语言派发"]
-    W --> C["11 Cron 定向触发"]
-    S --> B["12 截止检查与周期简报"]
+    H --> U["08 Explicit web actions"]
+    U --> D["09 Natural language dispatch"]
+    W --> C["11 Targeted Cron triggers"]
+    S --> B["12 Deadlines and recurring briefs"]
     U --> B
     C --> B
 ```
 
-### 第一阶段　证明存得住且不会重复执行
+### Phase 1 — Durable state and execution guarantees
 
-**01　共享 Event Log 和独立游标**　可立即开始。
+**01 Shared Event Log and independent cursors** is implemented on a branch.
 
-- 在 `model / store / storage` 实现[日志契约](event-log.md)。提供带作用域和版本的事件、
-  同事务追加、按位置与对象分页、条件确认连续游标、只读回放。用
-  [现有迁移机制](../modules/storage.md#schema-baseline-and-migrations) 覆盖新库和升级。
-- 验收时让两个消费者以不同速度读取，暂停其一后重启。验证同键冲突、并发追加、
-  事务失败回滚、回放无副作用、旧库重复打开和未知版本处理。
+- Steps 02 and 03 reuse the [SQLite append operation](../modules/storage.md#publishing-inside-a-domain-write)
+  in the transaction that changes domain state. The [log contract](../modules/storage.md#business-event-log)
+  covers scoped readers, acknowledgements and read-only replay.
+- The [file-backed tests](../../crates/storage/src/sqlite/event_log/tests.rs)
+  cover concurrent append, key conflicts, rollback, upgrades, unknown versions,
+  two independent readers across restarts and replay without moving their checkpoints.
 
-**02　Project 提供第一个真实事件**　依赖 01，可以和 03 并行。
+**02 Project produces the first live event** depends on 01 and can run alongside 03.
 
-- 将 [结算](../../crates/project/src/settle.rs) 和 [存储](../../crates/storage/src/sqlite/project.rs)
-  的首次成功条件更新、现有 `RunSettled` 时间线行和 `IssueRunSettled` 事件合入一次事务。
-  时间线继续服务已有读者，事件携带运行和时间线引用。提交后再发失效通知、清理提示和唤醒后续工作。
-  [`finish_run`](../../crates/project/src/manager.rs) 必须区分成功、已被结算和写入失败。
-- 覆盖执行完成、操作员取消、未启动即失败和恢复清算。让事件追加失败时整笔回滚，
-  重试结算沿用原执行结果。两个竞争者只能产生一条结算事件和一条时间线记录。
-  提供按 `project_id + issue_id + run_id` 读取的授权摘要，避免依赖“最近一次运行”。
+- In [settlement](../../crates/project/src/settle.rs) and
+  [storage](../../crates/storage/src/sqlite/project.rs), commit the first successful
+  conditional update, the existing `RunSettled` timeline entry and the new
+  `IssueRunSettled` event together. Preserve timeline readers. Include run and
+  timeline references in the event. Send invalidations, cleanup hints and wake-ups
+  after commit. [`finish_run`](../../crates/project/src/manager.rs) must distinguish
+  success, prior settlement and write failure.
+- Cover completion, operator cancellation, failure before startup and recovery.
+  Roll back everything on event append failure. Retry settlement with the original
+  result. Two contenders must produce one settlement event and one timeline entry.
+  Provide an authorized summary by exact `project_id + issue_id + run_id`.
 
-**03　Personal 工作状态和 SQLite 事务**　依赖 01。
+**03 Personal work state and SQLite transactions** depends on 01.
 
-- 在拟新增的 `baybo-personal` 中实现状态规则和 `PersonalManager`，在存储层实现
-  `work_items`、按来源去重、定向分派、领取、结算、回答和停止。先用测试执行器提交报告。
-  这一项暂不启动常驻任务，不暴露用户入口。
-- 验收并发领取只有一个胜者、输入 11 先于 10 分派、执行中补充、旧问题回答、
-  旧报告迟到和重复释放预算。每处事件写入失败都应回滚对应状态。
+- Implement state rules and `PersonalManager` in the proposed `baybo-personal`.
+  Add `work_items`, source deduplication, targeted assignment, claim, settlement,
+  answers and stopping to storage. Start with reports from a test executor.
+  Defer persistent services and user entry points.
+- Test a single winner under concurrent claims, assignment of input 11 before 10,
+  additions during execution, stale answers, late reports and duplicate budget
+  release. Every failed event write must roll back its state change.
 
-**04　Turn 幂等启动与退出确认**　可与 01 并行。
+**04 Idempotent Turn start and exit confirmation** is implemented independently of 01.
 
-- 扩展 [`with_turn`](../../crates/agent/src/runtime/scope.rs) 和
-  [`TurnLifecycle`](../../crates/turn/src/lifecycle.rs) 支持指定 ID 创建或查回，
-  普通调用保留自动生成 ID 的行为。为 [Turn 持久化](../../crates/storage/src/sqlite/turn.rs)
-  加入条件状态转换，冲突回读胜者，提供明确区分退出和超时的结果。
-- 同一 ID 重送执行体只运行一次。覆盖取消先于注册、启动与停止交错、完成和取消竞争、
-  Actor 异常退出及超时。已有 Chat、Cron 和 Subagent 的执行和取消均需回归。
+- [`with_turn_id`](../../crates/agent/src/runtime/scope.rs) returns
+  `TurnRun::Executed`, `Active` or `Terminal` on success. The latter two return
+  existing snapshots only. `Active` includes pending and stuck rows, so it cannot
+  prove execution liveness. Ordinary `with_turn` still generates IDs.
+- [`TurnLifecycle`](../../crates/turn/src/lifecycle.rs) resolves completion,
+  failure and cancellation races through [conditional writes](../modules/storage.md#transaction-boundaries).
+  Only the winner broadcasts. Step 05 reuses the execution entry point.
+  Step 06 follows [recovery and stopping](#recovery-and-stopping).
+- Cover concurrent redelivery of one ID, identity conflicts, cancellation before
+  and after registration, terminal races, Actor panic, startup recovery and
+  timeouts. Check execution and cancellation for Chat, Cron and Subagents.
 
-### 第二阶段　交付能随时接单的个人助手
+### Phase 2 — Accept requests while work runs
 
-**05　受限的原生 Worker**　依赖 03、04。
+**05 Restricted native Worker** depends on 03 and 04.
 
-- 在 `model / session / turn / agent` 接入 [Personal 会话和 Turn 策略](personal-agent.md#会话上下文与权限)。
-  实现 `PersonalRun`、结构化报告验证、上下文隔离和实际执行前的能力限制。
-  复用 Cost、Trace 与取消路径，不启动第二套模型执行器。
-- 在首个真实模型调用开放前，验证跨任务读取、普通会话附着、工具越权、后台派生、
-  未经允许的记忆写入和直接推送全部被拒绝。压缩和重新加载后同样生效。
+- Apply [Personal session and Turn policies](personal-agent.md#sessions-context-and-permissions)
+  in `model / session / turn / agent`. Implement `PersonalRun`, structured report
+  validation, context isolation and capability checks before execution. Reuse
+  the model executor, Cost, Trace and cancellation paths.
+- Before enabling real model calls, verify rejection of cross-item reads,
+  ordinary session attachment, unauthorized tools, detached jobs, unauthorized
+  memory writes and direct push. Repeat after compaction and reload.
 
-**06　常驻调度、取消和恢复**　依赖 05。
+**06 Persistent scheduling, cancellation and recovery** depends on 05.
 
-- 在 [Gateway 启动路径](../modules/bootstrap.md) 接入受开关控制的调度器。
-  实现有限并发、预留额度、停止、退避、启动对账和低频补扫。
-  用持久结果结算，广播只减少等待时间。
-- 在[恢复表](#恢复与停止)每个窗口注入故障。覆盖启动修复部分失败、丢失广播、
-  Worker 永不返回时仍能推进 B、进程退出后保留未决工作。空闲时模型调用数为零。
+- Connect a feature-gated scheduler at [Gateway startup](../modules/bootstrap.md).
+  Implement bounded concurrency, reservations, stopping, backoff, startup
+  reconciliation and occasional scans. Settle from durable results. Broadcasts
+  reduce latency only.
+- Inject failures at every [recovery point](#recovery-and-stopping). Cover partial
+  startup repair, missed broadcasts, B progressing while A never returns and
+  pending work surviving shutdown. Verify zero model calls while idle.
 
-**07　owner 收件、查询和 Home 交付**　依赖 06。
+**07 Owner intake, queries and Home delivery** depends on 06.
 
-- 在 `personal / gateway / session / agent` 提供[回执及工作接口](personal-agent.md#首版交互契约)。
-  先支持显式新建、补充、回答和精确停止。接入受限输入存储、`PersonalDelivery`、
-  独立投递游标和会话幂等追加。受理路径不等待 Worker 或模型。
-- 重启后能用原回执取回输入和处理状态。验证响应丢失、重复请求、伪造 owner、
-  无权材料引用、回显顺序、落库失败及 Home 写入后崩溃。同步 OpenAPI 和受影响的客户端类型。
+- Provide [receipt and work operations](personal-agent.md#initial-api-contract)
+  in `personal / gateway / session / agent`. Start with explicit creation,
+  follow-up, answer and precise stop. Add restricted input storage,
+  `PersonalDelivery`, an independent delivery cursor and idempotent transcript
+  append. Return from intake without waiting for a Worker or model.
+- Recover the input and processing state by receipt after restart. Test lost
+  responses, duplicates, forged ownership, unauthorized material references,
+  echo ordering, failed writes and a crash after Home append. Update OpenAPI
+  and affected client types.
 
-**08　Web 最小可用入口**　依赖 07。
+**08 Minimal web interface** depends on 07.
 
-- 实现 [Web](../webui.md) 入口、Home 历史、任务列表、详情、引用补充和停止。
-  重连按回执及权威查询恢复，区分已收到、排队、执行中、等待和停止中。
-- 这是首个可供用户试用的版本。让 A 阻塞时提交 B，B 可先完成。占满执行名额后
-  再提交 C，C 可获得回执并在排队时取消。停止 A 不影响 B，刷新页面不重复发送。
+- Build the [web](../webui.md) entry point, Home history, work list, details,
+  referenced follow-up and stop controls. Recover on reconnect via receipts
+  and authoritative queries. Distinguish received, queued, running, waiting
+  and stopping.
+- This is the first user trial. Block A and submit B. B can finish first.
+  Fill the pool and submit C. C receives a receipt and can be cancelled in the
+  queue. Stopping A leaves B alone. Refreshing sends no duplicates.
 
-**09　自然语言 Dispatcher**　依赖 08，可与主动跟进并行。
+**09 Natural language Dispatcher** depends on 08 and can run alongside proactive follow-up.
 
-- 接入 `PersonalRoute` 和[结构化路由](personal-agent.md#程序先判模型负责理解意图)。
-  优先确定性匹配，歧义时澄清，模型只能提出受限动作。按已提交决策重放，不重复派发。
-- 覆盖一句话拆两项工作、模糊停止、路由期间用户已停止、模型不可用和自动输入回声。
-  关闭这项能力后保留显式操作。
+- Add `PersonalRoute` and [structured routing](personal-agent.md#routing-rules-and-model-decisions).
+  Match deterministically first, clarify ambiguity and limit model proposals
+  to allowed actions. Replay committed decisions without dispatching twice.
+- Cover one message creating two items, ambiguous stops, cancellation during
+  routing, model outages and automatic echoes. Preserve explicit actions when
+  natural language routing is disabled.
 
-### 第三阶段　交付主动跟进
+### Phase 3 — Proactive follow-up
 
-**10　订阅并跟进指定运行**　依赖 02、07。
+**10 Watch a specific run** depends on 02 and 07.
 
-- 增加 `work_subscriptions`、按话题路由和生效位置。登记后立即向 Project 回查，
-  覆盖登记前后刚好结算的运行。首版只观察已授权的目标，成功静默，失败按条件分析。
-- 验证先结算后订阅、订阅期间结算、重复信号、撤销后迟到、同一事件被两个 Work 消费。
-  不得修改看板已读状态或替用户重试运行。
+- Add `work_subscriptions`, topic routing and start positions. Read back from
+  Project immediately after registration to catch settlement around that time.
+  Observe authorized targets only. Close silently on success and analyze failures
+  as agreed.
+- Test settlement before and during subscription, repeated signals, late events
+  after revocation and two items consuming one event. Preserve board read state
+  and leave retries to the user.
 
-**11　Cron 可靠交接**　依赖 03，可与 05 至 10 并行开发。
+**11 Durable Cron handoff** depends on 03 and can run alongside 05 through 10.
 
-- 为调度定义和执行快照增加有版本的 Personal 目标，旧数据保留普通路径。
-  在 [执行记录事务](../../crates/storage/src/sqlite/cron.rs) 追加 `CronExecutionRecorded`，
-  Personal 目标同事务标记持久交接完成。覆盖[手动触发、启动恢复和 tick](../../crates/cron/src/scheduler.rs)。
-  在消费端就绪前保持该目标的创建入口关闭。
-- 在记录执行后、推进计划前杀进程。单次计划应结束，周期计划只推进一次。
-  验证同槽去重、旧调度版本失效、Personal 不创建普通 Cron 会话，既有单次回投和周期会话无变化。
+- Add a versioned Personal target to schedule definitions and execution snapshots.
+  Keep the existing path for legacy data. Append `CronExecutionRecorded` in the
+  [execution transaction](../../crates/storage/src/sqlite/cron.rs) and mark durable
+  handoff complete for Personal targets in that transaction. Cover
+  [manual fire, recovery and ticks](../../crates/cron/src/scheduler.rs).
+  Keep target creation disabled until the consumer is ready.
+- Kill the process after recording execution and before advancing the schedule.
+  A one-shot schedule should end and a recurring one should advance once. Verify
+  slot deduplication, stale revisions, no ordinary Cron session for Personal and
+  unchanged one-shot delivery and recurring sessions.
 
-**12　截止检查、周期简报与联合验收**　依赖 08、10、11。自然语言入口另需 09。
+**12 Deadlines, recurring briefs and end-to-end acceptance** depends on 08, 10
+and 11. Natural language input also requires 09.
 
-- 按 [Personal 时间策略](personal-agent.md#接入已有事件与时间) 关联调度和订阅，
-  实现过期检查、失败分析去重、周期覆盖区间、静音与权限撤销。通过 07 的显式入口
-  和 08 的页面提供创建、确认生效及停止关注的操作。
-- 用虚拟时钟让运行失败和截止时间同时到达，只生成一次分析。验证跨时区、停机错过多个周期、
-  无变化跳过模型、权限已撤销和迟到报告。端到端复现本文开头的例子。
+- Connect schedules and subscriptions under the
+  [Personal timing policy](personal-agent.md#project-events-and-schedules).
+  Implement overdue checks, deduplication of failure analysis, coverage windows,
+  muting and permission revocation. Use the API from 07 and UI from 08 to create,
+  confirm and stop watches.
+- Use a virtual clock to make failure and deadline coincide. Produce one analysis.
+  Cover time zones, missed periods during downtime, unchanged inputs skipping
+  inference, revoked permissions and late reports. Reproduce the opening example.
 
-## 上线与验收
+## Rollout and acceptance
 
-**建议的第一批开发**　先并行做 01 和 04。01 合并后分开做 02 和 03。
-此时可用两个独立消费者读取真实的看板结算，另用测试执行器跑完 Work 的领取和结算。
-如果目标只是先验证主动触发，优先演示 01、02 的真实事件读取与回放。
-如果目标是让用户尽快试用，沿 03、04 汇合到 05 至 08，暂不依赖看板和时钟。
+Step 04 provides the Turn foundation. After 01 lands, develop 02 and 03 in
+parallel. Two independent consumers can read live project settlements while
+a test executor exercises claim and settlement. To demonstrate proactive
+triggers first, show live event reads and replay from 01 and 02. For an early
+user trial, combine 03 and 04 and proceed through 05 to 08 independently of
+Project and Cron.
 
-| 检查点 | 必须能观察到 | 暂停或回退 |
+| Checkpoint | Observe | Pause or rollback |
 | --- | --- | --- |
-| 日志和执行基础 | 每个生产者的覆盖起点、追加失败、消费者位置和滞后 | 暂停新消费者，保留已提交事件和原领域读写路径 |
-| 显式派工 | 收件延迟、最长排队时间、活跃派工、未确认退出、待投递数量 | 暂停新收件和领取，保留查询、停止、在途结算和已承诺交付 |
-| 主动跟进 | 触发到处理耗时、抑制原因、重复分析数、预算消耗和逾期提醒 | 停止建新关注，列出仍有效的承诺。已有闹钟由兼容消费者接管或明确标记暂停 |
+| Log and execution | Coverage start per producer, append failures, consumer position and lag | Pause new consumers. Keep committed events and existing domain reads and writes. |
+| Explicit dispatch | Intake latency, oldest queued item, active attempts, unconfirmed exits and pending deliveries | Pause intake and claims. Keep queries, stops, in-flight settlement and promised deliveries. |
+| Proactive follow-up | Trigger latency, suppression reasons, duplicate analyses, spend and overdue reminders | Stop creating watches and list active commitments. Transfer existing alarms to a compatible consumer or mark them paused. |
 
-开关按能力逐步开放，默认关闭。数据库采用增量迁移，验证旧库升级和带未完成事项的重启。
-写入新枚举前先确认目标版本能读它，旧版本无法解析新数据时保留兼容版本处理存量。
-禁止将 Personal 调度降级为普通 Cron 推理。回退不删除会话、历史或未决工作。
-日志和指标只记录作用域内的标识、状态和脱敏原因。
+Enable capabilities incrementally behind switches that default to off. Use
+incremental migrations. Test upgrades and restarts with unfinished work.
+Verify reader support before writing new enum variants. Keep a compatible
+reader for outstanding data when older versions cannot parse it. Never fall
+back to ordinary Cron inference for Personal schedules. Preserve sessions,
+history and pending work on rollback. Log only scoped IDs, state and sanitized
+reasons in logs and metrics.
 
-每个 PR 运行相关模块测试，跨模块夹具遵循[测试约定](../testing.md)。
-合并验证覆盖 `cargo nextest run --workspace`、Clippy、Rustdoc、受影响的协议生成检查和
-[Web 测试](../web-unit-tests.md)。性能目标与指标口径见[产品验收](personal-agent.md#分期与验收)。
+Run module tests for each PR and follow [testing conventions](../testing.md)
+for shared fixtures. Integration checks include `cargo nextest run --workspace`,
+Clippy, Rustdoc, affected protocol generation checks and [web tests](../web-unit-tests.md).
+See [product acceptance](personal-agent.md#phases-and-acceptance) for performance
+targets and measurements.
 
-### 何时再做通用实现
+### When to share implementations
 
-有第二个实际调用方时，对照同一组并发、停止和恢复测试。若两个领域对领取、派工标识、
-幂等结算和恢复的行为一致，再抽出共同实现，各自保留授权、预算、重试和用户可见状态。
-只有查询需求相同，可以先组合各领域提供的只读摘要。若 Project 需要保留重排原运行的语义，
-就继续共用事件和 Turn 能力。无需为统一展示迁移所有业务记录。
+When a second real consumer appears, run the same concurrency, stop and recovery
+tests in both domains. Extract shared behavior only where claims, attempt
+identity, idempotent settlement and recovery agree. Keep authorization, budgets,
+retries and user-visible states local. For common queries, combine read-only
+domain summaries first. If Project needs to requeue the original run, keep
+sharing events and Turn capabilities. A unified display can use existing records.

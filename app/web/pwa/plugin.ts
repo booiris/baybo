@@ -107,7 +107,7 @@ function assertShellIsComplete(precache: string[]): void {
 /**
  * The theme colour is written twice — `<meta name="theme-color">` for the
  * browser tab, `theme_color` in the manifest for the installed window — and
- * neither can reference the other (nor the `--color-brand` token they both
+ * neither can reference the other (nor the `--color-canvas` token they both
  * copy). Changing one and not the other gives an installed app whose title bar
  * disagrees with its own tab, which nobody notices until a screenshot.
  */

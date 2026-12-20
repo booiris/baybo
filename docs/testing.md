@@ -126,7 +126,7 @@ Current drift tests:
 | `crates/gateway/tests/openapi_spec_sync.rs`     | `docs/openapi.json`     | `UPDATE_OPENAPI=1 cargo test -p baybo-gateway --test all openapi_json_is_in_sync` |
 
 The OpenAPI snapshot is the contract that `app/web`'s
-`openapi-typescript` codegen (`pnpm gen:api`) reads to produce `app/web/src/api/schema.d.ts`;
+`openapi-typescript` codegen (`pnpm --filter baybo-web gen:api`) reads to produce `app/web/src/api/schema.d.ts`;
 keeping it in lockstep with the Rust router is what lets the frontend
 `tsc` step catch API drift.
 
@@ -248,12 +248,17 @@ Current real-terminal suites:
 
 ```bash
 cargo nextest run --workspace                           # canonical runner (CI's gating job; config in .config/nextest.toml)
-cargo test                                              # full workspace (fallback)
+cargo test --workspace                                 # full workspace (fallback)
 cargo test -p baybo-security                             # one crate
 cargo test -p baybo-integration-tests --test all security_pipeline::   # one file (module filter)
 cargo test -p baybo-integration-tests --test all tool_boundary:: -- --nocapture
 cargo test -p baybo-tui   --test chat_render -- --include-ignored   # real-terminal (needs tmux; suites are #[ignore])
 ```
+
+Bare `cargo test` selects only the default member, `crates/baybo`. Keep
+`--all-features` off the test run because it switches Bash to its benchmark
+profile. Run `scripts/check-rustdoc.sh --locked` separately for private items
+and intra-doc links.
 
 The real-terminal suites need `tmux` on `PATH`; without it they self-skip
 (pass with a skip note) rather than fail.

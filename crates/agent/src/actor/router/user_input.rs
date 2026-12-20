@@ -8,7 +8,7 @@ use baybo_channels::{
 use baybo_model::{
     ChannelType, ContentBlock, ControlEventKind, MessageMetadata, SessionId, TurnId,
 };
-use baybo_turn::{CancelReason, TurnStatusKind};
+use baybo_turn::{CancelReason, TurnIdle};
 use tracing::{debug, warn};
 
 use crate::actor::AgentMessage;
@@ -383,25 +383,21 @@ impl Router {
         // descendant walk is a best-effort `UserStopped` audit stamp + backstop,
         // not the load-bearing stop (a foreground child cancelled via cascade
         // ends up `ParentCancelled`, which is the accurate reason for it).
-        // `list_active_chat_turns_by_session` is store-filtered before applying the
+        // `active_chat_turn_ids` is store-filtered before applying the
         // turn-kind filter, so a long-lived session's full turn history isn't
         // loaded just to find the live reply turn(s).
         let mut cancelled_turn = false;
         let mut cancelled_turn_turns: Vec<TurnId> = Vec::new();
-        match self
-            .turn_lifecycle
-            .list_active_chat_turns_by_session(session_id)
-            .await
-        {
+        match self.turn_lifecycle.active_chat_turn_ids(session_id).await {
             Ok(turns) => {
-                for turn in turns {
+                for turn_id in turns {
                     cancelled_turn = true;
-                    cancelled_turn_turns.push(turn.id);
+                    cancelled_turn_turns.push(turn_id);
                     let _ = self
                         .turn_lifecycle
-                        .cancel(&turn.id, CancelReason::UserStopped, vec![])
+                        .cancel(&turn_id, CancelReason::UserStopped, vec![])
                         .await;
-                    self.cancel_in_flight_descendants(&turn.id).await;
+                    self.cancel_in_flight_descendants(&turn_id).await;
                 }
             }
             Err(e) => {
@@ -416,18 +412,18 @@ impl Router {
         // stored token to also cover the pre-turn-dispatch window: when no row
         // exists yet the token is the only handle, and the child aborts at
         // iteration 0 once it spawns its turn (`with_turn` then flips that row
-        // terminal). `list_active_chat_turns_by_session` keeps the lookup bounded.
+        // terminal). `active_chat_turn_ids` keeps the lookup bounded.
         for info in &background {
             if let Some(child_session) = &info.session
                 && let Ok(turns) = self
                     .turn_lifecycle
-                    .list_active_chat_turns_by_session(child_session)
+                    .active_chat_turn_ids(child_session)
                     .await
             {
-                for turn in turns {
+                for turn_id in turns {
                     let _ = self
                         .turn_lifecycle
-                        .cancel(&turn.id, CancelReason::UserStopped, vec![])
+                        .cancel(&turn_id, CancelReason::UserStopped, vec![])
                         .await;
                 }
             }
@@ -462,9 +458,17 @@ impl Router {
         // echo + notice after that row on reload (instead of racing it, which
         // would sort the cancelled turn's work block *after* the stop notice).
         for turn_id in &cancelled_turn_turns {
-            self.turn_lifecycle
+            match self
+                .turn_lifecycle
                 .wait_until_idle(turn_id, STOP_SETTLE_TIMEOUT)
-                .await;
+                .await
+            {
+                Ok(TurnIdle::Exited) => {}
+                Ok(outcome) => {
+                    warn!(%turn_id, ?outcome, "stop: turn exit unconfirmed, anchoring best-effort")
+                }
+                Err(error) => warn!(%turn_id, %error, "stop: failed to check turn exit"),
+            }
         }
 
         // Record the user's `/stop` echo + the outcome notice as out-of-band
@@ -543,31 +547,20 @@ impl Router {
             if !visited.insert(turn_id) {
                 continue;
             }
-            match self.turn_lifecycle.list_children(&turn_id).await {
+            match self.turn_lifecycle.active_child_ids(&turn_id).await {
                 Ok(children) => {
-                    for child in children
-                        .into_iter()
-                        .filter(|c| is_in_flight(c.status.kind()))
-                    {
+                    for child in children {
                         let _ = self
                             .turn_lifecycle
-                            .cancel(&child.id, CancelReason::UserStopped, vec![])
+                            .cancel(&child, CancelReason::UserStopped, vec![])
                             .await;
-                        worklist.push(child.id);
+                        worklist.push(child);
                     }
                 }
                 Err(e) => warn!(turn_id = %turn_id, error = %e, "stop: list child turns failed"),
             }
         }
     }
-}
-
-/// True for the non-terminal turn states `/stop` should cancel.
-fn is_in_flight(kind: TurnStatusKind) -> bool {
-    matches!(
-        kind,
-        TurnStatusKind::Pending | TurnStatusKind::InProgress | TurnStatusKind::Stuck
-    )
 }
 
 /// Recognise `/stop` — first text block, trimmed, leading `/`, first token
@@ -854,11 +847,11 @@ mod tests {
             .create_session_with_trigger(
                 user,
                 ChannelType::tui(),
-                baybo_model::TriggerSource::Issue {
+                baybo_model::TriggerSource::Issue(baybo_model::IssueTrigger {
                     project_id: baybo_model::ProjectId::generate(),
                     issue_id: baybo_model::IssueId::generate(),
                     number: 1,
-                },
+                }),
             )
             .await
             .expect("create");
@@ -980,15 +973,5 @@ mod tests {
         assert!(notice.contains("  • [planner] draft Y"));
         // Background without a turn omits the reply line.
         assert!(!build_stop_notice(false, &bg).contains("in-progress reply"));
-    }
-
-    #[test]
-    fn in_flight_covers_non_terminal_states_only() {
-        assert!(is_in_flight(TurnStatusKind::Pending));
-        assert!(is_in_flight(TurnStatusKind::InProgress));
-        assert!(is_in_flight(TurnStatusKind::Stuck));
-        assert!(!is_in_flight(TurnStatusKind::Completed));
-        assert!(!is_in_flight(TurnStatusKind::Failed));
-        assert!(!is_in_flight(TurnStatusKind::Cancelled));
     }
 }

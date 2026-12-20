@@ -100,14 +100,14 @@ pub fn resolve_approval_frame(
     }
 }
 
-pub fn user_message_frame(
+pub fn user_message(
     session_id: &str,
     user_id: &str,
     text: &str,
     platform_msg_id: &str,
     attachments: Vec<WireAttachment>,
-) -> Frame {
-    Frame::Message(Message {
+) -> Message {
+    Message {
         content: text.to_owned(),
         session_id: SessionId::from(session_id),
         user_id: user_id.to_owned(),
@@ -117,7 +117,7 @@ pub fn user_message_frame(
         platform_msg_id: platform_msg_id.to_owned(),
         role: MessageRole::User,
         ordinal: None,
-    })
+    }
 }
 
 pub fn register_device_frame() -> Frame {

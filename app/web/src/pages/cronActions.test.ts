@@ -561,3 +561,30 @@ describe('failure mapping', () => {
     expect(mutationErrorSlot(NOT_FOUND, 'trash')).toBe('trash');
   });
 });
+
+it('edits a preflight without moving the schedule, and clears it on one-shot conversion', () => {
+  const original = job({ id: 'watch', preflight: { command: 'bash check.sh', timeout_seconds: 15 } });
+  const form = jobToEditForm(original);
+  expect(cronEditPatch(original, form)).toEqual({});
+  expect(cronEditPatch(original, { ...form, workdir: 'queue' })).toEqual({
+    preflight: { command: 'bash check.sh', timeout_seconds: 15, workdir: 'queue' },
+  });
+  expect(cronEditPatch(original, { ...form, command: '' })).toEqual({ preflight: null });
+  expect(cronEditPatch(original, { ...form, scheduleKind: 'at', at: '2030-01-01T01:00' }).preflight).toBeNull();
+  expect(cronEditIncomplete({ ...form, timeout: '61' })).toBe(true);
+});
+
+it('keeps Vault names when editing a check and can change or clear just the names', () => {
+  const check = { command: 'bash check.sh', timeout_seconds: 15 };
+  const original = job({ id: 'watch', preflight: { ...check, secret_env: ['TOKEN', 'URL'] } });
+  const form = jobToEditForm(original);
+  expect(form.secretEnv).toBe('TOKEN, URL');
+  expect(cronEditPatch(original, form)).toEqual({});
+  expect(cronEditPatch(original, { ...form, timeout: '30' }).preflight).toEqual({
+    ...check, timeout_seconds: 30, secret_env: ['TOKEN', 'URL'],
+  });
+  expect(cronEditPatch(original, { ...form, secretEnv: ' NEW_TOKEN, URL ' }).preflight).toEqual({
+    ...check, secret_env: ['NEW_TOKEN', 'URL'],
+  });
+  expect(cronEditPatch(original, { ...form, secretEnv: '' }).preflight).toEqual(check);
+});

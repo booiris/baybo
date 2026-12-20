@@ -2034,6 +2034,16 @@ impl ProjectManager {
         Ok(self.store.first_unread_event(&issue.id).await?)
     }
 
+    pub async fn run_by_attempt(
+        &self,
+        project: &ProjectId,
+        number: i64,
+        attempt: i64,
+    ) -> Result<Option<IssueRunRow>> {
+        let issue = self.get_issue(project, number).await?;
+        Ok(self.store.run_by_attempt(&issue.id, attempt).await?)
+    }
+
     /// Every run of one issue, newest first. The unpriced read, for callers
     /// choosing which run to continue rather than showing what one cost.
     pub async fn list_runs(&self, project: &ProjectId, number: i64) -> Result<Vec<IssueRunRow>> {

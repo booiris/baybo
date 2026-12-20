@@ -213,12 +213,14 @@ struct ChatStoreApprovalTests {
     /// the composer (and its approval card) on every single token.
     @Test func aStreamedDeltaNeverRepublishesTheStore() async {
         #expect(await connect())
+        deliver(#"{"kind":"turn_state","active":true}"#)
+        #expect(await waitUntil { store.agentRunning })
         var publishes = 0
         let sink = store.objectWillChange.sink { _ in publishes += 1 }
         defer { sink.cancel() }
 
         for i in 0..<20 {
-            deliver(#"{"kind":"answer_delta","content":"\#(i)"}"#)
+            deliver(#"{"kind":"answer_delta","text":"\#(i)"}"#)
         }
         _ = await waitUntil(timeout: Self.negativeTimeout) { publishes > 0 }
         #expect(publishes == 0, "a delta changes no published state")
@@ -331,11 +333,12 @@ struct ChatStoreApprovalTests {
         #expect(draft.active == 0)
         #expect(draft.reply?.answers?.first?.selected == ["Slow"])
         #expect(client.questionReplies.isEmpty)
-        store.setAgentRunning(true)
+        deliver(#"{"kind":"turn_state","active":true}"#)
+        #expect(await waitUntil { store.agentRunning })
         #expect(store.composerShowsStop(hasDraft: false))
         #expect(!store.composerShowsStop(hasDraft: true))
         store.send(text: "arriving Saturday", attachments: [])
-        #expect(store.queuedQuestionMessages == 1)
+        #expect(store.interjections.count == 1)
         #expect(client.sentMessages.isEmpty)
         store.answerQuestion(askId: "other", reply: .cancelled)
         store.answerQuestion(askId: "q1", reply: .cancelled)
@@ -344,9 +347,14 @@ struct ChatStoreApprovalTests {
         #expect(await waitUntil { !store.hasPendingQuestion })
         #expect(client.sentMessages.isEmpty)
         store.send(text: "leaving Sunday", attachments: [])
-        #expect(store.queuedQuestionMessages == 2)
+        #expect(store.interjections.count == 2)
         #expect(!store.composerShowsStop(hasDraft: true))
+        deliver(#"{"kind":"turn_state","active":true}"#)
+        deliver(#"{"kind":"message","role":"assistant","content":"ok"}"#)
+        #expect(await waitUntil { client.sentMessages.map(\.text) == ["arriving Saturday"] })
         deliver(#"{"kind":"turn_state","active":false}"#)
+        deliver(#"{"kind":"turn_state","active":true}"#)
+        deliver(#"{"kind":"message","role":"assistant","content":"next"}"#)
         #expect(await waitUntil { client.sentMessages.map(\.text) == ["arriving Saturday", "leaving Sunday"] })
     }
 }

@@ -182,6 +182,32 @@ This is what lets a conversation switch Gemini models, or fall back from a
 pinned model that no longer exists, without every later request failing.
 Stored rows are not rewritten; the decision is made per request.
 
+### Cross-provider thinking replay
+
+Transcripts store every provider's reasoning verbatim as
+`ContentBlock::Thinking` (`Text`, `Summary`, `Redacted`) so traces stay
+complete and a conversation can switch back to its original provider.
+Replaying a foreign provider's thinking unmodified is both invalid and
+expensive — rig 0.37's `Reasoning::display_text()` includes
+`ReasoningContent::Redacted`, so plain-text `reasoning_content` / `thought`
+adapters (DeepSeek, OpenAI Chat Completions, Gemini, Moonshot, Ollama,
+Cohere) would otherwise send OpenAI's encrypted `reasoning` JSON blobs
+verbatim as billable prompt text, while OpenAI Responses / xAI reject
+`id: None` reasoning items and Anthropic rejects unsigned or foreign blocks.
+
+`LlmClient::build_completion_request` therefore filters each stored
+`ContentBlock::Thinking` against `AnyCompletionModel::reasoning_wire()`
+(`ReasoningWire`) per request without mutating stored rows:
+
+| Wire dialect | Providers | Replayed |
+|---|---|---|
+| `PlainText` | DeepSeek, OpenAI Chat Completions, Z.ai, XiaomiMiMo, Moonshot, Ollama, Cohere, Groq, Together, Hyperbolic, llamafile, OpenCode Chat, Mistral, Perplexity, HuggingFace | unsigned non-empty `Text` only (`Summary`, `Redacted`, and signed `Text` dropped) |
+| `OpenAiSubscriptionResponses` | `OpenAiSubscription` | `Redacted` items whose JSON carries `"type": "reasoning"` |
+| `EncryptedResponses` | `OpenAIResponses`, OpenCode Responses, `Xai` | blocks with `id: Some(_)` and no subscription JSON wrapper (`Redacted` mapped to `Encrypted`) |
+| `AnthropicStrict` | `Anthropic`, OpenCode Messages (`claude-*`) | `id: None` non-Gemini signed `Text` and non-subscription `Redacted` |
+| `AnthropicCompat` | `Minimax`, non-Claude OpenCode Messages | same as `AnthropicStrict`, plus unsigned non-empty `Text` |
+| `Gemini` | `Gemini`, `OpencodeGemini`, OpenCode Gemini | `Text` only (`Summary` and `Redacted` dropped; per-model signature ownership enforced in `providers/gemini.rs`) |
+
 ### Tool results on the wire
 
 baybo stores every tool result as its own `Role::Tool` row. The shared

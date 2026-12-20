@@ -20,7 +20,6 @@ import {
   postMarkRead,
   postOutline,
   postOutlineHere,
-  postRunState,
   postSubagents,
   postSyncRequest,
   resendOutline,
@@ -48,7 +47,7 @@ import {
   type ScrollAnchor,
 } from "./resizeAnchor";
 import { advanceFromLive, advanceFromSync, type CursorState } from "./transcript/cursor";
-import { compactionStatusText, WorkBlockView } from "./WorkBlock";
+import { compactionStatusText, segmentWorkSteps, WorkBlockView } from "./WorkBlock";
 import {
   uid,
   type ChatMsg,
@@ -68,13 +67,17 @@ import {
 // WorkStep. A `tool` step keeps its `call_id` so a later live `ToolCompleted`
 // still pairs by id; `status` defaults to "running" until the call finished
 // within the buffered turn.
-/// The server's RFC3339 step stamp as epoch ms. `undefined` for a gateway that
+/// The server's RFC3339 timestamp as epoch ms. `undefined` for a gateway that
 /// predates `at`, and for anything unparseable — a NaN here would poison every
 /// duration derived from it.
-function parseStepAt(at: string | null | undefined): number | undefined {
+function parseIsoMs(at: string | null | undefined): number | undefined {
   if (at === null || at === undefined || at === "") return undefined;
   const ms = Date.parse(at);
   return Number.isNaN(ms) ? undefined : ms;
+}
+
+function toolFields(s: Pick<WireWorkStepFrame, "message_ordinal" | "tool_input" | "result_ordinal">) {
+  return { messageOrdinal: s.message_ordinal, input: s.tool_input, resultOrdinal: s.result_ordinal };
 }
 
 export function wireStepToWork(s: WireWorkStepFrame): WorkStep {
@@ -82,16 +85,17 @@ export function wireStepToWork(s: WireWorkStepFrame): WorkStep {
     return {
       kind: "tool",
       callId: s.call_id ?? "",
+      ...toolFields(s),
       tool: s.tool,
       label: s.label || s.tool || "",
       status: s.status ?? "running",
       summary: s.summary || undefined,
       approval: s.approval || undefined,
       ask: s.ask,
-      at: parseStepAt(s.at),
+      at: parseIsoMs(s.at),
     };
   }
-  return { kind: s.kind, text: s.text ?? "", at: parseStepAt(s.at) };
+  return { kind: s.kind, text: s.text ?? "", at: parseIsoMs(s.at) };
 }
 
 /// Map a REST `ChatWorkStep` (the `work` transcript row's step — snake_case
@@ -106,16 +110,17 @@ export function restStepToWork(s: NonNullable<TranscriptRowItem["steps"]>[number
       // "" only for a row the gateway persisted before it sent `call_id`;
       // `workStepKey` falls back to content-keying for those.
       callId: s.call_id ?? "",
+      ...toolFields(s),
       tool: s.tool,
       label: s.tool_label || s.tool || "",
       status: s.tool_status ?? "",
       summary: s.tool_summary || undefined,
       approval: s.approval || undefined,
       ask: s.ask,
-      at: parseStepAt(s.at),
+      at: parseIsoMs(s.at),
     };
   }
-  return { kind: s.kind, text: s.text ?? "", at: parseStepAt(s.at) };
+  return { kind: s.kind, text: s.text ?? "", at: parseIsoMs(s.at) };
 }
 
 /// Translate one full-fidelity transcript row (`ChatTranscriptItem`, carried
@@ -131,6 +136,8 @@ const MAX_IMAGE_DIMS = 512;
 export function transcriptItemToRow(item: TranscriptRowItem): Row | null {
   if (item.kind === "work") {
     const steps = (item.steps ?? []).map(restStepToWork);
+    const startedAt = parseIsoMs(item.work_started_at);
+    const endedAt = parseIsoMs(item.work_ended_at);
     return {
       id: item.id,
       role: "work",
@@ -141,11 +148,10 @@ export function transcriptItemToRow(item: TranscriptRowItem): Row | null {
       // Server-anchored turn start — so a reopened/reconciled block's live ticker
       // is `now − true start`, not `now − localOpen` (the latter inflates across
       // app-close / re-entry into an absurd "Worked 7h").
-      startedAt: item.work_started_at ? Date.parse(item.work_started_at) : undefined,
-      elapsedMs:
-        item.work_started_at && item.work_ended_at
-          ? Math.max(0, Date.parse(item.work_ended_at) - Date.parse(item.work_started_at))
-          : undefined,
+      startedAt,
+      elapsedMs: startedAt !== undefined && endedAt !== undefined && endedAt >= startedAt
+        ? endedAt - startedAt
+        : undefined,
     };
   }
   if (item.kind === "notice") {
@@ -211,16 +217,7 @@ const SAFETY_TICK_MS = 180_000;
 /// lands.
 const SYNC_RETRY_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000];
 
-/// Hard ceiling on the optimistic post-send run-state window (`awaitingReply`).
-/// A real turn clears it far sooner — via its first output or its terminal frame
-/// — so this only fires when BOTH were missed (a disconnect that hid the turn's
-/// output and its close), un-sticking the composer's stop button.
-///
-/// It is NOT above every pre-first-token latency: a compaction blocks the turn
-/// on a full-transcript summarizer call that routinely outlasts this. What keeps
-/// the window alive there is the `status` frame — it opens the work block, and
-/// `running` reads `workLive` too. Raising the number instead would just make a
-/// genuinely lost turn hold the composer hostage for twice as long.
+/// Release the reserved row if both the turn's output and close were missed.
 const AWAITING_MAX_MS = 30_000;
 
 /// Floor of the scroll-up paging band (px from the top). The band is really one
@@ -689,8 +686,10 @@ export function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
   const kb = workStepKeys(b);
   const aLastTool = lastToolIndex(a);
   const bLastTool = lastToolIndex(b);
-  // Non-prose identity is a plain set, exactly as before.
-  const seenOther = new Set(ka.filter((_, i) => a[i].kind !== "prose"));
+  const otherIndex = new Map<string, number>();
+  ka.forEach((key, i) => {
+    if (a[i].kind !== "prose" && !otherIndex.has(key)) otherIndex.set(key, i);
+  });
   // Prose matches by CONSUMING one of a's copies, so one paragraph can never
   // satisfy two of b's steps — a set would let a's single copy swallow both the
   // anchored and the unanchored occurrence and silently delete a paragraph.
@@ -698,24 +697,47 @@ export function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
   a.forEach((s, i) => {
     if (s.kind === "prose") freeProse.push(i);
   });
-  const takeProse = (pred: (i: number) => boolean): boolean => {
+  const takeProse = (pred: (i: number) => boolean): number => {
     const at = freeProse.findIndex(pred);
-    if (at === -1) return false;
-    freeProse.splice(at, 1);
-    return true;
+    if (at === -1) return -1;
+    const [matched] = freeProse.splice(at, 1);
+    return matched;
   };
 
   const out = [...a];
+  const backfillStamp = (idx: number, step: WorkStep) => {
+    if (out[idx].at === undefined && step.at !== undefined) {
+      out[idx] = { ...out[idx], at: step.at };
+    }
+  };
   b.forEach((s, i) => {
     if (s.kind !== "prose") {
-      if (seenOther.has(kb[i])) return;
-      seenOther.add(kb[i]);
+      const existing = otherIndex.get(kb[i]);
+      if (existing !== undefined) {
+        backfillStamp(existing, s);
+        const current = out[existing];
+        if (current.kind === "tool" && s.kind === "tool" && s.callId) {
+          out[existing] = {
+            ...current,
+            tool: current.tool ?? s.tool,
+            messageOrdinal: current.messageOrdinal ?? s.messageOrdinal,
+            resultOrdinal: current.resultOrdinal ?? s.resultOrdinal,
+            input: current.input === undefined ? s.input : current.input,
+          };
+        }
+        return;
+      }
+      otherIndex.set(kb[i], out.length);
       out.push(s);
       return;
     }
     const same = (j: number) => (a[j] as { text?: string }).text === s.text;
     // Same paragraph, same anchor: the ordinary case.
-    if (takeProse((j) => same(j) && ka[j] === kb[i])) return;
+    const exact = takeProse((j) => same(j) && ka[j] === kb[i]);
+    if (exact !== -1) {
+      backfillStamp(exact, s);
+      return;
+    }
     // One side may hold a paragraph UNANCHORED — folded before its tool call
     // landed — while the other already anchored it. Same paragraph, two keys.
     if (i > bLastTool) {
@@ -723,9 +745,19 @@ export function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
       // nothing new yet, i.e. b is still a prefix of a's timeline; once b has
       // moved past a, a repeat of the same text is a LATER paragraph and
       // matching it would delete one.
-      if (out.length === a.length && takeProse(same)) return;
-    } else if (takeProse((j) => same(j) && j > aLastTool)) {
-      return;
+      if (out.length === a.length) {
+        const matched = takeProse(same);
+        if (matched !== -1) {
+          backfillStamp(matched, s);
+          return;
+        }
+      }
+    } else {
+      const matched = takeProse((j) => same(j) && j > aLastTool);
+      if (matched !== -1) {
+        backfillStamp(matched, s);
+        return;
+      }
     }
     out.push(s);
   });
@@ -796,6 +828,42 @@ export function freezeActiveWork(rows: Row[]): Row[] {
   );
 }
 
+// A message sent while the agent is busy may miss its last tool boundary.
+// Keep those bubbles visible below the ongoing reply without cutting its work.
+function pendingStart(rows: Row[]): number {
+  let i = rows.length;
+  while (i > 0) {
+    const row = rows[i - 1];
+    if (row.role !== "user" || row.pendingPlacement !== true) break;
+    i--;
+  }
+  return i;
+}
+
+function updateBeforePending(rows: Row[], update: (current: Row[]) => Row[]): Row[] {
+  const at = pendingStart(rows);
+  if (at === rows.length) return update(rows);
+  return [...update(rows.slice(0, at)), ...rows.slice(at)];
+}
+
+function settlePending(rows: Row[], reply?: ChatMsg): Row[] {
+  const at = pendingStart(rows);
+  if (at === rows.length) return reply ? [...rows, reply] : rows;
+  const next = rows.slice(0, at);
+  const later: ChatMsg[] = [];
+  for (const row of rows.slice(at)) {
+    if (row.role !== "user") continue;
+    const settled = { ...row, pendingPlacement: undefined };
+    if (reply?.ordinal !== undefined && row.ordinal !== undefined && row.ordinal < reply.ordinal) {
+      next.push(settled);
+    } else {
+      later.push(settled);
+    }
+  }
+  if (reply) next.push(reply);
+  return [...next, ...later];
+}
+
 /// Apply `mutate` to the tail work block, opening one if the turn doesn't have
 /// an open block yet (the web chat's ensureWork). The pure core of
 /// `withOpenWork`.
@@ -834,6 +902,62 @@ export function openWorkIn(rows: Row[], mutate: (row: WorkRow) => WorkRow): Row[
   // can't linger as a second live "Working" card beside this one.
   const fresh: WorkRow = { id: uid(), role: "work", steps: [], active: true, startedAt: Date.now() };
   return [...freezeActiveWork(rows), mutate(fresh)];
+}
+
+// An interjection can separate a tool's start and its completion by several rows.
+export function rewriteToolStepIn(
+  rows: Row[],
+  mutate: (step: Extract<WorkStep, { kind: "tool" }>) => WorkStep,
+): Row[] {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.role !== "work") continue;
+    for (let j = row.steps.length - 1; j >= 0; j--) {
+      const step = row.steps[j];
+      if (step.kind !== "tool") continue;
+      const updated = mutate(step);
+      if (updated === step) continue;
+      const next = rows.slice();
+      const steps = row.steps.slice();
+      steps[j] = updated;
+      next[i] = { ...row, steps };
+      return next;
+    }
+  }
+  return rows;
+}
+
+export function completeToolIn(rows: Row[], frame: Extract<WireFrame, { kind: "tool_completed" }>): Row[] {
+  const updated = rewriteToolStepIn(rows, (step) =>
+    step.callId === frame.call_id
+      ? {
+          ...step,
+          status: frame.status,
+          resultOrdinal: frame.result_ordinal ?? step.resultOrdinal,
+          summary: frame.summary || undefined,
+          awaitingApproval: undefined,
+          approval: frame.approval ?? step.approval,
+          ask: frame.ask ?? step.ask,
+        }
+      : step,
+  );
+  if (updated !== rows) return updated;
+  // The start may have preceded the subscription.
+  return openWorkIn(rows, (work) => ({
+    ...work,
+    steps: [
+      ...work.steps,
+      {
+        kind: "tool",
+        callId: frame.call_id,
+        label: frame.summary || frame.call_id,
+        resultOrdinal: frame.result_ordinal,
+        status: frame.status,
+        approval: frame.approval || undefined,
+        ask: frame.ask,
+      },
+    ],
+  }));
 }
 
 /// A tool-authored mid-turn aside (the wire's `mid_turn` flag — the SERVER
@@ -885,16 +1009,49 @@ export function severTerminalNoticeIn(rows: Row[], text: string, durableId: stri
 /// block isn't remounted mid-stream. Cancellation is a property of the whole
 /// turn, so either side carrying it cancels the card — that is how a `/stop`ped
 /// live block gets its label: only the reconstruction knows.
+function firstStampedStepAt(steps: WorkStep[]): number | undefined {
+  for (const s of steps) {
+    if (s.at !== undefined) return s.at;
+  }
+  return undefined;
+}
+
+function stripOutOfBoundsStamps(
+  steps: WorkStep[],
+  floor: number | undefined,
+  ceiling: number | undefined,
+): WorkStep[] {
+  if (floor === undefined && ceiling === undefined) return steps;
+  const next = steps.map((s) =>
+    s.at !== undefined &&
+    ((floor !== undefined && s.at < floor) || (ceiling !== undefined && s.at > ceiling))
+      ? { ...s, at: undefined }
+      : s,
+  );
+  return next.every((s, idx) => s === steps[idx]) ? steps : next;
+}
+
 export function reconcileWork(base: WorkRow, recon: WorkRow): WorkRow {
+  // An active turn's cut-off reconstruction (`turnComplete === false`) only
+  // spans up to the latest persisted tool row (`self.last − started`). Stamping
+  // that partial number onto a live block freezes `closeWork` at the first tool
+  // call's timestamp instead of turn end, and survives `keepAnchor` to disguise
+  // an anchor-less restored ladder as already timed.
+  const partialWhileActive = base.active && recon.turnComplete === false;
+  const reconStamped = recon.steps.some((s) => s.at !== undefined);
+  const reconCeiling =
+    recon.turnComplete !== false && recon.startedAt !== undefined && recon.elapsedMs !== undefined
+      ? recon.startedAt + recon.elapsedMs
+      : undefined;
+  const baseSteps = reconStamped
+    ? stripOutOfBoundsStamps(base.steps, recon.startedAt, reconCeiling)
+    : base.steps;
   return {
     ...base,
-    steps: mergeWorkSteps(base.steps, recon.steps),
+    steps: mergeWorkSteps(baseSteps, recon.steps),
     cancelled: (base.cancelled ?? false) || (recon.cancelled ?? false),
     startedAt: recon.startedAt ?? base.startedAt,
-    // Carry the server's authoritative duration even while active (the live
-    // ticker ignores it until the block closes) so the frozen "Worked Xs" is the
-    // server's number regardless of who closes the block first.
-    elapsedMs: recon.elapsedMs ?? base.elapsedMs,
+    elapsedMs: partialWhileActive ? undefined : (recon.elapsedMs ?? base.elapsedMs),
     turnComplete: recon.turnComplete ?? base.turnComplete,
   };
 }
@@ -908,10 +1065,9 @@ export function reconcileWork(base: WorkRow, recon: WorkRow): WorkRow {
 /// row and is closed by the answer. Neither half's duration is the turn's.
 ///
 /// Span the pair: start at the FIRST half's start (the true turn start), end at
-/// the SECOND half's end (`startedAt + elapsedMs`). A restored half has no
-/// `startedAt` (stripped), so fall back to a half's own duration — an
-/// undercount, but the mirror only holds a split written before this joined at
-/// the seam.
+/// the SECOND half's end (`startedAt + elapsedMs`). A restored half whose
+/// `startedAt` was stripped falls back to its earliest stamped step before the
+/// newer half's start, so `segmentWorkSteps` keeps both bounds.
 ///
 /// Completeness follows the NEWER half: the pair is whole once the half
 /// carrying the turn's end is in, and stays cut off — joinable again — until
@@ -923,19 +1079,22 @@ export function joinWorkHalves(first: WorkRow, second: WorkRow): WorkRow {
     second.startedAt !== undefined && second.elapsedMs !== undefined
       ? second.startedAt + second.elapsedMs
       : undefined;
+  const active = first.active || second.active;
+  const startedAt = first.startedAt ?? firstStampedStepAt(first.steps) ?? second.startedAt;
   const spanned =
-    first.startedAt !== undefined && secondEnd !== undefined
-      ? Math.max(0, secondEnd - first.startedAt)
+    startedAt !== undefined && secondEnd !== undefined
+      ? Math.max(0, secondEnd - startedAt)
       : undefined;
+  const partialWhileActive = active && (secondEnd === undefined || second.turnComplete === false);
   return {
     ...first,
     steps: mergeWorkSteps(first.steps, second.steps),
     // A half still live keeps the card live; anchored to the turn's true start,
     // so the ticker reads the whole turn rather than restarting at the seam.
-    active: first.active || second.active,
+    active,
     cancelled: (first.cancelled ?? false) || (second.cancelled ?? false),
-    startedAt: first.startedAt,
-    elapsedMs: spanned ?? first.elapsedMs ?? second.elapsedMs,
+    startedAt,
+    elapsedMs: partialWhileActive ? undefined : (spanned ?? first.elapsedMs ?? second.elapsedMs),
     turnComplete: second.turnComplete ?? first.turnComplete,
   };
 }
@@ -1064,9 +1223,16 @@ function blocksAboveTheirAnswer(pageRows: Row[]): Set<string> {
 /// weighed against the answer of the turn it belongs to. Only ordinal-carrying
 /// evidence may cross an answer this way.
 function lastBeforeNotices(rows: Row[]): number {
-  let j = rows.length - 1;
+  let j = pendingStart(rows) - 1;
   while (j >= 0 && rows[j].role === "notice") j--;
   return j;
+}
+
+function hasLiveWork(rows: Row[]): boolean {
+  const at = lastBeforeNotices(rows);
+  if (at < 0) return false;
+  const row = rows[at];
+  return row.role === "work" && row.active;
 }
 
 /// Index of the last row that is neither an answer nor a notice — i.e. the row
@@ -1371,22 +1537,14 @@ export function applySyncReplace(
   // `rowsAboveFloor`'s rule at the other edge: a REPLACE is authoritative
   // between the page's oldest and newest ordinals, and silent outside them.
   const ceiling = page.reduce((hi, r) => Math.max(hi, rowCoverageOrdinal(r) ?? hi), -Infinity);
-  const keptLive = prev.filter((r) => {
+  // Keep arrival order across both predicates. A stale page can predate
+  // an entire subsequent turn, including its still-unstamped user messages.
+  const kept = prev.filter((r) => {
+    if (pageIds.has(r.id)) return false;
+    if (r.role === "user" && unconfirmedSends.has(r.id)) return true;
     const ordinal = rowCoverageOrdinal(r);
-    return ordinal !== null && ordinal > ceiling && !pageIds.has(r.id);
+    return ordinal !== null && ordinal > ceiling;
   });
-  const keptLiveIds = new Set(keptLive.map((r) => r.id));
-  // A row can hold BOTH a membership and a stamped above-ceiling ordinal only
-  // through a call-site ordering slip (the confirm handler retires before it
-  // stamps) — but keeping the two sets exclusive HERE makes a slip render as
-  // one bubble instead of two with duplicate keys.
-  const keptSends = prev.filter(
-    (r) =>
-      r.role === "user" &&
-      unconfirmedSends.has(r.id) &&
-      !pageIds.has(r.id) &&
-      !keptLiveIds.has(r.id),
-  );
   let rows = page;
   let carried: Row[] = openWork;
   const live = openWork[0];
@@ -1400,12 +1558,12 @@ export function applySyncReplace(
           steps: mergeWorkSteps(tail.steps, live.steps),
           active: true,
           startedAt: tail.startedAt ?? live.startedAt,
+          elapsedMs: undefined,
         },
       ];
       carried = [];
     } else if (
-      keptLive.length === 0 &&
-      keptSends.length === 0 &&
+      kept.length === 0 &&
       rows.slice(tailRunStart(rows) + 1).some((r) => r.role === "assistant")
     ) {
       // The page ends on an ANSWER, not on this turn's open half: as far as the
@@ -1421,8 +1579,8 @@ export function applySyncReplace(
       // so it cannot spin "Working" forever behind a settled reply.
       //
       // Only when nothing on screen outranks the page: a row the page predates
-      // (`keptLive` / `keptSends` — an owed send is how a LATER turn announces
-      // itself) proves the block belongs to that later turn, and it keeps its
+      // (an owed send is how a later turn announces itself) proves the
+      // block belongs to that later turn, and it keeps its
       // own live card at the tail.
       //
       // And only against POSITIVE evidence of the same turn — adjacency is not
@@ -1456,7 +1614,7 @@ export function applySyncReplace(
       }
     }
   }
-  return [...rows, ...keptLive, ...keptSends, ...carried];
+  return [...rows, ...updateBeforePending(kept, (current) => [...current, ...carried])];
 }
 
 /// Restored rows re-enter with live-turn state INTACT: a work block that was
@@ -1507,14 +1665,25 @@ export function clearAwaitingApproval(step: WorkStep): WorkStep {
 /// whose newest page holds a turn the gateway cannot time either (a cancelled or
 /// crashed turn has no `work_ended_at`), which costs a round trip and, since the
 /// rows are no longer in doubt, nothing on screen.
+function isClosedWorkUntimed(r: WorkRow): boolean {
+  if (r.active || !Array.isArray(r.steps) || r.steps.length === 0) return false;
+  if (r.elapsedMs === undefined) return true;
+  const workEndedAt = r.startedAt !== undefined ? r.startedAt + r.elapsedMs : undefined;
+  const segments = segmentWorkSteps(r.steps, r.startedAt, workEndedAt);
+  // A single-segment block falls back to `wholeBlockMs = r.elapsedMs` in
+  // `WorkBlockView`; a multi-segment ladder withholds `wholeBlockMs` and needs
+  // valid bounds on every machinery run.
+  if (segments.length <= 1) return false;
+  return segments.some(
+    (seg) =>
+      seg.kind === "machinery" &&
+      (seg.startedAt === undefined || seg.endedAt === undefined || seg.endedAt < seg.startedAt),
+  );
+}
+
 export function hasUntimedWork(rows: Row[] | undefined): boolean {
   return (rows ?? []).slice(-SYNC_BASELINE_LIMIT).some(
-    (r) =>
-      r.role === "work" &&
-      !r.active &&
-      r.elapsedMs === undefined &&
-      Array.isArray(r.steps) &&
-      r.steps.length > 0,
+    (r) => r.role === "work" && isClosedWorkUntimed(r),
   );
 }
 
@@ -1595,7 +1764,11 @@ export function sanitizeRestoredRows(rows: Row[] | undefined): Row[] {
         if (target && target.role === "work") {
           out[at] = { ...target, steps: mergeWorkSteps(target.steps, r.steps), active: target.active || r.active };
         } else {
-          out.push({ ...r, startedAt: keepAnchor(r.startedAt, r.active) });
+          out.push({
+            ...r,
+            startedAt: keepAnchor(r.startedAt, r.active),
+            elapsedMs: keepAnchor(r.elapsedMs, r.active),
+          });
         }
       }
     } else if (r.role === "user" || r.role === "assistant" || r.role === "notice") {
@@ -1605,7 +1778,43 @@ export function sanitizeRestoredRows(rows: Row[] | undefined): Row[] {
       out.push(r.role === "user" && r.sendState === "sending" ? { ...r, sendState: undefined } : r);
     }
   }
-  return out;
+  return healAnchorlessClosedWork(out);
+}
+
+/// Re-anchor a closed multi-run work block whose `startedAt` was stripped by a
+/// mid-turn restore and never re-delivered by a difference sync (or sits above
+/// `SYNC_BASELINE_LIMIT`, out of reach of a baseline rebuild). Only fires when
+/// both the turn's opening `user` row and closing `assistant` row flank it with
+/// timestamps enclosing its steps — the exact `[work_started_at, work_ended_at]`
+/// pair `reconstruct_transcript` uses on the gateway.
+function healAnchorlessClosedWork(rows: Row[]): Row[] {
+  const healed = rows.map((r, i) => {
+    if (r.role !== "work" || r.active || r.startedAt !== undefined || !isClosedWorkUntimed(r)) {
+      return r;
+    }
+    const prev = i > 0 ? rows[i - 1] : undefined;
+    const next = i + 1 < rows.length ? rows[i + 1] : undefined;
+    const turnStart = prev?.role === "user" ? parseIsoMs(prev.createdAt) : undefined;
+    const turnEnd = next?.role === "assistant" ? parseIsoMs(next.createdAt) : undefined;
+    if (turnStart === undefined || turnEnd === undefined || turnEnd < turnStart) return r;
+    const firstStep = firstStampedStepAt(r.steps);
+    let lastStep: number | undefined;
+    for (const s of r.steps) {
+      if (s.at !== undefined) lastStep = lastStep === undefined ? s.at : Math.max(lastStep, s.at);
+    }
+    if (
+      (firstStep !== undefined && turnStart > firstStep) ||
+      (lastStep !== undefined && turnEnd < lastStep)
+    ) {
+      return r;
+    }
+    return {
+      ...r,
+      startedAt: turnStart,
+      elapsedMs: turnEnd - turnStart,
+    };
+  });
+  return healed.every((r, idx) => r === rows[idx]) ? rows : healed;
 }
 
 /// How many of a restored mirror's rows the FIRST commit paints. Everything
@@ -1695,7 +1904,6 @@ export function formatTimestampShort(iso: string): string {
 
 
 
-const COPY_TOAST_MS = 1300;
 /// How long the landing ring stays mounted. Matches the `jump-ring` keyframes in
 /// styles.css (820ms, `forwards`) plus a little slack, and it exists so the ring
 /// UNMOUNTS: its row is exempted from `content-visibility` while the ring is in
@@ -1751,8 +1959,6 @@ const MessageRow = memo(function MessageRow({
   const [copyId, setCopyId] = useState(0);
   const [toastBelow, setToastBelow] = useState(false);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
-  const copyTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => clearTimeout(copyTimer.current), []);
   const copy = useCallback(() => {
     if (m.role !== "user" || !m.content) return;
     copyText(m.content);
@@ -1763,8 +1969,6 @@ const MessageRow = memo(function MessageRow({
     const inset = log ? parseFloat(getComputedStyle(log).paddingTop) || 0 : 0;
     setToastBelow(el !== null && el.getBoundingClientRect().top - inset < TOAST_HEADER_CLEARANCE_PX);
     setCopyId((n) => n + 1);
-    clearTimeout(copyTimer.current);
-    copyTimer.current = window.setTimeout(() => setCopyId(0), COPY_TOAST_MS);
   }, [m.role, m.content]);
   const longPress = useLongPress(copy);
 
@@ -1875,6 +2079,9 @@ const MessageRow = memo(function MessageRow({
           {copyId !== 0 && (
             <span
               key={copyId}
+              onAnimationEnd={(event) => {
+                if (event.target === event.currentTarget) setCopyId(0);
+              }}
               className={`copy-toast${toastBelow ? " copy-toast-below" : ""}`}
               aria-hidden="true"
             >
@@ -1941,22 +2148,21 @@ export function Transcript({
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+  const [deferred, setDeferred] = useState<{ id: string; text: string }[]>([]);
   const [questions, setQuestions] = useState<QuestionPresentation | null>(null);
   const [streaming, setStreaming] = useState("");
-  const [turnActive, setTurnActive] = useState(false);
+  const [turnActive, setTurnActiveState] = useState(false);
   // Latest turn-active value readable synchronously from the sync-apply
   // callbacks (a rebase/baseline REPLACE must not wipe a live streaming reply).
   const turnActiveRef = useRef(false);
-  useEffect(() => {
-    turnActiveRef.current = turnActive;
-  }, [turnActive]);
-  // Optimistic "a send is in flight, awaiting the turn to start" — mirrors the
-  // web chat's `awaitingReply`. It bridges the gap between a user send and the
-  // server's first `turn_state{active}` so the composer's stop button appears
-  // the instant the user sends, and — until interjection ships — typing can't
-  // flip it back to a send button mid-turn. Cleared the moment the server speaks
-  // about the turn (turn_state / subscribe_state / an assistant reply / a
-  // terminal notice) or the send fails, so it can never strand the stop button.
+  const setTurnActive = useCallback((active: boolean) => {
+    turnActiveRef.current = active;
+    setTurnActiveState(active);
+  }, []);
+  const [restoredPending] = useState(() => restored?.messages.some((r) => r.role === "user" && r.pendingPlacement === true) ?? false);
+  const hasInterjections = useRef(restoredPending);
+  const placementSync = useRef<"idle" | "due" | "fetching">("idle");
+  // Reserve space for the turn indicator before the first output arrives.
   const [awaitingReply, setAwaitingReply] = useState(false);
   // The full streamed answer so far. State updates are coalesced through one
   // rAF per frame burst — every push crosses the bridge as its own JS task, so
@@ -2003,12 +2209,31 @@ export function Transcript({
   // on the first commit as always; the rebuilt page swaps in when it lands,
   // reusing every row's DOM (a block keeps its `w<ordinal>` key across the
   // REPLACE, so it re-times in place rather than remounting).
-  const [restoredUntimedWork] = useState(() => hasUntimedWork(restored?.messages));
+  // A difference never redelivers the call addresses missing from pre-detail
+  // mirrors. Try the newest page once, even if the gateway itself is older.
+  const toolDetailsChecked = useRef(restored?.toolDetailsChecked ?? false);
+  const [refreshRestoredWork] = useState(() =>
+    hasUntimedWork(restored?.messages) ||
+    (restored?.toolDetailsChecked !== true && (restored?.messages ?? []).slice(-SYNC_BASELINE_LIMIT).some(
+      (r) => r.role === "work" && !r.active && Array.isArray(r.steps) && r.steps.some(
+        (s) => s.kind === "tool" && Boolean(s.callId) && s.messageOrdinal === undefined && s.input === undefined,
+      ),
+    )),
+  );
+  // Armed only when this mount restored an ACTIVE work block (whose `startedAt`
+  // `keepAnchor` just stripped). If that turn finished while we were away and a
+  // prior mid-turn sync had already pushed `lastOrdinal` past its `ToolUse`
+  // rows, the mount's difference sync carries only `ToolResult` / the final
+  // reply — no `work` item — leaving the closed block untimed. One baseline pull
+  // after that difference settles re-delivers the server's `w<ordinal>` timing.
+  const retimeClosedRestorePending = useRef(
+    !refreshRestoredWork && (restored?.messages ?? []).some((r) => r.role === "work" && r.active),
+  );
   // The sync cursor + its rebase-dirty flag (see transcript/cursor.ts, which
   // owns the advance rule). `cursor: null` = no baseline yet — the next sync
   // omits `since_ordinal` and REPLACEs on the newest page.
   const cursorRef = useRef<CursorState>({
-    cursor: restoredUntimedWork ? null : (restored?.lastOrdinal ?? null),
+    cursor: refreshRestoredWork ? null : (restored?.lastOrdinal ?? null),
     rebaseDirty: false,
   });
   // Started-at epoch-ms of turns this client has already seen END — the
@@ -2235,6 +2460,7 @@ export function Transcript({
       persistState({
         messages: withheld.length > 0 ? [...withheld, ...messages] : messages,
         lastOrdinal: cursorRef.current.cursor,
+        toolDetailsChecked: toolDetailsChecked.current,
         oldestOrdinal:
           withheld.length > 0 ? (restored?.oldestOrdinal ?? null) : oldestOrdinal.current,
         hasMoreOlder: withheld.length > 0 ? (restored?.hasMoreOlder ?? false) : hasMoreOlder,
@@ -2498,7 +2724,7 @@ export function Transcript({
     const ops = rowOps.current;
     if (ops.length === 0) return;
     rowOps.current = [];
-    setMessages((rows) => ops.reduce((acc, op) => op(acc), rows));
+    setMessages((rows) => updateBeforePending(rows, (current) => ops.reduce((acc, op) => op(acc), current)));
   }, []);
   const enqueueRowOp = useCallback(
     (op: (rows: Row[]) => Row[]) => {
@@ -2597,8 +2823,6 @@ export function Transcript({
   // (red retry dot) state. Guarded on "sending" so a late failure can't stomp a
   // bubble the echo already delivered.
   const markFailed = useCallback((msgId: string) => {
-    // The send never reached the gateway, so no turn will start — leave the
-    // optimistic awaiting window so the stop button doesn't strand.
     setAwaitingReply(false);
     setMessages((rows) =>
       rows.map((r) =>
@@ -2673,19 +2897,9 @@ export function Transcript({
     [withOpenWork],
   );
 
-  // Rewrite the tail work block's tool steps IN PLACE. Unlike `withOpenWork`
-  // this never OPENS a block: an approval frame is not a work frame, and
-  // `ask_resolved` is broadcast connection-wide (it carries no session), so
-  // a session with no block open would otherwise sprout an empty "Working" card
-  // every time some other conversation answered a prompt.
   const rewriteToolSteps = useCallback(
-    (mutate: (step: WorkStep) => WorkStep) => {
-      enqueueRowOp((rows) => {
-        const last = rows[rows.length - 1];
-        if (!last || last.role !== "work") return rows;
-        const steps = last.steps.map((s) => (s.kind === "tool" ? mutate(s) : s));
-        return [...rows.slice(0, -1), { ...last, steps }];
-      });
+    (mutate: Parameters<typeof rewriteToolStepIn>[1]) => {
+      enqueueRowOp((rows) => rewriteToolStepIn(rows, mutate));
     },
     [enqueueRowOp],
   );
@@ -2697,7 +2911,7 @@ export function Transcript({
   const markStepAwaitingApproval = useCallback(
     (toolCallId: string, promptId: string) => {
       rewriteToolSteps((s) =>
-        s.kind === "tool" && s.callId === toolCallId ? { ...s, awaitingApproval: promptId } : s,
+        s.callId === toolCallId ? { ...s, awaitingApproval: promptId } : s,
       );
     },
     [rewriteToolSteps],
@@ -2711,7 +2925,7 @@ export function Transcript({
   const resolveStepApproval = useCallback(
     (promptId: string, decision: string | undefined) => {
       rewriteToolSteps((s) =>
-        s.kind === "tool" && s.awaitingApproval === promptId
+        s.awaitingApproval === promptId
           ? { ...s, awaitingApproval: undefined, approval: decision ?? s.approval }
           : s,
       );
@@ -2814,7 +3028,7 @@ export function Transcript({
       // stale, and clearing there deletes a paragraph mid-read.
       if (answer.kind === "recovered") setStreamingText(answer.text);
       else if (answer.kind === "superseded") setStreamingText("");
-      setMessages((rows) => {
+      setMessages((prev) => updateBeforePending(prev, (rows) => {
         // The tail is read PAST any trailing notice run, exactly as `openWorkIn`
         // reads it: a terminal notice keeps its own row, and asking `rows[len-1]`
         // instead would see the notice, miss both the block to rebuild and the
@@ -2853,9 +3067,9 @@ export function Transcript({
         return openBlock
           ? [...freezeActiveWork(rows.slice(0, at)), rebuilt, ...rows.slice(at + 1)]
           : [...freezeActiveWork(rows), rebuilt];
-      });
+      }));
     },
-    [closeWork, setStreamingText, flushRowOps],
+    [closeWork, setStreamingText, flushRowOps, setTurnActive],
   );
 
   // Fire a backward-history (scroll-up) request through native. The API result
@@ -2999,18 +3213,22 @@ export function Transcript({
   const runSync = useCallback(() => {
     if (syncInFlight.current) return;
     const cursor = cursorRef.current.cursor;
-    const since = syncSince(cursor, messagesRef.current);
+    // A final reply advances the cursor past interjections the turn consumed.
+    // Only a fresh newest page can place those sends relative to that reply.
+    const placement = placementSync.current !== "idle" || hasInterjections.current;
+    if (placement) placementSync.current = "fetching";
+    const since = placement ? null : syncSince(cursor, messagesRef.current);
     // WHY this baseline is going out, which the reply cannot tell us — the frame
     // carries only `since_ordinal: null`, and the two reasons want opposite
     // things from the rebuild. `syncSince` refusing a NON-null cursor means a
     // rendered row outran it: the thread may be out of ORDER (the scramble this
     // gate was written against), so the repair has to drop all of it. A cursor
     // that is simply `null` — a fresh install, or the deliberate
-    // `restoredUntimedWork` demotion — says nothing against the rows on screen;
+    // `refreshRestoredWork` demotion — says nothing against the rows on screen;
     // we just have no watermark, or want one block re-timed. Read once per pull:
     // `syncInFlight` keeps one request outstanding at a time.
-    baselineIsRepair.current = since === null && cursor !== null;
-    const limit = since === null ? SYNC_BASELINE_LIMIT : SYNC_MERGE_LIMIT;
+    baselineIsRepair.current = !placement && since === null && cursor !== null;
+    const limit = since === null && !placement ? SYNC_BASELINE_LIMIT : SYNC_MERGE_LIMIT;
     setSyncInFlight(true);
     try {
       postSyncRequest(since, limit);
@@ -3072,6 +3290,7 @@ export function Transcript({
       flushRowOps();
       setSyncInFlight(false);
       const replace = frame.rebased || frame.since_ordinal === null;
+      if (replace) retimeClosedRestorePending.current = false;
       const pageRows = frame.rows
         .map(transcriptItemToRow)
         .filter((r): r is Row => r !== null);
@@ -3147,6 +3366,7 @@ export function Transcript({
         }
       }
       if (replace) {
+        toolDetailsChecked.current = true;
         // A page can hold BOTH halves of a turn it is wide enough to span, or
         // one half beside a turn it cut — fold before anything else reads them,
         // but never across this frame's compaction boundaries.
@@ -3163,8 +3383,7 @@ export function Transcript({
         //   ordinals were rewritten (docs/sync-protocol.md "Gap > limit →
         //   rebase");
         // - a cursor-less BASELINE is a fresh install (no older rows to keep) or
-        //   the deliberate `restoredUntimedWork` demotion, which asks the gateway
-        //   to re-time ONE block and says nothing about the rest.
+        //   the deliberate `refreshRestoredWork` demotion for timing or tool metadata.
         //
         // Dropping them there is what makes a REPLACE cost a reader the history
         // they scrolled up for plus the round trips that fetched it.
@@ -3240,6 +3459,25 @@ export function Transcript({
     [advanceCursorFromSync, captureRowAnchor, clearStreaming, markReadIfAdvanced, setSyncInFlight, runSync, flushRowOps],
   );
 
+  useEffect(() => {
+    if (syncing || !retimeClosedRestorePending.current) return;
+    if (!hasUntimedWork(messages)) return;
+    retimeClosedRestorePending.current = false;
+    cursorRef.current = { cursor: null, rebaseDirty: false };
+    runSync();
+  }, [messages, syncing, runSync]);
+
+  const finishInterjections = (hasReply: boolean) => {
+    if (!hasInterjections.current) return;
+    hasInterjections.current = false;
+    if (!hasReply) {
+      flushRowOps();
+      setMessages((rows) => settlePending(rows));
+    }
+    placementSync.current = "due";
+    runSync();
+  };
+
   const handleFrame = (frameJson: string) => {
     let frame: WireFrame;
     try {
@@ -3314,6 +3552,7 @@ export function Transcript({
           setTurnActive(false);
           recordEndedTurn(activeTurnStart.current);
           activeTurnStart.current = null;
+          finishInterjections(true);
           if (cursorRef.current.rebaseDirty) runSync();
         }
         if (ordinal !== null) renderedOrdinals.current.add(ordinal);
@@ -3321,20 +3560,16 @@ export function Transcript({
         // the settled row appends BELOW the finished block, in one commit with
         // the cleared streaming reply.
         flushRowOps();
-        setMessages((m) => [
-          ...m,
-          {
-            id: frame.platform_msg_id || (ordinal !== null ? `m${ordinal}` : uid()),
-            role,
-            ordinal: ordinal ?? undefined,
-            content: frame.content,
-            attachments: frame.attachments,
-            // The wire `Message` frame carries no time field, so arrival is the
-            // best clock we have; a later reconstruction overwrites it with the
-            // server's `created_at`.
-            createdAt: new Date().toISOString(),
-          },
-        ]);
+        const message: ChatMsg = {
+          id: frame.platform_msg_id || (ordinal !== null ? `m${ordinal}` : uid()),
+          role,
+          ordinal: ordinal ?? undefined,
+          content: frame.content,
+          attachments: frame.attachments,
+          createdAt: new Date().toISOString(),
+        };
+        if (role === "assistant") setMessages((rows) => settlePending(rows, message));
+        else appendUser(message);
         break;
       }
       case "answer_delta":
@@ -3361,6 +3596,7 @@ export function Transcript({
         pushWorkStep({
           kind: "tool",
           callId: frame.call_id,
+          ...toolFields(frame),
           tool: frame.tool,
           label: frame.label || frame.tool,
           status: "running",
@@ -3368,36 +3604,10 @@ export function Transcript({
         break;
       case "tool_completed":
         foldStreamingIntoProse();
-        withOpenWork((w) => {
-          const steps = [...w.steps];
-          for (let i = steps.length - 1; i >= 0; i -= 1) {
-            const s = steps[i];
-            if (s.kind === "tool" && s.callId === frame.call_id && s.status === "running") {
-              steps[i] = {
-                ...s,
-                status: frame.status,
-                summary: frame.summary || undefined,
-                // The call is done, so nothing is waiting on the user any more —
-                // a backstop for an `ask_resolved` this page missed.
-                awaitingApproval: undefined,
-                approval: frame.approval || s.approval,
-                ask: frame.ask ?? s.ask,
-              };
-              return { ...w, steps };
-            }
-          }
-          // No matching start (e.g. it opened before this page loaded) —
-          // record the completion on its own.
-          steps.push({
-            kind: "tool",
-            callId: frame.call_id,
-            label: frame.summary || frame.call_id,
-            status: frame.status,
-            approval: frame.approval || undefined,
-            ask: frame.ask,
-          });
-          return { ...w, steps };
-        });
+        enqueueRowOp((rows) => completeToolIn(rows, frame));
+        break;
+      case "chat_deferred":
+        if (frame.session_id === sessionId) setDeferred(frame.rows);
         break;
       case "chat_questions":
         if (frame.session_id === sessionId) setQuestions(frame);
@@ -3415,13 +3625,13 @@ export function Transcript({
         resolveStepApproval(frame.ask_id, frame.decision);
         break;
       case "turn_state":
+        // An inactive edge can precede its reply. Only a new turn proves
+        // that a reply-less predecessor can no longer take these messages.
+        if (frame.active && !turnActiveRef.current) finishInterjections(false);
         setTurnActive(frame.active);
         if (frame.active) {
           activeTurnStart.current = frame.started_at ? Date.parse(frame.started_at) : null;
         } else {
-          // Turn ended — end the optimistic run-state window (its work block /
-          // streaming, if any, close alongside). Kept on the ACTIVE branch so a
-          // slow first token doesn't briefly drop the stop button.
           setAwaitingReply(false);
           closeWork();
           recordEndedTurn(activeTurnStart.current);
@@ -3440,15 +3650,10 @@ export function Transcript({
         if (frame.turn.active && frame.turn.started_at) {
           activeTurnStart.current = Date.parse(frame.turn.started_at);
         }
-        // Do NOT clear the optimistic window here: a `subscribe_state` arrives on
-        // every (re)connect, and the send-then-connect path (a first message on a
-        // fresh session) delivers `turn.active:false` in the gap AFTER our send
-        // but BEFORE the turn starts — clearing here would drop the stop button
-        // back to send until the first output (the "stop appears late" bug). A
-        // real turn is reflected by applySubscribeState rebuilding the work block
-        // / streaming reply; a genuinely idle window self-expires (see the
-        // `awaitingReply` timeout) and is cleared by the turn's terminal frame.
+        // An idle snapshot can race a fresh send before its first turn starts.
+        // Keep the space reserved until output, a terminal frame or timeout.
         applySubscribeState(frame.turn, frame.work_steps ?? [], frame.pending_approvals ?? []);
+        if (!frame.turn.active) finishInterjections(false);
         break;
       case "gap":
         // Server-declared loss on this connection — run the one forward-recovery
@@ -3457,12 +3662,7 @@ export function Transcript({
         runSync();
         break;
       case "status":
-        // A compaction blocks the turn on a full-transcript summarizer call, so
-        // without a line here the thread just sits silent for however long that
-        // takes. Folding it into the work block (rather than minting a row) also
-        // keeps `workLive` true across the pause, which is what stops the
-        // `awaitingReply` backstop from flipping the composer back to send
-        // mid-turn.
+        // Compaction can outlast the optimistic window. Show its progress in the work block.
         foldStreamingIntoProse();
         pushWorkStep({ kind: "status", text: compactionStatusText(t, frame.phase) });
         if (frame.phase === "compacted") {
@@ -3485,6 +3685,7 @@ export function Transcript({
           // block, and pull the durable indicator in via one sync.
           setAwaitingReply(false);
           enqueueRowOp((rows) => freezeActiveWork(rows));
+          finishInterjections(false);
           runSync();
         } else if (frame.mid_turn ?? true) {
           // A tool-authored aside — the server's fold-eligibility declaration.
@@ -3492,20 +3693,20 @@ export function Transcript({
           // means an older gateway that predates it (the new gateway always
           // serializes `mid_turn`): fall back to this legacy fold-if-active
           // heuristic rather than severing, which would freeze the live block
-          // on every tool aside and drop the stop affordance mid-turn.
+          // on every tool aside.
           setAwaitingReply(false);
           foldMidTurnNotice(frame.level, frame.text);
         } else {
-          // A terminal notice (a turn failure, a server rejection) means no
-          // reply is coming — end the optimistic window so the stop button
-          // can't strand, freeze the block, and keep the notice a visible row.
           setAwaitingReply(false);
           severTerminalNotice(frame.text, frame.durable_id ?? null);
+          finishInterjections(false);
         }
         break;
       case "sync_page":
         clearSyncRetry();
+        if (placementSync.current === "fetching" && frame.since_ordinal === null) placementSync.current = "idle";
         applySyncPage(frame);
+        if (placementSync.current === "due") runSync();
         break;
       case "sync_failed":
         // The native chatFetchSync API call failed — unwind the in-flight
@@ -3514,10 +3715,9 @@ export function Transcript({
         log("warn", `sync fetch failed: ${frame.error}`);
         // A thread with rows keeps showing them and waits for the next edge;
         // an empty one has nothing on screen, so say so and keep retrying.
-        if (messagesRef.current.length === 0) {
-          setSyncFailed(true);
-          scheduleSyncRetry();
-        }
+        const empty = messagesRef.current.length === 0;
+        if (empty) setSyncFailed(true);
+        if (empty || placementSync.current !== "idle") scheduleSyncRetry();
         break;
       case "history_page": {
         // Backward paging (scroll-up) only — the reset-rebuild REPLACE is gone
@@ -3552,12 +3752,24 @@ export function Transcript({
     }
   };
 
+  const appendUser = (message: ChatMsg, automatic = false) => {
+    const working = turnActiveRef.current || hasLiveWork(messagesRef.current);
+    const pending = !automatic && working && message.ordinal === undefined;
+    if (pending) hasInterjections.current = true;
+    setMessages((rows) => {
+      if (holdsUserSend(rows, message.id)) return rows;
+      return pending
+        ? [...rows, { ...message, pendingPlacement: true }]
+        : [...freezeActiveWork(settlePending(rows)), message];
+    });
+  };
+
   // Native sent a user message: append the optimistic bubble, seed echo-dedup,
-  // snap follow to the newest edge (an own send always returns there).
+  // return to the newest edge only on an explicit send.
   //
   // Also the outbox's re-seed path, which runs on every mount edge — so a
   // bubble this thread already holds returns before ANY of that. Not just the
-  // append: `awaitingReply` below would raise the composer's stop button on a
+  // append: `awaitingReply` below would reserve space for a reply on a
   // send that failed days ago and is merely awaiting its red dot. A live send
   // mints a fresh uuid and can never take this exit.
   //
@@ -3578,27 +3790,22 @@ export function Transcript({
     // below it — applied after, `openWorkIn` would see the bubble as the tail
     // and mint a second block.
     flushRowOps();
+    // Replace the placeholder in the same commit as its bubble. Clearing a long
+    // deferred batch up front can collapse the whole scroll range between sends.
+    setDeferred((rows) => rows.length > 0 ? rows.filter((row) => row.id !== payload.msgId) : rows);
     unconfirmedSends.current.add(payload.msgId);
     if (holdsUserSend(messagesRef.current, payload.msgId)) return;
     sentIds.current.add(payload.msgId);
-    followRef.current = true;
-    // Optimistically enter the "awaiting reply" window so the composer's stop
-    // button appears immediately, before the first `turn_state` lands.
+    if (payload.automatic !== true) followRef.current = true;
     setAwaitingReply(true);
-    setMessages((rows) => {
-      if (holdsUserSend(rows, payload.msgId)) return rows;
-      return [
-        ...rows,
-        {
-          id: payload.msgId,
-          role: "user",
-          content: payload.text,
-          attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
-          sendState: "sending",
-          createdAt: new Date().toISOString(),
-        },
-      ];
-    });
+    appendUser({
+      id: payload.msgId,
+      role: "user",
+      content: payload.text,
+      attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
+      sendState: "sending",
+      createdAt: new Date().toISOString(),
+    }, payload.automatic);
   };
 
   const handleBottomInset = () => {
@@ -4075,45 +4282,14 @@ export function Transcript({
   // While the turn's work block is live it already signals activity; the bare
   // "Working" pending line only covers the gap before the first frame lands.
   // Read past a trailing notice run, as every other live-frame tail reader does:
-  // a terminal notice landing beside a live block would otherwise read as "no
-  // block live" and paint the pending box a second time below it. NOT past an
-  // answer — `closeWork` freezes `rows[len-1]`, so a block this called live
-  // across its own bubble would be one nothing can ever close, and `running`
-  // would strand the composer on the stop button for the rest of the session.
-  const lastRow = messages[lastBeforeNotices(messages)];
-  const workLive = lastRow !== undefined && lastRow.role === "work" && lastRow.active;
+  // an answer between the tail and a work block always ends that block.
+  const workLive = hasLiveWork(messages);
 
-  // Mirror the turn's run state to native so the composer's send button flips to
-  // a stop affordance while a turn runs. Derived from SELF-CORRECTING signals
-  // only — an active work block, a streaming reply, or the optimistic post-send
-  // window — deliberately NOT the raw `turnActive` latch. That latch strands true
-  // when its closing `turn_state{active:false}` is lost (an offscreen buffer
-  // overflow drops it, and a `sync_page` carries no turn state to re-derive it),
-  // which would freeze the composer on the stop button and block every send.
-  // On mount this posts `false`, resetting a native store that carried a stale
-  // run state across a session switch; the flushed/live frames re-raise it.
-  const running = awaitingReply || workLive || streaming.length > 0;
-  useEffect(() => {
-    postRunState(running);
-  }, [running]);
-
-  // Hand the optimistic post-send window off to the real run signals the instant
-  // the turn produces output (a work block or a streamed reply). Doing it here —
-  // NOT in `applySyncPage` — is deliberate: a session-open / reconnect sync is
-  // async, so its `sync_page` often lands just AFTER a send and would clear the
-  // just-set window mid-flight, dropping the stop button back to send until the
-  // first output (the "stop appears late" bug). `workLive`/`streaming` are also
-  // what a buffer-overflow recovery sync clears, so once output has started the
-  // window is no longer load-bearing and dropping it here can't strand it.
+  // A sync page can race a new send. Wait for actual output to take over the slot.
   useEffect(() => {
     if (workLive || streaming.length > 0) setAwaitingReply(false);
   }, [workLive, streaming]);
 
-  // Race-free backstop: the optimistic window self-expires so a missed turn-end
-  // (a disconnect that hid both the send's output and the turn's close) can't
-  // strand the stop button. Deliberately not tied to any sync/subscribe frame —
-  // those race a fresh send — and long enough that a live turn always clears it
-  // first via output or its terminal frame.
   useEffect(() => {
     if (!awaitingReply) return;
     const id = window.setTimeout(() => setAwaitingReply(false), AWAITING_MAX_MS);
@@ -4134,6 +4310,7 @@ export function Transcript({
       }),
     [messages],
   );
+  const pendingAt = pendingStart(renderRows);
   const defaultExpandedWorkIds = useMemo(
     () => (expandUnansweredTail ? unansweredTailWorkIds(renderRows) : undefined),
     [expandUnansweredTail, renderRows],
@@ -4193,12 +4370,19 @@ export function Transcript({
             )}
           </div>
         )}
-        {historyRows}
+        {pendingAt === historyRows.length ? historyRows : historyRows.slice(0, pendingAt)}
         {streaming && (
           <div className="msg assistant streaming">
             <StreamingMarkdownBody text={streaming} />
           </div>
         )}
+        {pendingAt < historyRows.length && historyRows.slice(pendingAt)}
+        {deferred.map((row) => (
+          <div className="msg-group user" key={row.id}>
+            <div className="bubble user deferred">{row.text}</div>
+            <span className="msg-time">{t("chat.deferred")}</span>
+          </div>
+        ))}
         {questions?.prompt && (
           <InlineQuestion key={questions.prompt.ask_id} prompt={questions.prompt} sessionId={questions.session_id} />
         )}
@@ -4208,9 +4392,7 @@ export function Transcript({
           // a 43px row into the log a beat AFTER the bubble had settled, and the
           // follow pin teleported the thread up for it: a second, unprompted
           // lurch. `awaitingReply` is set in the same batch as the optimistic
-          // bubble, so the box rides the send's own motion instead. Its lifetime
-          // is the stop button's — a send that fails, or never starts a turn,
-          // retires both.
+          // bubble, so the box rides the send's own motion instead.
           <div className={`work-pending${turnActive ? "" : " reserved"}`}>
             <span className="work-spin">✻</span>
             {t("chat.working")}

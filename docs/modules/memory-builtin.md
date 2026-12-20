@@ -411,8 +411,8 @@ signature, not a call-site convention — and renders it as a delimited block:
 
 ```
 <recent_conversations agent="baybo" memory="/…/personas/baybo/memory">
-- 晚饭吃什么 (2 new messages, last on 2026-07-31): /…/logs/sessions/94133c….jsonl
-- 压缩 background compression (13 new messages, 1150 earlier, last on 2026-08-01): /…/a4e1eb…@1150.jsonl
+- What’s for dinner? (2 new messages, last on 2026-07-31): /…/logs/sessions/94133c….jsonl
+- Background compression (13 new messages, 1150 earlier, last on 2026-08-01): /…/a4e1eb…@1150.jsonl
 </recent_conversations>
 ```
 
@@ -460,9 +460,11 @@ earlier failure leaves the cursor alone: a store error, a digest that renders
 empty, a mint that fails. Those used to be logged as a lost window; they are
 now a deferral, and the next pass sees the same work.
 
-A conversation whose **turn is still writing** is left out of the digest
-entirely (`TurnLifecycle::sessions_with_live_turns`, one grouped query rather
-than one per candidate). Reading it now would consolidate half an exchange and
+A conversation with a **non-terminal Turn** is left out of the digest
+entirely (`TurnLifecycle::sessions_with_live_turns`, one grouped query).
+This checks durable status. A cancelled execution can still be unwinding
+after its row becomes terminal. See [exit confirmation](turn.md#cancellation-and-exit-confirmation).
+Reading a conversation mid-turn would consolidate half an exchange and
 then step over the rest. Deferring is only safe *because* the cursor is an
 ordinal this pass simply does not advance — a time cursor cannot express "not
 yet", since a deferred message's `created_at` does not move and the next
@@ -474,8 +476,9 @@ Deferral has no timeout, deliberately — waiting is the safe direction — but 
 turn that never settles would then skip its conversation for the life of the
 process. A `warn!` names the deferred sessions once per pass, because a stuck
 turn is an operator problem and this is the only place that sees it as one.
-(`with_turn` is what keeps such rows rare: every exit past `start()` settles
-the row, so only a crash leaves one behind, and boot recovery closes those.)
+The [execution helpers](agent.md#turn-execution-and-redelivery) attempt
+settlement on both success and error. A dropped future or a failed write
+can leave a row open for [recovery](turn.md#recovery).
 
 The two structural skips — an agent on an external framework, an agent whose
 profile is gone — do **not** advance anything either. Their conversations are
@@ -684,7 +687,7 @@ day-of-week `0` and counts Sunday as `1`, so every numeric spelling of
 | `context` | the `<memory>` section + `MEMORY_HINT`; `frame_cron_prompt_with_context` + `frame_dream_digest` |
 | `tools` | `managed_repo` (roots, ownership, guards, audit commits — shared by `Edit`, `Write` and `MemoryDelete`), the memory tier, `MemoryDelete` |
 | `cron` | `BuiltinJobSpec` + `ensure_builtin_job`, `CronError::Builtin`, `previous_fire_at` on the trigger event |
-| `store` / `storage` | `UserActiveSession` + `sessions_with_user_messages_since` (+ its index), `cron_jobs.builtin` |
+| `store` / `storage` | `DreamCandidate`, `dream_candidates` and `set_dreamed_through_ordinal`, `cron_jobs.builtin` |
 | `agent` | the dream digest (own-agent only), the empty-window skip, `BuiltinFireContext`, `SessionTranscriptReader` |
 | `config` | `BuiltinMemoryConfig` / `DreamConfig` under `memory.builtin` |
 | `gateway` / `web` | `CronJob.builtin` on the wire; the cron page hides delete for a built-in job |

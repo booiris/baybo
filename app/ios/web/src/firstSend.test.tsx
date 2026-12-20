@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render } from "@testing-library/react";
+import { act, fireEvent, render } from "@testing-library/react";
 import { I18nextProvider } from "react-i18next";
 
 import i18n from "./i18n";
@@ -58,6 +58,36 @@ async function settle(): Promise<void> {
 
 beforeEach(() => {
   vi.spyOn(console, "log").mockImplementation(() => {});
+});
+
+it("replays copy feedback on a repeated press and clears it when the animation finishes", async () => {
+  await mountFresh();
+  await pushFrame({ kind: "message", role: "user", content: "hi", platform_msg_id: "pm-1" });
+  const bubble = document.querySelector<HTMLElement>(".bubble.user");
+  if (!bubble) throw new Error("missing user bubble");
+  vi.useFakeTimers();
+  try {
+    const press = () => {
+      fireEvent.touchStart(bubble, { touches: [{ clientX: 5, clientY: 5 }] });
+      act(() => { vi.advanceTimersByTime(1000); });
+      fireEvent.touchEnd(bubble);
+      const pill = bubble.querySelector(".copy-toast");
+      if (!pill) throw new Error("missing copy feedback");
+      return pill;
+    };
+    const first = press();
+    const second = press();
+    expect(second).not.toBe(first);
+    act(() => { vi.advanceTimersByTime(5000); });
+    expect(second).toBeInTheDocument();
+    // jsdom exposes WebkitAnimation without AnimationEvent, so React listens for the prefixed event.
+    const end = "AnimationEvent" in window ? "animationend" : "webkitAnimationEnd";
+    fireEvent(second, new Event(end, { bubbles: true }));
+    expect(bubble.querySelector(".copy-toast")).toBeNull();
+    expect(bubble).not.toHaveClass("copied");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 describe("an echo-appended first send survives the raced baseline", () => {

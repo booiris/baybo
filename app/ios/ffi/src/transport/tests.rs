@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::{accept_async, client_async};
 
-use crate::core::{decode, encode, user_message_frame};
+use crate::core::{decode, encode};
 
 /// Frames are built by decoding JSON rather than by struct literal: `Frame`
 /// carries a `chrono` timestamp the FFI crate doesn't otherwise depend on.
@@ -689,13 +689,10 @@ impl LegDialer for LoopbackDialer {
             let (ws, _) = client_async(url, MaybeTlsStream::Plain(tcp))
                 .await
                 .map_err(|e| TransportError::Other(format!("ws: {e}")))?;
-            let user_frame: UserFrameFn = Box::new(|session_id, text, msg_id, attachments| {
-                user_message_frame(session_id, "device-1", text, msg_id, attachments)
-            });
             Ok(Connection {
                 socket: LegSocket::ws(ws),
                 codec: Box::new(LoopbackCodec),
-                user_frame,
+                device_id: "device-1".into(),
             })
         })
     }
@@ -1649,13 +1646,10 @@ async fn loopback_connection(addr: std::net::SocketAddr) -> Result<Connection, T
     )
     .await
     .map_err(|e| TransportError::Other(format!("ws: {e}")))?;
-    let user_frame: UserFrameFn = Box::new(|session_id, text, msg_id, attachments| {
-        user_message_frame(session_id, "device-1", text, msg_id, attachments)
-    });
     Ok(Connection {
         socket: LegSocket::ws(ws),
         codec: Box::new(LoopbackCodec),
-        user_frame,
+        device_id: "device-1".into(),
     })
 }
 
@@ -1957,5 +1951,45 @@ fn the_carrier_idle_timeout_equals_the_pump_liveness_window() {
     assert_eq!(
         carrier::quic::DIRECT_QUIC_IDLE_TIMEOUT,
         super::pump::INBOUND_LIVENESS_TIMEOUT
+    );
+}
+
+#[tokio::test]
+async fn deferred_messages_share_one_frame_and_keep_their_keys() {
+    let mut server = Server::start().await;
+    let (registry, _) = server.registry();
+    let messages = || {
+        ["first", "second"]
+            .into_iter()
+            .map(|text| OutboundMessage {
+                text: text.into(),
+                msg_id: format!("id-{text}"),
+                attachments: vec![],
+            })
+            .collect()
+    };
+    assert!(matches!(
+        registry.send_messages("s1".into(), messages()).await,
+        Err(TransportError::NotConnected)
+    ));
+    registry
+        .connect("s1", Arc::new(RecordingSink::default()))
+        .await
+        .expect("subscribe");
+    assert!(matches!(server.next_frame().await, Frame::Subscribe { .. }));
+    registry
+        .send_messages("s1".into(), messages())
+        .await
+        .expect("send");
+    let Frame::Messages { messages } = server.next_frame().await else {
+        panic!("expected a batch")
+    };
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].platform_msg_id, "id-first");
+    assert_eq!(messages[1].platform_msg_id, "id-second");
+    assert!(
+        messages
+            .iter()
+            .all(|m| m.session_id.as_str() == "s1" && m.user_id == "device-1")
     );
 }

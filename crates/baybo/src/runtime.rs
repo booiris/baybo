@@ -544,15 +544,40 @@ pub async fn build_managers(
         },
     ));
 
-    // CostTracker has been retired in favour of a process-wide
+    // Preflight and the Bash tool share the canonical workspace directory.
+    let work_dir = workspace_paths.work_dir();
+    let work_root = work_dir.canonicalize().unwrap_or_else(|e| {
+        tracing::warn!(
+            error = %e,
+            path = %work_dir.display(),
+            "failed to canonicalize work dir; using literal path",
+        );
+        work_dir
+    });
+    debug!(path = %work_root.display(), "workspace work directory");
+
+    let security_gateway = Arc::new(SecurityGateway::new(
+        Arc::clone(&leak_detector),
+        Arc::clone(&secret_vault),
+    ));
+
     // --- cron scheduler (built before ToolExecutor so its tools register
     // while `tool_registry` still has a single Arc owner)
     let (cron_trigger_tx, cron_trigger_rx) = mpsc::channel(64);
-    let cron_scheduler = Arc::new(CronScheduler::new(
-        stores.cron.clone(),
-        cron_trigger_tx,
-        Arc::new(shutdown.clone()) as Arc<dyn baybo_cron::Shutdown>,
-    ));
+    let cron_scheduler = Arc::new(
+        CronScheduler::new(
+            stores.cron.clone(),
+            cron_trigger_tx,
+            Arc::new(shutdown.clone()) as Arc<dyn baybo_cron::Shutdown>,
+        )
+        .with_preflight(baybo_cron::PreflightRunner::new(
+            Arc::clone(&process_manager),
+            work_root.clone(),
+            Arc::clone(&bash_permission),
+            Arc::clone(&leak_detector),
+            security_gateway.clone(),
+        )),
+    );
     // Late-set slot for the actor-backed subagent spawner. The
     // `spawn_subagent` tool (built below while the registry is assembled)
     // gets a clone now and reads it on first use; the runtime fills it in
@@ -696,13 +721,7 @@ pub async fn build_managers(
         stores.session.clone(),
     );
 
-    // --- security gateway + tool executor
-    // Tool-output spill now lives in `baybo-context` (resolved from the
-    // session's workspace handle); the gateway only does scan + sanitize.
-    let security_gateway = Arc::new(SecurityGateway::new(
-        Arc::clone(&leak_detector),
-        Arc::clone(&secret_vault),
-    ));
+    // --- tool executor
     let gates = channels_registry.gates();
 
     let sandbox_boot = crate::sandbox_boot::resolve_sandbox_runner(
@@ -807,21 +826,6 @@ pub async fn build_managers(
             },
         ));
 
-    // Sandbox FS scope is the workspace `work/` directory — the
-    // ephemeral scratch root for tool-generated files. `ensure_layout`
-    // creates this before `build_managers` runs. Canonicalize so
-    // symlink-vs-real-path comparisons in the adapter line up with
-    // paths the tool may produce.
-    let work_dir = workspace_paths.work_dir();
-    let sandbox_root = work_dir.canonicalize().unwrap_or_else(|e| {
-        tracing::warn!(
-            error = %e,
-            path = %work_dir.display(),
-            "failed to canonicalize sandbox work dir; using literal path",
-        );
-        work_dir
-    });
-    debug!(path = %sandbox_root.display(), "sandbox FS scope rooted at workspace work/");
     // Resolver consulted on `Read` before the filesystem: serves the session
     // transcript from the store for post-compaction recovery, with per-session
     // access control. `ReadTool` consults it; `None` would disable virtual reads.
@@ -871,7 +875,7 @@ pub async fn build_managers(
         Arc::clone(&tool_registry),
         gates,
         Arc::clone(&security_gateway),
-        sandbox_root,
+        work_root,
         workspace_paths.clone(),
         sandbox_runner.clone(),
         sandbox_boot.bypass_reason,

@@ -50,47 +50,41 @@ export type TraceGroup = 'llm' | 'tool' | 'memory' | 'subagent' | 'compression' 
 export const SPAWN_SUBAGENT_TOOL = 'spawn_subagent';
 
 export interface KindVisual {
-  icon: IconType; // used by the right-hand detail-panel headers
+  icon: IconType;
   group: TraceGroup; // which legend entry this kind belongs to
-  glyph: string; // compact one-char marker for the dense tree rows (bench-web style)
   accent: string; // tailwind text color
   bg: string; // tailwind bg color (for the icon disc)
-  // Left-edge stripe class and solid overview-minimap cell class. Both kept as
-  // LITERALS (not derived from `accent` at runtime) so Tailwind's source
-  // scanner actually generates the utility — a `.replace()`-built class name is
-  // invisible to the scanner and renders colourless.
-  stripe: string;
   cell: string;
   label: string;
 }
 
 // Colour groups (kept distinct so adjacent minimap cells don't blur together;
 // see TRACE_LEGEND below): LLM = green, Tool = orange, Memory = blue,
-// Subagent = gold, everything else (aux/meta steps) = gray. Failure is a red
-// overlay, applied on top wherever an outcome failed. The glyph, left stripe,
+// Subagent = magenta, everything else (aux/meta steps) = gray. Failure is a red
+// overlay, applied on top wherever an outcome failed. The tree icon
 // and minimap cell of a kind all share its hue so the legend reads across the UI.
 export const STEP_VISUALS: Record<StepKindTag, KindVisual> = {
-  llm_iteration: { group: 'llm', icon: RiBrainLine, glyph: 'L', accent: 'text-ok', bg: 'bg-ok/10', stripe: 'border-l-ok', cell: 'bg-ok', label: 'LLM iteration' },
-  compression: { group: 'compression', icon: RiArchiveLine, glyph: 'C', accent: 'text-violet', bg: 'bg-violet/10', stripe: 'border-l-violet', cell: 'bg-violet', label: 'Compression' },
-  memory_recall: { group: 'memory', icon: RiSearchEyeLine, glyph: 'M', accent: 'text-info', bg: 'bg-info/10', stripe: 'border-l-info', cell: 'bg-info', label: 'Memory recall' },
-  memory_write: { group: 'memory', icon: RiSave3Line, glyph: 'W', accent: 'text-info', bg: 'bg-info/10', stripe: 'border-l-info', cell: 'bg-info', label: 'Memory write' },
-  skill_selection: { group: 'meta', icon: RiBookmark3Line, glyph: 'S', accent: 'text-ink-soft', bg: 'bg-gray-100', stripe: 'border-l-ink-soft', cell: 'bg-ink-soft', label: 'Skill selection' },
-  progress_observer: { group: 'meta', icon: RiBroadcastLine, glyph: 'P', accent: 'text-ink-soft', bg: 'bg-gray-100', stripe: 'border-l-ink-soft', cell: 'bg-ink-soft', label: 'Progress observer' },
-  title_generation: { group: 'meta', icon: RiPriceTag3Line, glyph: 'T', accent: 'text-ink-soft', bg: 'bg-gray-100', stripe: 'border-l-ink-soft', cell: 'bg-ink-soft', label: 'Title generation' },
+  llm_iteration: { group: 'llm', icon: RiBrainLine, accent: 'text-ok', bg: 'bg-ok/10', cell: 'bg-ok', label: 'LLM iteration' },
+  compression: { group: 'compression', icon: RiArchiveLine, accent: 'text-violet', bg: 'bg-violet/10', cell: 'bg-violet', label: 'Compression' },
+  memory_recall: { group: 'memory', icon: RiSearchEyeLine, accent: 'text-info', bg: 'bg-info/10', cell: 'bg-info', label: 'Memory recall' },
+  memory_write: { group: 'memory', icon: RiSave3Line, accent: 'text-info', bg: 'bg-info/10', cell: 'bg-info', label: 'Memory write' },
+  skill_selection: { group: 'meta', icon: RiBookmark3Line, accent: 'text-ink-soft', bg: 'bg-hover', cell: 'bg-ink-soft', label: 'Skill selection' },
+  progress_observer: { group: 'meta', icon: RiBroadcastLine, accent: 'text-ink-soft', bg: 'bg-hover', cell: 'bg-ink-soft', label: 'Progress observer' },
+  title_generation: { group: 'meta', icon: RiPriceTag3Line, accent: 'text-ink-soft', bg: 'bg-hover', cell: 'bg-ink-soft', label: 'Title generation' },
 };
 
 export const SPAN_VISUALS: Record<SpanKindTag, KindVisual> = {
-  llm_call: { group: 'llm', icon: RiBrainLine, glyph: 'L', accent: 'text-ok', bg: 'bg-ok/10', stripe: 'border-l-ok', cell: 'bg-ok', label: 'LLM call' },
-  tool_call: { group: 'tool', icon: RiToolsLine, glyph: 't', accent: 'text-warn', bg: 'bg-warn/10', stripe: 'border-l-warn', cell: 'bg-warn', label: 'Tool call' },
+  llm_call: { group: 'llm', icon: RiBrainLine, accent: 'text-ok', bg: 'bg-ok/10', cell: 'bg-ok', label: 'LLM call' },
+  tool_call: { group: 'tool', icon: RiToolsLine, accent: 'text-warn', bg: 'bg-warn/10', cell: 'bg-warn', label: 'Tool call' },
 };
 
-// Colour key for the overview minimap + tree glyphs/stripes. One entry per hue
+// Colour key for the overview minimap + tree icons. One entry per hue
 // group above (not per kind), plus the failure overlay.
 export const TRACE_LEGEND: { group: TraceGroup; label: string; cell: string }[] = [
   { group: 'llm', label: 'LLM', cell: 'bg-ok' },
   { group: 'tool', label: 'Tool', cell: 'bg-warn' },
   { group: 'memory', label: 'Memory', cell: 'bg-info' },
-  { group: 'subagent', label: 'Subagent', cell: 'bg-brand' },
+  { group: 'subagent', label: 'Subagent', cell: 'bg-magenta' },
   { group: 'compression', label: 'Compression', cell: 'bg-violet' },
   { group: 'meta', label: 'Meta', cell: 'bg-ink-soft' },
   { group: 'failed', label: 'Failed', cell: 'bg-err' },
@@ -117,10 +111,8 @@ export function nodeGroup(
 const FALLBACK_VISUAL: KindVisual = {
   group: 'meta',
   icon: RiCpuLine,
-  glyph: '·',
   accent: 'text-ink-soft',
-  bg: 'bg-gray-100',
-  stripe: 'border-l-ink-soft',
+  bg: 'bg-hover',
   cell: 'bg-ink-soft',
   label: 'step',
 };
@@ -144,11 +136,9 @@ export function spanVisual(kind: SpanKindTag): KindVisual {
 const SUBAGENT_VISUAL: KindVisual = {
   group: 'subagent',
   icon: RiTeamLine,
-  glyph: 'A',
-  accent: 'text-brand',
-  bg: 'bg-brand/10',
-  stripe: 'border-l-brand',
-  cell: 'bg-brand',
+  accent: 'text-magenta',
+  bg: 'bg-magenta/10',
+  cell: 'bg-magenta',
   label: 'Subagent',
 };
 
@@ -165,11 +155,11 @@ export const CHILD_SESSION_VISUAL: KindVisual = SUBAGENT_VISUAL;
  * every row still lands in a group the legend already names.
  */
 export const TRANSCRIPT_VISUALS: Record<TranscriptNodeKind, KindVisual> = {
-  user: { group: 'meta', icon: RiUser3Line, glyph: 'U', accent: 'text-ink-soft', bg: 'bg-gray-100', stripe: 'border-l-ink-soft', cell: 'bg-ink-soft', label: 'User' },
-  assistant: { group: 'llm', icon: RiChat3Line, glyph: 'a', accent: 'text-ok', bg: 'bg-ok/10', stripe: 'border-l-ok', cell: 'bg-ok', label: 'Assistant' },
-  thinking: { group: 'llm', icon: RiBrainLine, glyph: '~', accent: 'text-ok', bg: 'bg-ok/10', stripe: 'border-l-ok', cell: 'bg-ok', label: 'Thinking' },
-  tool: { group: 'tool', icon: RiToolsLine, glyph: 't', accent: 'text-warn', bg: 'bg-warn/10', stripe: 'border-l-warn', cell: 'bg-warn', label: 'Tool call' },
-  attachment: { group: 'meta', icon: RiAttachment2, glyph: '@', accent: 'text-ink-soft', bg: 'bg-gray-100', stripe: 'border-l-ink-soft', cell: 'bg-ink-soft', label: 'Attachment' },
+  user: { group: 'meta', icon: RiUser3Line, accent: 'text-ink-soft', bg: 'bg-hover', cell: 'bg-ink-soft', label: 'User' },
+  assistant: { group: 'llm', icon: RiChat3Line, accent: 'text-ok', bg: 'bg-ok/10', cell: 'bg-ok', label: 'Assistant' },
+  thinking: { group: 'llm', icon: RiBrainLine, accent: 'text-ok', bg: 'bg-ok/10', cell: 'bg-ok', label: 'Thinking' },
+  tool: { group: 'tool', icon: RiToolsLine, accent: 'text-warn', bg: 'bg-warn/10', cell: 'bg-warn', label: 'Tool call' },
+  attachment: { group: 'meta', icon: RiAttachment2, accent: 'text-ink-soft', bg: 'bg-hover', cell: 'bg-ink-soft', label: 'Attachment' },
 };
 
 /** Human-facing name of an external agent backend. */
@@ -196,10 +186,6 @@ export function spanVisualOf(span: Span): KindVisual {
   return spanVisual(span.kind.kind);
 }
 
-// The kind's left-edge stripe class (a literal so Tailwind generates it).
-export function stripeClass(v: KindVisual): string {
-  return v.stripe;
-}
 
 // Token totals across a set of llm_call spans — one span (a span row), a
 // step's spans (its rolled-up badge), or a whole turn's (see `traceTokens`).
@@ -283,14 +269,14 @@ function outcomeLabel(state: LifecycleState): string {
   }
 }
 
-export function OutcomeBadge({ state }: { state: LifecycleState }) {
+export function OutcomeBadge({ state, compact = false }: { state: LifecycleState; compact?: boolean }) {
   const cls = outcomeColor(state);
   return (
-    <span className={`inline-flex items-center text-[0.7rem] font-bold uppercase tracking-wider ${cls}`}>
-      {state.outcome === 'pending' && (
+    <span title={outcomeLabel(state)} className={`inline-flex items-center text-xs font-medium ${compact ? 'w-14 justify-end' : ''} ${cls}`}>
+      {!compact && state.outcome === 'pending' && (
         <span className="inline-block w-2 h-2 rounded-full bg-info animate-pulse mr-1.5" />
       )}
-      {outcomeLabel(state)}
+      {compact ? state.outcome : outcomeLabel(state)}
     </span>
   );
 }

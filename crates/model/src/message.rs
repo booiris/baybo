@@ -3,6 +3,26 @@ use serde::{Deserialize, Serialize};
 use crate::approval::ApprovalDecision;
 use crate::fingerprint::FileFingerprint;
 
+pub type ToolInput = serde_json::Value;
+
+/// Inline only complete, sanitized arguments. A bounded writer stops on the
+/// first oversized field without allocating another copy of a large Write.
+pub fn inline_tool_input(input: &ToolInput) -> Option<ToolInput> {
+    const MAX_INPUT_BYTES: usize = 8 * 1024;
+    let mut buffer = [0; MAX_INPUT_BYTES];
+    serde_json::to_writer(&mut buffer[..], input).ok()?;
+    Some(input.clone())
+}
+
+#[cfg(test)]
+#[test]
+fn inline_input_limit_counts_json_bytes() {
+    let exact = serde_json::json!("é".repeat(4095));
+    assert_eq!(inline_tool_input(&exact), Some(exact));
+    assert!(inline_tool_input(&serde_json::json!("é".repeat(4096))).is_none());
+    assert!(inline_tool_input(&serde_json::json!("\n".repeat(4096))).is_none());
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ContentBlock {
     Text(String),
@@ -93,7 +113,7 @@ pub enum ContentBlock {
     ToolUse {
         id: String,
         name: String,
-        input: serde_json::Value,
+        input: ToolInput,
         /// Provider-specific cryptographic signature (e.g. Gemini's
         /// `thought_signature`). Must be echoed back verbatim.
         #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -106,7 +126,7 @@ pub enum ContentBlock {
         content: String,
         /// Side-band metadata persisted with the transcript but **never sent to
         /// the LLM** (the provider conversion emits only `content`). `None` for
-        /// the vast majority of results and for legacy rows; see
+        /// legacy rows and synthetic results without metadata; see
         /// [`ToolResultMeta`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         meta: Option<ToolResultMeta>,
@@ -256,6 +276,12 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutputSpill {
+    pub sha256: [u8; 32],
+    pub bytes: u64,
+}
+
 /// Side-band metadata for a [`ContentBlock::ToolResult`]: data the runtime
 /// needs to persist with the transcript but that must stay off the universal
 /// `content` string (so it never reaches the LLM). A typed extension point —
@@ -263,6 +289,11 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
 /// `ToolResult` match site.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ToolResultMeta {
+    /// Time inside the executor, including approvals, excluding batch queueing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill: Option<ToolOutputSpill>,
     /// Fingerprint of the file a `Read` returned. On session hydration the
     /// read-before-write tracker is rebuilt from these, so a `Read` in a
     /// pre-restart turn still satisfies an `Edit` afterwards. `None` for every
@@ -812,8 +843,8 @@ impl ChatMessage {
 
     /// `true` when this row's prose belongs in the full-text index: everything
     /// a human authored or an agent said, across every session — a subagent's
-    /// own run and a cron fire's are as searchable as a chat. Scope is the
-    /// caller's turn, off `message_fts.channel`; see `docs/search.md`.
+    /// own run and a cron fire's are as searchable as a chat. Search scopes by
+    /// `sessions.channel` at query time. See `docs/search.md`.
     ///
     /// What stays out is text nobody composed as a turn: the system prompt and
     /// skill reminders and `<system-reminder>` blocks
@@ -1055,6 +1086,8 @@ mod tests {
             tool_use_id: "t1".into(),
             content: "body".into(),
             meta: Some(ToolResultMeta {
+                elapsed_ms: Some(42),
+                spill: None,
                 read_fingerprint: Some(fp),
                 write_fingerprint: Some(fp),
                 approval: Some(ApprovalDecision::ApproveAlways),

@@ -1,5 +1,9 @@
 # TRACE Detail — Unified Tree Redesign
 
+> This proposal describes the earlier three-pane viewer. See the
+> [current layout](../webui.md#trace-viewer-layout) and [subagent navigation](../webui.md#subagent-lineage)
+> for the implemented behavior.
+
 ## Problem
 
 The trace-detail view (`app/web/src/pages/TraceSessionPage.tsx`, ~1800 lines) is a

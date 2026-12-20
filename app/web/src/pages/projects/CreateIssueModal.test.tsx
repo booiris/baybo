@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 import { CreateIssueModal } from './CreateIssueModal';
@@ -24,6 +24,7 @@ const DEV: Agent = {
 
 function open(status: Parameters<typeof CreateIssueModal>[0]['status'] = 'backlog') {
   const onCreated = vi.fn();
+  const onClose = vi.fn();
   render(
     <CreateIssueModal
       projectId="01JP"
@@ -31,16 +32,40 @@ function open(status: Parameters<typeof CreateIssueModal>[0]['status'] = 'backlo
       agents={[DEV]}
       portrait={(id) => (id == null ? null : `data:face/${id}`)}
       parents={[{ number: 5, title: 'Auth revamp' }]}
-      onClose={vi.fn()}
+      onClose={onClose}
       onCreated={onCreated}
     />,
   );
-  return { onCreated };
+  return { onCreated, onClose };
 }
 
 describe('CreateIssueModal', () => {
   beforeEach(() => {
     api.createIssue.mockReset().mockResolvedValue({ kind: 'ok', value: { number: 9 } });
+  });
+
+  it('blocks dismissal and duplicate submission while saving, then preserves the draft on failure', async () => {
+    let finish!: (result: { kind: 'failed'; message: string }) => void;
+    api.createIssue.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const { onClose, onCreated } = open();
+    const modal = screen.getByRole('dialog', { name: 'New issue' });
+    const title = screen.getByLabelText('Issue title');
+    expect(title).toHaveFocus();
+    await userEvent.type(title, 'Still here');
+    await userEvent.click(screen.getByRole('button', { name: /Create issue/ }));
+    expect(title).toBeDisabled();
+    expect(screen.getByLabelText('Close')).toBeDisabled();
+    fireEvent(modal, new Event('cancel', { cancelable: true }));
+    fireEvent.pointerDown(modal);
+    fireEvent.click(modal);
+    fireEvent.keyDown(title, { key: 'Enter', ctrlKey: true });
+    expect(api.createIssue).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    finish({ kind: 'failed', message: 'Temporarily offline' });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Temporarily offline');
+    expect(title).toHaveValue('Still here');
+    await userEvent.click(screen.getByRole('button', { name: /Create issue/ }));
+    expect(onCreated).toHaveBeenCalledOnce();
   });
 
   it('opens on the column it was pressed in, but does not lock it there', async () => {

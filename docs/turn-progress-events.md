@@ -1,7 +1,7 @@
 # Turn Progress Events (Live Work Display)
 
 **Status:** ✅ Built on branch `turn-progress-events` (2026-05-26). The runtime
-mechanism lives in the code (`AgentEvent` / `Frame` in `baybo-channels`, the
+mechanism lives in the code (`AgentEvent` in `baybo-channels` and `Frame` in `wire`, the
 producers in `crates/agent/src/runtime/agent_loop.rs`) and is documented where
 it renders: [`docs/modules/tui.md`](modules/tui.md) (TUI),
 [`docs/modules/gateway.md`](modules/gateway.md) (wire), and
@@ -43,14 +43,14 @@ progress is **opt-in per channel** — the TUI/web render it, sidecars ignore it
 | **`AnswerDelta` naming** | The answer-prose increment is `AnswerDelta`, not `Delta` — once `Reasoning` (also an incremental delta) sits beside it, a bare "Delta" is ambiguous. Renamed internal **and** on the wire (kind `"answer_delta"`). Layer-local names that were already distinct stay (TUI `StreamDelta`, the SDK's `onDelta` callback). |
 | **Scope** | `Reasoning` (streamed thinking) + tool lifecycle (`ToolStarted` / `ToolCompleted`) + compaction status (`Status(Compacting/Compacted)`). Remaining `Status` phases (Thinking/Responding) deferred — see below. |
 | **Compaction status** | `compress_if_needed` reports `Status(Compacting)` before a compaction and `Status(Compacted)` after, gated by `ContextManager::needs_compression` so the line shows **only when one actually runs**. The end edge means "the pass finished", not "the transcript changed" — it fires on a no-savings decline and on a failed summariser call too, so the line never dangles (a failed compaction adds its own `Warn` notice). The one exception is a `/stop`: it aborts the pass, and the turn unwinds behind it, so there is no line left to close. No token-delta summary — matches the plain `/compact` confirmation. Delivered with `await` (low-frequency; the end-clear is load-bearing). |
-| **Tool-lifecycle emission point** | The **agent loop** (`run_iteration`), not the executor: `ToolStarted` for every call before `join_all`, `ToolCompleted` per result after. For the common single-call iteration this is indistinguishable from per-tool timing; concurrent multi-tool batches "start together / finish together" — accepted. Per-tool real-time interleaving is a later upgrade that would move emission into `ToolExecutor::execute`. |
+| **Tool-lifecycle emission point** | [`AgentLoop::dispatch_calls`](../crates/agent/src/runtime/agent_loop/dispatch.rs) emits `ToolStarted` before running the batch. It drains `FuturesUnordered` until completion or cancellation, then processes results in call order. `ToolCompleted` carries the ordinal of the appended result. |
 | **Tool label** | `Tool::progress_label(params)` (exposed to the loop via `ToolRegistry::progress_label`, and also used as the default `PreExecuteAsk::description` when a tool does not override `pre_execute_ask`). Tools surface their most identifying argument through the shared `baybo_tools::progress` helpers — `preview_path` (full path, left-truncated on a `/` boundary so the file name survives), `preview_arg` (whitespace-collapsed, capped at `PROGRESS_LABEL_MAX`), and `preview_search` (`<pattern> · in <path>`): Read/Write/Edit/AttachFile → the path, Bash → the command, Grep/Glob → pattern + search root, WebFetch → the URL, WebSearch → the query, spawn_subagent → `type: summary`, CronCreate → the prompt, CronUpdate → the new title, or the id when the edit does not rename the job, Cron(Delete/Pause/Resume) → the id, Skill(Install/Uninstall) → the skill name/dir. Tools with no identifying argument (Now, CronList, dynamic MCP tools) render a bare `● tool`. |
 | **Tool result summary** | Content-**light** by design (line counts, attachment/image counts, `error`/`denied`), never raw output bytes — so a leak can't ride the summary. Derived generically from `ToolOutput`; a tool-authored `Tool::result_summary` is a later refinement. |
 | **Security** | `Reasoning`, `label`, and `summary` are model-/tool-derived text and pass the same sanitize + vault-reveal boundary as `AnswerDelta` (`stream_emit` / `sanitize_stream_fragment`). On a sanitize failure the summary is dropped (empty) rather than risk a leak. |
 | **Ordering / backpressure** | One ordered mpsc. Answer `AnswerDelta` and tool `ToolStarted/ToolCompleted` use `await` (load-bearing / display self-consistency); `Reasoning` uses `try_send` (ephemeral, droppable) — matching how `Notice` already drops on a full channel. The final `Message` is the reconciliation point that clears any in-flight progress UI. |
 | **No coalescing on the wire** | The gateway's `translator_loop` sends every `SessionEvent` 1:1 live — there is no Delta→Message coalescing (an earlier doc note claimed otherwise; it was stale). Clients without a partial surface simply ignore the streaming frames. |
 | **TUI dedup** | **None needed.** `render_block` only renders the CronCreate recurring-trigger hint for `ToolUse` blocks — never general tool calls — and the wire carries no `ToolUse` to the TUI anyway, so the final `Message` is not a source of tool lines there. The scrollback `ToolStarted`/`ToolCompleted` lines are the only tool display. |
-| **Approval interleave** | `ToolStarted` (loop) precedes `ApprovalRequested` (emitted inside `execute` by the gate) precedes `ToolCompleted` — naturally reads as "started → waiting for approval → done". |
+| **Human prompts** | A call can raise `ApprovalRequested` or `QuestionAsked` after `ToolStarted`. Match the prompt to the tool by `tool_call_id` and close it by `ask_id`. Reconnecting clients restore pending prompts from `SubscribeState`. See [human asks](modules/human-ask.md#wire-surface). |
 
 ## Web: reconstructed on reload
 
@@ -73,16 +73,16 @@ its own row — it folds it INTO the turn's work block as a `status` step
 live `notice { transient: true }` frame. So a reload / reopened conversation
 shows the same narration lines the live view did.
 
-For a tab that loads **mid-turn**, reconstruction has a second source: when the
-session has an active turn, `get_session` also folds the channel's live,
-**not-yet-persisted** in-flight progress buffer (reasoning / answer-delta / tool
-/ progress-narration steps that streamed before this tab joined) into the
-trailing work block via `in_flight_work_steps()`, aligning its start with the
-live `TurnState` — so the late joiner sees the steps it missed rather than an
-empty in-progress block. A progress line reaches the active turn's block from
-both sources at once (its persisted control event AND the live buffer), so the
-fold drops the buffered `status` duplicates by text — the positioned
-control-event copy wins.
+For a tab that loads **mid-turn**, the newest history page and baseline or
+rebased sync also include the channel's in-flight buffer. The gateway aligns
+the trailing work block's start with the live `TurnState`. An assistant row
+can already be durable while its tools are running and its events are still
+buffered. `WorkAccumulator::merge_in_flight` pairs each tool by call ID and,
+when available, the declaring message ordinal. It reconciles preceding prose
+and reasoning within that row, keeping the live timestamps and tool label.
+This preserves identical remarks before different calls, live-only steps and
+the streaming answer. Progress lines still deduplicate by text against their
+positioned control events. A difference sync reads only durable steps.
 
 Two consequences worth knowing:
 

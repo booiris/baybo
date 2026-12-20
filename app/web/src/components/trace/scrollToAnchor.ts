@@ -53,6 +53,12 @@ function animateScroll(container: HTMLElement, to: number): void {
   requestAnimationFrame(step);
 }
 
+export function traceSelector(node: { turnId: string; stepId?: string | null; spanId?: string | null }) {
+  if (node.spanId != null) return `[data-span-id="${CSS.escape(node.spanId)}"]`;
+  if (node.stepId != null) return `[data-step-id="${CSS.escape(node.stepId)}"]`;
+  return `[data-turn-id="${CSS.escape(node.turnId)}"]`;
+}
+
 export function scrollToAnchor(selector: string, block: 'start' | 'center' = 'start'): void {
   let tries = 0;
   const tick = () => {

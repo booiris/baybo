@@ -72,6 +72,7 @@ commands that use `output()`/`status()` remain local to leaf crates such as
 |---|---|
 | `bootstrap` | creates the durable manager and owns force-exit fallback |
 | `tools` | Bash, rg, and stdio MCP child ownership |
+| `cron` | Bash preflight checks and previews on the gateway host |
 | `sandbox` | bwrap/sandbox-exec/docker CLI ownership; Docker retains container cleanup |
 | `deck` | bun services, host exec, git, and tmux helper ownership |
 | `agent` | Claude/Codex CLI ownership |

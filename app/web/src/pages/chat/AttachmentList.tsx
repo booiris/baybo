@@ -14,7 +14,7 @@ export function AttachmentList({
   adminToken: string | null;
 }) {
   return (
-    <div className="flex flex-wrap gap-2">
+    <div className="flex flex-wrap items-start gap-2">
       {attachments.map((attachment, index) => {
         const filename = attachment.filename?.trim();
         const name = filename === undefined || filename === '' ? attachment.mime_type : filename;
@@ -34,7 +34,7 @@ export function AttachmentList({
             onClick={() => {
               void downloadBlob(baseUrl, attachment.blob_id, adminToken, name);
             }}
-            className="flex max-w-full items-center gap-1.5 rounded-md border-2 border-black bg-canvas px-2 py-1 font-mono text-[0.7rem] hover:bg-brand"
+            className="flex max-w-[min(100%,18rem)] items-center gap-1.5 rounded-md border border-line bg-canvas px-2 py-1 text-xs leading-5 hover:bg-hover"
           >
             <RiFileLine className="shrink-0 text-sm" />
             <span className="truncate">{name}</span>

@@ -11,7 +11,7 @@ use baybo_model::{
     ChatMessage, ContentBlock, LlmEntryName, MessageSource, TOOL_DENIED_INFIX, TOOL_DENIED_PREFIX,
     TOOL_RESULT_ERROR_PREFIX, ThinkingContent, TurnId,
 };
-use baybo_turn::{TurnInput, TurnInputKind, TurnLifecycle, TurnOutput};
+use baybo_turn::{TurnInput, TurnInputKind, TurnLifecycle, TurnOutput, TurnSpec};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 
@@ -32,7 +32,6 @@ use crate::runtime::progress_observer::{
     ObserverState, ProgressObserverRunner, build_observer_prompt, channel_wants_progress,
     should_fire_observer,
 };
-use crate::runtime::scope::TurnSpec;
 use crate::runtime::tool_executor::{ExecutedTool, PreExecuteGate, ToolExecutor};
 use crate::security::SecurityGateway;
 use tokio_util::sync::CancellationToken;
@@ -170,6 +169,7 @@ struct DispatchedToolCall {
 
 /// A tool call that has its outcome, ready to be put on the transcript.
 struct FinishedCall<'a> {
+    elapsed_ms: Option<u64>,
     tool_use_id: &'a str,
     dispatch: &'a DispatchedToolCall,
     executed: ExecutedTool,
@@ -516,19 +516,19 @@ pub trait InterjectionSource: Send {
 /// added.
 fn memory_recall_query(input: &TurnInput) -> Option<Vec<ContentBlock>> {
     match input {
-        TurnInput::UserChat { content } => Some(content.clone()),
-        TurnInput::Cron { action_payload } => Some(cron_prompt_blocks(action_payload)),
+        TurnInput::UserChat(chat) => Some(chat.content.clone()),
+        TurnInput::Cron(cron) => Some(cron_prompt_blocks(&cron.action_payload)),
         // An issue run recalls: the brief is the assignee's instruction,
         // and prior work on the same repository is exactly the context
         // that keeps a second run from repeating the first.
-        TurnInput::IssueRun { brief, .. } => Some(brief.clone()),
+        TurnInput::IssueRun(run) => Some(run.brief.clone()),
         // A resume continues a turn that already recalled; its "input" is an
         // answer to an ask, not a fresh user instruction.
         TurnInput::Compact
-        | TurnInput::Spawned { .. }
-        | TurnInput::SubagentNotification { .. }
-        | TurnInput::CronNotification { .. }
-        | TurnInput::Resume { .. }
+        | TurnInput::Spawned(_)
+        | TurnInput::SubagentNotification(_)
+        | TurnInput::CronNotification(_)
+        | TurnInput::Resume(_)
         | TurnInput::AskSettlement => None,
     }
 }
@@ -973,7 +973,7 @@ impl AgentLoop {
         let memory_agent_id = session.state.agent_id_or_builtin();
         // The `on_turn_complete` spawn is intentionally OUTSIDE `with_turn`'s
         // body: `with_turn`'s post-body window can still mark the turn
-        // `Cancelled` (cancel-race case 3 in `scope.rs`), in which case the
+        // `Cancelled`, in which case the
         // body's Ok is suppressed and `with_turn` returns Err — so a spawn
         // launched inside the body would persist memory for a turn the
         // runtime later treats as cancelled. Carry `PendingMemoryWrite` up
@@ -1479,7 +1479,7 @@ impl AgentLoop {
             });
         }
         let assistant_msg = ChatMessage::assistant(assistant_blocks);
-        self.context_manager.append(&assistant_msg).await?;
+        let message_ordinal = self.context_manager.append(&assistant_msg).await?;
 
         // Promote the previous response's staged reads before this batch runs,
         // so a `Read` and an `Edit`/`Write` of the same file in THIS response
@@ -1522,6 +1522,7 @@ impl AgentLoop {
                     CallWork::Run(PreExecuteGate::Ask)
                 };
                 BatchCall {
+                    elapsed_ms: None,
                     id: info.id.clone(),
                     dispatch,
                     work,
@@ -1536,7 +1537,7 @@ impl AgentLoop {
             session,
             turn,
             &step,
-            Some(llm_span_id),
+            Some((llm_span_id, message_ordinal)),
             calls,
             turn_attachments,
         )
@@ -1559,6 +1560,7 @@ impl AgentLoop {
         cron_report: Option<&crate::runtime::cron_report_turn::CronReportTurn>,
     ) -> anyhow::Result<()> {
         let FinishedCall {
+            elapsed_ms,
             tool_use_id,
             dispatch,
             executed,
@@ -1578,15 +1580,6 @@ impl AgentLoop {
             (None, default_summary)
         };
         let call_approval = executed.approval;
-        self.emit_tool_completed(
-            delta_tx,
-            session,
-            tool_use_id.to_string(),
-            (status, raw_summary),
-            call_approval,
-            ask,
-        )
-        .await;
 
         // Count a grouped job into its barrier cohort so the turn-end seal
         // knows the member total. Only a job actually handed to the
@@ -1647,7 +1640,7 @@ impl AgentLoop {
         // injection detector in `baybo-security` while the cap + spill +
         // envelope framing live in `baybo-context`; the loop bridges the
         // two by feeding the scan's rule names into the wrapper.
-        let capped = self.context_manager.cap_tool_output(raw_result_text).await;
+        let (capped, spill) = self.context_manager.cap_tool_output(raw_result_text).await;
         let warnings = self.security_gateway.detect_injection(&capped);
         let warning_rules: Vec<&str> = warnings.iter().map(|w| w.rule_name.as_str()).collect();
         let wrapped = baybo_model::wrap_tool_output(&dispatch.name, &capped, &warning_rules);
@@ -1659,7 +1652,7 @@ impl AgentLoop {
         // fingerprint it left there (so hydration can rebuild it; `get`
         // returns `None` for a failed/virtual read), and any call that
         // raised an approval prompt stamps the decision (so reloads can
-        // label the work step). Both `None` collapses to a plain
+        // label the work step). Absent metadata collapses to a plain
         // `tool_result`.
         //
         // `Edit`/`Write` and not just `Read`: both re-anchor the tracker to
@@ -1703,15 +1696,25 @@ impl AgentLoop {
         {
             self.note_no_progress(&verdict);
         }
-        let meta =
-            (read_fingerprint.is_some() || write_fingerprint.is_some() || call_approval.is_some())
-                .then_some(baybo_model::ToolResultMeta {
-                    read_fingerprint,
-                    write_fingerprint,
-                    approval: call_approval,
-                });
+        let meta = baybo_model::ToolResultMeta {
+            elapsed_ms,
+            spill,
+            read_fingerprint,
+            write_fingerprint,
+            approval: call_approval,
+        };
+        let meta = (meta != Default::default()).then_some(meta);
         let tool_msg = ChatMessage::tool_result_with_meta(tool_use_id.to_string(), wrapped, meta);
-        self.context_manager.append(&tool_msg).await?;
+        let result_ordinal = self.context_manager.append(&tool_msg).await?;
+        self.emit_tool_completed(
+            delta_tx,
+            session,
+            tool_use_id.to_string(),
+            (status, raw_summary, result_ordinal),
+            call_approval,
+            ask,
+        )
+        .await;
         Ok(())
     }
 
@@ -2310,13 +2313,8 @@ impl AgentLoop {
     /// Run a streaming chat request, forwarding each text chunk through
     /// `delta_tx` while accumulating the full response to return.
     ///
-    /// The delta stream is the single place where real plaintext may
-    /// legitimately leave the agent: each chunk is scanned for leaks
-    /// (tokenized into the placeholder form that the accumulated
-    /// `content` remembers) and then revealed via the vault just before
-    /// being sent to the adapter. The returned `LlmResponse.content`
-    /// remains in placeholder form so trace / memory / next-turn context
-    /// never see real secrets.
+    /// The channel and accumulated answer must see the same sanitized text.
+    /// Revealing placeholders here would expose vaulted values to subscribers.
     ///
     /// Returns `(TokenUsage, Result)` so partial usage seen before a
     /// stream error still bills. Providers that only emit usage in
@@ -2586,11 +2584,13 @@ impl AgentLoop {
         &self,
         delta_tx: Option<&mpsc::Sender<AgentOutput>>,
         session: &Session,
-        call_id: String,
-        tool: String,
-        raw_label: Option<String>,
+        call: &BatchCall,
+        message_ordinal: Option<i64>,
     ) {
         let Some(tx) = delta_tx else { return };
+        let raw_label = self
+            .tool_registry
+            .progress_label(&call.dispatch.name, &call.dispatch.arguments);
         let label = match raw_label {
             Some(l) => self
                 .security_gateway
@@ -2605,8 +2605,10 @@ impl AgentLoop {
                 user_id: session.user.id.clone(),
                 channel: session.channel.clone(),
                 event: AgentEvent::ToolStarted {
-                    call_id,
-                    tool,
+                    message_ordinal,
+                    tool_input: baybo_model::inline_tool_input(&call.dispatch.arguments),
+                    call_id: call.id.clone(),
+                    tool: call.dispatch.name.clone(),
                     label,
                 },
             })
@@ -2622,12 +2624,12 @@ impl AgentLoop {
         delta_tx: Option<&mpsc::Sender<AgentOutput>>,
         session: &Session,
         call_id: String,
-        completion: (ToolStatus, String),
+        completion: (ToolStatus, String, i64),
         approval: Option<ApprovalDecision>,
         ask: Option<baybo_model::human_ask::AskStepSummary>,
     ) {
         let Some(tx) = delta_tx else { return };
-        let (status, raw_summary) = completion;
+        let (status, raw_summary, result_ordinal) = completion;
         let summary = self
             .security_gateway
             .sanitize_stream_fragment(&raw_summary)
@@ -2639,6 +2641,7 @@ impl AgentLoop {
                 user_id: session.user.id.clone(),
                 channel: session.channel.clone(),
                 event: AgentEvent::ToolCompleted {
+                    result_ordinal,
                     call_id,
                     status,
                     summary,

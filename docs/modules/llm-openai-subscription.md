@@ -127,6 +127,14 @@ lite model (`LITE_MODEL`) only when the actual catalog lists it.
 
 The existing rig-to-Responses conversion handles system instructions, messages,
 images, PDFs, function calls/results, reasoning and prompt cache keys.
+Baybo puts a nonblank system prompt in the first `developer` message in
+`input`. GPT-6.2 and later render top-level `instructions` after the last
+[cache breakpoint](https://developers.openai.com/api/docs/guides/prompt-caching/#how-prefix-matching-works),
+so repeating the prompt there would charge it as uncached input on every call.
+The subscription endpoint has required nonempty `instructions`, so Baybo
+keeps a short directive there. Calls without a prompt retain the default
+instructions and start directly with the conversation.
+
 Requests send the cache affinity headers (`session-id`, `thread-id`,
 `x-client-request-id`): the body `prompt_cache_key` alone does not pin a
 conversation to one cache node, and dropping the headers took the hit rate

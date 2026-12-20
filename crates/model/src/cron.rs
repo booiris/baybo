@@ -3,6 +3,56 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CronPreflight {
+    /// Bash command or script invocation. Exit 10 skips this scheduled slot.
+    pub command: String,
+    /// Relative to the workspace work directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    #[serde(default = "CronPreflight::default_timeout")]
+    pub timeout_seconds: u64,
+    /// User Vault names to inject as environment variables for this check only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env: Vec<String>,
+}
+
+impl CronPreflight {
+    pub const MAX_TIMEOUT_SECONDS: u64 = 60;
+    pub const fn default_timeout() -> u64 {
+        15
+    }
+
+    /// Serde calls this only for a present key, so explicit null clears the check.
+    pub fn deserialize_patch<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Option<Self>>, D::Error> {
+        Option::deserialize(d).map(Some)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightDecision {
+    Run,
+    Skip,
+    Error,
+    Timeout,
+    Denied,
+    Unavailable,
+    InvalidWorkdir,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PreflightResult {
+    pub decision: PreflightDecision,
+    pub duration_ms: u64,
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
 /// Lifecycle state of a cron job row.
 ///
 /// `Executed` is reserved for one-shot (`At`) jobs after their single
@@ -15,15 +65,6 @@ pub enum CronStatus {
     Enabled,
     Disabled,
     Executed,
-}
-
-/// Storage backwards-compat default for the `timezone` field on
-/// `CronJob`. Rows persisted before this field existed deserialize
-/// with `"UTC"`, preserving their original behavior. Inputs no longer
-/// fall back to this — every entry point requires an explicit
-/// `timezone`.
-fn default_timezone() -> String {
-    "UTC".to_string()
 }
 
 impl CronStatus {
@@ -92,20 +133,17 @@ pub struct CronJob {
     /// Short human name for the job, written by the model at creation
     /// (`CronCreate` requires it). Names the fire's conversation
     /// (`{title} · {M/d}`), heads a one-shot's notification, and labels the
-    /// job in `baybo cron list` / the admin cron page. Rows persisted before
-    /// this field existed deserialize empty; display sites fall back to a
-    /// prompt truncation.
-    #[serde(default)]
+    /// job in the CLI and admin cron page.
     pub title: String,
     /// When this job fires. See [`CronSchedule`] for the two variants.
     pub schedule: CronSchedule,
     /// Prompt fed through the agent loop on every fire.
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<CronPreflight>,
     /// IANA timezone (e.g. `"Asia/Shanghai"`, `"UTC"`) the cron expression
     /// is evaluated in. Has no effect for `At` schedules — those carry an
-    /// absolute UTC instant. Old rows without this field deserialize as
-    /// `"UTC"` to preserve their existing fire semantics.
-    #[serde(default = "default_timezone")]
+    /// absolute UTC instant.
     pub timezone: String,
     pub status: CronStatus,
     pub last_triggered_at: Option<DateTime<Utc>>,
@@ -230,8 +268,7 @@ impl CronJob {
         dt.map(|t| self.format_time(t))
     }
 
-    /// Display name for this job: its [`Self::title`], falling back to a
-    /// truncated prompt for rows created before the field existed.
+    /// Use the prompt preview when the title is blank.
     pub fn display_title(&self) -> String {
         display_title(&self.title, &self.prompt)
     }
@@ -278,6 +315,12 @@ pub struct CronJobPatch {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "CronPreflight::deserialize_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub preflight: Option<Option<CronPreflight>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<CronSchedule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +332,7 @@ impl CronJobPatch {
     pub fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.prompt.is_none()
+            && self.preflight.is_none()
             && self.schedule.is_none()
             && self.timezone.is_none()
     }
@@ -307,6 +351,9 @@ impl CronJobPatch {
         }
         if let Some(prompt) = &self.prompt {
             job.prompt = prompt.clone();
+        }
+        if let Some(preflight) = &self.preflight {
+            job.preflight = preflight.clone();
         }
         if let Some(schedule) = &self.schedule {
             job.schedule = schedule.clone();
@@ -332,6 +379,8 @@ impl CronJobPatch {
 pub enum ExecutionStatus {
     Pending,
     Dispatched,
+    /// Terminal. The preflight consumed this slot without dispatching a turn.
+    Skipped,
 }
 
 // ── ExecutionOutcome ─────────────────────────────────────────────────
@@ -389,10 +438,14 @@ pub struct CronExecution {
     pub timezone: String,
     pub schedule: CronSchedule,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<CronPreflight>,
     /// The schedule slot that was due (i.e. the `next_trigger_at` value from the job).
     pub scheduled_fire_time: DateTime<Utc>,
     pub triggered_at: DateTime<Utc>,
     pub status: ExecutionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_result: Option<PreflightResult>,
     /// The session that originally registered the cron job (if any).
     /// Carried through to the dispatched `CronTriggerEvent` so the
     /// router can set `Lineage` / `TriggerSource` on the resulting
@@ -465,6 +518,8 @@ impl CronExecution {
             project_id: job.project_id.clone(),
             schedule: job.schedule.clone(),
             prompt: job.prompt.clone(),
+            preflight: job.preflight.clone(),
+            preflight_result: None,
             scheduled_fire_time,
             triggered_at,
             status: ExecutionStatus::Pending,
@@ -533,6 +588,7 @@ mod tests {
 
     fn job_with_tz(tz: &str) -> CronJob {
         CronJob {
+            preflight: None,
             id: "cj-fmt".to_string(),
             user_id: "u-1".to_string(),
             channel: ChannelType::tui(),
@@ -579,6 +635,7 @@ mod tests {
     #[test]
     fn serde_round_trip_cron() {
         let job = CronJob {
+            preflight: None,
             id: "cj-1".to_string(),
             user_id: "u-1".to_string(),
             channel: ChannelType::tui(),
@@ -615,6 +672,7 @@ mod tests {
     fn serde_round_trip_at() {
         let fire_at = Utc::now();
         let job = CronJob {
+            preflight: None,
             id: "cj-at".to_string(),
             user_id: "u-1".to_string(),
             channel: ChannelType::tui(),
@@ -640,25 +698,6 @@ mod tests {
             CronSchedule::At { time } => assert_eq!(time, fire_at),
             other => panic!("expected At, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn legacy_row_without_timezone_defaults_to_utc() {
-        // Older rows persisted before the field existed must round-trip
-        // with `UTC` so their fire semantics don't silently change.
-        let json = r#"{
-            "id":"cj-old","user_id":"u-1","channel":"tui",
-            "schedule":{"kind":"cron","expr":"0 9 * * *"},
-            "prompt":"x",
-            "status":"enabled","next_trigger_at":null,
-            "created_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-01T00:00:00Z"
-        }"#;
-        let restored: CronJob = serde_json::from_str(json).unwrap();
-        assert_eq!(restored.timezone, "UTC");
-        assert!(
-            !restored.is_deleted(),
-            "a stored row is live unless stamped"
-        );
     }
 
     #[test]
@@ -831,6 +870,7 @@ mod tests {
     #[test]
     fn a_patch_round_trips_through_json() {
         let patch = CronJobPatch {
+            preflight: None,
             title: Some("Evening digest".to_string()),
             prompt: Some("summarise the standup".to_string()),
             schedule: Some(CronSchedule::at("2026-07-15T08:00:00Z".parse().unwrap())),

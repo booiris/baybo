@@ -9,7 +9,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use baybo_cron::{CronError, CronSchedule};
-use baybo_model::ChannelType as ChannelTypeModel;
+use baybo_model::{ChannelType as ChannelTypeModel, CronPreflight, PreflightResult};
 
 use crate::api::admin::chat::{broadcast_session_list_stale, chat_list_channel};
 use crate::api::dto::{
@@ -23,11 +23,34 @@ use crate::{GatewayError, Result};
 pub fn routes() -> OpenApiRouter<AdminState> {
     OpenApiRouter::new()
         .routes(routes!(list_cron, create_cron))
+        .routes(routes!(test_cron_preflight))
         .routes(routes!(get_cron, update_cron, delete_cron))
         .routes(routes!(set_cron_pin))
         .routes(routes!(pause_cron))
         .routes(routes!(resume_cron))
         .routes(routes!(restore_cron))
+}
+
+#[utoipa::path(
+    post, path = "/cron/preflight/test", tag = "cron",
+    request_body = CronPreflight,
+    responses(
+        (status = 200, description = "Run only the Bash check without saving or dispatching a job", body = PreflightResult),
+        (status = 400, description = "Invalid preflight", body = ErrorBody),
+        (status = 409, description = "Preflight preview capacity reached", body = ErrorBody),
+        (status = 401, description = "Unauthorized", body = ErrorBody),
+    )
+)]
+async fn test_cron_preflight(
+    State(state): State<AdminState>,
+    Json(check): Json<CronPreflight>,
+) -> Result<Json<PreflightResult>> {
+    state
+        .cron_scheduler
+        .test_preflight(&check)
+        .await
+        .map(Json)
+        .map_err(cron_err)
 }
 
 /// Map a scheduler error onto the right HTTP status: an unknown job id is
@@ -39,10 +62,13 @@ fn cron_err(e: CronError) -> GatewayError {
     match e {
         CronError::NotFound(m) => GatewayError::NotFound(m),
         caller_bug @ (CronError::InvalidSchedule(_)
+        | CronError::InvalidPreflight(_)
         | CronError::EmptyUpdate(_)
         | CronError::BlankPrompt
         | CronError::Builtin(_)) => GatewayError::BadRequest(caller_bug.to_string()),
-        contended @ CronError::Contended(_) => GatewayError::Conflict(contended.to_string()),
+        contended @ (CronError::Contended(_) | CronError::PreviewBusy) => {
+            GatewayError::Conflict(contended.to_string())
+        }
         other => GatewayError::Cron(other.to_string()),
     }
 }
@@ -137,6 +163,7 @@ async fn create_cron(
     let job = state
         .cron_scheduler
         .create_job(baybo_cron::NewCronJob {
+            preflight: req.preflight,
             user_id: req.user_id,
             channel,
             title: req.title,
@@ -200,12 +227,14 @@ async fn update_cron(
     Json(req): Json<UpdateCronRequest>,
 ) -> Result<Json<CronJob>> {
     let UpdateCronRequest {
+        preflight,
         title,
         prompt,
         schedule,
         timezone,
     } = req;
     let patch = baybo_cron::CronJobPatch {
+        preflight,
         title,
         prompt,
         schedule: schedule.map(Into::into),

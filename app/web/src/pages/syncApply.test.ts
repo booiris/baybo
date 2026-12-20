@@ -372,7 +372,7 @@ describe('applySyncMerge — a mid-turn difference must not close the turn it is
     ...work(`row-${SID}-w${ordinal}`, complete),
     workStartedAt: T,
     workEndedAt: T + 5_000,
-    steps: [{ key: 'srv-0', kind: 'tool', toolCallId: 'c1', tool: 'bash', toolStatus: 'ok' }],
+    steps: [{ key: 'srv-0', kind: 'tool', toolCallId: 'c1', messageOrdinal: 9, tool: 'bash', toolStatus: 'ok' }],
   });
 
   const live = (): TranscriptRow[] =>
@@ -384,6 +384,7 @@ describe('applySyncMerge — a mid-turn difference must not close the turn it is
     expect(out[0].workActive).toBe(true);
     expect(out[0].workComplete).toBe(false);
     expect(out[0].steps?.map((s) => s.toolCallId)).toEqual(['c1']);
+    expect(out[0].steps?.[0].messageOrdinal).toBe(9);
   });
 
   it('so a progress frame landing after it extends that block instead of forking a card', () => {

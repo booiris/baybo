@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import { installScrollBox } from '../../test/domGaps';
 import { IssueDetailPage } from './IssueDetailPage';
@@ -227,6 +227,31 @@ function renderIssue(row: Issue, runs: IssueRun[] = RUNS, events: IssueEvent[] =
 describe('IssueDetailPage execution log', () => {
   beforeEach(() => {
     client.POST.mockClear();
+  });
+
+  it('drops the previous issue and its draft across a failed navigation and retry', async () => {
+    current = issue();
+    currentRuns = [];
+    currentEvents = [];
+    render(
+      <MemoryRouter initialEntries={[`/projects/${PROJECT_ID}/issues/7`]}>
+        <Link to={`/projects/${PROJECT_ID}/issues/8`}>Next issue</Link>
+        <Routes>
+          <Route path="/projects/:pid/issues/:num" element={<IssueDetailPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await userEvent.click(await screen.findByTitle('Click to edit'));
+    await userEvent.type(screen.getByLabelText('Issue title'), ' (draft)');
+    client.GET.mockRejectedValueOnce(new Error('Issue offline'));
+    fireEvent.click(screen.getByText('Next issue'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Issue offline');
+    expect(screen.queryByLabelText('Issue title')).toBeNull();
+    expect(screen.queryByLabelText('Issue description')).toBeNull();
+    current = issue({ number: 8, title: 'Next task' });
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByTitle('Click to edit')).toHaveTextContent('Next task');
+    expect(screen.queryByDisplayValue(/draft/)).toBeNull();
   });
 
   it('reports the board’s work rather than commanding it', async () => {
@@ -759,7 +784,7 @@ describe('IssueDetailPage rail', () => {
       const row = screen.getByText(label).parentElement;
       expect(row?.className, label).toContain('w-full');
       expect(row?.className, label).toContain('justify-between');
-      expect(row?.className, label).toContain('min-h-[26px]');
+      expect(row?.className, label).toContain('min-h-8');
     }
   });
 

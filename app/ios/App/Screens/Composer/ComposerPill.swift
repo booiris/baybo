@@ -9,6 +9,7 @@ struct ComposerPill<Leading: View, Trailing: View>: View {
     let fieldIdentifier: String
     let lineLimit: ClosedRange<Int>
     let focused: FocusState<Bool>.Binding
+    var embedded = false
     @ViewBuilder let leading: () -> Leading
     @ViewBuilder let trailing: () -> Trailing
 
@@ -36,9 +37,15 @@ struct ComposerPill<Leading: View, Trailing: View>: View {
             trailing()
         }
         .frame(minHeight: 48)
-        .glassSurface(tint: Theme.paper.opacity(0.25), in: .rect(cornerRadius: 24))
-        .shadow(color: Theme.ink.opacity(0.08), radius: 14, y: 4)
-        .padding(.horizontal, focused.wrappedValue ? Self.focusedGutter : Self.restGutter)
+        // Keep the field mounted as the queue appears or empties during typing.
+        .background {
+            if !embedded {
+                Color.clear
+                    .glassSurface(tint: Theme.paper.opacity(0.25), in: .rect(cornerRadius: 24))
+                    .shadow(color: Theme.ink.opacity(0.08), radius: 14, y: 4)
+            }
+        }
+        .padding(.horizontal, embedded ? 0 : focused.wrappedValue ? Self.focusedGutter : Self.restGutter)
         .animation(.easeOut(duration: 0.25), value: focused.wrappedValue)
     }
 

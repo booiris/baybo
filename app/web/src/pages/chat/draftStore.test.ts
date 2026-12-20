@@ -4,11 +4,9 @@ import {
   adoptDraft,
   discardDraft,
   draftAt,
-  draftKeyFor,
   loadDrafts,
   patchDraft,
   EMPTY_DRAFT,
-  NO_SESSION_DRAFT_KEY,
   type DraftMap,
   type PendingAttachment,
   type SessionDraft,
@@ -47,13 +45,6 @@ const markReady = (localId: string) => (d: SessionDraft): SessionDraft => ({
   attachments: d.attachments.map((a) =>
     a.localId === localId ? { ...a, status: 'ready', blobId: 'blob-1' } : a,
   ),
-});
-
-describe('draftKeyFor', () => {
-  it('sends the conversation-less /chat surface to its own bucket', () => {
-    expect(draftKeyFor(undefined)).toBe(NO_SESSION_DRAFT_KEY);
-    expect(draftKeyFor('sess-1')).toBe('sess-1');
-  });
 });
 
 describe('draftAt', () => {
@@ -155,26 +146,26 @@ describe('discardDraft', () => {
   });
 });
 
-describe('adoptDraft — the no-session draft follows the user in', () => {
-  it('hands the /chat draft to the conversation that resolves', () => {
-    const before = patchDraft({}, NO_SESSION_DRAFT_KEY, withText('typed before it opened'));
-    const after = adoptDraft(before, NO_SESSION_DRAFT_KEY, 'sess-1');
+describe('adoptDraft — first send recovery', () => {
+  it('moves a failed first send to the newly created conversation', () => {
+    const before = patchDraft({}, '/chat?new', withText('typed before it opened'));
+    const after = adoptDraft(before, '/chat?new', 'sess-1');
     expect(after['sess-1']?.text).toBe('typed before it opened');
-    expect(NO_SESSION_DRAFT_KEY in after).toBe(false);
+    expect('/chat?new' in after).toBe(false);
   });
 
   it('refuses when the arriving conversation has a draft of its own, and destroys neither', () => {
-    let before = patchDraft({}, NO_SESSION_DRAFT_KEY, withText('pending'));
+    let before = patchDraft({}, '/chat?new', withText('pending'));
     before = patchDraft(before, 'sess-1', withText('already here'));
-    const after = adoptDraft(before, NO_SESSION_DRAFT_KEY, 'sess-1');
+    const after = adoptDraft(before, '/chat?new', 'sess-1');
     expect(after).toBe(before);
     expect(after['sess-1']?.text).toBe('already here');
-    expect(after[NO_SESSION_DRAFT_KEY]?.text).toBe('pending');
+    expect(after['/chat?new']?.text).toBe('pending');
   });
 
   it('is a no-op when there is nothing waiting at /chat', () => {
     const before: DraftMap = { 'sess-1': { text: 'hi', attachments: [] } };
-    expect(adoptDraft(before, NO_SESSION_DRAFT_KEY, 'sess-1')).toBe(before);
+    expect(adoptDraft(before, '/chat?new', 'sess-1')).toBe(before);
   });
 });
 
@@ -185,6 +176,17 @@ describe('loadDrafts — what survives a reload', () => {
 
   const store = (key: string, value: unknown) =>
     window.localStorage.setItem(`baybo.draft.${key}`, JSON.stringify(value));
+
+  it('restores both entry-only drafts and concrete model picks', () => {
+    const draft = { text: '', attachments: [], model: 'work' };
+    store('old', draft);
+    store('new', { ...draft, modelId: 'fast' });
+    store('effortOnly', { text: '', attachments: [], effort: 'medium' });
+    const loaded = loadDrafts();
+    expect(loaded.effortOnly?.model).toEqual({ llm: null, model: null, reasoning_effort: 'medium' });
+    expect(loaded.old?.model).toEqual({ llm: 'work', model: null, reasoning_effort: null });
+    expect(loaded.new?.model).toEqual({ llm: 'work', model: 'fast', reasoning_effort: null });
+  });
 
   it('reads every conversation back, keyed by session id', () => {
     store('sess-1', { text: 'half written', attachments: [] });
@@ -225,10 +227,8 @@ describe('loadDrafts — what survives a reload', () => {
     expect(loadDrafts()).toEqual({});
   });
 
-  it('never restores the conversation-less /chat bucket', () => {
-    // It is a hand-off inside one visit. Restoring it would hand a sentence
-    // typed days ago to whichever conversation the next bootstrap resolves to.
-    store(NO_SESSION_DRAFT_KEY, { text: 'typed before it opened', attachments: [] });
+  it('ignores empty draft keys', () => {
+    store('', { text: 'typed before it opened', attachments: [] });
     expect(loadDrafts()).toEqual({});
   });
 

@@ -227,9 +227,16 @@ describe("formatDuration", () => {
 });
 
 describe("workedLabel", () => {
-  it("says just 'Worked' for a turn too short to time", () => {
-    expect(workedLabel(t, undefined)).toBe("chat.worked");
-    expect(workedLabel(t, 500)).toBe("chat.worked");
+  it.each([undefined, -1, NaN, Infinity])("omits an unknown or invalid duration (%s)", (ms) => {
+    expect(workedLabel(t, ms)).toBe("chat.worked");
+  });
+
+  it.each([0, 500, 999])("distinguishes a short measured span (%i ms) from missing timing", (ms) => {
+    expect(workedLabel(t, ms)).toContain("chat.durUnderSecond");
+  });
+
+  it("shows seconds starting at exactly one second", () => {
+    expect(workedLabel(t, 1_000)).toContain("chat.durS");
   });
 
   it("interpolates the humanized duration once there is one to show", () => {

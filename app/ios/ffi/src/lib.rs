@@ -35,16 +35,16 @@ use crate::core::WireAttachment;
 pub use api::{
     ApnsEnvironment, ApprovalDecision, AttachmentKind, AttachmentRef, BayboError, BlobProgress,
     BlobServeOutcome, CarrierLabel, CarrierSink, CarrierStatus, ChatSearchGroup, ChatSearchHit,
-    ChatSearchResults, ChatSessionSummary, ChatSubagentList, ChatSubagentStatus,
+    ChatSearchResults, ChatSendItem, ChatSessionSummary, ChatSubagentList, ChatSubagentStatus,
     ChatSubagentSummary, ClientConfig, ConnectionLogEntry, ConnectionLogStage, CronJobStatus,
-    CronJobSummary, DeckCardInfo, DeckLayoutEntryInput, DeckSink, DeckSnapshotInfo, DeckView,
-    FrameSink, HiredBy, IssueApprovalDecision, IssueAttachmentInfo, IssueAttachmentInput,
-    IssueInfo, IssuePatch, IssuePriority, IssueRunInfo, IssueRunLog, IssueStatus, LlmModelCatalog,
-    LlmModelInfo, MessageLookup, NetworkInterfaceKind, NetworkPath, NewIssue, NewProject,
-    PairAbortListener, PairChallenge, PairTarget, PairedSummary, ProbeReport, ProjectActivity,
-    ProjectAttention, ProjectInfo, ProjectSettings, ProjectSink, PushToken, RunStatus, RunTrigger,
-    SessionListSink, SessionModelPin, StringPatch, SubIssueProgress, SubagentCursor,
-    TeamMemberInfo, TierOutcome, TierReport,
+    CronJobSummary, CronPreflight, CronPreflightPreview, DeckCardInfo, DeckLayoutEntryInput,
+    DeckSink, DeckSnapshotInfo, DeckView, FrameSink, HiredBy, IssueApprovalDecision,
+    IssueAttachmentInfo, IssueAttachmentInput, IssueInfo, IssuePatch, IssuePriority, IssueRunInfo,
+    IssueRunLog, IssueStatus, LlmModelCatalog, LlmModelInfo, MessageLookup, NetworkInterfaceKind,
+    NetworkPath, NewIssue, NewProject, PairAbortListener, PairChallenge, PairTarget, PairedSummary,
+    ProbeReport, ProjectActivity, ProjectAttention, ProjectInfo, ProjectSettings, ProjectSink,
+    PushToken, RunStatus, RunTrigger, SessionListSink, SessionModelPin, StringPatch,
+    SubIssueProgress, SubagentCursor, TeamMemberInfo, TierOutcome, TierReport, ToolCallSource,
 };
 use binding::{ActiveLeg, active_leg};
 use gateway_client::ActiveGatewayClient;
@@ -457,6 +457,29 @@ impl BayboClient {
         .await
     }
 
+    pub async fn chat_set_cron_preflight(
+        self: Arc<Self>,
+        job_id: String,
+        preflight: Option<CronPreflight>,
+    ) -> Result<(), BayboError> {
+        runtime::run(async move {
+            let client = self.gateway_client()?;
+            gateway_api::set_cron_preflight(&client, job_id, preflight).await
+        })
+        .await
+    }
+
+    pub async fn chat_test_cron_preflight(
+        self: Arc<Self>,
+        preflight: CronPreflight,
+    ) -> Result<CronPreflightPreview, BayboError> {
+        runtime::run(async move {
+            let client = self.gateway_client()?;
+            gateway_api::test_cron_preflight(&client, preflight).await
+        })
+        .await
+    }
+
     /// Pause or resume a scheduled job, from the cron job list.
     ///
     /// Resuming recomputes the next trigger from NOW — a job paused over a
@@ -820,6 +843,21 @@ impl BayboClient {
         .await
     }
 
+    pub async fn tool_call_detail(
+        self: Arc<Self>,
+        source: ToolCallSource,
+        call_id: String,
+        message_ordinal: i64,
+        result_ordinal: Option<i64>,
+    ) -> Result<String, BayboError> {
+        runtime::run(async move {
+            let client = self.gateway_client()?;
+            gateway_api::fetch_tool_call(&client, source, &call_id, message_ordinal, result_ordinal)
+                .await
+        })
+        .await
+    }
+
     pub async fn project_run_transcript(
         self: Arc<Self>,
         project_id: String,
@@ -1125,6 +1163,31 @@ impl BayboClient {
                 }
                 ActiveLeg::Direct => {
                     transport::send(&this.direct, session_id, text, msg_id, attachments).await
+                }
+            }
+        })
+        .await
+    }
+
+    /// Send deferred rows as one turn unless a command or a wire limit prevents batching.
+    pub async fn chat_send_batch(
+        self: Arc<Self>,
+        session_id: String,
+        messages: Vec<ChatSendItem>,
+    ) -> Result<(), BayboError> {
+        runtime::run(async move {
+            let messages = messages
+                .into_iter()
+                .map(|m| transport::OutboundMessage {
+                    text: m.text,
+                    msg_id: m.msg_id,
+                    attachments: m.attachments.into_iter().map(Into::into).collect(),
+                })
+                .collect();
+            match active_leg()? {
+                ActiveLeg::Relay => transport::send_batch(&self.relay, session_id, messages).await,
+                ActiveLeg::Direct => {
+                    transport::send_batch(&self.direct, session_id, messages).await
                 }
             }
         })

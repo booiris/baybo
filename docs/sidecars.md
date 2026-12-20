@@ -18,7 +18,7 @@ Existing dispatch:
 - `SidecarSupervisor` (channel restart loop) iterates `domains::CHANNEL`.
 - `baybo_tools::mcp::embedded_servers(&profiles)` consumes the `EmbeddedMcpProfile` list from `baybo_gateway::collect_profiles` (`crates/gateway/src/sidecar/embedded_mcp.rs`); the resulting servers are handed to `runtime::build_managers` (today: just browser when `browser.enable=true`).
 
-**Question frames and multiplexed channel sidecars.** `AskUser` is owner-channel only (`channels: [owner]`), so `Frame::QuestionAsked` never targets multiplexed channel sidecars (`telegram`, `weixin`, `discord`). The TypeScript channel SDK runner (`sidecars/sdk/channel-ts/src/runner.ts`) deliberately omits a `question_asked` branch and silently drops any question frame that arrives.
+**Question frames and multiplexed channel sidecars.** `AskUser` is available in user conversations on the owner and TUI channels (see [human asks](modules/human-ask.md)), so `Frame::QuestionAsked` never targets multiplexed channel sidecars (`telegram`, `weixin`, `discord`). The TypeScript channel SDK runner (`sidecars/sdk/channel-ts/src/runner.ts`) deliberately omits a `question_asked` branch and silently drops any question frame that arrives.
 
 ## Media side-channel (`/v1/blobs/*`)
 

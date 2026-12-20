@@ -18,42 +18,22 @@
 //! body's exit as `Cancelled { reason }` instead of `Failed`. Callers
 //! without a token pass `None` and every `Err` is `Failed`.
 //!
-//! Bodies that genuinely *complete* their work (return `Ok`) record
-//! `Ok` even if the token was tripped after body return — completion
-//! beat the cancel; the body produced a real result and we should not
-//! discard it. Bodies that observe the token and want to bail mid-flight
-//! should return `Err`, e.g. `bail!("cancelled")` — the helper turns
-//! that into the right `Cancelled` outcome.
-//!
-//! Errors emitted by the close call itself are logged at `warn` and
-//! swallowed: the body's outcome is what propagates.
+//! Steps and spans retain a successful body outcome even if cancellation
+//! arrives during close. A turn returns its value only after completion
+//! wins the durable write. Cancellation suppresses a late body result.
 //! Dropped tool futures close their spans; boot recovery handles missing runtimes.
 
 use std::future::Future;
 use std::sync::Arc;
 
-use baybo_model::{ParallelGroup, SessionId, TriggerKind, TurnId};
+use baybo_model::{ParallelGroup, TurnId};
 use baybo_trace::{
     LifecycleOutcome, LlmCallBegin, LlmCallResult, SpanFinalize, SpanHandle, SpanKind,
     SpanRecorder, StepHandle, StepKind,
 };
-use baybo_turn::{CancelReason, TurnInput, TurnLifecycle, TurnOutput};
+use baybo_turn::{CancelReason, Turn, TurnLifecycle, TurnOutput, TurnSpec, TurnStart};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
-
-/// Inputs needed to create a new `Turn`. Bundled into a struct so
-/// [`with_turn`] can own the full `start_turn → start → body → complete/fail`
-/// lifecycle without ballooning its parameter list — production callers
-/// must go through [`with_turn`], not `TurnLifecycle::start_turn` directly,
-/// so the cancel state machine can't be skipped.
-pub(crate) struct TurnSpec {
-    pub session_id: SessionId,
-    /// The owning session's root trigger — recorded on the turn as its
-    /// `origin`, independent of `input`.
-    pub origin: TriggerKind,
-    pub input: TurnInput,
-    pub parent_turn_id: Option<TurnId>,
-}
 
 /// Optional cancel context. When the body returns `Err` and the token
 /// is tripped, the resource closes as `Cancelled { reason }` rather
@@ -113,51 +93,8 @@ where
     result.map(|(_, v)| v)
 }
 
-/// Own a full `Turn` lifecycle: create the row via `start_turn`,
-/// register the cancellation token, transition `Pending → InProgress`,
-/// run the body, then settle the row exactly once.
-///
-/// Production callers must go through this helper rather than calling
-/// `TurnLifecycle::start_turn` directly, so the cancel state machine
-/// (token registry + InProgress transition + cancel-race windows
-/// below) can't be skipped. Tests inside the agent crate may still
-/// use `start_turn` directly to construct fixtures in arbitrary states.
-///
-/// Body returns `(TurnOutput, T)` on success: the helper writes the
-/// output via `complete`, and `T` flows back to the caller.
-/// `TurnLifecycle::complete` / `fail` / `cancel` themselves publish
-/// terminal events on the broadcast bus; this helper does not need
-/// to fire any extra notification.
-///
-/// ## One settlement, one write
-///
-/// Past `start()` there is no `return`: the body's result and the token
-/// classify into a [`TurnSettlement`], and [`settle_turn`] is the only
-/// thing that writes a terminal state — the same shape as this module's
-/// other three guards. That is structural, not a convention: a new case
-/// has nowhere to exit from except by naming a settlement, so it cannot
-/// leave the row `InProgress` the way an early `return` once did. A row
-/// that leaks non-terminal is not merely untidy — a `/stop`, a shutdown,
-/// and the dream pass all read "is this session mid-turn?" from it.
-///
-/// ## Cancel-race handling
-///
-/// `TurnLifecycle::cancel` first trips the registered token, *then*
-/// flips the row to `Cancelled`, and the token can also be tripped by
-/// something that never touches this row at all (shutdown's parent
-/// token, `/stop` reaching a child's pre-dispatch token). Four windows:
-/// 1. cancel arrives before `start()` → start() succeeds (Pending →
-///    InProgress is allowed even on a cancelled token; the body's
-///    own cancel observation kicks in next).
-/// 2. cancel arrives during body → body returns `Err`, and the
-///    settlement is `Cancel`.
-/// 3. cancel arrives while the body is finishing → body returns `Ok`,
-///    the token reads tripped, and the settlement is still `Cancel`:
-///    the value is being discarded, so the row must not claim the turn
-///    delivered anything.
-/// 4. cancel lands between that check and `complete()`'s write →
-///    `complete()` is rejected, and the settlement falls back to
-///    cancelling the row rather than leaving it running.
+/// Allocate a fresh turn. Both entry points hold the execution guard
+/// through [`run_started`], including its terminal write.
 pub(crate) async fn with_turn<F, Fut, T>(
     lifecycle: &TurnLifecycle,
     cancel_token: CancellationToken,
@@ -184,28 +121,60 @@ where
     F: FnOnce(TurnId) -> Fut,
     Fut: Future<Output = anyhow::Result<(TurnOutput, T)>>,
 {
-    let turn = lifecycle
-        .start_turn(
-            spec.session_id,
-            spec.origin,
-            spec.input,
-            spec.parent_turn_id,
-        )
+    let (id, _guard) = lifecycle
+        .begin_fresh(spec, &cancel_token)
         .await
         .map_err(|e| classify(e.into()))?;
-    let turn_id = turn.id;
-    let _cancel_guard = lifecycle.register_running(turn_id, cancel_token.clone());
+    run_started(lifecycle, id, cancel_token, body, classify).await
+}
 
-    if let Err(e) = lifecycle.start(&turn_id).await {
-        let reason = format!("start failed: {e}");
-        let e = classify(e.into());
-        // Pending row exists from start_turn; mark Failed so it doesn't
-        // leak as forever-Pending.
-        lifecycle.fail(&turn_id, reason).await.ok();
-        return Err(e);
-    }
+/// Result of delivering a stable ID. Only the insert winner can produce T.
+pub enum TurnRun<T> {
+    Executed(T),
+    Active(Turn),
+    Terminal(Turn),
+}
 
-    let settlement = match (body(turn_id).await, cancel_token.is_cancelled()) {
+/// Deliver an immutable request at most once. Active includes pending and
+/// stuck rows. Use the stored terminal output to reconcile a redelivery.
+pub async fn with_turn_id<F, Fut, T>(
+    lifecycle: &TurnLifecycle,
+    id: TurnId,
+    cancel_token: CancellationToken,
+    spec: TurnSpec,
+    body: F,
+) -> anyhow::Result<TurnRun<T>>
+where
+    F: FnOnce(TurnId) -> Fut,
+    Fut: Future<Output = anyhow::Result<(TurnOutput, T)>>,
+{
+    let _guard = match lifecycle.begin_turn(id, spec, &cancel_token).await? {
+        TurnStart::Active(turn) => return Ok(TurnRun::Active(turn)),
+        TurnStart::Terminal(turn) => return Ok(TurnRun::Terminal(turn)),
+        TurnStart::Started(guard) => guard,
+    };
+    run_started(lifecycle, id, cancel_token, body, std::convert::identity)
+        .await
+        .map(TurnRun::Executed)
+}
+
+async fn run_started<F, Fut, T>(
+    lifecycle: &TurnLifecycle,
+    turn_id: TurnId,
+    cancel_token: CancellationToken,
+    body: F,
+    classify: impl Fn(anyhow::Error) -> anyhow::Error,
+) -> anyhow::Result<T>
+where
+    F: FnOnce(TurnId) -> Fut,
+    Fut: Future<Output = anyhow::Result<(TurnOutput, T)>>,
+{
+    let result = if cancel_token.is_cancelled() {
+        Err(anyhow::anyhow!("turn cancelled before body"))
+    } else {
+        body(turn_id).await
+    };
+    let settlement = match (result, cancel_token.is_cancelled()) {
         (Ok((output, value)), false) => TurnSettlement::Complete(output, value),
         (Ok(_), true) => {
             warn!(turn_id = %turn_id, "cancel observed after body returned Ok; suppressing complete");
@@ -241,7 +210,7 @@ async fn settle_turn<T>(
             Ok(()) => Ok(value),
             Err(e) => {
                 warn!(error = %e, turn_id = %turn_id, "complete() rejected; treating as cancelled");
-                let error = classify(anyhow::anyhow!("turn already terminal: {e}"));
+                let error = classify(e.into());
                 cancel_row(lifecycle, turn_id).await;
                 Err(error)
             }
@@ -438,11 +407,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use baybo_model::StepId;
+    use baybo_model::{SessionId, StepId, TriggerKind};
     use baybo_store::TurnStore;
     use baybo_trace::test_support::MemoryTraceStore;
     use baybo_trace::{LifecycleState, Span, ToolCallBegin, TraceEventStream, TraceStore};
     use baybo_turn::test_support::MemoryTurnStore;
+    use baybo_turn::{ContentInput, TurnInput};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -450,9 +420,9 @@ mod tests {
         TurnSpec {
             session_id: SessionId::from("sess"),
             origin: TriggerKind::User,
-            input: TurnInput::UserChat {
+            input: TurnInput::UserChat(ContentInput {
                 content: Vec::new(),
-            },
+            }),
             parent_turn_id: None,
         }
     }
@@ -472,7 +442,243 @@ mod tests {
             .list_by_session(&SessionId::from("sess"))
             .await
             .expect("list");
-        rows.last().expect("a turn row").status_kind.clone()
+        rows.last().expect("a turn row").header.status_kind.clone()
+    }
+
+    #[tokio::test]
+    async fn with_turn_id_redelivery_never_reenters_or_replaces_the_token() {
+        use baybo_turn::{CancellationDetails, TurnIdle, TurnPhase, TurnStatus};
+        let lifecycle = TurnLifecycle::new(Arc::new(MemoryTurnStore::new()));
+        let mut events = lifecycle.subscribe_lifecycle_events();
+        let id = TurnId::new();
+        let token = CancellationToken::new();
+        let duplicate = CancellationToken::new();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let owner = with_turn_id(&lifecycle, id, token.clone(), spec(), |actual| async move {
+            assert_eq!(actual, id);
+            hold.await?;
+            Ok((done(), ()))
+        });
+        let redeliver = || {
+            with_turn_id(&lifecycle, id, duplicate.clone(), spec(), |_| async {
+                Ok((done(), ()))
+            })
+        };
+        let stop = async {
+            assert_eq!(events.recv().await.unwrap().phase, TurnPhase::Started);
+            assert!(matches!(redeliver().await.unwrap(), TurnRun::Active(_)));
+            let wrong = TurnSpec {
+                session_id: SessionId::from("other"),
+                ..spec()
+            };
+            assert!(matches!(
+                lifecycle
+                    .cancel_or_create(id, wrong, CancelReason::OperatorCancel)
+                    .await,
+                Err(baybo_turn::TurnError::IdentityConflict(_))
+            ));
+            assert!(!token.is_cancelled());
+            lifecycle
+                .cancel(&id, CancelReason::UserStopped, vec![])
+                .await
+                .unwrap();
+            assert!(token.is_cancelled());
+            assert!(!duplicate.is_cancelled());
+            assert_eq!(events.recv().await.unwrap().phase, TurnPhase::Cancelled);
+            assert_eq!(
+                lifecycle
+                    .wait_until_idle(&id, Duration::from_millis(5))
+                    .await
+                    .unwrap(),
+                TurnIdle::TimedOut
+            );
+            assert!(
+                matches!(redeliver().await.unwrap(), TurnRun::Terminal(turn) if matches!(turn.status, TurnStatus::Cancelled(CancellationDetails { reason: CancelReason::UserStopped, .. })))
+            );
+            release.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(biased; owner, stop);
+        assert!(result.is_err());
+        assert_eq!(
+            lifecycle
+                .wait_until_idle(&id, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            TurnIdle::Exited
+        );
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn with_turn_id_validates_the_entire_request_before_returning_the_result() {
+        use baybo_turn::TurnError;
+        let lifecycle = TurnLifecycle::new(Arc::new(MemoryTurnStore::new()));
+        let id = TurnId::new();
+        let run = |spec| {
+            with_turn_id(&lifecycle, id, CancellationToken::new(), spec, |_| async {
+                Ok((done(), 42))
+            })
+        };
+        assert!(matches!(run(spec()).await.unwrap(), TurnRun::Executed(42)));
+        let original = lifecycle.get(&id).await.unwrap().unwrap();
+        let mut events = lifecycle.subscribe_lifecycle_events();
+        for other in [
+            TurnSpec {
+                session_id: SessionId::from("other"),
+                ..spec()
+            },
+            TurnSpec {
+                origin: TriggerKind::Cron,
+                ..spec()
+            },
+            TurnSpec {
+                parent_turn_id: Some(TurnId::new()),
+                ..spec()
+            },
+            TurnSpec {
+                input: TurnInput::Compact,
+                ..spec()
+            },
+            TurnSpec {
+                input: TurnInput::UserChat(ContentInput {
+                    content: vec![baybo_model::ContentBlock::Text("different".into())],
+                }),
+                ..spec()
+            },
+        ] {
+            let Err(error) = run(other).await else {
+                panic!("accepted conflicting identity")
+            };
+            assert!(
+                matches!(error.downcast_ref::<TurnError>(), Some(TurnError::IdentityConflict(actual)) if *actual == id)
+            );
+        }
+        let TurnRun::Terminal(stored) = run(spec()).await.unwrap() else {
+            panic!("missing result")
+        };
+        assert_eq!(
+            serde_json::to_value(&stored).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+        assert!(stored.final_result.is_some());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn with_turn_id_stop_before_delivery_fences_late_arrivals() {
+        use baybo_turn::{TurnIdle, TurnPhase};
+        let lifecycle = TurnLifecycle::new(Arc::new(MemoryTurnStore::new()));
+        let id = TurnId::new();
+        let mut events = lifecycle.subscribe_lifecycle_events();
+        let budget = Duration::from_secs(1);
+        assert_eq!(
+            lifecycle.wait_until_idle(&id, budget).await.unwrap(),
+            TurnIdle::Unconfirmed
+        );
+        for _ in 0..2 {
+            lifecycle
+                .cancel_or_create(id, spec(), CancelReason::UserStopped)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            lifecycle.wait_until_idle(&id, budget).await.unwrap(),
+            TurnIdle::Exited
+        );
+        let late = with_turn_id(
+            &lifecycle,
+            id,
+            CancellationToken::new(),
+            spec(),
+            |_| async { Ok((done(), ())) },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(late, TurnRun::Terminal(turn) if turn.started_at.is_none()));
+        assert_eq!(events.try_recv().unwrap().phase, TurnPhase::Cancelled);
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn with_turn_id_cancel_after_registration_skips_the_body() {
+        let lifecycle = TurnLifecycle::new(Arc::new(MemoryTurnStore::new()));
+        let token = CancellationToken::new();
+        let (id, _guard) = lifecycle.begin_fresh(spec(), &token).await.unwrap();
+        lifecycle
+            .cancel(&id, CancelReason::OperatorCancel, vec![])
+            .await
+            .unwrap();
+        let mut entered = false;
+        let result = run_started(
+            &lifecycle,
+            id,
+            token,
+            |_| {
+                entered = true;
+                async { Ok((done(), ())) }
+            },
+            std::convert::identity,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!entered);
+    }
+
+    #[tokio::test]
+    async fn with_turn_id_panic_releases_guard_and_recovery_prevents_restart() {
+        use baybo_turn::{CancellationDetails, TurnIdle, TurnStatus};
+        let lifecycle = Arc::new(TurnLifecycle::new(Arc::new(MemoryTurnStore::new())));
+        let id = TurnId::new();
+        let actor = lifecycle.clone();
+        let crash = tokio::spawn(async move {
+            with_turn_id::<_, _, ()>(&actor, id, CancellationToken::new(), spec(), |_| async {
+                panic!("actor crashed")
+            })
+            .await
+        })
+        .await;
+        assert!(matches!(crash, Err(e) if e.is_panic()));
+        let deliver = || {
+            with_turn_id(
+                &lifecycle,
+                id,
+                CancellationToken::new(),
+                spec(),
+                |_| async { Ok((done(), ())) },
+            )
+        };
+        assert!(matches!(deliver().await.unwrap(), TurnRun::Active(_)));
+        let crash_at = chrono::Utc::now();
+        let recovery = crate::recovery::TurnRecovery::new(
+            Arc::new(MemoryTraceStore::new()),
+            lifecycle.clone(),
+        );
+        assert_eq!(
+            recovery
+                .on_actor_panic(&spec().session_id, crash_at)
+                .await
+                .turns_cancelled,
+            1
+        );
+        assert_eq!(recovery.on_startup().await.turns_cancelled, 0);
+        let TurnRun::Terminal(stored) = deliver().await.unwrap() else {
+            panic!("restarted after crash")
+        };
+        assert_eq!(stored.ended_at, Some(crash_at));
+        assert!(matches!(
+            stored.status,
+            TurnStatus::Cancelled(CancellationDetails {
+                reason: CancelReason::SystemCrash,
+                ..
+            })
+        ));
+        assert_eq!(
+            lifecycle
+                .wait_until_idle(&id, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            TurnIdle::Exited
+        );
     }
 
     fn done() -> TurnOutput {
@@ -495,9 +701,20 @@ mod tests {
         // Tripped without going through `TurnLifecycle::cancel`, so nothing
         // else is going to flip the row on our behalf.
         let token = CancellationToken::new();
-        token.cancel();
-
-        let status = settled_status(&store, &lifecycle, token, Ok(done())).await;
+        let status = with_turn(&lifecycle, token.clone(), spec(), |id| async move {
+            token.cancel();
+            Ok((done(), id))
+        })
+        .await;
+        assert!(status.is_err());
+        let status = store
+            .list_all()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .header
+            .status_kind;
         assert_eq!(status, "cancelled", "the row must not be left running");
     }
 
@@ -533,8 +750,13 @@ mod tests {
         assert_eq!(ok.expect("completed"), 42);
 
         token.cancel();
-        let suppressed =
-            with_turn(&lifecycle, token, spec(), |_| async { Ok((done(), 42u8)) }).await;
+        let mut entered = false;
+        let suppressed = with_turn(&lifecycle, token, spec(), |_| {
+            entered = true;
+            async { Ok((done(), 42u8)) }
+        })
+        .await;
+        assert!(!entered);
         assert!(suppressed.is_err(), "a cancelled turn hands back no value");
     }
 

@@ -88,7 +88,7 @@ struct ImageViewerContentTests {
     @Test func tappingAnSvgPresentsTheViewer() async {
         client.cachedBlobs[Self.blobId] = Self.svg
 
-        store.viewImage(blobId: Self.blobId, filename: "diagram.svg", mimeType: "image/svg+xml")
+        store.viewImage([ImageReference(blobId: Self.blobId, filename: "diagram.svg", mimeType: "image/svg+xml")], selected: 0)
 
         #expect(await waitUntil { store.viewedImage != nil })
         #expect(store.viewedImage?.id == Self.blobId)
@@ -97,7 +97,7 @@ struct ImageViewerContentTests {
     @Test func tappingARasterImagePresentsTheViewer() async {
         client.cachedBlobs[Self.blobId] = Self.onePixelPng
 
-        store.viewImage(blobId: Self.blobId, filename: "shot.png", mimeType: "image/png")
+        store.viewImage([ImageReference(blobId: Self.blobId, filename: "shot.png", mimeType: "image/png")], selected: 0)
 
         #expect(await waitUntil { store.viewedImage != nil })
     }
@@ -105,7 +105,7 @@ struct ImageViewerContentTests {
     /// A blob that never arrives must leave the screen alone rather than
     /// presenting an empty cover.
     @Test func anUnreachableBlobPresentsNothing() async {
-        store.viewImage(blobId: Self.blobId, filename: "diagram.svg", mimeType: "image/svg+xml")
+        store.viewImage([ImageReference(blobId: Self.blobId, filename: "diagram.svg", mimeType: "image/svg+xml")], selected: 0)
 
         #expect(await waitUntil(timeout: .milliseconds(250)) { store.viewedImage != nil } == false)
     }

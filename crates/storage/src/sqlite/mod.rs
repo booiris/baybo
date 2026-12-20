@@ -1,5 +1,5 @@
 mod agent_profile;
-mod blob;
+pub(crate) mod blob;
 mod channel_bot;
 mod channel_pairing;
 mod channel_session;
@@ -7,6 +7,7 @@ mod cost;
 mod cron;
 mod deck;
 mod device;
+mod event_log;
 mod human_ask;
 mod payload;
 mod project;
@@ -30,6 +31,7 @@ pub use cost::SqliteCostStore;
 pub use cron::SqliteCronStore;
 pub use deck::SqliteDeckCardStore;
 pub use device::SqliteDeviceStore;
+pub use event_log::SqliteEventLog;
 pub use human_ask::SqliteHumanAskStore;
 pub use project::SqliteProjectStore;
 pub use search::SqliteMessageSearchStore;
@@ -50,6 +52,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// WAL; writers serialise on the write lock regardless of how many handles
 /// exist, so a bigger pool buys read parallelism and nothing else.
 const POOL_SIZE: usize = 8;
+
+/// Page size for new databases.
+///
+/// Compressed payloads in `content_payloads` cluster around 1–4 KiB. On
+/// SQLite's 4 KiB default page, any 2–4 KiB row sits one-per-leaf-page without
+/// spilling to overflow, leaving ~24% of leaf space permanently unused. 16 KiB
+/// pages pack multiple compressed payloads per leaf while keeping single-row
+/// WAL frames small.
+const DB_PAGE_SIZE: i64 = 16 * 1024;
 
 /// Size the WAL is truncated back to whenever a reset finds it larger.
 ///
@@ -184,33 +195,7 @@ fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> anyhow:
 /// Keep the migration runner even when the list is empty. A future additive
 /// change belongs both in the table's `CREATE` statement (fresh databases) and
 /// here (databases created from this baseline).
-const ADD_COLUMNS: &[AddColumn] = &[
-    AddColumn {
-        table: "sessions",
-        column: "token_anchor_model",
-        definition: "TEXT",
-    },
-    AddColumn {
-        table: "sessions",
-        column: "token_anchor_tokens",
-        definition: "INTEGER",
-    },
-    AddColumn {
-        table: "sessions",
-        column: "token_anchor_message_count",
-        definition: "INTEGER",
-    },
-    AddColumn {
-        table: "sessions",
-        column: "token_anchor_request_overhead",
-        definition: "INTEGER",
-    },
-    AddColumn {
-        table: "sessions",
-        column: "token_anchor_through_ordinal",
-        definition: "INTEGER",
-    },
-];
+const ADD_COLUMNS: &[AddColumn] = &[];
 
 /// Pool of sqlite connections.
 ///
@@ -276,16 +261,18 @@ impl PoolInner {
 
 /// Open one connection and put it in the state every connection must be in.
 ///
-/// `journal_mode` is persisted in the file header and only needs saying once,
-/// but `synchronous`, `busy_timeout` and `journal_size_limit` are per-handle
-/// and would otherwise silently sit at sqlite's defaults. The size limit has to
-/// reach every connection because any of them may be the one that resets the
-/// WAL.
+/// `page_size` and `journal_mode` are persisted in the file header once page 1
+/// is written (`page_size` must come before `journal_mode = WAL`, which writes
+/// page 1 on a zero-length file), while `synchronous`, `busy_timeout` and
+/// `journal_size_limit` are per-handle and would otherwise silently sit at
+/// sqlite's defaults. The size limit has to reach every connection because any
+/// of them may be the one that resets the WAL.
 fn open_connection(path: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
     let conn = rusqlite::Connection::open(path)
         .map_err(|e| anyhow::anyhow!("failed to open sqlite database {}: {e}", path.display()))?;
     let pragmas = || -> rusqlite::Result<()> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "page_size", DB_PAGE_SIZE)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT)?;
         conn.pragma_update(None, "synchronous", "NORMAL")
@@ -328,11 +315,11 @@ impl SqlitePool {
         // A zero-length file is a valid empty database, so handing sqlite one
         // we made ourselves costs nothing.
         precreate_private(path)?;
+        restrict_db_permissions(path);
         let pool = Self::build(path.to_path_buf(), StoreIdentity::File(canonical)).await?;
-        // `build` ran `init_db`, so the WAL and shared-memory sidecars exist by
-        // now — sqlite creates them with the main file's mode, which on a
-        // database that predates `precreate_private` is whatever the umask gave
-        // it. Re-assert on all three so existing deployments get fixed too.
+        // `build` ran `init_db` (and possibly a WAL reset during page-size
+        // upgrade), so the WAL and shared-memory sidecars exist by now —
+        // re-assert on all three so newly created sidecars stay owner-only.
         restrict_db_permissions(path);
         Ok(pool)
     }
@@ -350,18 +337,28 @@ impl SqlitePool {
     /// [`POOL_SIZE`] handles (an fd ceiling, say) fail here, where the error
     /// still names the file, rather than mid-query much later.
     async fn build(path: std::path::PathBuf, identity: StoreIdentity) -> anyhow::Result<Self> {
-        let what = path.display().to_string();
-        let connections = {
+        let connections = crate::retry::retry_on_busy("sqlite.init_db", || {
             let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                (0..POOL_SIZE)
-                    .map(|_| open_connection(&path))
-                    .collect::<anyhow::Result<Vec<_>>>()
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to open sqlite pool for {what}: {e}"))??
-        };
-        let pool = Self {
+            async move {
+                let what = path.display().to_string();
+                tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<rusqlite::Connection>> {
+                    let mut first = open_connection(&path)?;
+                    init_db(&mut first).map_err(|e| {
+                        anyhow::anyhow!("failed to initialize schema for {}: {e}", path.display())
+                    })?;
+                    let mut connections = Vec::with_capacity(POOL_SIZE);
+                    connections.push(first);
+                    for _ in 1..POOL_SIZE {
+                        connections.push(open_connection(&path)?);
+                    }
+                    Ok(connections)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to open sqlite pool for {what}: {e}"))?
+            }
+        })
+        .await?;
+        Ok(Self {
             inner: Arc::new(PoolInner {
                 path,
                 idle: Mutex::new(connections),
@@ -369,11 +366,7 @@ impl SqlitePool {
                 writer: Arc::new(Semaphore::new(1)),
             }),
             identity,
-        };
-        pool.interact_write("sqlite.init_db", init_db)
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to initialize schema for {what}: {e}"))?;
-        Ok(pool)
+        })
     }
 
     /// Run a read-only `f` against a connection held exclusively for the whole
@@ -576,9 +569,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     id                    TEXT PRIMARY KEY,
                     root_session_id       TEXT NOT NULL,
                     trigger_kind          TEXT NOT NULL,
-                    -- Flat projection used to scope chat-list reads without
-                    -- deserializing every session blob.
-                    channel               TEXT,
+                    channel               TEXT NOT NULL,
                     parent_session_id     TEXT,
                     parent_turn_id        TEXT,
                     -- `ToolCall(spawn_subagent)` span on the parent
@@ -591,81 +582,20 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     lineage_kind          TEXT,
                     created_at            INTEGER NOT NULL,
                     last_active           INTEGER NOT NULL,
-                    -- User-facing chat-list hide flag, set by
-                    -- DELETE /v1/chat/sessions/:id. Filtered at the
-                    -- chat API layer only; SessionStore::list_all
-                    -- does NOT exclude hidden rows, so admin / trace
-                    -- surfaces still see them.
+                    created_subus_ns      INTEGER NOT NULL DEFAULT 0,
+                    last_active_subus_ns  INTEGER NOT NULL DEFAULT 0,
+                    -- Only dedicated setters update these columns after creation.
                     hidden                INTEGER NOT NULL DEFAULT 0,
-                    -- Per-session LLM pin (chat model switch). Flat column,
-                    -- NULL ⇒ follow `default-llm`. Like `hidden`, it is owned
-                    -- by a targeted UPDATE (`set_last_llm`) and the DO UPDATE
-                    -- in `save` omits it, so a concurrent `touch` (load + full
-                    -- save) can't clobber a just-set pin; `get` patches
-                    -- `Session.state.last_llm` from this column on read.
                     last_llm              TEXT,
-                    -- Per-session MODEL pin WITHIN `last_llm`'s entry (a
-                    -- `model_list` id). Flat column with the same
-                    -- targeted-UPDATE discipline as `last_llm` (owned by
-                    -- `set_last_model`, omitted from `save`'s DO UPDATE),
-                    -- NULL ⇒ the entry's default model; `get` patches
-                    -- `Session.state.last_model` from it on read.
                     last_model            TEXT,
-                    -- Per-session reasoning-effort pin, sibling of
-                    -- `last_model` with the same targeted-UPDATE discipline
-                    -- (`set_last_effort`, omitted from `save`); NULL ⇒ the
-                    -- entry's default effort; `get` patches
-                    -- `Session.state.last_effort` from it.
                     last_effort           TEXT,
-                    -- User-facing chat-list pin flag, set by
-                    -- PUT /v1/chat/sessions/:id/pin. Like `hidden` /
-                    -- `last_llm` it is a flat column owned by a targeted
-                    -- UPDATE (`set_pinned`) and omitted from the DO UPDATE
-                    -- in `save`, so a concurrent `touch` (load + full save)
-                    -- can't clobber a just-set pin; `get` patches
-                    -- `Session.pinned` from this column on read.
                     pinned                INTEGER NOT NULL DEFAULT 0,
-                    -- User-facing chat-list archive flag, set by
-                    -- PUT /v1/chat/sessions/:id/archive. Presentation
-                    -- only — the chat list endpoint returns it on every
-                    -- row and never filters on it; clients group
-                    -- archived rows themselves. Like `pinned` it is a
-                    -- flat column owned by a targeted UPDATE
-                    -- (`set_archived`) and omitted from the DO UPDATE
-                    -- in `save`; `get` patches `Session.archived` from
-                    -- this column on read.
                     archived              INTEGER NOT NULL DEFAULT 0,
-                    -- User-facing chat-list folder assignment, set by
-                    -- PUT /v1/chat/sessions/:id/folder. NULL ⇒ uncategorized.
-                    -- Like `pinned` / `last_llm` it is a flat column owned by
-                    -- a targeted UPDATE (`set_folder`) and omitted from the DO
-                    -- UPDATE in `save`, so a concurrent `touch` can't clobber a
-                    -- just-set assignment; `get` patches `Session.folder_id`
-                    -- from this column on read. No FK to session_folders —
-                    -- SQLite FKs are off (see set_wal_mode), so folder delete
-                    -- nulls this column manually.
                     folder_id             TEXT,
-                    -- Per-session read cursor for the chat-list unread badge:
-                    -- the highest `session_messages.ordinal` a viewer has read.
-                    -- Set (max-wins) by PUT /v1/chat/sessions/:id/read; the
-                    -- list endpoint derives `unread_count` = visible replies
-                    -- with ordinal > read_cursor. Like the other chat-list flat
-                    -- columns it is owned by a targeted UPDATE (`set_read_cursor`)
-                    -- and omitted from the DO UPDATE in `save`, so a concurrent
-                    -- `touch` can't clobber it. NULL ⇒ nothing read yet.
+                    -- Highest message ordinal read, advanced max-wins.
                     read_cursor           INTEGER,
-                    -- Conversation title: generated on the first user turn
-                    -- (set_title_if_absent) or renamed by the user
-                    -- (set_title). Never written by a blob `save`.
                     title                 TEXT,
-                    -- The agent profile this session's work belongs to: its
-                    -- soul, skill overlay and memory partition. NULL ⇒ the
-                    -- built-in `baybo` profile, which is what every
-                    -- unbound channel/TUI session reads as.
-                    -- Unlike the other flat columns these two have NO setter
-                    -- at all: `save`'s INSERT seeds them and its DO UPDATE
-                    -- omits them, which is what makes the binding write-once
-                    -- structurally rather than by convention.
+                    -- Insert-only binding. NULL selects the built-in profile.
                     agent_id              TEXT,
                     -- The bound profile's framework as it stood at creation
                     -- (AgentFramework::as_str()). A snapshot on purpose: a
@@ -793,10 +723,11 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     -- `_up_to`) and trace reads MUST ignore this column: the
                     -- machinery rows ARE the model's context.
                     compaction_inserted INTEGER NOT NULL DEFAULT 0,
-                    -- Large content arrays live in `content_payloads`; this
-                    -- row keeps `[]` so generated/inspection paths still see
-                    -- valid JSON. NULL means `content` itself is authoritative.
-                    content_payload_hash TEXT,
+                    -- Large content arrays live in `content_payloads` under a
+                    -- 32-byte SHA-256 BLOB key; this row keeps `[]` so
+                    -- generated/inspection paths still see valid JSON. NULL
+                    -- means `content` itself is authoritative.
+                    content_payload_hash BLOB,
                     PRIMARY KEY (session_id, ordinal)
                 );
                 CREATE INDEX IF NOT EXISTS idx_session_messages_active
@@ -926,9 +857,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     session_id                      TEXT    NOT NULL,
                     turn_id                         TEXT    NOT NULL,
                     span_id                         TEXT    NOT NULL,
-                    -- Call purpose (CallReason). Nullable: rows written before
-                    -- this column read NULL and map to the default reason.
-                    reason                          TEXT,
+                    reason                          TEXT    NOT NULL,
                     model                           TEXT    NOT NULL,
                     -- Reasoning effort carried by the call request. Nullable
                     -- for requests without the setting.
@@ -943,21 +872,22 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     cost_usd                        INTEGER NOT NULL,
                     timestamp                       INTEGER NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_cost_user_id ON cost_records(user_id);
+                -- Covers both `(user_id, timestamp)` range queries and any
+                -- `user_id`-only prefix lookup.
                 CREATE INDEX IF NOT EXISTS idx_cost_user_ts ON cost_records(user_id, timestamp);
                 CREATE INDEX IF NOT EXISTS idx_cost_timestamp ON cost_records(timestamp);
                 CREATE INDEX IF NOT EXISTS idx_cost_session ON cost_records(session_id);
                 CREATE INDEX IF NOT EXISTS idx_cost_turn ON cost_records(turn_id);
 
                 -- Shared immutable zstd payloads. Compressible JSON bodies of
-                -- at least 1 KiB point here by SHA-256 from their first write;
-                -- small or incompressible rows stay inline.
+                -- at least 1 KiB point here by raw 32-byte SHA-256 digest from
+                -- their first write; small or incompressible rows stay inline.
                 -- The owning row keeps a tiny valid-JSON projection so its
                 -- generated/index columns continue to work without teaching
                 -- SQLite how to decompress zstd.
                 CREATE TABLE IF NOT EXISTS content_payloads (
-                    hash          TEXT PRIMARY KEY,
-                    codec         TEXT NOT NULL CHECK (codec = 'zstd'),
+                    hash          BLOB PRIMARY KEY
+                                  CHECK (typeof(hash) = 'blob' AND length(hash) = 32),
                     original_size INTEGER NOT NULL,
                     data          BLOB NOT NULL,
                     ref_count     INTEGER NOT NULL DEFAULT 0 CHECK (ref_count >= 0)
@@ -972,8 +902,16 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     created_at               INTEGER NOT NULL,
                     started_at               INTEGER,
                     ended_at                 INTEGER,
+                    created_subus_ns         INTEGER NOT NULL DEFAULT 0,
+                    started_subus_ns         INTEGER NOT NULL DEFAULT 0,
+                    ended_subus_ns           INTEGER NOT NULL DEFAULT 0,
+                    origin                   TEXT NOT NULL,
+                    status_detail            TEXT,
+                    final_result             TEXT,
+                    result_payload_hash      BLOB,
+                    emitted_span_ids         TEXT,
                     data                     TEXT NOT NULL,
-                    data_payload_hash        TEXT
+                    data_payload_hash        BLOB
                 );
                 CREATE INDEX IF NOT EXISTS idx_turns_session
                     ON turns(session_id, created_at);
@@ -992,7 +930,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 CREATE TABLE IF NOT EXISTS steps (
                     id         TEXT PRIMARY KEY,
                     data       TEXT NOT NULL,
-                    data_payload_hash TEXT,
+                    data_payload_hash BLOB,
                     turn_id    TEXT GENERATED ALWAYS AS (json_extract(data, '$.turn_id')) VIRTUAL,
                     started_at TEXT GENERATED ALWAYS AS (json_extract(data, '$.started_at')) VIRTUAL,
                     ended_at   TEXT GENERATED ALWAYS AS (json_extract(data, '$.ended_at')) VIRTUAL
@@ -1008,7 +946,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 CREATE TABLE IF NOT EXISTS spans (
                     id         TEXT PRIMARY KEY,
                     data       TEXT NOT NULL,
-                    data_payload_hash TEXT,
+                    data_payload_hash BLOB,
                     step_id    TEXT GENERATED ALWAYS AS (json_extract(data, '$.step_id')) VIRTUAL,
                     started_at TEXT GENERATED ALWAYS AS (json_extract(data, '$.started_at')) VIRTUAL,
                     ended_at   TEXT GENERATED ALWAYS AS (json_extract(data, '$.ended_at')) VIRTUAL
@@ -1022,7 +960,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     span_id         TEXT    NOT NULL,
                     seq             INTEGER NOT NULL,
                     data            TEXT    NOT NULL,
-                    data_payload_hash TEXT,
+                    data_payload_hash BLOB,
                     PRIMARY KEY (span_id, seq)
                 );
 
@@ -1035,7 +973,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 CREATE TABLE IF NOT EXISTS llm_tool_sets (
                     hash            TEXT    PRIMARY KEY,
                     data            TEXT    NOT NULL,
-                    data_payload_hash TEXT
+                    data_payload_hash BLOB
                 );
 
                 CREATE TABLE IF NOT EXISTS cron_jobs (
@@ -1065,7 +1003,6 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     builtin         INTEGER NOT NULL DEFAULT 0,
                     data            TEXT    NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_cron_jobs_due ON cron_jobs(status, next_trigger_at);
 
                 CREATE TABLE IF NOT EXISTS cron_executions (
                     id                  TEXT    PRIMARY KEY,
@@ -1132,7 +1069,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     mime_type         TEXT NOT NULL,
                     size              INTEGER NOT NULL,
                     uploader_identity TEXT,
-                    read_token        TEXT,
+                    read_token        TEXT NOT NULL,
                     created_at        INTEGER NOT NULL,
                     last_accessed_at  INTEGER NOT NULL
                 );
@@ -1234,8 +1171,8 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     position       INTEGER NOT NULL,
                     size           TEXT    NOT NULL,
                     -- Comma-separated grid sizes the card implements; the ⤢
-                    -- cycle stays inside this set. Empty falls back to [size].
-                    sizes          TEXT    NOT NULL DEFAULT '',
+                    -- cycle stays inside this set.
+                    sizes          TEXT    NOT NULL CHECK (sizes <> ''),
                     -- Whether the card declares a maximized layout (⛶).
                     maximize       INTEGER NOT NULL DEFAULT 0,
                     enabled        INTEGER NOT NULL DEFAULT 1,
@@ -1281,19 +1218,10 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     -- plan, where every `cost_records.cost_usd` is 0.
                     daily_budget_tokens INTEGER,
                     -- How many runs this board may start on its own by
-                    -- promoting Todo cards. NULL on a row written before
-                    -- the column existed, and resolved on the way out to
-                    -- `DEFAULT_MAX_PARALLEL_ISSUE_RUNS` rather than to a SQL
-                    -- default that would be the number's second home.
-                    max_parallel_issue_runs INTEGER,
-                    -- Whether this board's agents may land a card's branch
-                    -- in the repository's own checkout, through
-                    -- `IssueMerge`. NULL resolves to
-                    -- `DEFAULT_AGENTS_MAY_MERGE`, for the reason above.
-                    agents_may_merge INTEGER,
-                    -- Last time a scheduling rule changed; ordinary metadata
-                    -- edits leave it untouched.
-                    rules_changed_at INTEGER,
+                    -- promoting Todo cards.
+                    max_parallel_issue_runs INTEGER NOT NULL,
+                    agents_may_merge INTEGER NOT NULL,
+                    rules_changed_at INTEGER NOT NULL,
                     archived_at INTEGER,
                     created_at  INTEGER NOT NULL,
                     updated_at  INTEGER NOT NULL
@@ -1434,6 +1362,8 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 CREATE INDEX IF NOT EXISTS idx_issue_runs_unsettled
                     ON issue_runs(created_at) WHERE settled_at IS NULL;
                 -- The per-issue execution log, newest attempt first.
+                CREATE INDEX IF NOT EXISTS idx_issue_runs_attempt
+                    ON issue_runs(issue_id, attempt);
                 CREATE INDEX IF NOT EXISTS idx_issue_runs_log
                     ON issue_runs(issue_id, created_at DESC);
                 -- The issue timeline: comments and system events in one
@@ -1470,7 +1400,30 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 -- The project-wide activity feed, derived from this same
                 -- table rather than stored a second time.
                 CREATE INDEX IF NOT EXISTS idx_issue_events_feed
-                    ON issue_events(project_id, created_at DESC);",
+                    ON issue_events(project_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS event_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
+                    producer TEXT NOT NULL CHECK (length(trim(producer)) > 0),
+                    dedup_key TEXT NOT NULL CHECK (length(trim(dedup_key)) > 0),
+                    kind TEXT NOT NULL CHECK (length(trim(kind)) > 0),
+                    schema_version INTEGER NOT NULL CHECK (schema_version > 0),
+                    subject_kind TEXT NOT NULL CHECK (length(trim(subject_kind)) > 0),
+                    subject_id TEXT NOT NULL CHECK (length(trim(subject_id)) > 0),
+                    cause_id TEXT,
+                    occurred_at INTEGER NOT NULL,
+                    payload TEXT NOT NULL CHECK (json_valid(payload)),
+                    UNIQUE (scope, producer, dedup_key)
+                );
+                CREATE TABLE IF NOT EXISTS event_checkpoints (
+                    scope TEXT NOT NULL,
+                    consumer TEXT NOT NULL CHECK (length(trim(consumer)) > 0),
+                    subscription_version INTEGER NOT NULL CHECK (subscription_version > 0),
+                    position INTEGER NOT NULL CHECK (position > 0),
+                    PRIMARY KEY (scope, consumer, subscription_version)
+                );",
     )
     .map_err(|e| anyhow::anyhow!("failed to initialize sqlite schema: {e}"))?;
 
@@ -1479,6 +1432,11 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
     for migration in ADD_COLUMNS {
         migration.apply(conn)?;
     }
+    conn.prepare(&format!(
+        "SELECT {} FROM sessions LIMIT 0",
+        session::SESSION_COLUMNS
+    ))
+    .map_err(|e| anyhow::anyhow!("invalid session schema, expected split session rows: {e}"))?;
     payload::install_refcount_triggers(conn)?;
 
     // Views, indexes, and triggers are installed after migrations so future
@@ -1504,11 +1462,17 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
          CREATE VIEW IF NOT EXISTS turns_read AS
          SELECT t.id, t.session_id, t.parent_turn_id, t.kind, t.status_kind,
                 t.created_at, t.started_at, t.ended_at,
+                t.created_subus_ns, t.started_subus_ns, t.ended_subus_ns,
+                t.origin, t.status_detail, t.emitted_span_ids,
+                CASE WHEN t.result_payload_hash IS NULL
+                     THEN t.final_result ELSE result.data END AS final_result,
+                t.result_payload_hash,
                 CASE WHEN t.data_payload_hash IS NULL
                      THEN t.data ELSE cp.data END AS data,
                 t.data_payload_hash
            FROM turns t
-           LEFT JOIN content_payloads cp ON cp.hash = t.data_payload_hash;
+           LEFT JOIN content_payloads cp ON cp.hash = t.data_payload_hash
+           LEFT JOIN content_payloads result ON result.hash = t.result_payload_hash;
 
          CREATE VIEW IF NOT EXISTS steps_read AS
          SELECT s.id,
@@ -1541,6 +1505,15 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 s.data_payload_hash
            FROM llm_tool_sets s
            LEFT JOIN content_payloads cp ON cp.hash = s.data_payload_hash;
+
+         CREATE INDEX IF NOT EXISTS idx_event_log_scope
+             ON event_log(scope, seq);
+         CREATE INDEX IF NOT EXISTS idx_event_log_subject
+             ON event_log(scope, subject_kind, subject_id, seq);
+         CREATE TRIGGER IF NOT EXISTS event_log_no_update BEFORE UPDATE ON event_log
+             BEGIN SELECT RAISE(ABORT, 'event_log is append-only'); END;
+         CREATE TRIGGER IF NOT EXISTS event_log_no_delete BEFORE DELETE ON event_log
+             BEGIN SELECT RAISE(ABORT, 'event_log is append-only'); END;
 
          CREATE INDEX IF NOT EXISTS idx_sessions_folder
              ON sessions(folder_id) WHERE folder_id IS NOT NULL;
@@ -1595,8 +1568,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
          -- The other half of the budget gate's membership test: every
          -- session whose trigger names the board, which is what brings a
          -- board-bound cron fire — and every subagent of one — inside the
-         -- ceiling. Kept after the migration loop so the generated column may
-         -- be introduced additively in a future schema revision.
+         -- ceiling.
          CREATE INDEX IF NOT EXISTS idx_sessions_project
              ON sessions(project_id) WHERE project_id IS NOT NULL;
          -- Serves the budget gate: one board's run sessions, which the
@@ -1651,9 +1623,10 @@ mod tests {
         // Ask enough connections to cover the pool: a hook that fires only for
         // the first one would pass a single-connection check.
         for _ in 0..POOL_SIZE * 2 {
-            let (journal_mode, busy_timeout, synchronous, journal_size_limit) = pool
+            let (page_size, journal_mode, busy_timeout, synchronous, journal_size_limit) = pool
                 .interact("test.pragmas", |conn| {
                     Ok((
+                        conn.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))?,
                         conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))?,
                         conn.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))?,
                         conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?,
@@ -1662,6 +1635,7 @@ mod tests {
                 })
                 .await
                 .expect("read pragmas");
+            assert_eq!(page_size, DB_PAGE_SIZE);
             assert_eq!(journal_mode, "wal");
             assert_eq!(busy_timeout, BUSY_TIMEOUT.as_millis() as i64);
             assert_eq!(synchronous, 1, "NORMAL");

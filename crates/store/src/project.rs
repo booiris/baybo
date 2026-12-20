@@ -1,14 +1,40 @@
 //! Persistence interface for kanban projects and the issues on their board.
 
 use async_trait::async_trait;
+use baybo_model::event_log::EventSubject;
 use baybo_model::{AgentProfileId, IssueEventId, IssueId, IssueRunId, ProjectId, SessionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::StorageError;
+use crate::event_log::domain_events;
 
 pub type Result<T> = std::result::Result<T, StorageError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueRunOutcome {
+    Done,
+    Failed,
+    Cancelled,
+}
+
+pub fn issue_run_subject(run_id: &IssueRunId) -> EventSubject {
+    EventSubject::new("issue_run", run_id)
+}
+
+domain_events! {
+    "project", issue_run_subject(run_id) {
+        IssueRunSettled(version = 1) {
+            project_id: ProjectId,
+            issue_id: IssueId,
+            run_id: IssueRunId,
+            timeline_id: IssueEventId,
+            outcome: IssueRunOutcome,
+        }
+    }
+}
 
 /// Which column an issue sits in. The set is fixed: entering
 /// [`IssueStatus::InProgress`] is the single execution trigger, so a
@@ -101,19 +127,10 @@ impl IssuePriority {
 }
 
 /// How many runs a board starts on its own before it waits for one to end.
-///
-/// The single home for the number: the `projects.max_parallel_issue_runs` column
-/// is nullable with no SQL default, so a row that predates it resolves
-/// here instead of at a second literal the DDL would have to keep in step.
 pub const DEFAULT_MAX_PARALLEL_ISSUE_RUNS: usize = 3;
 
 /// Whether a board's agents may land their own branches in the repository's
 /// own checkout.
-///
-/// Off unless a board says otherwise, for the same reason the ceiling above
-/// resolves here: the `projects.agents_may_merge` column is nullable with no
-/// SQL default, so a row written before it existed answers here rather than
-/// at a second literal in the DDL.
 ///
 /// **Advisory in the `false` direction.** A run carries `Bash` and a
 /// writable checkout, and `git merge` is not a destructive command, so a
@@ -142,17 +159,9 @@ pub struct ProjectRow {
     /// How many runs this board may start **on its own** at once, by
     /// promoting Todo cards into In Progress. `0` turns the driver off and
     /// leaves promotion to whoever drags the card.
-    ///
-    /// Not `Option`: every board has an answer, and a row written before
-    /// the column existed resolves to [`DEFAULT_MAX_PARALLEL_ISSUE_RUNS`] at the
-    /// storage edge rather than making every reader decide again.
     pub max_parallel_issue_runs: usize,
     /// Whether this board's agents may merge a card's branch into the
     /// repository's own checkout, through `IssueMerge`.
-    ///
-    /// Not `Option`, for [`ProjectRow::max_parallel_issue_runs`]'s reason: a
-    /// row written before the column existed resolves to
-    /// [`DEFAULT_AGENTS_MAY_MERGE`] at the storage edge.
     pub agents_may_merge: bool,
     /// When an operator last changed a **rule** this board schedules by:
     /// either ceiling, [`Self::max_parallel_issue_runs`],
@@ -172,12 +181,6 @@ pub struct ProjectRow {
     /// decide something about all of them, and, because that guard's ask cap
     /// counted from the same mark, each save minting the quota to do it
     /// again.
-    ///
-    /// Not `Option`, for [`Self::max_parallel_issue_runs`]'s reason: a row
-    /// written before the column existed resolves to its `created_at` at the
-    /// storage edge. A board is older than anything that ever ran on it, so
-    /// a board whose rules never changed is exactly a board this re-opens
-    /// nothing on.
     pub rules_changed_at: DateTime<Utc>,
     /// Soft archive. There is no hard delete in any production path.
     pub archived_at: Option<DateTime<Utc>>,
@@ -426,11 +429,7 @@ pub enum IssueEventBody {
     /// Said by a person or an agent. The only entry a human writes.
     Comment {
         text: String,
-        /// Files hung on this comment. `#[serde(default)]` is not
-        /// decoration: `event_from_raw` turns any failed deserialize into a
-        /// hard error and the timeline query collects into one `Result`, so
-        /// a body written before this field existed would take out the whole
-        /// card's timeline, brief and board feed — not just its own row.
+        /// Comments without files omit this field on write.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<IssueAttachment>,
     },
@@ -535,15 +534,8 @@ pub enum IssueEventBody {
     /// the prompt is answered, so the card shows work that is *waiting on
     /// a person* rather than work that has mysteriously stopped.
     ApprovalRequested {
-        /// The ask's id. Entries written before the rename carry `call_id`.
-        #[serde(alias = "call_id")]
         ask_id: baybo_model::human_ask::AskId,
-        /// Which run is parked, by its attempt number — the same address
-        /// the execution log uses. Absent on entries written before the
-        /// card started recording it, and on a prompt raised outside any
-        /// run; the card says "a tool is waiting" either way, and inventing
-        /// an attempt would be worse than not naming one.
-        #[serde(default)]
+        /// Absent for prompts raised outside a run.
         attempt: Option<i64>,
         /// The tool whose call is blocked.
         tool: String,
@@ -555,13 +547,9 @@ pub enum IssueEventBody {
     /// is abandoned with its run, and a card that stops explaining itself at
     /// the prompt is the worst version of this feature.
     ApprovalResolved {
-        #[serde(alias = "call_id")]
         ask_id: baybo_model::human_ask::AskId,
         decision: baybo_model::ApprovalDecision,
         /// *How* it resolved — a decision, a timeout, an abandoned prompt.
-        /// Defaulted so entries written before the distinction existed read
-        /// as answered.
-        #[serde(default)]
         resolution: baybo_model::ApprovalResolution,
     },
     /// Every non-cancelled child in one of this issue's stages reached
@@ -867,6 +855,8 @@ pub trait ProjectStore: Send + Sync {
 
     async fn set_issue_branch(&self, id: &IssueId, branch: &str) -> Result<bool>;
 
+    async fn run_by_attempt(&self, issue: &IssueId, attempt: i64) -> Result<Option<IssueRunRow>>;
+
     async fn list_runs(&self, issue: &IssueId) -> Result<Vec<IssueRunRow>>;
 
     /// What each of an issue's runs spent. Derived from `cost_records`
@@ -1092,10 +1082,16 @@ impl RunStatus {
     /// Whether this run is finished. Unsettled runs hold the per-issue
     /// dedupe slot and are what the boot sweep picks up.
     pub fn is_settled(self) -> bool {
-        matches!(
-            self,
-            RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled
-        )
+        self.outcome().is_some()
+    }
+
+    pub fn outcome(self) -> Option<IssueRunOutcome> {
+        match self {
+            Self::Held | Self::Queued | Self::Running => None,
+            Self::Done => Some(IssueRunOutcome::Done),
+            Self::Failed => Some(IssueRunOutcome::Failed),
+            Self::Cancelled => Some(IssueRunOutcome::Cancelled),
+        }
     }
 }
 
@@ -1331,29 +1327,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn approval_entries_stored_under_call_id_still_read() {
-        let requested: IssueEventBody = serde_json::from_value(serde_json::json!({
-            "kind": "approval_requested",
-            "call_id": "c1",
-            "tool": "Bash",
-            "summary": "ls",
-        }))
-        .expect("old approval_requested row");
+    fn only_terminal_runs_have_settlement_outcomes() {
+        for status in [RunStatus::Held, RunStatus::Queued, RunStatus::Running] {
+            assert_eq!(status.outcome(), None);
+        }
+        for (status, outcome) in [
+            (RunStatus::Done, IssueRunOutcome::Done),
+            (RunStatus::Failed, IssueRunOutcome::Failed),
+            (RunStatus::Cancelled, IssueRunOutcome::Cancelled),
+        ] {
+            assert_eq!(status.outcome(), Some(outcome));
+        }
+    }
+
+    #[test]
+    fn comment_without_attachments_round_trips() {
+        let comment = IssueEventBody::Comment {
+            text: "note".into(),
+            attachments: vec![],
+        };
+        let body = serde_json::to_value(&comment).unwrap();
+        assert!(body.get("attachments").is_none());
         assert!(
-            matches!(requested, IssueEventBody::ApprovalRequested { ask_id, .. } if ask_id == "c1")
-        );
-        let resolved: IssueEventBody = serde_json::from_value(serde_json::json!({
-            "kind": "approval_resolved",
-            "call_id": "c1",
-            "decision": "approve",
-        }))
-        .expect("old approval_resolved row");
-        assert!(
-            matches!(&resolved, IssueEventBody::ApprovalResolved { ask_id, .. } if ask_id == "c1")
-        );
-        assert_eq!(
-            serde_json::to_value(&resolved).expect("serialize")["ask_id"],
-            "c1"
+            matches!(serde_json::from_value::<IssueEventBody>(body).unwrap(), IssueEventBody::Comment { attachments, .. } if attachments.is_empty())
         );
     }
 

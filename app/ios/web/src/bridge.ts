@@ -3,7 +3,7 @@
 // back through `window.webkit.messageHandlers.baybo.postMessage`. In a plain
 // dev browser (no window.webkit) outbound posts degrade to console.log stubs.
 
-import type { OutlineEntry, PersistedState, WireAttachment } from "./types";
+import type { OutlineEntry, PersistedState, ToolCallDetail, WireAttachment } from "./types";
 import {
   HTML_PREVIEW_COLLAPSE_EVENT,
   HTML_PREVIEW_DRAG_BEGIN_EVENT,
@@ -40,6 +40,7 @@ export type UserSentPayload = {
   msgId: string;
   text: string;
   attachments: WireAttachment[];
+  automatic?: boolean;
 };
 
 type BlobResultPayload = {
@@ -160,6 +161,7 @@ declare global {
     webkit?: {
       messageHandlers?: {
         baybo?: { postMessage(message: unknown): void };
+        toolCallDetail?: { postMessage(message: unknown): Promise<string> };
         /// The deck shell's handler (src/deck/bridge.ts) — declared here
         /// because a global interface may only be declared once per shape.
         deck?: { postMessage(message: unknown): void };
@@ -171,6 +173,20 @@ declare global {
 const native = window.webkit?.messageHandlers?.baybo;
 
 export const hasNativeBridge = native !== undefined;
+
+export async function fetchToolCall(
+  sessionId: string, callId: string, messageOrdinal: number, resultOrdinal?: number,
+): Promise<ToolCallDetail> {
+  const handler = window.webkit?.messageHandlers?.toolCallDetail;
+  if (!handler) throw new Error("No tool lookup");
+  const json = await handler.postMessage({ sessionId, callId, messageOrdinal, resultOrdinal: resultOrdinal ?? null });
+  const detail: ToolCallDetail = JSON.parse(json);
+  if (detail.call_id !== callId || detail.input === undefined || typeof detail.tool !== "string" ||
+    (resultOrdinal !== undefined && typeof detail.result?.output !== "string")) {
+    throw new Error("Invalid tool detail");
+  }
+  return detail;
+}
 
 let nativeTargetId: string | null = null;
 
@@ -396,15 +412,6 @@ export function postSubagents(present: boolean): void {
   postSafe({ type: "subagents", present });
 }
 
-/// The composer's send button is native and flips to a stop affordance while a
-/// turn is in flight. The webview is the single source of truth for turn state
-/// (SubscribeState reconstruction, the finalization-race handling), so it mirrors
-/// the run state over; a `/stop` tap comes back as an ordinary chat send native
-/// side. Fire-and-forget; native dedups.
-export function postRunState(running: boolean): void {
-  postSafe({ type: "runState", running });
-}
-
 /// An iframe expanded over the transcript needs native chrome out of its way.
 /// Only the trusted main frame can reach the native handler; the sandboxed
 /// preview subframe is rejected by TranscriptBridge's main-frame gate.
@@ -433,8 +440,16 @@ export function copyText(text: string): void {
 /// — images take this path; non-image files take `previewFile` (QuickLook). Name
 /// + mime ride along so the viewer's share sheet can hand over the file under its
 /// real name (an agent image usually carries no name; the mime derives one).
-export function viewImage(blobId: string, filename: string, mimeType: string): void {
-  postSafe({ type: "viewImage", blobId, filename, mimeType });
+export function viewImage(images: WireAttachment[], selected: number): void {
+  postSafe({
+    type: "viewImage",
+    selected,
+    images: images.map(({ blob_id, filename, mime_type }) => ({
+      blobId: blob_id,
+      filename: filename ?? "",
+      mimeType: mime_type,
+    })),
+  });
 }
 
 // History fetches are fire-and-forget from Web's perspective: native calls the

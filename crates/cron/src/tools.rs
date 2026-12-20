@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use crate::{CronError, CronJobPatch, CronSchedule, CronScheduler, NewCronJob};
 use async_trait::async_trait;
-use baybo_model::SessionId;
+use baybo_model::{CronPreflight, SessionId};
 use baybo_tools::{
-    Tool, ToolConcurrency, ToolContext, ToolError, ToolManifest, ToolOutput, ToolTriggerScope,
+    PreExecuteAsk, PreExecuteCheck, ResourceAccess, Tool, ToolConcurrency, ToolContext, ToolError,
+    ToolManifest, ToolOutput, ToolTriggerScope,
 };
 use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -173,6 +174,39 @@ impl Tool for CronReportNothingTool {
 // CronCreate
 // ---------------------------------------------------------------------------
 
+fn preflight_schema() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "description": "Optional Bash check for recurring jobs. Exit 10 skips this slot without starting an agent. Exit 0 passes stdout to the agent. Errors also start the agent. Runs directly on the gateway host with its filesystem and network access. Requires explicit approval. Omit or use null to leave unchanged.",
+        "additionalProperties": false,
+        "properties": {
+            "command": {"type":"string", "description":"Bash command, e.g. bash scripts/check.sh. Do not include secrets."},
+            "workdir": {"type":["string","null"], "description":"Working directory relative to work/ (default work/)."},
+            "secret_env": {"type":"array","items":{"type":"string"},"description":"User Vault names to inject as environment variables on each run. Discover names with SecretList or SecretCheck. Never pass values. Include all required names when replacing a check, or [] for none."},
+            "timeout_seconds": {"type":"integer","minimum":1,"maximum":CronPreflight::MAX_TIMEOUT_SECONDS,"default":CronPreflight::default_timeout()}
+        },
+        "required":["command"]
+    })
+}
+
+fn preflight_approval(params: &Value) -> Option<PreExecuteAsk> {
+    let check: CronPreflight = serde_json::from_value(params.get("preflight")?.clone()).ok()?;
+    let mut accesses = vec![ResourceAccess::ExecCommand {
+        command: check.command,
+    }];
+    if !check.secret_env.is_empty() {
+        accesses.push(ResourceAccess::Env {
+            vars: check.secret_env,
+        });
+    }
+    Some(PreExecuteAsk {
+        description: Some("Allow this recurring Bash preflight to run directly on the gateway host without a sandbox? Each run reloads referenced scripts and grants them access to the listed Vault secrets. Exit 10 suppresses the run.".into()),
+        params_preview: Some(params["preflight"].to_string()),
+        accesses,
+        cacheable: false,
+    })
+}
+
 struct CronCreateTool {
     scheduler: Arc<CronScheduler>,
 }
@@ -185,6 +219,7 @@ impl CronCreateTool {
 
 #[derive(Debug, Deserialize)]
 struct CreateParams {
+    preflight: Option<CronPreflight>,
     #[serde(default)]
     schedule: Option<String>,
     #[serde(default)]
@@ -196,6 +231,20 @@ struct CreateParams {
 
 #[async_trait]
 impl Tool for CronCreateTool {
+    // Arguments become durable job config and may also appear in the approval UI.
+    fn reveal_secret_params(&self) -> bool {
+        false
+    }
+
+    async fn pre_execute_ask(
+        &self,
+        params: &Value,
+        _ctx: &ToolContext,
+        _check: PreExecuteCheck,
+    ) -> Option<PreExecuteAsk> {
+        preflight_approval(params)
+    }
+
     fn name(&self) -> &str {
         "CronCreate"
     }
@@ -221,6 +270,7 @@ impl Tool for CronCreateTool {
                     "type": "string",
                     "description": r#"The instruction to execute when the job fires. Each fire runs in a fresh session with NO memory of this conversation, and the text is handed to the agent as a task to perform — NOT as a message from the user. Write it as a self-contained, imperative instruction describing what to DO, and inline every detail the task needs (names, topics, recipients, output format), since nothing from the current chat carries over. When the user wants something said or sent, phrase it as an action rather than the bare words: e.g. for "say hi to me in a minute" use "Send the user a greeting: hi" — NOT "hi" on its own, which the fire would misread as the user greeting the agent."#
                 },
+                "preflight": preflight_schema(),
                 "schedule": {
                     "type": "string",
                     "description": "Recurring cron expression evaluated in `timezone`. Supply exactly one non-empty value across `schedule` and `at`; use an empty string for the unused field when the strict schema materializes both."
@@ -267,6 +317,7 @@ impl Tool for CronCreateTool {
         let job = self
             .scheduler
             .create_job(NewCronJob {
+                preflight: p.preflight,
                 user_id: ctx.user.id.clone(),
                 channel: ctx.user.channel.clone(),
                 title: p.title,
@@ -289,6 +340,7 @@ impl Tool for CronCreateTool {
             "id": job.id,
             "title": job.title,
             "schedule": job.schedule.display(),
+            "preflight": job.preflight,
             "timezone": job.timezone,
             "next_trigger_at": job.format_time_opt(job.next_trigger_at),
         })))
@@ -335,6 +387,9 @@ impl CronUpdateTool {
 
 #[derive(Debug, Deserialize)]
 struct UpdateParams {
+    preflight: Option<CronPreflight>,
+    #[serde(default)]
+    clear_preflight: bool,
     id: String,
     #[serde(default)]
     title: Option<String>,
@@ -372,9 +427,10 @@ const NOT_FOUND_HINT: &str = "it is either unknown or in the recycle bin — a d
 /// system failure from another.
 fn cron_tool_error(e: CronError) -> ToolError {
     match e {
-        CronError::InvalidSchedule(_) | CronError::EmptyUpdate(_) | CronError::BlankPrompt => {
-            ToolError::InvalidParams(e.to_string())
-        }
+        CronError::InvalidPreflight(_)
+        | CronError::InvalidSchedule(_)
+        | CronError::EmptyUpdate(_)
+        | CronError::BlankPrompt => ToolError::InvalidParams(e.to_string()),
         not_found @ CronError::NotFound(_) => {
             ToolError::Execution(format!("{not_found}: {NOT_FOUND_HINT}"))
         }
@@ -384,6 +440,20 @@ fn cron_tool_error(e: CronError) -> ToolError {
 
 #[async_trait]
 impl Tool for CronUpdateTool {
+    // Arguments become durable job config and may also appear in the approval UI.
+    fn reveal_secret_params(&self) -> bool {
+        false
+    }
+
+    async fn pre_execute_ask(
+        &self,
+        params: &Value,
+        _ctx: &ToolContext,
+        _check: PreExecuteCheck,
+    ) -> Option<PreExecuteAsk> {
+        preflight_approval(params)
+    }
+
     fn name(&self) -> &str {
         "CronUpdate"
     }
@@ -408,6 +478,11 @@ impl Tool for CronUpdateTool {
                 "prompt": {
                     "type": "string",
                     "description": "New instruction to execute when the job fires. Omit it, or use an empty string under a strict schema, to keep the current one. Same rules as CronCreate's `prompt`."
+                },
+                "preflight": preflight_schema(),
+                "clear_preflight": {
+                    "type": "boolean",
+                    "description": "Set true only to remove the existing check, including when switching to a one-shot. Otherwise use false."
                 },
                 "schedule": {
                     "type": "string",
@@ -437,6 +512,15 @@ impl Tool for CronUpdateTool {
     async fn execute(&self, params: Value, _ctx: &ToolContext) -> baybo_tools::Result<ToolOutput> {
         let p: UpdateParams =
             serde_json::from_value(params).map_err(|e| ToolError::InvalidParams(e.to_string()))?;
+        let preflight = match (p.clear_preflight, p.preflight) {
+            (true, Some(_)) => {
+                return Err(ToolError::InvalidParams(
+                    "cannot set and clear preflight in one update".into(),
+                ));
+            }
+            (true, None) => Some(None),
+            (false, check) => check.map(Some),
+        };
 
         let current = self
             .scheduler
@@ -465,6 +549,7 @@ impl Tool for CronUpdateTool {
             .update_job(
                 &p.id,
                 CronJobPatch {
+                    preflight,
                     title: set_field(p.title),
                     prompt: set_field(p.prompt),
                     schedule,
@@ -479,6 +564,7 @@ impl Tool for CronUpdateTool {
             "title": job.title,
             "prompt": job.prompt,
             "schedule": job.schedule.display(),
+            "preflight": job.preflight,
             "timezone": job.timezone,
             "status": job.status.as_str(),
             "next_trigger_at": job.format_time_opt(job.next_trigger_at),
@@ -722,6 +808,7 @@ impl Tool for CronListTool {
                     "id": j.id,
                     "title": j.display_title(),
                     "schedule": j.schedule.display(),
+                    "preflight": j.preflight,
                     "status": j.status.as_str(),
                     "timezone": j.timezone,
                     "next_trigger_at": j.format_time_opt(j.next_trigger_at),
@@ -739,7 +826,7 @@ mod tests {
     use super::*;
     use crate::shutdown::NeverShutdown;
     use crate::test_support::InMemoryCronStore;
-    use baybo_model::{CronStatus, TriggerSource};
+    use baybo_model::{CronStatus, CronTrigger, TriggerSource};
     use tokio::sync::mpsc;
 
     fn create_tool(scheduler: Arc<CronScheduler>) -> CronCreateTool {
@@ -811,6 +898,7 @@ mod tests {
     async fn recurring_job(scheduler: &CronScheduler) -> String {
         scheduler
             .create_job(NewCronJob {
+                preflight: None,
                 user_id: "u1".to_string(),
                 channel: baybo_model::ChannelType::tui(),
                 title: "test job".to_string(),
@@ -830,6 +918,72 @@ mod tests {
             ToolOutput::Json(v) => v,
             other => panic!("expected json output, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn bash_preflight_requires_fresh_approval_and_can_be_cleared() {
+        let (scheduler, _rx) = test_scheduler();
+        let tool = create_tool(Arc::clone(&scheduler));
+        let ctx = ToolContext::for_test();
+        let params = json!({"title":"watch","schedule":"* * * * *","timezone":"UTC","prompt":"review","preflight":{"command":"bash check.sh"}});
+        assert!(!tool.reveal_secret_params());
+        let ask = tool
+            .pre_execute_ask(&params, &ctx, PreExecuteCheck::Evaluate)
+            .await
+            .unwrap();
+        assert!(!ask.cacheable);
+        assert_eq!(
+            ask.accesses,
+            vec![ResourceAccess::ExecCommand {
+                command: "bash check.sh".into()
+            }]
+        );
+        let created = json_output(tool.execute(params, &ctx).await.unwrap());
+        let id = &created["id"];
+        let edit = update_tool(Arc::clone(&scheduler));
+        assert!(!edit.reveal_secret_params());
+        let params =
+            json!({"id":id,"preflight":{"command":"exit 10","secret_env":["WATCH_TOKEN"]}});
+        let ask = edit
+            .pre_execute_ask(&params, &ctx, PreExecuteCheck::Evaluate)
+            .await
+            .unwrap();
+        assert!(!ask.cacheable);
+        assert_eq!(
+            ask.accesses,
+            vec![
+                ResourceAccess::ExecCommand {
+                    command: "exit 10".into()
+                },
+                ResourceAccess::Env {
+                    vars: vec!["WATCH_TOKEN".into()]
+                },
+            ]
+        );
+        update(&scheduler, params).await.unwrap();
+        let unchanged = update(
+            &scheduler,
+            json!({"id":id,"title":"new","preflight":null,"clear_preflight":false}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unchanged["preflight"]["command"], "exit 10");
+        assert_eq!(unchanged["preflight"]["secret_env"], json!(["WATCH_TOKEN"]));
+        assert!(
+            update(
+                &scheduler,
+                json!({"id":id,"preflight":{"command":"exit 0"},"clear_preflight":true})
+            )
+            .await
+            .is_err()
+        );
+        let cleared = update(
+            &scheduler,
+            json!({"id":id,"preflight":null,"clear_preflight":true}),
+        )
+        .await
+        .unwrap();
+        assert!(cleared["preflight"].is_null());
     }
 
     /// Pause takes a job out of the firing schedule without removing it; resume
@@ -870,6 +1024,7 @@ mod tests {
     async fn job_in_tz(scheduler: &CronScheduler, timezone: &str) -> String {
         scheduler
             .create_job(NewCronJob {
+                preflight: None,
                 user_id: "u1".to_string(),
                 channel: baybo_model::ChannelType::tui(),
                 title: "test job".to_string(),
@@ -1150,13 +1305,13 @@ mod tests {
     fn origin_inherits_through_a_one_shot_fire_workspace() {
         let ctx = ctx_with_trigger(
             "cron-fire-1",
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-1".into(),
                 origin_session_id: Some("sess-user".into()),
                 conversation: false,
                 job_title: None,
                 project_id: None,
-            },
+            }),
         );
         assert_eq!(origin_session(&ctx).as_str(), "sess-user");
     }
@@ -1171,13 +1326,13 @@ mod tests {
     fn origin_is_the_recurring_fire_conversation_the_user_is_in() {
         let ctx = ctx_with_trigger(
             "cron-daily-news",
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-news".into(),
                 origin_session_id: Some("sess-somewhere-else".into()),
                 conversation: true,
                 job_title: Some("Daily news".into()),
                 project_id: None,
-            },
+            }),
         );
         assert_eq!(origin_session(&ctx).as_str(), "cron-daily-news");
     }
@@ -1189,13 +1344,13 @@ mod tests {
     fn origin_falls_back_to_the_fire_session_when_it_has_none() {
         let ctx = ctx_with_trigger(
             "cron-fire-2",
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-legacy".into(),
                 origin_session_id: None,
                 conversation: false,
                 job_title: None,
                 project_id: None,
-            },
+            }),
         );
         assert_eq!(origin_session(&ctx).as_str(), "cron-fire-2");
     }

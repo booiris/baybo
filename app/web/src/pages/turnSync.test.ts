@@ -585,3 +585,13 @@ describe('openLiveTail', () => {
     expect(openLiveTail(rows, 0)).toBe(rows);
   });
 });
+
+it('keeps input and result addresses together through live tool completion', () => {
+  const tab = makeTab();
+  tab.feed(turnStart);
+  tab.feed({ kind: 'tool_started', session_id: SID, call_id: 'c1', tool: 'Bash', message_ordinal: 23, tool_input: { command: "pwd" } });
+  tab.feed({ kind: 'tool_completed', session_id: SID, call_id: 'c1', status: 'ok', summary: 'done', result_ordinal: 25 });
+  expect(tab.views()[SID].transcript[0].steps?.[0]).toMatchObject({
+    toolCallId: 'c1', messageOrdinal: 23, resultOrdinal: 25, toolInput: { command: "pwd" },
+  });
+});

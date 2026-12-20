@@ -12,12 +12,12 @@ import {
   RiArrowDownLine,
   RiArrowLeftLine,
   RiGitMergeLine,
-  RiLoader4Line,
   RiPushpin2Fill,
   RiPushpin2Line,
   RiRefreshLine,
 } from 'react-icons/ri';
 
+import { ProjectLoadState } from './ProjectLoadState';
 import { useAdminClient, useAuth } from '../../api/auth';
 import { atBottom, useHoldBottomEdge } from '../../components/scrollPin';
 import {
@@ -90,20 +90,15 @@ import {
   PRIORITY_TONE,
 } from './issueFields';
 
-const railLabel = 'font-mono text-[0.6rem] font-bold uppercase tracking-[0.12em] text-ink-soft';
+const railLabel = 'text-[11px] font-medium text-ink-soft';
 
 /// The skin a rail value wears once it is pressable. Three of the five rows
 /// set something, and until they looked like this the rail read as a table of
 /// facts with three of its lines secretly controls.
 const railPickerChip =
-  'rounded-md border border-black/30 bg-canvas pl-1.5 pr-0.5 py-[1px] hover:border-black hover:bg-brand/25';
+  'rounded-lg border border-line bg-canvas pl-2 pr-1 py-0.5 hover:bg-hover hover:border-accent/40';
 
-/// The rail's status chip, minus its horizontal padding — the trigger and the
-/// panel's rows need different amounts, and everything else about them has to
-/// match. Same square corner as the priority chip beside it; the tone is the
-/// only thing a status says differently, because it is the one property on
-/// this rail worth reading without stopping to read it.
-const railBox = 'border-2 border-black rounded-md bg-surface px-3 py-2.5';
+const railBox = 'border border-line rounded-2xl bg-surface px-4 py-3';
 
 type CancellationPreview = {
   id: number;
@@ -126,9 +121,9 @@ type CancellationPreview = {
 /// a baseline anybody would choose.
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="flex w-full min-h-[26px] items-center justify-between gap-2.5 py-[2px] font-mono text-[0.68rem]">
+    <div className="flex w-full min-h-8 items-center justify-between gap-2.5 py-0.5 text-[13px]">
       <span className="shrink-0 text-ink-soft">{label}</span>
-      <span className="min-w-0 text-right font-bold break-words">{children}</span>
+      <span className="min-w-0 text-right font-medium break-words">{children}</span>
     </div>
   );
 }
@@ -178,9 +173,9 @@ function RunRow({
   // the second, flush right.
   const meta = duration != null || cost != null || live || run.session_id != null;
   return (
-    <li className="py-1.5 border-b border-black/15 last:border-0 font-mono text-[0.62rem]">
+    <li className="py-1.5 border-b border-line last:border-0 text-[11px]">
       <div className="flex items-center gap-2">
-        <span className="shrink-0 font-bold">#{run.attempt}</span>
+        <span className="shrink-0 font-medium">#{run.attempt}</span>
         {/* Who, then why. One truncation point and one title, because the
             trigger labels run to 25 characters in a 340px rail and two
             competing ellipses would cut the handle first — which is the half
@@ -189,7 +184,7 @@ function RunRow({
           className="min-w-0 flex-1 truncate text-ink-soft"
           title={`@${handle} · ${RUN_TRIGGER_LABEL[run.trigger]}`}
         >
-          <span className="font-bold text-ink">@{handle}</span>{' '}
+          <span className="font-medium text-ink">@{handle}</span>{' '}
           {RUN_TRIGGER_LABEL[run.trigger]}
         </span>
         <span className={`${RUN_CHIP} ${RUN_TONE[run.status]}`}>{run.status}</span>
@@ -212,7 +207,7 @@ function RunRow({
           {live ? (
             <button
               type="button"
-              className="font-bold text-err underline cursor-pointer disabled:opacity-50"
+              className="font-medium text-err underline cursor-pointer disabled:opacity-50"
               disabled={busy}
               onClick={onCancel}
             >
@@ -233,8 +228,8 @@ function RunRow({
               onClick={onRead}
               className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-md border ${
                 open
-                  ? 'border-black bg-brand text-ink'
-                  : 'border-black/40 bg-surface text-info hover:border-black hover:bg-brand hover:text-ink'
+                  ? 'border-line bg-brand text-ink'
+                  : 'border-line bg-surface text-info hover:border-accent/50 hover:bg-brand hover:text-ink'
               }`}
             >
               <RiGitMergeLine aria-hidden />
@@ -250,6 +245,10 @@ export function IssueDetailPage() {
   const { pid, num } = useParams<{ pid: string; num: string }>();
   const projectId = pid ?? '';
   const number = Number(num ?? '');
+  return <IssueDetail key={issuePath(projectId, number)} projectId={projectId} number={number} />;
+}
+
+function IssueDetail({ projectId, number }: { projectId: string; number: number }) {
   const client = useAdminClient();
   const { logout } = useAuth();
   const { toasts, pushToast, dismissToast } = useToasts();
@@ -290,7 +289,6 @@ export function IssueDetailPage() {
   const [refreshKey, setRefreshKey] = useState(0);
   const refreshSerial = useRef(0);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
   const [title, setTitle] = useState('');
   const [saving, setSaving] = useState(false);
   const [showMore, setShowMore] = useState(false);
@@ -322,23 +320,6 @@ export function IssueDetailPage() {
   /// card is the act that reads it, and a refresh is not a second opening.
   const stamped = useRef(false);
 
-  useEffect(() => {
-    stamped.current = false;
-    draftDescription.current = '';
-    descriptionTouched.current = false;
-    // A fresh card is read from its foot again, whatever posture the last one
-    // was left in. This pane is routed, not remounted, so none of this resets
-    // itself — including the unfolded execution log, which would otherwise
-    // open the next card's whole history because somebody read this one's.
-    pinned.current = true;
-    tail.current = '';
-    setNewBelow(false);
-    setAllRuns(false);
-    setOpenAttempt(null);
-    setCancellationPreview(null);
-    setSaving(false);
-  }, [projectId, number]);
-
   // A card opens at the foot of its own history — the newest entries and the
   // composer — rather than at a title you have already read, and stays there
   // as entries land. Before paint, so it lands rather than jumps. A reader in
@@ -348,7 +329,7 @@ export function IssueDetailPage() {
     const signature = `${String(events.length)}|${events.at(-1)?.id ?? ''}`;
     const moved = signature !== tail.current;
     tail.current = signature;
-    if (loading || issue === null) return;
+    if (issue === null) return;
     const box = pane.current;
     if (box === null) return;
     if (pinned.current) {
@@ -357,7 +338,7 @@ export function IssueDetailPage() {
     } else if (moved) {
       setNewBelow(true);
     }
-  }, [loading, issue, events]);
+  }, [issue, events]);
 
   const onPaneScroll = useCallback(() => {
     const box = pane.current;
@@ -399,7 +380,6 @@ export function IssueDetailPage() {
       }
       if (outcome.kind === 'failed') {
         setError(outcome.message);
-        setLoading(false);
         return;
       }
       setIssue(outcome.value);
@@ -428,7 +408,6 @@ export function IssueDetailPage() {
       serverTitle.current = outcome.value.title;
       setTitle((current) => (current === previousTitle ? outcome.value.title : current));
       setError(null);
-      setLoading(false);
       // The stamp rides the tail of a load that actually put the timeline on
       // screen, never the mount. Every early return above is a card the
       // operator has not read, and the cursor is irreversible — a stamp on a
@@ -469,11 +448,6 @@ export function IssueDetailPage() {
 
   useBoardStream(projectId, number, refetch);
 
-  // What the URL asks for right now, readable from inside a promise that was
-  // started before it changed.
-  const currentCard = useRef(`${projectId}:${String(number)}`);
-  currentCard.current = `${projectId}:${String(number)}`;
-
   const apply = useCallback(
     async (body: Parameters<typeof patchIssue>[3]) => {
       const requestedCancellation = body.cancelled;
@@ -490,13 +464,7 @@ export function IssueDetailPage() {
         setError(null);
       }
       setSaving(true);
-      const wrote = `${projectId}:${String(number)}`;
       const outcome = await patchIssue(client, projectId, number, body);
-      // The page does not unmount when the route parameter changes, so a save
-      // for the card you just left can answer while the next one is on screen
-      // — and the row it carries would replace it, leaving the previous card's
-      // title and description sitting at the new card's URL until reload.
-      if (wrote !== `${currentCard.current}`) return;
       setSaving(false);
       if (outcome.kind === 'unauthorized') {
         if (cancellation !== null) {
@@ -747,11 +715,6 @@ export function IssueDetailPage() {
   const adopt = files.adopt;
   const seededFor = files.seededFor;
   const card = `${projectId}:${String(number)}`;
-  // The card the loaded row IS, which is not always the one the URL asks
-  // for: this page does not unmount when the route parameter changes, so
-  // between `#7` becoming `#8` and the fetch answering, `issue` is still
-  // #7. Seeding then would hand #8's draft #7's files, and the save below
-  // would write them onto #8 — a probe caught exactly that.
   const loaded = issue == null ? null : `${issue.project_id}:${String(issue.number)}`;
   useEffect(() => {
     if (issue == null || loaded !== card || seededFor === card) return;
@@ -823,21 +786,16 @@ export function IssueDetailPage() {
     void apply({ blocked_reason: reason });
   }, [apply, blockReason]);
 
-  if (loading) {
-    return (
-      <div className="flex flex-1 items-center justify-center">
-        <RiLoader4Line className="text-3xl text-ink-soft animate-spin" />
-      </div>
-    );
-  }
-
   if (issue === null) {
     return (
-      <div className="p-6">
-        <div className="bg-white border-[3px] border-err text-err rounded-md shadow-brutal-sm px-4 py-3 font-mono text-sm break-words">
-          {error ?? 'Issue not found'}
-        </div>
-      </div>
+      <ProjectLoadState
+        title="Couldn't load this issue"
+        error={error}
+        onRetry={() => {
+          setError(null);
+          refetch();
+        }}
+      />
     );
   }
 
@@ -852,7 +810,7 @@ export function IssueDetailPage() {
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      <header className="h-12 shrink-0 px-4 border-b-2 border-black flex items-center gap-3 bg-canvas">
+      <header className="h-12 shrink-0 px-4 border-b border-line flex items-center gap-3 bg-canvas">
         {/* Back to whichever surface opened this card, not always the
             board: from a maximized stage that was two steps from where the
             operator was, and it dropped that stage's filter on the way. */}
@@ -871,26 +829,26 @@ export function IssueDetailPage() {
             event.preventDefault();
             navigate(-1);
           }}
-          className="inline-flex items-center gap-1 font-mono text-[0.72rem] text-ink-soft hover:text-ink"
+          className="inline-flex items-center gap-1 text-xs text-ink-soft hover:text-ink"
         >
           <RiArrowLeftLine /> {back.label}
         </Link>
-        <span className="shrink-0 border-2 border-black bg-brand/35 rounded px-2 font-mono text-[0.6rem] font-bold uppercase tracking-wider">
+        <span className="shrink-0 border border-line bg-brand/35 rounded px-2 text-[11px] font-medium">
           {COLUMN_LABEL[issue.status]}
         </span>
         {cancelled ? (
-          <span className="shrink-0 border-2 border-black bg-canvas rounded px-2 font-mono text-[0.6rem] font-bold uppercase tracking-wider text-ink-soft">
+          <span className="shrink-0 border border-line bg-canvas rounded px-2 text-[11px] font-medium text-ink-soft">
             Cancelled
           </span>
         ) : null}
-        <span className="shrink-0 font-mono text-[0.85rem] font-bold">#{issue.number}</span>
+        <span className="shrink-0 text-[13px] font-medium">#{issue.number}</span>
         {/* The card opens at the foot of its timeline, which puts the heading
             off-screen — so the header carries the name too. Tracks the editor
             rather than the loaded row, so a title being typed reads the same
             in both places. */}
         <span
           title={title}
-          className={`min-w-0 flex-1 truncate font-mono text-[0.78rem] ${
+          className={`min-w-0 flex-1 truncate text-[13px] ${
             cancelled ? 'line-through text-ink-soft' : ''
           }`}
         >
@@ -910,7 +868,7 @@ export function IssueDetailPage() {
           // The same run-status frame the board card and the team strip
           // read, so the shimmer means one thing everywhere.
           <span
-            className="ml-auto flex items-center gap-2 font-mono text-[0.66rem] text-ink-soft"
+            className="ml-auto flex items-center gap-2 text-xs text-ink-soft"
             title={`run #${live.attempt} · ${RUN_TRIGGER_LABEL[live.trigger]} · ${live.status}`}
           >
             <Avatar
@@ -945,7 +903,7 @@ export function IssueDetailPage() {
           className="flex flex-col flex-1 min-w-0 overflow-y-auto overscroll-none py-5 pl-20 pr-20"
         >
           {error != null ? (
-            <div className="mb-4 bg-white border-2 border-err text-err rounded-md px-3 py-2 font-mono text-[0.78rem] break-words">
+            <div className="mb-4 bg-surface border border-err text-err rounded-md px-3 py-2 text-[13px] break-words">
               {error}
             </div>
           ) : null}
@@ -956,10 +914,10 @@ export function IssueDetailPage() {
               nameless text box — a two-field form where the mockup has a
               document. Both halves now share one read-then-edit gesture, and
               leaving the field is what writes it. */}
-          <h1 className="font-mono text-[1.4rem] font-bold leading-[2rem]">
+          <h1 className="text-[1.4rem] font-medium leading-[2rem]">
             {editingTitle ? (
               <input
-                className="block w-full bg-transparent border-b-2 border-black outline-none font-mono text-[1.4rem] font-bold leading-[2rem]"
+                className="block w-full bg-transparent border-b border-line outline-none text-[1.4rem] font-medium leading-[2rem]"
                 value={title}
                 autoFocus
                 aria-label="Issue title"
@@ -984,7 +942,7 @@ export function IssueDetailPage() {
                 onClick={() => {
                   setEditingTitle(true);
                 }}
-                className={`block w-full text-left border-b-2 border-transparent leading-[2rem] cursor-text underline-offset-4 hover:underline hover:decoration-dashed hover:decoration-black/40 ${
+                className={`block w-full text-left border-b border-transparent leading-[2rem] cursor-text underline-offset-4 hover:underline hover:decoration-dashed hover:decoration-black/40 ${
                   cancelled ? 'line-through text-ink-soft' : ''
                 }`}
               >
@@ -996,17 +954,11 @@ export function IssueDetailPage() {
               </button>
             )}
           </h1>
-          {/* One always-on editor, keyed to the card so opening another
-              one does not inherit this one's document. There is no read mode
-              to swap to any more, which is what every height-jump on this
-              block was: two boxes pretending to be one.
-
-              No minimum height: an empty document is one empty paragraph,
+          {/* No minimum height: an empty document is one empty paragraph,
               which is one line, which is what an empty description should
               look like. `shrink-0` stays — the pane is a flex column and a
               flex item is otherwise free to be squeezed below its content. */}
           <MarkdownEditor
-            key={`${projectId}:${String(issue.number)}`}
             className="mt-1 w-full shrink-0 md-editor"
             initialValue={issue.description}
             plugins={issueRefPlugins}
@@ -1088,7 +1040,7 @@ export function IssueDetailPage() {
             type="button"
             onClick={jumpToLatest}
             title="Jump to the newest entry"
-            className="absolute bottom-32 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 border-2 border-black rounded-md bg-white px-3 py-1.5 font-mono text-[0.62rem] font-bold uppercase tracking-wider shadow-brutal-sm hover:bg-canvas"
+            className="absolute bottom-32 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 border border-line rounded-2xl bg-surface px-3 py-1.5 text-[11px] font-medium shadow-panel hover:bg-canvas"
           >
             <RiArrowDownLine className="text-sm" />
             New activity
@@ -1123,7 +1075,7 @@ export function IssueDetailPage() {
         ) : null}
         </div>
 
-        <aside className="w-[340px] shrink-0 border-l-2 border-black bg-canvas p-3.5 flex flex-col gap-3.5 overflow-y-auto overscroll-none">
+        <aside className="w-[340px] shrink-0 border-l border-line bg-canvas p-3.5 flex flex-col gap-3.5 overflow-y-auto overscroll-none">
           <section className={railBox}>
             <div className="flex items-center gap-2">
               <h2 className={railLabel}>Properties</h2>
@@ -1140,12 +1092,12 @@ export function IssueDetailPage() {
                     setBlockReason('');
                     setShowMore((value) => !value);
                   }}
-                  className="flex h-6 w-6 items-center justify-center rounded-md border-2 border-black bg-surface font-mono text-[0.8rem] font-bold leading-none text-ink cursor-pointer hover:bg-brand disabled:cursor-not-allowed disabled:opacity-50"
+                  className="flex h-6 w-6 items-center justify-center rounded-md border border-line bg-surface text-[13px] font-medium leading-none text-ink cursor-pointer hover:bg-brand disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   ⋯
                 </button>
                 {showMore ? (
-                  <div className="absolute right-0 top-[calc(100%+4px)] z-30 w-[230px] bg-surface border-2 border-black rounded-md shadow-brutal py-1">
+                  <div className="absolute right-0 top-[calc(100%+4px)] z-30 w-[230px] bg-surface border border-line rounded-2xl shadow-panel py-1">
                     {blocking ? (
                       // The reason is asked for in the panel rather than by
                       // `window.prompt`: a browser dialog blocks the page,
@@ -1154,7 +1106,7 @@ export function IssueDetailPage() {
                       <div className="px-3 py-1.5">
                         <label
                           htmlFor="block-reason"
-                          className="block font-mono text-[0.58rem] font-bold uppercase tracking-wider text-ink-soft"
+                          className="block text-[11px] font-medium text-ink-soft"
                         >
                           What is it blocked on?
                         </label>
@@ -1179,14 +1131,14 @@ export function IssueDetailPage() {
                               if (blockReason.trim() !== '') block();
                             }
                           }}
-                          className="mt-1 w-full min-h-[52px] resize-none rounded-md border-2 border-black bg-canvas px-2 py-1 font-sans text-[0.75rem] outline-none"
+                          className="mt-1 w-full min-h-[52px] resize-none rounded-md border border-line bg-canvas px-2 py-1 font-sans text-xs outline-none"
                         />
                         <div className="mt-2 flex gap-2">
                           <button
                             type="button"
                             disabled={blockReason.trim() === ''}
                             onClick={block}
-                            className="border-2 border-black bg-brand text-ink rounded-md px-2 py-0.5 font-mono text-[0.66rem] font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                            className="border border-line bg-brand text-ink rounded-md px-2 py-0.5 text-xs font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                           >
                             Block
                           </button>
@@ -1195,7 +1147,7 @@ export function IssueDetailPage() {
                             onClick={() => {
                               setBlocking(false);
                             }}
-                            className="border-2 border-black bg-surface rounded-md px-2 py-0.5 font-mono text-[0.66rem] cursor-pointer"
+                            className="border border-line bg-surface rounded-md px-2 py-0.5 text-xs cursor-pointer"
                           >
                             Never mind
                           </button>
@@ -1207,7 +1159,7 @@ export function IssueDetailPage() {
                       // under the button, which is where nobody reads it and
                       // where it made two ordinary actions look alarming.
                       <div className="px-3 py-1.5">
-                        <p className="font-mono text-[0.62rem] leading-snug">
+                        <p className="text-[11px] leading-snug">
                           Cancel #{issue.number}? It keeps its number and its whole history — it
                           leaves the live queue, and no new run starts until you reopen it.
                         </p>
@@ -1215,7 +1167,7 @@ export function IssueDetailPage() {
                           <button
                             type="button"
                             disabled={saving}
-                            className="border-2 border-err bg-err text-white rounded-md px-2 py-0.5 font-mono text-[0.66rem] font-bold cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                            className="border border-err bg-err text-white rounded-md px-2 py-0.5 text-xs font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
                             onClick={() => {
                               setConfirmCancel(false);
                               setShowMore(false);
@@ -1226,7 +1178,7 @@ export function IssueDetailPage() {
                           </button>
                           <button
                             type="button"
-                            className="border-2 border-black bg-surface rounded-md px-2 py-0.5 font-mono text-[0.66rem] cursor-pointer"
+                            className="border border-line bg-surface rounded-md px-2 py-0.5 text-xs cursor-pointer"
                             onClick={() => {
                               setConfirmCancel(false);
                             }}
@@ -1240,7 +1192,7 @@ export function IssueDetailPage() {
                     {blocked ? (
                       <button
                         type="button"
-                        className="w-full text-left px-3 py-1.5 font-mono text-[0.7rem] cursor-pointer hover:bg-canvas"
+                        className="w-full text-left px-3 py-1.5 text-xs cursor-pointer hover:bg-canvas"
                         onClick={() => {
                           setShowMore(false);
                           void apply({ blocked_reason: null });
@@ -1251,7 +1203,7 @@ export function IssueDetailPage() {
                     ) : (
                       <button
                         type="button"
-                        className="w-full text-left px-3 py-1.5 font-mono text-[0.7rem] cursor-pointer hover:bg-canvas"
+                        className="w-full text-left px-3 py-1.5 text-xs cursor-pointer hover:bg-canvas"
                         onClick={() => {
                           setBlocking(true);
                         }}
@@ -1262,7 +1214,7 @@ export function IssueDetailPage() {
                     <button
                       type="button"
                       disabled={saving}
-                      className={`w-full text-left px-3 py-1.5 font-mono text-[0.7rem] cursor-pointer hover:bg-canvas disabled:cursor-not-allowed disabled:opacity-50 ${
+                      className={`w-full text-left px-3 py-1.5 text-xs cursor-pointer hover:bg-canvas disabled:cursor-not-allowed disabled:opacity-50 ${
                         cancelled ? '' : 'text-err'
                       }`}
                       onClick={() => {
@@ -1296,7 +1248,7 @@ export function IssueDetailPage() {
                   }}
                   triggerClassName={`${statusChipShape} pl-2 pr-0.5 ${
                     STATUS_PILL[issue.status]
-                  } hover:border-black`}
+                  } hover:border-accent/50`}
                 >
                   {COLUMN_LABEL[issue.status]}
                 </Picker>
@@ -1360,7 +1312,7 @@ export function IssueDetailPage() {
                     void apply({ pinned: !issue.pinned });
                   }}
                   className={`${railPickerChip} inline-flex items-center gap-1 pr-1.5 disabled:opacity-40 disabled:cursor-not-allowed ${
-                    issue.pinned ? 'text-brand-hover' : 'font-normal text-ink-soft'
+                    issue.pinned ? 'text-accent-hover' : 'font-normal text-ink-soft'
                   }`}
                 >
                   {issue.pinned ? (
@@ -1400,7 +1352,7 @@ export function IssueDetailPage() {
           {issue.branch != null ? (
             <section className={railBox}>
               <h2 className={railLabel}>Branch</h2>
-              <div className="mt-1.5 flex items-center gap-2 font-mono text-[0.66rem]">
+              <div className="mt-1.5 flex items-center gap-2 text-xs">
                 <span aria-hidden className="shrink-0 text-ink-soft">
                   ⎇
                 </span>
@@ -1408,7 +1360,7 @@ export function IssueDetailPage() {
                   {issue.branch}
                 </code>
               </div>
-              <p className="mt-1.5 font-mono text-[0.56rem] text-ink-soft leading-snug">
+              <p className="mt-1.5 text-[11px] text-ink-soft leading-snug">
                 No diff or merge here. The worktree is reclaimed at Done.
               </p>
             </section>
@@ -1419,7 +1371,7 @@ export function IssueDetailPage() {
             {/* Read-only, apart from stopping what is running: the log
                 reports the board's work rather than commanding it. */}
             {runs.length === 0 ? (
-              <p className="mt-1.5 font-mono text-[0.62rem] text-ink-soft leading-snug">
+              <p className="mt-1.5 text-[11px] text-ink-soft leading-snug">
                 No runs yet — this card starts working when it reaches In Progress with an
                 assignee.
               </p>
@@ -1453,7 +1405,7 @@ export function IssueDetailPage() {
                 onClick={() => {
                   setAllRuns((open) => !open);
                 }}
-                className="mt-1.5 w-full text-left font-mono text-[0.6rem] text-ink-soft hover:text-ink"
+                className="mt-1.5 w-full text-left text-[11px] text-ink-soft hover:text-ink"
               >
                 {allRuns ? (
                   `Fold to the newest ${String(RUN_LOG_HEAD)}`
@@ -1461,7 +1413,7 @@ export function IssueDetailPage() {
                   <>
                     ＋{runView.hidden} earlier {runView.hidden === 1 ? 'run' : 'runs'}
                     {runView.hiddenFailed > 0 ? (
-                      <span className="font-bold text-err"> · {runView.hiddenFailed} failed</span>
+                      <span className="font-medium text-err"> · {runView.hiddenFailed} failed</span>
                     ) : null}
                   </>
                 )}
@@ -1477,7 +1429,7 @@ export function IssueDetailPage() {
                 onClick={() => {
                   void runAgain();
                 }}
-                className="mt-2 inline-flex items-center gap-1 border-2 border-black rounded-md bg-surface px-2 py-0.5 font-mono text-[0.62rem] font-bold hover:bg-brand/25 disabled:opacity-50"
+                className="mt-2 inline-flex items-center gap-1 border border-line rounded-md bg-surface px-2 py-0.5 text-[11px] font-medium hover:bg-brand/25 disabled:opacity-50"
               >
                 <RiRefreshLine aria-hidden /> Run again
               </button>

@@ -297,6 +297,21 @@ impl OpencodeCompletionModel {
         self.protocol != Protocol::ChatCompletions
     }
 
+    pub(crate) fn reasoning_wire(&self) -> crate::ReasoningWire {
+        match self.protocol {
+            Protocol::ChatCompletions => crate::ReasoningWire::PlainText,
+            Protocol::Responses => crate::ReasoningWire::EncryptedResponses,
+            Protocol::Messages => {
+                if self.model.starts_with("claude-") {
+                    crate::ReasoningWire::AnthropicStrict
+                } else {
+                    crate::ReasoningWire::AnthropicCompat
+                }
+            }
+            Protocol::Gemini => crate::ReasoningWire::Gemini,
+        }
+    }
+
     pub(crate) fn image_tokens(&self, width: u32, height: u32) -> u64 {
         match self.protocol {
             Protocol::Responses => crate::openai_image_tokens(width, height),
