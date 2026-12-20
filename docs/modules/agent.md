@@ -105,32 +105,57 @@ Use [cancellation and exit confirmation](turn.md#cancellation-and-exit-confirmat
 before releasing an execution slot. Chat `/stop` logs an unconfirmed exit
 and retains its bounded best-effort control-event anchoring behavior.
 
-### Restricted native Worker
+### Native Worker
 
-[Worker](../../crates/agent/src/runtime/worker.rs) is an on-demand executor for
-[claimed Work](super-agent.md#native-execution-and-step-06-handoff). The Turn
-guard serializes the single read-only inference. The Worker creates or
-verifies its own native root inside the guard. The normal Actor refuses
-hydration before restoring messages. The chat loop also refuses this input or
-trigger, and ToolExecutor refuses the trigger before looking up a tool.
+[Worker](../../crates/agent/src/runtime/worker.rs) admits a [frozen claim](super-agent.md#native-execution-and-step-06-handoff)
+through `with_turn_id`. Only the insert winner opens the Work session. The
+[Worker entry point](../../crates/agent/src/runtime/agent_loop/worker.rs) calls
+the same `AgentLoop::run_inner` as Chat. This preserves model resolution,
+recovery, iteration limits, compaction and the ordinary ToolExecutor.
+The root has no Chat mailbox. Chat cannot open it or submit a Worker input.
 
-Every attempt constructs a new bounded brief from any required verification
-evidence, the goal, ordered frozen inputs and optional granted project summary.
-The verification answer is read first and only once per attempt, even when
-it also falls in the batch. Each read checks the active
-claim and live policy. No model-directed lookup exists. A fresh policy check
-precedes the provider call and result write. Compacted transcript rows,
-persona files, skills, memory, tool approvals and background jobs have no
-path into this context. There is no transcript append, automatic compaction,
-push, title pass or progress observer. NeedInput ends the Turn.
+The bounded brief contains verification evidence first, then the goal,
+ordered inputs and any granted project summary. Read the verification
+answer once even if it also belongs to the batch. Restore the Work's own
+history and read tracker for each new claim. Add the current report template
+to model requests so compaction cannot remove it and a previous attempt
+cannot supply its identifiers. Only a validated, sanitized final answer or
+typed question goes into the private transcript. NeedInput ends this Turn.
+Home delivery, titles, push and progress narration stay separate.
 
-The built-in native profile takes the current default client from the live
-pool. One call fits every nonzero claim limit, including on a free plan.
-There is no repair loop or provider fallback in the Worker. Assembly must
-use the normal CostManager hooks. Step and LLM span use the ordinary scopes
-with session, Turn, span attribution and token counts. Input messages,
-output, tool arguments, reasoning and provider errors stay out of Trace.
-Cancellation races the read and inference futures inside the Turn scope.
+The execution scope carries the frozen authority, live policy lookup,
+cancellation token, shared call counter and owned tasks. Recheck authority at
+material and context boundaries, model binding and invocation, execution of
+the resolved tool, result persistence and retrieval. Revocation interrupts
+ongoing work. The additional LLM guard follows the bound client into tool
+tasks. Native children enter the same scope. Every provider call still
+passes the ordinary CostManager gate, including retries and compression.
+Trace keeps timing, identifiers and usage while omitting prompts, arguments,
+results, reasoning and raw failure details.
+
+- **Inherit** uses the supplied Agent's registry, skills, memory, channel,
+  approval policy and sandbox. Memory receives the validated answer after
+  Turn completion. The unattended Human Ask policy denies required approvals.
+  A denied approval or Work operation blocks the attempt. A model cannot
+  turn that denial into a successful report.
+- **ReadOnly** offers the native Read adapter alone. After ToolInvoke
+  resolution the executor checks the concrete adapter. It opens regular
+  files relative to the workspace work directory with descriptor-relative
+  traversal and no symlink following. Virtual reads, Bash, MCP, writes and
+  delegation are unavailable under this ceiling.
+- **MaterialsOnly** allows the authorized brief and private history.
+  Both restricted modes omit persona files, skills, shared memory and
+  deferred discovery during seed, reload and compaction. Legacy grants
+  rebuild the brief without hydrating cached rows. **Deny** prevents admission.
+
+Native subagents retain their normal profiles, lineage and fan-out limits.
+An opaque external CLI cannot enforce the shared model budget and is refused.
+Jobs stay in the supervisor registry for JobList and JobStop. Their escort
+returns sanitized outcomes to the same Turn for review before completion.
+Cancellation reaches the child actor and detached command. A retained Turn
+guard keeps exit unconfirmed through cleanup even when the root future is
+dropped. A failed write, child or command also affects
+[retry eligibility](super-agent.md#decisions-and-recovery).
 
 ### SpanRecorder lock strategy
 

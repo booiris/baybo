@@ -183,6 +183,26 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, params: Value, ctx: &ToolContext) -> crate::Result<ToolOutput> {
+        Self::read(params, ctx, None).await
+    }
+}
+
+impl ReadTool {
+    /// Restrict this invocation to regular files below a trusted directory.
+    /// Walk from a pinned directory descriptor, never reopening a checked path.
+    pub async fn read_within(
+        params: Value,
+        ctx: &ToolContext,
+        root: PathBuf,
+    ) -> crate::Result<ToolOutput> {
+        Self::read(params, ctx, Some(root)).await
+    }
+
+    async fn read(
+        params: Value,
+        ctx: &ToolContext,
+        root: Option<PathBuf>,
+    ) -> crate::Result<ToolOutput> {
         let p: Params =
             serde_json::from_value(params).map_err(|e| ToolError::InvalidParams(e.to_string()))?;
         let offset = p.offset.filter(|offset| *offset > 0);
@@ -194,7 +214,9 @@ impl Tool for ReadTool {
         // served from the store) is resolved before any filesystem access. The
         // resolver self-enforces access control; `None` means this path isn't
         // virtual, so the real read proceeds.
-        if let Some(resolver) = &ctx.virtual_reads {
+        if root.is_none()
+            && let Some(resolver) = &ctx.virtual_reads
+        {
             let access = VirtualReadAccess {
                 session_id: &ctx.session_id,
                 user: &ctx.user,
@@ -221,12 +243,23 @@ impl Tool for ReadTool {
         let limit = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
         let end = start.saturating_add(limit);
 
-        let meta = tokio::fs::metadata(&p.file_path).await.ok();
+        let file = if let Some(root) = root {
+            let path = p.file_path.clone();
+            let file = tokio::task::spawn_blocking(move || open_within(&root, &path))
+                .await
+                .map_err(|e| ToolError::Execution(e.to_string()))?
+                .map_err(|_| ToolError::Denied {
+                    tool: READ_TOOL_NAME.into(),
+                    reason: "requires a regular file in the permitted workspace".into(),
+                })?;
+            tokio::fs::File::from_std(file)
+        } else {
+            tokio::fs::File::open(&p.file_path)
+                .await
+                .map_err(|e| ToolError::Execution(format!("read {}: {e}", p.file_path.display())))?
+        };
+        let meta = file.metadata().await.ok();
         let total_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-
-        let file = tokio::fs::File::open(&p.file_path)
-            .await
-            .map_err(|e| ToolError::Execution(format!("read {}: {e}", p.file_path.display())))?;
         let mut reader = BufReader::new(file.take(MAX_FILE_BYTES)).lines();
 
         let mut out = String::new();
@@ -267,6 +300,33 @@ impl Tool for ReadTool {
 
         Ok(ToolOutput::Text(out))
     }
+}
+
+fn open_within(root: &Path, path: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::io::ErrorKind;
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| ErrorKind::PermissionDenied)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let mut fd = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
+    let mut parts = relative.components().peekable();
+    while let Some(component) = parts.next() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(ErrorKind::PermissionDenied.into());
+        };
+        let flags = if parts.peek().is_some() {
+            flags | OFlags::DIRECTORY
+        } else {
+            flags
+        };
+        fd = openat(&fd, name, flags, Mode::empty())?;
+    }
+    let file = std::fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
 }
 
 #[cfg(test)]

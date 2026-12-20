@@ -74,7 +74,7 @@ These are two different things, and the docs use the two names deliberately:
 | `CronNotification`     | no                         | yes                                 | yes         |
 | `Compact`              | no                         | no                                  | no          |
 | `AskSettlement`        | yes                        | no                                  | no          |
-| `SuperAgentRun`        | yes                        | no                                  | no          |
+| `SuperAgentRun`        | yes                        | private validated answer or question | no          |
 | `IssueRun`             | yes                        | yes                                 | no (issue runs report on their card) |
 
 - **Not "produces a reply".** `CronNotification` appends a durable assistant row
@@ -215,12 +215,14 @@ Agent code uses the [scope helpers](agent.md#turn-execution-and-redelivery).
 Once inserted, even a pending row blocks a second execution. Recovery
 settles orphan rows and never hands their IDs to a new owner.
 
-The [native Worker](agent.md#restricted-native-worker) uses
+The [native Worker](agent.md#native-worker) uses
 `SuperAgentRunInput`, also exported as `baybo_super_agent::ExecutionRequest`.
 Its `turn_spec()` pairs the frozen claim with `SuperAgentWork` and no
 parent. Storage uses `super_agent_run` and the existing typed payload
-codec. `Turn::into_public` omits private structured output for CLI and
-Gateway views. The scoped Worker resolves the deliverable for Home.
+codec. `Turn::into_public` omits the private result, Agent binding and
+spawned child prompt for CLI and Gateway views. The scoped Worker resolves
+the deliverable for Home. `retain_execution` keeps the parent registration
+live until the last owned actor or Job has finished cleanup.
 
 ### Conditional writes and notifications
 

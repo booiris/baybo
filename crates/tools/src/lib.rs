@@ -151,7 +151,7 @@ pub struct ToolSchemaContext<'a> {
 
 /// Tool trait — the unified interface for all tool implementations.
 #[async_trait]
-pub trait Tool: Send + Sync {
+pub trait Tool: Send + Sync + std::any::Any {
     fn name(&self) -> &str;
     /// LLM-facing description. Owned `String`: every consumer
     /// materialises it into a `ToolDefinition` / `ToolManifest` anyway,

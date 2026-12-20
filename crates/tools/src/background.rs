@@ -25,6 +25,16 @@
 //! `cancel` token), and what its result says (`into_result`, plus however
 //! the tool renders a [`Ran`] that finished in the foreground).
 
+tokio::task_local! {
+    static JOB_TRACKER: tokio_util::task::TaskTracker;
+}
+
+/// Include terminal cleanup in the enclosing execution's lifetime even
+/// when the foreground caller drops its join handle.
+pub async fn track_jobs<F: Future>(tracker: tokio_util::task::TaskTracker, future: F) -> F::Output {
+    JOB_TRACKER.scope(tracker, future).await
+}
+
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -413,7 +423,11 @@ pub async fn run<T: Send + 'static>(
         into_result,
     } = job;
     let stop_if_abandoned = cancel.clone().drop_guard();
-    let mut work: BoxFuture<'static, T> = tokio::spawn(terminal).map(joined).boxed();
+    let task = match JOB_TRACKER.try_with(Clone::clone) {
+        Ok(tracker) => tracker.spawn(terminal),
+        Err(_) => tokio::spawn(terminal),
+    };
+    let mut work: BoxFuture<'static, T> = task.map(joined).boxed();
     let detached = |work: BoxFuture<'static, T>, cohort| DetachedJob {
         handle: handle.clone(),
         parent: ctx.session_id.clone(),

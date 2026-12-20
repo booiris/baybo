@@ -117,7 +117,15 @@ impl SessionStore for MemorySessionStore {
         // Flat columns are owned by targeted setters; preserve them across
         // stale actor saves.
         if let Some(existing) = data.get(&session.id) {
-            if existing.trigger.is_worker() || session.trigger.is_worker() {
+            if (existing.trigger.is_worker() || session.trigger.is_worker())
+                && (existing.trigger != session.trigger
+                    || existing.user.id != session.user.id
+                    || existing.channel != session.channel
+                    || existing.root_session_id != session.root_session_id
+                    || existing.lineage != session.lineage
+                    || existing.state.agent_id != session.state.agent_id
+                    || existing.state.agent_framework != session.state.agent_framework)
+            {
                 return Ok(());
             }
             to_store.hidden = existing.hidden;

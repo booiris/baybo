@@ -232,6 +232,7 @@ fn message_carries_audio(msg: &ChatMessage) -> bool {
 /// `ContextManager` shadow them via a token cache is folded into one
 /// owner here, eliminating the drift-detection logic.
 pub struct ContextManager {
+    scoped_only: bool,
     pub(crate) tokenizer: Arc<dyn Tokenizer>,
     /// Source of truth for per-session paths: the JSONL transcript the
     /// continuation-summary message points at, the identity files, and the
@@ -514,6 +515,7 @@ impl ContextManager {
             notification_cue: None,
             system_prompt_version: None,
             skills_version: None,
+            scoped_only: false,
             deferred_tool_notice: (!config.deferred_tool_servers.is_empty()).then(|| {
                 crate::prompts::deferred_tools::render_deferred_tool_reminder(
                     &config.deferred_tool_servers,
@@ -555,8 +557,28 @@ impl ContextManager {
         self.budget.update(self.count_tokens());
     }
 
-    /// Read-only access to the owned transcript.
-    /// The session this manager's transcript belongs to.
+    /// Material-only contexts must stay independent of persona files and
+    /// registry updates across both hydration and compaction.
+    pub fn restrict_to_materials(&mut self) {
+        self.scoped_only = true;
+        self.deferred_tool_notice = None;
+        self.skill_registry = Arc::new(SkillRegistry::new());
+    }
+
+    pub fn matches_binding(
+        &self,
+        workspace: &std::path::Path,
+        profile: &AgentProfileId,
+        channel: &baybo_model::ChannelType,
+    ) -> bool {
+        self.workspace.root() == workspace
+            && &self.channel == channel
+            && self
+                .agent
+                .as_ref()
+                .map_or_else(|| profile.is_builtin(), |agent| agent == profile)
+    }
+
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
     }
@@ -737,6 +759,9 @@ impl ContextManager {
     /// the caller decides whether to fall back (seed) or keep the prior row
     /// (reseed).
     async fn try_resolve_system_prompt(&self) -> Option<crate::prompts::soul::AssembledPrompt> {
+        if self.scoped_only {
+            return None;
+        }
         if let Some((registry, profile_name)) = &self.subagent_profile {
             let resolved = registry.get(profile_name).map(|p| p.system_prompt);
             if resolved.is_none() {
@@ -793,7 +818,7 @@ impl ContextManager {
     /// the session's source via [`Self::replace_first_message`] (which
     /// re-totals the budget); on a resolution failure the prior row is kept.
     async fn reseed_system_row(&mut self) {
-        if !self.leads_with_system_text() {
+        if self.scoped_only || !self.leads_with_system_text() {
             return;
         }
         match self.try_resolve_system_prompt().await {
@@ -857,7 +882,7 @@ impl ContextManager {
     /// [`Self::ensure_seeded`] runs there is no prompt to be stale, and
     /// reporting an entire prompt as a "change" would be nonsense.
     pub async fn reconcile_system_prompt(&mut self) -> Result<()> {
-        if !self.leads_with_system_text() {
+        if self.scoped_only || !self.leads_with_system_text() {
             return Ok(());
         }
         let version = self.current_system_prompt_version().await;

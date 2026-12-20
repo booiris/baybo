@@ -22,8 +22,9 @@ recorded.
 
 - **Work across turns** — [Super Agent](modules/super-agent.md) persists Work state,
   claims and decisions. The shared [Turn lifecycle](modules/turn.md#delivery-and-ownership)
-  already supports preallocated IDs and exit confirmation. The restricted worker
-  and persistent scheduler remain proposed. Super Agent will track commitments
+  already supports preallocated IDs and exit confirmation. The on-demand Worker
+  reuses the native Agent loop with [optional restrictions](todo/super-agent.md#worker-permissions).
+  Persistent scheduling remains proposed. Super Agent will track commitments
   across waits and restarts. Project, Cron and Chat retain their own state
   and execution rules. See the [design](todo/work.md) and the
   [implementation plan](todo/work.md#implementation-plan).

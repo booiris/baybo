@@ -405,6 +405,20 @@ Every refusal a tool or the executor reports to the model is therefore worded fr
 
 `ApprovalGateMap` keeps two `DashMap`s — `type_level: DashMap<ChannelType, Arc<dyn ApprovalGate>>` for sidecar registrations and `session_level: DashMap<(ChannelType, SessionId), Arc<dyn ApprovalGate>>` for session-scoped clients. `get(channel, session_id)` tries the session-level entry first and falls back to the type-level gate, returning `AutoDenyGate` when neither is present. `ChannelRegistry::install` adds type-level gates. Connections can detach and reconnect without removing those gates.
 
+### Work restrictions
+
+The [native Worker](agent.md#native-worker) shares the registry and executor.
+An extra Work ceiling filters offered schemas and is enforced again on the
+resolved call. The executor checks the pinned adapter before entering its
+execution method. A tool called Read cannot substitute for the built-in
+adapter in a read-only Work. The Tool trait includes `Any` for this concrete
+type check. Scoped reads open each path component with `openat` and
+`NOFOLLOW`. A permission waiver leaves this check in force.
+
+`background::track_jobs` counts each terminal future from the foreground
+window through handover and cleanup. Worker Jobs have the normal handles
+and control operations. The parent Turn consumes their results privately.
+
 ### Bash permission policy
 
 `permission`: `auto` (default), `manual`, or `free`. `auto` judges destructive commands before the active execution route and judges sandbox failures before automatic unsandboxed retry; if the judge does not approve automatic escape, Baybo asks for approval.

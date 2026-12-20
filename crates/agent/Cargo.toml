@@ -55,6 +55,7 @@ async-stream = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+baybo-tools = { workspace = true, features = ["test-support"] }
 baybo-cost = { workspace = true, features = ["test-support"] }
 baybo-store = { workspace = true, features = ["test-support"] }
 baybo-human-ask = { workspace = true, features = ["test-support"] }

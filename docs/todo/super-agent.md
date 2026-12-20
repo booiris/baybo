@@ -10,6 +10,10 @@ conditions without prompting and keeps accepting requests while other work
 runs. Intake, scheduling and recovery stay available. Idle periods cost no
 model calls and execution Actors can still be reaped.
 
+**A Worker reuses the full native Agent loop.** Each Work can
+[narrow the Agent’s permissions](#worker-permissions) for its own task.
+A coding task can edit and run tests while a watch reads one run summary.
+
 Super Agent is the first planned consumer of Baybo’s [business Event Log](event-log.md).
 Following the [storage principles](../architecture.md#business-events-and-current-state),
 the scheduler reads current work and subscriptions directly, history comes
@@ -74,7 +78,8 @@ in four ways.
 The first release uses one Gateway, SQLite and local native Baybo execution.
 Closing the browser leaves it running. While the Gateway host sleeps it cannot
 handle live signals. Reconcile on wake. Defer cross-host scheduling, remote
-executors, multitenancy, arbitrary group monitoring and automatic external messages.
+executors, multitenancy, arbitrary group monitoring and new delivery channels.
+Existing outbound tools follow normal Agent policy and Work restrictions.
 
 ## Runtime structure
 
@@ -293,7 +298,8 @@ is unavailable, report “Temporarily unable to confirm” and leave status unkn
 ## Work lifecycle
 
 A work item represents an independently stoppable, deliverable commitment
-across wake-ups. Each attempt starts at most one native Worker Turn. Waiting
+across wake-ups. Each attempt starts at most one root Turn, which may
+make multiple model and tool calls. Waiting
 for an event or a person and queuing consume no execution slots. Super Agent owns
 [work states and transitions](work.md#state-and-data).
 [`session_tasks`](../modules/task.md) remains a session checklist.
@@ -315,11 +321,11 @@ free text cannot recall a delivered result. Show “Follow-up received” and
 interruption.
 
 **Scope of a stop.** Close subscriptions and invalidate timers and unsent reports
-for that item. Cancel queued or waiting items directly. For running work,
+for that item. Cancel directly when no owned execution remains. Otherwise,
 persist `Stopping` and the target `attempt_id` first. Follow the
 [stop protocol](work.md#recovery-and-stopping) to block late starts and await
-exit of the designated Turn scope. Retain `Stopping` and the Worker slot while
-exit is unconfirmed. Keep late reports for audit only. Domain commit order
+exit of the root Turn and owned children or Jobs. Keep each reservation
+until that execution exits. Keep late reports for audit only. Domain commit order
 resolves completion and stopping. Terminal states stand. Stopping A leaves
 the observed run and B alone. Ordinary Chat retains its `/stop` behavior.
 Stopping cannot undo external effects that have already occurred.
@@ -339,12 +345,13 @@ session attachment from bypassing dispatch. `hidden` controls display only.
 | Proposed Turn input | Session | Behavior |
 | --- | --- | --- |
 | `SuperAgentRoute` | Home | Make a short decision from persisted events and read-only summaries. Return a structured proposal without waiting for approval or sending push. |
-| `SuperAgentRun` | Work | Run one restricted unattended execution, cancellable by item. Prohibit detached background work. |
+| `SuperAgentRun` | Work | Run the native Agent loop in a separate session under this Work’s policy. Return a structured report and support cancellation by item. |
 | `SuperAgentDelivery` | Home | Append owner input or visible assistant messages in order without inference. Only eligible assistant results trigger push. |
 
 Under the [Turn contract](../modules/turn.md), count the first two as cancellable
-chat turns and exclude delivery. None waits for a person inside the Turn or
-inherits the default `UserChat` broadcasts, memory writes or error prompts.
+chat turns and exclude delivery. End the Turn before waiting for a person.
+Keep progress and errors in the execution session. Apply the Agent’s memory
+policy within the Work’s scope.
 `SuperAgentRoute` reads an ordered snapshot through the triggering input, writes
 the decision to Turn output and bypasses ordinary reply append.
 `SuperAgentDelivery` alone appends each owner message and final reply once.
@@ -353,41 +360,60 @@ Keep internal decision JSON out of the conversation. Review storage encoding,
 visibility, chat sync and push together. Give Home inference its own short
 timeout. Keep state queries independent of that Actor.
 
-- **Context.** Home retains owner messages, clarifications, decisions and briefs.
-  Include bounded active work, recent results and expandable IDs in decisions.
-  Retrieve older items with authorization. Read subscriptions, deadlines and
-  open commitments from durable records so compaction cannot discard them.
-  Workers see their own brief and permitted material by default. Resolve large
-  references on demand. Apply the same [context](../modules/context.md) limits
-  on initial construction, hot reload and rebuild after compaction. Disable
-  automatic injection of shared `USER.md`, memory indexes and skills for Workers.
-  Initially exclude both session types from dream and restrict other sessions’
-  access to Super Agent records through `SessionTranscriptReader`.
-- **Authority.** Freeze the initiator, basis, rule version, readable objects,
-  allowed operations, delivery target, budget and expiry on each item.
-  Intersect this snapshot with current policy before execution. External text,
-  subscription updates and model proposals supply data only. A message claiming
-  “The user approved this” grants nothing. The owner must configure cross-channel
-  identity bindings and external destinations explicitly.
-- **Initial capabilities.** Limit execution to owner materials, scoped project
-  summaries, analysis and private drafts. Expose narrow runtime reads and check
-  operation and object before tool execution. Disable general commands,
-  arbitrary path reads, MCP, child execution and outbound communication.
-  Hiding tools, prompts or `PolicyDenyGate` alone cannot enforce these limits.
-  See the known limits of [MCP authorization](mcp-tool-approval.md) and
-  [cross-session reads](../modules/memory-builtin.md#known-limitations).
-- **Waiting for people.** Initially `NeedInput` ends the current Turn and records
-  a question keyed by `work_id + question_id`. An answer supplies new input
-  without approving a tool. Future approval-gated operations must use
-  [`HumanAskManager`](../modules/human-ask.md) for creation and recovery on
-  attended execution paths. Home displays a reference and answers by the
-  original `ask_id`. Keep ordinary delivery away from sessions awaiting approval.
-- **Cost.** Retain [CostManager](../modules/cost.md) global limits. Additionally
-  cap automatic calls, tokens, concurrency and proactive notifications. Reserve
-  capacity for concurrent executions and return unused amounts at settlement.
-  Apply limits even to zero-priced models. On budget exhaustion, pause automatic
-  inference while preserving queries, stops and promised reminders that need
-  no model call.
+Home retains owner messages, clarifications, decisions and briefs.
+Include bounded active work, recent results and expandable IDs in decisions.
+Retrieve older items with authorization. Read subscriptions, deadlines and
+open commitments from durable records so compaction cannot discard them.
+
+### Worker permissions
+
+For new work, start from the ordinary Agent with the same owner, profile,
+workspace, source channel and attendance conditions. **Omitting extra
+restrictions preserves ordinary capabilities and approval requirements.**
+Use the same model selection, multi-step reasoning, tool execution, recovery,
+skills, memory, MCP, subagents and background Jobs. Keep dispatch and Home
+delivery separate. Avoid maintaining a second tool registry or inference loop.
+
+`Effective scope = Agent scope at acceptance ∩ Work restrictions ∩ current Agent scope`
+
+An omitted dimension adds no limit. Explicit denial blocks the action.
+[Normal policy](../permission.md), resource ownership, trust, channel rules,
+approval and sandbox requirements still apply. Waiving a prompt never
+overrides a Work restriction.
+
+| Request | Additional restriction | Expected behavior |
+| --- | --- | --- |
+| Fix the failing tests | None | If the Agent can edit this repository and run tests, the Worker can inspect, edit, test and revise within one Turn. |
+| Watch this run of Mobile #42 | Read this run’s summary only, report to Home | Analyze failure without retrying the run, editing the card or writing through another tool. |
+| Draft a report from three notes | Only those notes and a private draft | Refine the draft without reading other notes, updating shared memory or sending it. |
+
+- **Authority.** Record the principal, policy basis and version, extra limits,
+  expiry and budget at acceptance. Freeze the scope for each attempt. Recheck
+  before context or material reads, every model and tool call, result writes
+  and delivery. Revocation blocks affected actions and requests cancellation.
+  A later policy expansion requires explicit owner authorization and a new
+  claim before existing work can use it. Events, schedules, tool output and
+  model proposals supply data only.
+- **Enforcement.** Filter discovery for usability and check the actual
+  operation and target at execution, including resolved `ToolInvoke` calls,
+  [MCP](mcp-tool-approval.md), file paths and outbound destinations. A read-only
+  item must not write through Bash. Reject an operation when its adapter or
+  sandbox cannot enforce the scope. Children and Jobs inherit all parent
+  restrictions and apply their own checks.
+- **Context.** Resume the Work’s own history. Apply [context](../modules/context.md)
+  limits to skills, memory, search, transcript reads and derived summaries on
+  initial load, hot reload, compaction and cold recovery. Keep Home and other
+  private transcripts separate. Recheck access before reusing cached material.
+- **Approvals.** `NeedInput` ends the Turn and records a question keyed by
+  `work_id + question_id`. An answer supplies data. Use [Human Ask](../modules/human-ask.md)
+  for tool approval. When unattended execution cannot secure required approval,
+  block the action, surface the reason and release the slot on exit. Reference
+  the original `ask_id` only for an actual resumable approval. Recheck the exact
+  action, target and policy on resume.
+- **Cost.** Count each model call against the attempt limit and retain
+  [CostManager](../modules/cost.md) checks. Bound tokens, concurrency and
+  proactive notifications even on free models. Preserve queries, stops and
+  reminders that need no inference when the budget runs out.
 
 ## Persistence and recovery
 
@@ -444,9 +470,8 @@ channels without idempotency, verify uncertain delivery before resending.
 Follow [recovery and stopping](work.md#recovery-and-stopping) item by item.
 Subscribers resume from their own durable positions. Restore missing timers
 from Work, reread target runs and check deadlines. After Turn recovery as
-`SystemCrash`, initially permit bounded retries with backoff only for confirmed
-read-only work with unchanged inputs and valid authorization. Ask a person to
-verify uncertain effects.
+`SystemCrash`, reconcile prior effects before retry. Reuse confirmed results.
+Retry only authorized, safely repeatable actions. Verify uncertain effects first.
 
 Monitor the oldest pending input, stuck attempts, source latency and undelivered
 results. In persistent deployments, the system service manager restarts a
@@ -477,10 +502,15 @@ their own identity or an arbitrary reply destination.
 
 | Relative path | Contract |
 | --- | --- |
-| `POST /inputs` | Accept `{client_event_id, intent, content, target?}`. Support explicit `new / follow_up / answer` and add `auto` with natural language routing. Follow-ups must reference Work and answers must also reference the current question. Return `202 {receipt_id, state, work_ids}` after commit. The list can be empty while routing is pending. |
+| `POST /inputs` | Accept `{client_event_id, intent, content, target?, restrictions?}`. Support explicit `new / follow_up / answer` and add `auto` with natural language routing. Follow-ups must reference Work and answers must also reference the current question. Return `202 {receipt_id, state, work_ids}` after commit. The list can be empty while routing is pending. |
 | `GET /inputs/{receipt_id}` | Return routing outcome, clarification, associated items or failure reason. |
 | `GET /work`, `GET /work/{id}` | Provide a paginated overview and details including trigger, state, latest progress, next condition, outstanding question and artifacts. |
 | `POST /work/{id}/cancel` | Stop the specified item idempotently. Return stopped, stopping or the existing terminal outcome. |
+
+For `new`, optional `restrictions` can only narrow access. Resolve and persist
+the effective scope on the server and show it in Work details. A changed
+restriction under the same receipt key conflicts. Follow-ups and answers
+leave authorization unchanged.
 
 Once proactive follow-up is available, explicit `new` can supply a typed watch
 condition with a confirmed target run, optional deadline, time zone and reporting
@@ -501,7 +531,7 @@ places shared storage, execution and recovery tests in the relevant earlier PRs.
 Explicit actions can ship before natural language routing.
 
 1. **Continuous intake.** Start disabled by default. Deliver the web owner
-   entry point, Home, read-only Workers, work queries, referenced follow-ups
+   entry point, Home, native Agent Workers, work queries, referenced follow-ups
    and targeted cancellation. Make A hang indefinitely and submit B while it
    runs. B must finish independently. Fill all slots and verify C still receives
    a receipt and can be cancelled while queued.
@@ -515,8 +545,7 @@ Explicit actions can ship before natural language routing.
    duplicates, out-of-order input, Actor reaping, forged owners, unauthorized
    tool calls and cross-item leaks. Run regression tests for ordinary Chat
    interjections and stops, one-shot and recurring Cron delivery, project runs
-   and approvals. Add mobile, explicitly bound external sources and controlled
-   writes later.
+   and approvals. Add mobile and explicitly bound external sources later.
 
 Target local p95 durable intake latency below 200 ms, pending load testing.
 Measure intake to decision, decision to start and event to reminder separately.

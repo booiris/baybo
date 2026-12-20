@@ -75,6 +75,45 @@ fn load_claim(
 
 #[async_trait]
 impl WorkStore for SqliteWorkStore {
+    async fn begin_effect(
+        &self,
+        scope: &EventScope,
+        id: WorkId,
+        turn: baybo_model::TurnId,
+    ) -> Result<bool, StorageError> {
+        let scope = scope.clone();
+        self.pool
+            .interact_write("work.begin_effect", move |conn| {
+                Ok(conn.execute(
+                    "UPDATE work_agent_scopes SET effect_turn=?3
+                   WHERE scope=?1 AND work_id=?2 AND access='Inherit'
+                   AND EXISTS (SELECT 1 FROM work_items WHERE scope=?1 AND work_id=?2
+                               AND state='Running' AND turn_id=?3)",
+                    params![scope.0, id.to_string(), turn.to_string()],
+                )? == 1)
+            })
+            .await
+    }
+
+    async fn has_effect(
+        &self,
+        scope: &EventScope,
+        id: WorkId,
+        turn: baybo_model::TurnId,
+    ) -> Result<bool, StorageError> {
+        let scope = scope.clone();
+        self.pool
+            .interact("work.has_effect", move |conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM work_agent_scopes
+                    WHERE scope=?1 AND work_id=?2 AND effect_turn=?3)",
+                    params![scope.0, id.to_string(), turn.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+    }
+
     async fn candidates(
         &self,
         scope: &EventScope,
@@ -112,7 +151,7 @@ impl WorkStore for SqliteWorkStore {
         self.pool
             .interact("work.load", move |conn| {
                 let mut stmt =
-                    conn.prepare("SELECT * FROM work_items WHERE scope=?1 AND work_id=?2")?;
+                    conn.prepare("SELECT w.*, a.owner, a.profile, a.channel, a.workspace, a.basis, a.access FROM work_items w LEFT JOIN work_agent_scopes a USING(scope,work_id) WHERE w.scope=?1 AND w.work_id=?2")?;
                 WORK.optional(stmt.query(params![scope.0, id.to_string()])?)
             })
             .await

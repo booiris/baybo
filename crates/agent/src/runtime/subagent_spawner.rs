@@ -118,6 +118,21 @@ impl baybo_subagent::SubagentSpawner for ActorSubagentSpawner {
             Err(e) => return self.failed(&fan_out_root, format!("load parent session: {e}")),
         };
 
+        if parent.trigger.is_worker() {
+            let Some(work) = super::worker::current() else {
+                return self.failed(&fan_out_root, "no active Work claim".into());
+            };
+            if !work.owns(&parent)
+                || work.check().await.is_err()
+                || !matches!(request.backend, SubagentBackend::Baybo)
+            {
+                work.block();
+                return self.failed(
+                    &fan_out_root,
+                    "child cannot enforce Work policy and call budget".into(),
+                );
+            }
+        }
         let spawned = match request.backend.clone() {
             SubagentBackend::Baybo => self.spawn_baybo_subagent(parent, parent_ctx, request).await,
             SubagentBackend::External { external_kind } => {
@@ -152,6 +167,9 @@ impl ActorSubagentSpawner {
     /// on the parent's per-turn scope. Either way the parent stops it through
     /// the run's own `cancel` while it waits in the foreground.
     fn anchor(&self, parent_ctx: &SubagentParentContext) -> CancellationToken {
+        if let Some(work) = super::worker::current() {
+            return work.cancel.clone();
+        }
         if parent_ctx.background_eligible {
             self.actor_root_token.clone()
         } else {

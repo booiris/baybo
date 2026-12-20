@@ -196,6 +196,9 @@ keep it there. A separate follow-up needs its own work item only when the
 owner can stop it, change its scope or receive its result independently.
 [Super Agent](modules/super-agent.md) implements the first Work state machine. A shared scheduler
 and a universal work table are outside the initial design.
+The [Worker design](todo/super-agent.md#worker-permissions) reuses the ordinary
+native Agent loop in an independent session. Work can narrow access to
+operations and resources. Normal approval and sandbox rules still apply.
 
 - [Chat](sync-protocol.md) keeps transcript ordinals and its own sync cursor.
   [Session tasks](modules/task.md) remain a model-managed checklist. An event

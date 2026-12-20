@@ -57,6 +57,10 @@ impl BackgroundJobSink for BackgroundJobManager {
         // Registering and spawning the escort happen with no await between
         // them: `adopt` runs inside a tool call the agent loop may drop at any
         // await, and a registered job with no escort would never clear.
+        if let Some(work) = super::worker::current() {
+            work.tasks.clone().spawn(escort(sup, job, Some(work)));
+            return;
+        }
         let session_manager = Arc::clone(&self.session_manager);
         tokio::spawn(async move {
             // A job going to the background is activity on the parent: it
@@ -68,7 +72,7 @@ impl BackgroundJobSink for BackgroundJobManager {
                     "background job: failed to touch parent session"
                 );
             }
-            escort(sup, job).await;
+            escort(sup, job, None).await;
         });
     }
 }
@@ -99,7 +103,11 @@ impl BackgroundJobControl for BackgroundJobManager {
 /// shutting down. The entry is cleared only AFTER delivery, so the reaper
 /// cannot tear the parent down between the job ending and its result
 /// reaching the mailbox.
-async fn escort(supervisor: AgentSupervisor, job: DetachedJob) {
+async fn escort(
+    supervisor: AgentSupervisor,
+    job: DetachedJob,
+    work: Option<Arc<super::worker::Execution>>,
+) {
     let shutdown = supervisor.root_token();
     let DetachedJob {
         handle,
@@ -114,6 +122,14 @@ async fn escort(supervisor: AgentSupervisor, job: DetachedJob) {
     let mut result = std::panic::AssertUnwindSafe(result).catch_unwind();
     let outcome = tokio::select! {
         biased;
+        _ = async { match &work {
+            Some(work) => work.cancel.cancelled().await,
+            None => std::future::pending().await,
+        }} => {
+            cancel.cancel();
+            let _ = result.await;
+            None
+        }
         _ = shutdown.cancelled() => {
             cancel.cancel();
             let _ = result.await;
@@ -121,6 +137,16 @@ async fn escort(supervisor: AgentSupervisor, job: DetachedJob) {
         }
         outcome = &mut result => Some(outcome),
     };
+    if let Some(work) = work {
+        if supervisor.is_background_job_in_flight(&parent, &handle) {
+            match outcome {
+                Some(Ok(pending)) if !shutdown.is_cancelled() => work.results.lock().push(pending),
+                _ => work.block(),
+            }
+        }
+        supervisor.note_background_job_finished(&parent, &handle);
+        return;
+    }
     let Some(outcome) = outcome.filter(|_| !shutdown.is_cancelled()) else {
         supervisor.note_background_job_finished(&parent, &handle);
         debug!(

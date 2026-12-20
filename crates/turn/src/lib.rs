@@ -240,6 +240,11 @@ impl Turn {
             || self.input_kind() == TurnInputKind::SuperAgentRun
         {
             self.final_result = None;
+            match &mut self.input {
+                TurnInput::Spawned(child) => child.initial_prompt.clear(),
+                TurnInput::SuperAgentRun(request) => request.grant.agent = None,
+                _ => {}
+            }
         }
         self
     }

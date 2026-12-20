@@ -208,7 +208,8 @@ impl TriggerSource {
         match self {
             TriggerSource::User => true,
             TriggerSource::Cron(_) => self.is_cron_conversation(),
-            Self::Issue(_) | Self::SuperAgentWork { .. } => false,
+            Self::SuperAgentWork { .. } => true,
+            Self::Issue(_) => false,
         }
     }
 

@@ -73,11 +73,67 @@ pub enum Failure {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AgentGrant {
+    pub owner: String,
+    pub profile: baybo_model::AgentProfileId,
+    pub channel: baybo_model::ChannelType,
+    pub workspace: std::path::PathBuf,
+    /// Identifies the immutable Agent policy at the grant revision.
+    pub basis: String,
+    #[serde(default)]
+    pub access: WorkAccess,
+}
+
+impl AgentGrant {
+    pub fn valid(&self) -> bool {
+        !self.owner.trim().is_empty()
+            && !self.basis.trim().is_empty()
+            && self.workspace.is_absolute()
+            && !self.channel.as_str().trim().is_empty()
+    }
+}
+
+/// The optional Work-specific ceiling, applied on top of ordinary policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkAccess {
+    #[default]
+    Inherit,
+    /// Native Read of regular files under the workspace work directory.
+    ReadOnly,
+    /// Only the brief, its authorized sources and the Work's own history.
+    MaterialsOnly,
+    Deny,
+}
+
+impl WorkAccess {
+    pub fn permits(self, requested: Self) -> bool {
+        match requested {
+            Self::Deny => false,
+            Self::MaterialsOnly => self != Self::Deny,
+            Self::ReadOnly => matches!(self, Self::Inherit | Self::ReadOnly),
+            Self::Inherit => self == Self::Inherit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Grant {
+    /// Absent in legacy grants, which never carried Agent authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentGrant>,
     pub revision: u64,
     pub expires_at: DateTime<Utc>,
     pub project_run: Option<IssueRunId>,
     pub private_draft: bool,
+}
+
+impl Grant {
+    pub fn access(&self) -> WorkAccess {
+        self.agent
+            .as_ref()
+            .map_or(WorkAccess::MaterialsOnly, |a| a.access)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +240,19 @@ pub enum Commit {
 /// records all corresponding facts or has no effect.
 #[async_trait]
 pub trait WorkStore: Send + Sync {
+    async fn begin_effect(
+        &self,
+        scope: &EventScope,
+        id: WorkId,
+        turn: TurnId,
+    ) -> Result<bool, StorageError>;
+    async fn has_effect(
+        &self,
+        scope: &EventScope,
+        id: WorkId,
+        turn: TurnId,
+    ) -> Result<bool, StorageError>;
+
     async fn candidates(
         &self,
         scope: &EventScope,

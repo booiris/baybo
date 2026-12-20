@@ -122,13 +122,24 @@ impl AgentSupervisor {
         let (sender, mailbox) = mailbox::channel(capacity);
         // Count the task before checking admission so shutdown also waits for
         // a spawn that has passed the check but has not started running yet.
+        let work = actor
+            .durable
+            .session
+            .trigger
+            .is_worker()
+            .then(crate::runtime::worker::current)
+            .flatten();
         let task = self.tasks.track_future(crate::actor::runner::run_actor(
             actor,
             mailbox,
             self.recovery.clone(),
         ));
         if !self.root.is_cancelled() {
-            tokio::spawn(task);
+            if let Some(work) = work {
+                work.tasks.clone().spawn(work.scope(task));
+            } else {
+                tokio::spawn(task);
+            }
         }
         sender
     }

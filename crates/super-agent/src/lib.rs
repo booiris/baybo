@@ -15,7 +15,8 @@ use baybo_turn::TurnIdle;
 use chrono::{DateTime, Utc};
 
 pub use baybo_store::work::{
-    Attempt, Decision, Deliverable, Failure, Grant, Question, WorkSpec, WorkState,
+    AgentGrant, Attempt, Decision, Deliverable, Failure, Grant, Question, WorkAccess, WorkSpec,
+    WorkState,
 };
 pub use baybo_turn::{SuperAgentRunInput as ExecutionRequest, Verification};
 pub use decision::{Execution, Outcome, REPORT_VERSION, WorkerReport, authorized};
@@ -99,6 +100,7 @@ impl SuperAgentManager {
         let goal = spec.goal;
         if self.store.load(&self.scope, id).await?.is_none() {
             if spec.attempt_limit == 0
+                || spec.grant.agent.as_ref().is_some_and(|a| !a.valid())
                 || spec.home.as_str().trim().is_empty()
                 || spec.grant.revision == 0
                 || spec.grant.expires_at <= now
@@ -368,6 +370,16 @@ impl SuperAgentManager {
         current: &Grant,
         now: DateTime<Utc>,
     ) -> Result<Settlement> {
+        let execution = if execution == Execution::RetrySafe
+            && self
+                .store
+                .has_effect(&self.scope, id, attempt.turn_id)
+                .await?
+        {
+            Execution::UncertainEffects
+        } else {
+            execution
+        };
         self.finish(id, attempt, Some((&execution, current)), now)
             .await
     }

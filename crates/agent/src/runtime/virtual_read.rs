@@ -31,6 +31,25 @@ impl SessionTranscript for crate::SessionManager {
         session_id: &SessionId,
         from_ordinal: i64,
     ) -> anyhow::Result<Vec<StoredMessage>> {
+        if let Some(work) = super::worker::current() {
+            work.check().await?;
+            let request = &work.request;
+            let grant = request
+                .grant
+                .agent
+                .as_ref()
+                .filter(|agent| agent.access == baybo_super_agent::WorkAccess::Inherit)
+                .ok_or_else(|| anyhow::anyhow!("no transcript access"))?;
+            return Ok(self
+                .worker_transcript_from(
+                    session_id,
+                    &request.session_id,
+                    request.work_id,
+                    &grant.owner,
+                    from_ordinal,
+                )
+                .await?);
+        }
         crate::SessionManager::transcript_from(self, session_id, from_ordinal)
             .await
             .map_err(|e| anyhow::anyhow!("load full transcript: {e}"))
@@ -126,6 +145,9 @@ impl VirtualReadResolver for SessionTranscriptReader {
             );
             return Some(Err("no such session transcript".to_string()));
         };
+        if super::worker::current().is_some() && &serve != access.session_id {
+            return Some(Err("no such session transcript".into()));
+        }
         Some(
             match self.transcript.transcript_from(&serve, from_ordinal).await {
                 // Render only up to the window's last line — a paged read

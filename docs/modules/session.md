@@ -47,14 +47,17 @@ A spawned session's `trigger` is **inherited from the root** session (so a subag
 
 ### Worker sessions
 
-`worker_root` takes the durable session ID allocated at Work creation.
-It binds the built-in native agent on an internal channel and verifies the
-root, Work, owner and agent on reentry. Ordinary get-or-create rejects
-reserved new IDs and persisted Worker triggers, including legacy IDs.
-Spawn, model changes, chat history and the virtual transcript reader
-exclude Worker roots independently of visibility flags. The restricted
-[executor](agent.md#restricted-native-worker) rebuilds its brief on each
-claim and never persists it to the conversation.
+`worker_root_with_agent` binds the durable session ID, Work, authenticated
+owner, source channel and native profile. Reentry verifies the entire binding.
+Legacy `worker_root` uses the internal channel and built-in profile.
+Ordinary get-or-create rejects reserved new IDs and persisted Worker triggers,
+including legacy IDs. A native child inherits the root and Work trigger.
+Only a matching execution scope can run that child. Normal model switches,
+chat history, search, dream collection and cross-session transcript reads
+exclude Worker conversations. The [executor](agent.md#native-worker)
+uses the private active transcript for cold hydration. Under the default
+grant the virtual Read adapter can also recover superseded details from
+that same session. It checks the calling session, Work, root and owner.
 
 ### Root-session ancestry
 

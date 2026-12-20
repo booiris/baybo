@@ -1,7 +1,8 @@
 use baybo_model::event_log::EventScope;
 use baybo_model::{AttemptId, IssueRunId, SessionId, TurnId};
 use baybo_store::work::{
-    Attempt, Deliverable, Failure, Grant, Question, WorkRow, WorkSpec, WorkState,
+    AgentGrant, Attempt, Deliverable, Failure, Grant, Question, WorkAccess, WorkRow, WorkSpec,
+    WorkState,
 };
 use rusqlite::{Row, Transaction, named_params};
 use serde::de::{DeserializeOwned, value::StrDeserializer};
@@ -23,6 +24,19 @@ pub(super) const WORK: RowDecoder<WorkRow> = RowDecoder {
             calls_per_attempt: row.get::<_, u32>("calls_per_attempt")?.try_into()?,
             retry_limit: row.get("retry_limit")?,
             grant: Grant {
+                agent: match row.get::<_, Option<String>>("owner")? {
+                    None => None,
+                    Some(owner) => Some(AgentGrant {
+                        owner,
+                        profile: baybo_model::AgentProfileId::parse(
+                            row.get::<_, String>("profile")?,
+                        )?,
+                        channel: baybo_model::ChannelType::from(row.get::<_, String>("channel")?),
+                        workspace: row.get::<_, String>("workspace")?.into(),
+                        basis: row.get("basis")?,
+                        access: tag(row, "access")?,
+                    }),
+                },
                 revision: row.get_ref("grant_revision")?.as_str()?.parse()?,
                 expires_at: from_parts(
                     row.get("grant_expires_at")?,
@@ -168,7 +182,7 @@ pub(super) fn insert(tx: &Transaction<'_>, row: &WorkRow) -> anyhow::Result<usiz
         Deliverable::Summary => "Summary",
         Deliverable::PrivateDraft => "PrivateDraft",
     };
-    Ok(tx.execute(
+    let changed = tx.execute(
         r#"INSERT INTO work_items (
             scope,work_id,version,input_seq,consumed_seq,goal_event_id,required,home_session_id,
             session_id,notify,grant_revision,grant_expires_at,grant_expires_subus_ns,
@@ -213,7 +227,36 @@ pub(super) fn insert(tx: &Transaction<'_>, row: &WorkRow) -> anyhow::Result<usiz
             ":result": state.result.map(|id| id.to_string()),
             ":failure": state.failure,
         },
-    )?)
+    )?;
+    if changed == 1
+        && let Some(agent) = &grant.agent
+    {
+        let access = match agent.access {
+            WorkAccess::Inherit => "Inherit",
+            WorkAccess::ReadOnly => "ReadOnly",
+            WorkAccess::MaterialsOnly => "MaterialsOnly",
+            WorkAccess::Deny => "Deny",
+        };
+        tx.execute(
+            "INSERT INTO work_agent_scopes
+            (scope, work_id, owner, profile, channel, workspace, basis, access)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            rusqlite::params![
+                row.scope.0,
+                row.id.to_string(),
+                agent.owner,
+                agent.profile.as_str(),
+                agent.channel.as_str(),
+                agent
+                    .workspace
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("invalid workspace"))?,
+                agent.basis,
+                access
+            ],
+        )?;
+    }
+    Ok(changed)
 }
 
 pub(super) fn end_attempt(

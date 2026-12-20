@@ -26,6 +26,7 @@ fn scope() -> EventScope {
 
 fn grant() -> Grant {
     Grant {
+        agent: None,
         revision: 1,
         expires_at: NOW + Duration::days(1),
         project_run: Some(IssueRunId::from("watched")),

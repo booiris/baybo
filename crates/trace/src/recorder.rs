@@ -115,6 +115,7 @@ impl TraceEventStream {
 /// `TurnLifecycle`. Cheap to construct (just three Arc clones + an
 /// `mpsc`-style broadcast sender).
 pub struct SpanRecorder {
+    private: bool,
     session_id: SessionId,
     user_id: String,
     trace_store: Arc<dyn TraceStore>,
@@ -143,7 +144,31 @@ impl SpanRecorder {
             user_id,
             trace_store,
             stream,
+            private: false,
             saved_tool_sets: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Preserve timing and usage, never material, arguments or failure text.
+    pub fn metadata_only(&self) -> Self {
+        Self {
+            private: true,
+            ..Self::new(
+                self.session_id.clone(),
+                self.user_id.clone(),
+                self.trace_store.clone(),
+                self.stream.clone(),
+            )
+        }
+    }
+
+    fn visible_outcome(&self, outcome: LifecycleOutcome) -> LifecycleOutcome {
+        if self.private && matches!(outcome, LifecycleOutcome::Failed { .. }) {
+            LifecycleOutcome::Failed {
+                reason: "private execution failed".into(),
+            }
+        } else {
+            outcome
         }
     }
 
@@ -170,7 +195,7 @@ impl SpanRecorder {
         // redundant no-op INSERT (the row is immutable and keyed by its own
         // digest), which is cheaper than holding a lock across the await.
         let known = self.saved_tool_sets.lock().contains(&row.hash);
-        if !known {
+        if !self.private && !known {
             self.trace_store.save_tool_set(&row).await?;
             self.saved_tool_sets.lock().insert(row.hash.clone());
         }
@@ -208,6 +233,7 @@ impl SpanRecorder {
     /// (which carries the begin-time `kind` + `started_at`) so the
     /// columnar write is a single INSERT OR REPLACE — no SELECT.
     pub async fn end_step(&self, handle: StepHandle, outcome: LifecycleOutcome) -> Result<()> {
+        let outcome = self.visible_outcome(outcome);
         let step = Step {
             id: handle.step_id,
             turn_id: handle.turn_id,
@@ -235,6 +261,19 @@ impl SpanRecorder {
         parallel_group: Option<ParallelGroup>,
     ) -> Result<SpanHandle> {
         let started_at = Utc::now();
+        let mut kind = kind;
+        if self.private {
+            match &mut kind {
+                SpanKind::LlmCall { begin, .. } => {
+                    begin.input_messages = crate::LlmCallInputs::empty();
+                    begin.tools = None;
+                }
+                SpanKind::ToolCall { begin, .. } => {
+                    begin.params = serde_json::Value::Null;
+                    begin.triggered_by = None;
+                }
+            }
+        }
         let span_id = SpanId::new();
         let span = Span {
             id: span_id,
@@ -278,7 +317,23 @@ impl SpanRecorder {
         finalize: SpanFinalize,
         outcome: LifecycleOutcome,
     ) -> Result<()> {
+        let outcome = self.visible_outcome(outcome);
         finalize_span_kind(&mut handle.kind, finalize, &handle.span_id)?;
+        if self.private {
+            match &mut handle.kind {
+                SpanKind::LlmCall {
+                    result: Some(r), ..
+                } => {
+                    r.output_content.clear();
+                    r.thinking = None;
+                    r.tool_calls.clear();
+                }
+                SpanKind::ToolCall {
+                    result: Some(r), ..
+                } => r.output = Default::default(),
+                _ => {}
+            }
+        }
         if let SpanKind::LlmCall {
             begin,
             result: Some(result),
@@ -339,6 +394,9 @@ impl SpanRecorder {
     /// per-span sequence counters — each call site that emits
     /// multiple events on the same span manages its own counter.
     pub async fn emit_event(&self, span_id: SpanId, seq: u32, kind: SpanEventKind) -> Result<()> {
+        if self.private {
+            return Ok(());
+        }
         let event = SpanEvent::new(span_id, seq, kind);
         self.trace_store.append_span_event(&event.to_row()?).await?;
         self.stream.publish(TraceEvent::SpanEventEmitted(event));

@@ -20,6 +20,7 @@ fn insert_item(conn: &mut Connection, state: WorkState) -> WorkRow {
             home: SessionId::new(),
             notify: false,
             grant: Grant {
+                agent: None,
                 revision: u64::MAX,
                 expires_at: DateTime::from_timestamp(1_900_000_000, 123_456_789).unwrap(),
                 project_run: Some(IssueRunId::from("watched")),

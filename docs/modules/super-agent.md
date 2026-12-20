@@ -8,6 +8,10 @@ can commit a targeted alarm to the log. No scheduler consumes it here yet.
 Home delivery and public intake remain future work. Project issues retain their own lifecycle
 and [Task](task.md) remains a session checklist.
 
+The [native Worker](agent.md#native-worker) runs the ordinary Agent loop.
+Its [permission contract](../todo/super-agent.md#worker-permissions) combines
+the authority at acceptance, extra Work restrictions and live authorization.
+
 ## Caller contract
 
 Assembly supplies `Store::work`, an authenticated instance and owner encoded
@@ -36,9 +40,28 @@ from the runtime. A model cannot set them or classify its own retry safety.
   references. New Worker session IDs use the `super-agent-` prefix. Recovery
   reuses the persisted ID regardless of its prefix. Each new claim spends
   one local attempt and reserves one concurrent slot. Redelivery spends no
-  additional attempts. The native Worker makes at most one billed call.
+  additional attempts. Root, children and tool-side model calls share
+  `calls_per_attempt`, including on free models.
 - **Stopping** uses `stop` and `confirm_exit`. The returned request from
   `stop` is for reconstructing the original cancellation target only.
+
+## Authority at acceptance
+
+For new work set `Grant.agent = Some(AgentGrant { ... })`. Record the
+authenticated owner, native profile, source channel, absolute workspace root
+and immutable policy reference in `basis`. The grant also carries the policy
+revision, expiry and optional project and private-draft authority. The live
+lookup must resolve that same principal and policy reference and invalidate
+the revision when ordinary authority changes, including approval waivers,
+available adapters and resource ownership. A missing or mismatched binding
+fails closed. A wider live ceiling leaves the frozen restrictions in force.
+Changing the accepted authority requires fresh owner authorization.
+
+An omitted `AgentGrant.access` means `Inherit`. Choose `ReadOnly` for workspace
+reads, `MaterialsOnly` for designated notes or a single granted run summary,
+and `Deny` to withhold execution. A missing `Grant.agent` identifies a legacy
+material-only grant. Neither a model proposal nor a clarification can
+upgrade it. See [the adapter rules](agent.md#native-worker).
 
 ## Native execution and step 06 handoff
 
@@ -47,8 +70,10 @@ No scheduler starts it yet. The following operations share one scoped manager
 and the **same** process-wide Turn lifecycle, including the cancellation registry.
 
 1. Assemble `Worker::from_config(WorkerConfig { ... })` with that manager and
-   lifecycle, the session manager, authenticated owner, live billed model pool,
-   security gateway and a per-session SpanRecorder factory. Supply a current
+   lifecycle, the session manager, authenticated owner, security gateway,
+   per-session SpanRecorder factory and `build`. This factory constructs a
+   normal cold AgentLoop for the supplied session with its profile pins,
+   live billed model pool, registry, ToolExecutor, memory and workspace. Supply a current
    grant lookup keyed by Work and an owner-scoped `MaterialReader`. The latter
    must return text for the exact Work and event or granted run. A missing
    object aborts inference. The file-backed tests use a controlled reader.
@@ -64,17 +89,20 @@ and the **same** process-wide Turn lifecycle, including the cancellation registr
    grant expiry. Use `Worker::settle(&request, timeout)` to reread the Turn,
    confirm local exit and apply the decision. Missing, active or unconfirmed
    returns `None`. Resolve interrupted Turns through startup recovery before
-   retrying. Only a fresh claim can spend another attempt. This read-only
-   executor classifies failed or interrupted inference as safe to retry.
-   Adding external actions requires a new effects assessment and verification
-   protocol before retry. A model never chooses the retry classification.
+   retrying. Only a fresh claim can spend another attempt. Before an adapter
+   can produce effects, `begin_effect` records the active Turn on the Work.
+   A failed or interrupted Turn with this marker requires verification.
+   The native Read adapter needs no marker. Unknown adapters are treated
+   conservatively. Even an explicit RetrySafe settlement checks the marker.
 4. Call `result(id)` only for the winning Done result. It checks the current
    grant, decision, original claim, full spec and product again. No read calls
    the model. Home must independently verify the recipient and delivery version.
 5. Call `stop(id, timeout)` for both initial stop and Stopping recovery. It
    commits the stop before fencing even an undelivered Turn. `None` means
    no targeted execution. Only `Some(Exited)` confirms exit for a target.
-   Retry unconfirmed stops on the original lifecycle.
+   Retry unconfirmed stops on the original lifecycle. This includes the
+   native children and Jobs tracked by that delivery. At startup reconcile
+   surviving processes and orphaned Turns before admitting new attempts.
 
 This path assumes one Gateway. If another process already persisted a
 cancellation, repeat the matching cancellation on the owning lifecycle to
@@ -83,10 +111,11 @@ signal the live scope. Confirm exit there before releasing the slot.
 `TurnOutput::Structured.value` stores a strict version 1 `WorkerOutput`.
 Its `report` is a strict `WorkerReport` and its sibling `body` contains
 nonblank sanitized text exclusively for Ready. The attempted Work, session,
-range, grant revision, result Turn and requested type must agree. Malformed
-model replies and unsolicited tool calls leave only a null structured value
-and settle as InvalidReport. A follow-up can supersede a valid result before
-settlement. The body stays private in that Turn. Business events carry only
+range, grant revision, result Turn and requested type must agree. A malformed
+final proposal leaves a null structured value and settles as InvalidReport.
+A denied operation produces a trusted Blocked outcome. A follow-up can
+supersede a valid result before settlement. Keep the Turn and the Work's
+transcript private. Business events carry only
 references. See the [restart and isolation tests](../../crates/agent/tests/worker.rs).
 
 ## Decisions and recovery

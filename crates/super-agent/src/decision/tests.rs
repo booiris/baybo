@@ -14,6 +14,7 @@ fn running() -> (WorkRow, WorkerReport) {
         through_seq: 2,
     };
     let grant = Grant {
+        agent: None,
         revision: 1,
         expires_at: NOW + Duration::hours(1),
         project_run: None,

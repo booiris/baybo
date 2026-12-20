@@ -334,7 +334,18 @@ impl SessionStore for SqliteSessionStore {
                          last_active = excluded.last_active,
                          last_active_subus_ns = excluded.last_active_subus_ns,
                          data = excluded.data
-                       WHERE sessions.trigger_kind != ?19 AND excluded.trigger_kind != ?19"#,
+                       WHERE (sessions.trigger_kind != ?19 AND excluded.trigger_kind != ?19)
+                          OR (sessions.trigger_kind = ?19 AND excluded.trigger_kind = ?19
+                              AND sessions.root_session_id = excluded.root_session_id
+                              AND sessions.channel = excluded.channel
+                              AND sessions.parent_session_id IS excluded.parent_session_id
+                              AND sessions.parent_turn_id IS excluded.parent_turn_id
+                              AND sessions.parent_span_id IS excluded.parent_span_id
+                              AND sessions.lineage_kind IS excluded.lineage_kind
+                              AND sessions.agent_id IS excluded.agent_id
+                              AND sessions.agent_framework IS excluded.agent_framework
+                              AND json_extract(sessions.data,'$.trigger.work_id') = json_extract(excluded.data,'$.trigger.work_id')
+                              AND json_extract(sessions.data,'$.user.id') = json_extract(excluded.data,'$.user.id'))"#,
                     rusqlite::params![
                         id,
                         root_id,

@@ -47,12 +47,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 lofty = { workspace = true }
 mp3-duration = { workspace = true }
 mp4 = { workspace = true }
 matroska = { workspace = true }
 libc = { workspace = true }
+rustix = { workspace = true }
 anyhow = { workspace = true }
 shell-words = { workspace = true }
 brush-parser = { workspace = true }

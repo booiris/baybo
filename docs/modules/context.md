@@ -117,6 +117,15 @@ self.compress_if_needed(session, span_recorder, turn_id, &cancel_token, delta_tx
 
 `force_compress` is the same call without the budget gate, for caller-initiated passes (e.g. a user-typed `/compact` slash command). The pre-flight NoOp and non-shrinking applies still surface as `StrategyDeclined` / `NoSavings`; only the threshold check is bypassed, so a too-small conversation is still left alone rather than rewritten as a one-line summary.
 
+### Work scope
+
+[Native Workers](agent.md#native-worker) use the normal context manager
+bound to their own session. With a material or read-only ceiling,
+`restrict_to_materials` runs before hydration. It suppresses persona reads,
+skill listings and deferred notices across seeding, hot reload and
+compaction. The Agent controls memory hooks and tool access separately.
+An unrestricted Work retains normal profile and memory behavior.
+
 ### The system prompt's lifecycle
 
 `messages[0]` is written once, at `ensure_seeded`, and **persisted**. A session

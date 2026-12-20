@@ -18,7 +18,12 @@ pub(super) async fn run_actor(
     let channel = actor.durable.session.channel.clone();
     let response_tx = actor.volatile.response_tx.clone();
     let supervisor = actor.volatile.supervisor.clone();
-    let result = tokio::spawn(actor.run(mailbox)).await;
+    let running = actor.run(mailbox);
+    let result = match crate::runtime::worker::current() {
+        Some(work) => tokio::spawn(work.scope(running)),
+        None => tokio::spawn(running),
+    }
+    .await;
     if let Some(supervisor) = supervisor {
         supervisor.remove_closed_mailbox(&session_id);
     }

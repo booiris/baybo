@@ -135,6 +135,12 @@ impl TurnLifecycle {
         }
     }
 
+    /// Keep the parent registration live while owned tasks finish cleanup.
+    /// Call only from inside the admitted Turn scope.
+    pub fn retain_execution(&self, id: TurnId) -> TurnCancellationGuard {
+        self.cancellation.track(id)
+    }
+
     /// Only the insert winner may enter execution. Keep its guard until
     /// the body and terminal write have both unwound.
     pub async fn begin_turn(

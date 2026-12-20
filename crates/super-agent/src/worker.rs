@@ -62,8 +62,19 @@ impl SuperAgentManager {
         self.request(&row, active).await
     }
 
-    /// Reconcile only the exact terminal Turn. This executor has no external
-    /// writes, so interrupted reads and inference can be retried on a new ID.
+    /// Fence the attempt before crossing an effectful adapter boundary.
+    pub async fn begin_effect(&self, request: &ExecutionRequest) -> Result<()> {
+        if !self
+            .store
+            .begin_effect(&self.scope, request.work_id, request.attempt.turn_id)
+            .await?
+        {
+            return Err(Error::StaleAttempt);
+        }
+        Ok(())
+    }
+
+    /// A failed Turn alone says nothing about an external write.
     pub async fn settle_turn(
         &self,
         request: &ExecutionRequest,

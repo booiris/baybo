@@ -191,8 +191,25 @@ impl SessionManager {
         work_id: baybo_model::WorkId,
         owner: &str,
     ) -> Result<Session> {
+        self.worker_root_with_agent(
+            id,
+            work_id,
+            owner,
+            ChannelType::from("super_agent_worker"),
+            baybo_model::AgentProfileId::builtin(),
+        )
+        .await
+    }
+
+    pub async fn worker_root_with_agent(
+        &self,
+        id: &SessionId,
+        work_id: baybo_model::WorkId,
+        owner: &str,
+        channel: ChannelType,
+        profile: baybo_model::AgentProfileId,
+    ) -> Result<Session> {
         let trigger = TriggerSource::SuperAgentWork { work_id };
-        let channel = ChannelType::from("super_agent_worker");
         let session = match self.store.get(id).await? {
             Some(session) => session,
             None => {
@@ -206,7 +223,7 @@ impl SessionManager {
                     channel.clone(),
                     trigger.clone(),
                     Some(AgentBinding {
-                        agent_id: baybo_model::AgentProfileId::builtin(),
+                        agent_id: profile.clone(),
                         framework: baybo_model::AgentFramework::Baybo,
                     }),
                 )
@@ -218,7 +235,8 @@ impl SessionManager {
             || session.lineage.is_some()
             || session.channel != channel
             || session.user.id != owner
-            || !session.state.agent_id_or_builtin().is_builtin()
+            || session.user.channel != channel
+            || session.state.agent_id.as_ref() != Some(&profile)
             || session.state.agent_framework != Some(baybo_model::AgentFramework::Baybo)
         {
             return Err(SessionError::InvalidState("worker binding conflict".into()));
@@ -305,9 +323,6 @@ impl SessionManager {
         parent: &Session,
         lineage: baybo_model::Lineage,
     ) -> Result<Session> {
-        if parent.trigger.is_worker() {
-            return Err(SessionError::InvalidState("worker cannot spawn".into()));
-        }
         let prefix = match lineage.kind {
             baybo_model::LineageKind::Subagent => "subagent-",
         };
@@ -500,6 +515,35 @@ impl SessionManager {
         from_ordinal: i64,
     ) -> Result<Vec<StoredMessage>> {
         self.require_transcript(session_id).await?;
+        self.transcript_rows(session_id, from_ordinal).await
+    }
+
+    /// Resolve an authorized Work session's own pre-compaction detail.
+    pub async fn worker_transcript_from(
+        &self,
+        session_id: &SessionId,
+        root: &SessionId,
+        work_id: baybo_model::WorkId,
+        owner: &str,
+        from_ordinal: i64,
+    ) -> Result<Vec<StoredMessage>> {
+        let Some(session) = self.store.get(session_id).await? else {
+            return Err(SessionError::NotFound(format!("session {session_id}")));
+        };
+        if session.root_session_id != *root
+            || session.user.id != owner
+            || session.trigger != (TriggerSource::SuperAgentWork { work_id })
+        {
+            return Err(SessionError::NotFound(format!("session {session_id}")));
+        }
+        self.transcript_rows(session_id, from_ordinal).await
+    }
+
+    async fn transcript_rows(
+        &self,
+        session_id: &SessionId,
+        from_ordinal: i64,
+    ) -> Result<Vec<StoredMessage>> {
         // The store's bound is exclusive; this one is inclusive, because
         // "start at message N" is what the caller has.
         self.store

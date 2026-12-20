@@ -892,11 +892,21 @@ impl ToolExecutor {
         via_invoke: bool,
         pre_execute: PreExecuteGate,
     ) -> ExecutedTool {
-        if session_trigger.is_worker() {
+        let work = super::worker::current();
+        let allowed = match &work {
+            Some(run) => {
+                run.matches(session_trigger) && run.allows(tool_name) && run.check().await.is_ok()
+            }
+            None => !session_trigger.is_worker(),
+        };
+        if !allowed {
+            if let Some(run) = &work {
+                run.block();
+            }
             return ExecutedTool {
                 output: Err(ToolError::Denied {
                     tool: tool_name.into(),
-                    reason: "worker cannot invoke registered tools".into(),
+                    reason: "tool outside active Work scope".into(),
                 }
                 .into()),
                 approval: None,
@@ -1316,6 +1326,31 @@ impl ToolExecutor {
                     let tool = pinned_tool.as_ref().ok_or_else(|| {
                         ToolError::NotFound(format!("tool not found: {tool_name_owned}"))
                     })?;
+                    if let Some(work) = &work {
+                        if work
+                            .before_tool(tool.as_ref(), self.workspace_paths.root())
+                            .await
+                            .is_err()
+                        {
+                            work.block();
+                            return Err(ToolError::Denied {
+                                tool: tool_name_owned.clone(),
+                                reason: "Work authorization required".into(),
+                            });
+                        }
+                        if work.request.grant.access() == baybo_super_agent::WorkAccess::ReadOnly {
+                            let result = baybo_tools::builtin::read::ReadTool::read_within(
+                                execution_params,
+                                &ctx,
+                                self.workspace_paths.work_dir(),
+                            )
+                            .await;
+                            if matches!(result, Err(ToolError::Denied { .. })) {
+                                work.block();
+                            }
+                            return result;
+                        }
+                    }
                     if resume_during_execute {
                         let resumer = tool.during_execute_resumer().ok_or_else(|| {
                             ToolError::Execution(format!(
