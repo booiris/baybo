@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 
@@ -33,7 +33,13 @@ vi.mock('../api/chatWs', async (importOriginal) => ({
   },
 }));
 
-function mount(path: string, create: () => Promise<Response>, count = 1, scheduled = false) {
+function mount(
+  path: string,
+  create: () => Promise<Response>,
+  count = 1,
+  scheduled = false,
+  history?: (before: number | null, signal: AbortSignal) => Response | Promise<Response>,
+) {
   installMemoryLocalStorage();
   sync.mockImplementation(() => Response.json({ rows: [], next_cursor: 0 }));
   window.localStorage.setItem('baybo.admin.token', 'mock');
@@ -66,9 +72,12 @@ function mount(path: string, create: () => Promise<Response>, count = 1, schedul
       return setModel(url.pathname, await req.json());
     }
     if (url.pathname === '/v1/chat/sessions/existing') {
+      const before = url.searchParams.get('before_ordinal');
+      if (history && before !== null) return history(Number(before), req.signal);
       return Response.json({ last_llm: 'Other', last_model: 'fast', last_effort: 'high' });
     }
     if (url.pathname.endsWith('/sync')) {
+      if (history && url.pathname === '/v1/chat/sessions/existing/sync') return history(null, req.signal);
       return sync(url.searchParams.get('since_ordinal'));
     }
     if (url.pathname.endsWith('/messages') && url.searchParams.has('platform_msg_id')) {
@@ -172,6 +181,140 @@ it('ignores a negative lookup overtaken by a live echo', async () => {
   await act(async () => answer(Response.json({ found: false })));
   expect(sendMessage).toHaveBeenCalledTimes(1);
   expect(new OutboxStore().entries('existing')).toMatchObject([{ state: 'sent', transmissions: 1 }]);
+});
+
+function message(ordinal: number, text: string, role = 'user') {
+  return {
+    id: 'm' + ordinal, kind: 'message', ordinal, role, text,
+    created_at: '2026-01-01T12:34:00Z', has_attachments: false,
+  };
+}
+
+function pagedHistory(override?: (before: number, signal: AbortSignal) => Response | Promise<Response> | undefined) {
+  vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(2000);
+  const requests: (number | null)[] = [];
+  function read(before: number | null, signal: AbortSignal) {
+    requests.push(before);
+    if (before === null) return Response.json({
+      rows: [message(6, 'Latest question'), message(7, 'Reply', 'assistant')],
+      next_cursor: 7, oldest_ordinal: 6, has_more_older: true,
+    });
+    const custom = override?.(before, signal);
+    if (custom) return custom;
+    if (before === 6) return Response.json({
+      transcript: [message(3, 'Middle question'), message(4, '/stop'), message(5, 'Reply', 'assistant')],
+      oldest_ordinal: 3, has_more: true,
+    });
+    return Response.json({
+      transcript: [message(0, 'First question'), message(1, 'Reply', 'assistant'), {
+        ...message(2, ''), has_attachments: true,
+        attachments: [{ kind: 'file', filename: 'notes.txt', blob_id: 'notes', mime_type: 'text/plain', size: 42 }],
+      }],
+      oldest_ordinal: 0, has_more: false,
+    });
+  }
+  return { requests, read };
+}
+
+it('indexes all pages on demand, keeps original numbers and jumps without refetching or losing the draft', async () => {
+  const history = pagedHistory();
+  const input = mount('/chat/existing', vi.fn(), 1, false, history.read);
+  const trigger = await screen.findByRole('button', { name: 'Message history' });
+  expect(history.requests).toEqual([null]);
+  fireEvent.change(input, { target: { value: 'draft' } });
+  fireEvent.click(trigger);
+  const list = within(screen.getByRole('region', { name: 'Your messages' }));
+  await list.findByText('First question');
+  expect(list.getAllByRole('button')).toHaveLength(4);
+  expect(list.getByText('notes.txt')).toBeVisible();
+  expect(list.getByRole('button', { name: /4 Latest question/ })).toHaveAttribute('aria-current', 'true');
+  expect(document.getElementById('row-existing-m0')).toBeNull();
+  const filter = list.getByRole('textbox');
+  expect(filter).toHaveFocus();
+  fireEvent.change(filter, { target: { value: 'MIDDLE' } });
+  fireEvent.click(list.getByRole('button', { name: /3 Middle question/ }));
+  expect(document.getElementById('row-existing-m3')).toHaveClass('bg-selected');
+  expect(document.getElementById('row-existing-m0')).toBeNull();
+  expect(input).toHaveValue('draft');
+  fireEvent.click(trigger);
+  const reopened = within(screen.getByRole('region', { name: 'Your messages' }));
+  expect(reopened.getAllByRole('button')).toHaveLength(4);
+  fireEvent.keyDown(reopened.getByRole('textbox'), { key: 'Enter' });
+  expect(document.getElementById('row-existing-m0')).toHaveClass('bg-selected');
+  expect(history.requests).toEqual([null, 6, 3]);
+});
+
+it('keeps partial history searchable and retries only the failed page', async () => {
+  let failed = false;
+  const history = pagedHistory((before) => {
+    if (before !== 3 || failed) return;
+    failed = true;
+    return Response.json({ error: 'Unavailable' }, { status: 503 });
+  });
+  mount('/chat/existing', vi.fn(), 1, false, history.read);
+  const trigger = await screen.findByRole('button', { name: 'Message history' });
+  fireEvent.click(trigger);
+  const list = within(screen.getByRole('region', { name: 'Your messages' }));
+  await list.findByRole('alert');
+  expect(list.getByText('Middle question')).toBeVisible();
+  fireEvent.click(list.getByRole('button', { name: 'Retry' }));
+  await list.findByText('First question');
+  expect(history.requests).toEqual([null, 6, 3, 3]);
+  fireEvent.keyDown(list.getByRole('textbox'), { key: 'Escape' });
+  expect(trigger).toHaveFocus();
+  expect(trigger).toHaveAttribute('aria-expanded', 'false');
+});
+
+it('resolves a first-tick click against the complete history and jumps directly from other ticks', async () => {
+  const history = pagedHistory();
+  mount('/chat/existing', vi.fn(), 1, false, history.read);
+  fireEvent.click(await screen.findByRole('button', { name: 'Jump to message 1' }));
+  await waitFor(() => expect(document.getElementById('row-existing-m0')).toHaveClass('bg-selected'));
+  expect(screen.queryByRole('region', { name: 'Your messages' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Jump to message 3' }));
+  expect(document.getElementById('row-existing-m3')).toHaveClass('bg-selected');
+  fireEvent.click(screen.getByRole('button', { name: 'Jump to message 4' }));
+  expect(document.getElementById('row-existing-m6')).toHaveClass('bg-selected');
+  expect(history.requests).toEqual([null, 6, 3]);
+});
+
+it('stops reading when the gateway offers more history without an earlier cursor', async () => {
+  const history = pagedHistory((before) => Response.json({
+    transcript: [], oldest_ordinal: before, has_more: true,
+  }));
+  mount('/chat/existing', vi.fn(), 1, false, history.read);
+  fireEvent.click(await screen.findByRole('button', { name: 'Message history' }));
+  const list = within(screen.getByRole('region', { name: 'Your messages' }));
+  await list.findByRole('alert');
+  expect(history.requests).toEqual([null, 6]);
+  expect(list.getByText('Latest question')).toBeVisible();
+});
+
+it('shares the pending page with scroll-up and aborts it on switching conversations', async () => {
+  let signal: AbortSignal | undefined;
+  const history = pagedHistory((_, requestSignal) => {
+    signal = requestSignal;
+    return new Promise<Response>((_, reject) => {
+      requestSignal.addEventListener('abort', () => reject(requestSignal.reason));
+    });
+  });
+  mount('/chat/existing', vi.fn(), 2, false, history.read);
+  fireEvent.click(await screen.findByRole('button', { name: 'Message history' }));
+  await waitFor(() => expect(signal?.aborted).toBe(false));
+  fireEvent.scroll(document.querySelector('.chat-scroll-centered')!);
+  expect(history.requests).toEqual([null, 6]);
+  fireEvent.click(screen.getByRole('link', { name: /Chat 1/ }));
+  await waitFor(() => expect(signal?.aborted).toBe(true));
+  expect(screen.queryByLabelText('Message history')).toBeNull();
+  expect(screen.queryByRole('region', { name: 'Your messages' })).toBeNull();
+});
+
+it('lands a sidebar search across shared history pages in order', async () => {
+  const history = pagedHistory();
+  mount('/chat/existing?m=0&q=first', vi.fn(), 1, false, history.read);
+  await screen.findByText('First question');
+  expect(document.getElementById('row-existing-m0')).toHaveClass('bg-selected');
+  expect(history.requests).toEqual([null, 6, 3]);
 });
 
 it('keeps IME edits out of the sidebar and transcript and sends only the committed text', async () => {
