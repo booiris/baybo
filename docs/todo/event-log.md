@@ -2,29 +2,30 @@
 
 **Status.** The [SQLite log and scoped readers](../modules/storage.md#business-event-log)
 are implemented. [Project settlement](../modules/project.md#observing-a-run)
-publishes the first production event. The other
-[domain event definitions](../modules/storage.md#declaring-an-event)
-describe planned producers.
-[Personal Agent](personal-agent.md) is the first planned consumer. The
+publishes the first production event. [Super Agent work](../modules/super-agent.md)
+uses the same transaction for its state changes and events.
+The [domain event definitions](../modules/storage.md#declaring-an-event)
+also cover planned producers.
+[Super Agent](super-agent.md) is the first planned consumer. The
 [Work proposal](work.md#execution-protocol) describes how it claims input
 and reconciles a worker Turn.
 
 ## One run, two readers
 
-Suppose a board run fails while the user is offline. Personal Agent is watching
+Suppose a board run fails while the user is offline. Super Agent is watching
 that run. A weekly report also counts failed runs. The board settles the run
 once. Each reader can process the same fact at its own pace.
 
 | Log position | Fact | What becomes durable in the same commit |
 | --- | --- | --- |
 | 41 | `IssueRunSettled` for run R, outcome failed | Project settles R once, even if two callers race. |
-| 42 | `WorkInputAssigned` for work W, caused by 41 | Personal records the input once and makes W runnable. |
+| 42 | `WorkInputAssigned` for work W, caused by 41 | Super Agent records the input once and makes W runnable. |
 | 43 | `AttemptClaimed` for W, attempt A | W reserves a Turn ID and records its active attempt and input range. |
 | 44 | `AttemptEnded` for A | W releases the claim and records the reference to the completed Turn. |
 | 45 | `WorkCompleted` for W | W records the final result reference. |
-| 46 | `NotificationRequested` for W | Personal records the decision to tell the owner. A silent completion omits this event. |
+| 46 | `NotificationRequested` for W | Super Agent records the decision to tell the owner. A silent completion omits this event. |
 
-Events 44–46 share a transaction. The report counts 41 even if Personal is
+Events 44–46 share a transaction. The report counts 41 even if Super Agent is
 paused. If the gateway crashes after the owner's Home conversation saves the
 result but before the notification reader acknowledges 46, that reader retries
 the same request. The [session actor](../modules/session.md) finds the original

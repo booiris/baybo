@@ -56,17 +56,7 @@ async fn publish<E: Event + PartialEq + Send + Sync + 'static>(
     store: &Store,
     event: EventFact<E>,
 ) -> Result<EventRef, StorageError> {
-    let id = EventId::new();
-    store
-        .events
-        .pool
-        .interact_write("test.publish", move |conn| {
-            let tx = conn.transaction()?;
-            let reference = append_in_tx(&tx, id, &event)?;
-            tx.commit()?;
-            Ok(reference)
-        })
-        .await
+    store.events.publish_for_test(event).await
 }
 
 // Example producer for sibling adapters. Even a failure *after* append must

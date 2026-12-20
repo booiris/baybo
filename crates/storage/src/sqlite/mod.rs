@@ -17,6 +17,7 @@ mod secret;
 mod session;
 mod session_folder;
 mod skill_risk;
+mod super_agent;
 mod task;
 mod time;
 mod trace;
@@ -39,6 +40,7 @@ pub use secret::SqliteSecretStore;
 pub use session::SqliteSessionStore;
 pub use session_folder::SqliteSessionFolderStore;
 pub use skill_risk::SqliteSkillRiskStore;
+pub use super_agent::SqliteWorkStore;
 pub use task::SqliteTaskStore;
 pub use trace::SqliteTraceStore;
 pub use turn::SqliteTurnStore;
@@ -1402,6 +1404,57 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 CREATE INDEX IF NOT EXISTS idx_issue_events_feed
                     ON issue_events(project_id, created_at DESC);
 
+                CREATE TABLE IF NOT EXISTS work_items (
+                    scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
+                    work_id TEXT NOT NULL,
+                    version INTEGER NOT NULL CHECK (version > 0),
+                    input_seq INTEGER NOT NULL CHECK (input_seq > 0),
+                    consumed_seq INTEGER NOT NULL CHECK (consumed_seq BETWEEN 0 AND input_seq),
+
+                    goal_event_id TEXT NOT NULL,
+                    required TEXT NOT NULL CHECK (required IN ('Summary','PrivateDraft')),
+                    home_session_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    notify INTEGER NOT NULL CHECK (notify IN (0,1)),
+                    grant_revision TEXT NOT NULL CHECK (grant_revision GLOB '[1-9]*' AND grant_revision NOT GLOB '*[^0-9]*'),
+                    grant_expires_at INTEGER NOT NULL,
+                    grant_expires_subus_ns INTEGER NOT NULL CHECK (grant_expires_subus_ns BETWEEN 0 AND 999),
+                    grant_project_run TEXT,
+                    grant_private_draft INTEGER NOT NULL CHECK (grant_private_draft IN (0,1)),
+
+                    attempt_limit INTEGER NOT NULL CHECK (attempt_limit > 0),
+                    calls_per_attempt INTEGER NOT NULL CHECK (calls_per_attempt > 0),
+                    retry_limit INTEGER NOT NULL CHECK (retry_limit >= 0),
+                    remaining INTEGER NOT NULL CHECK (remaining BETWEEN 0 AND attempt_limit),
+                    retries INTEGER NOT NULL CHECK (retries BETWEEN 0 AND retry_limit),
+
+                    state TEXT NOT NULL CHECK (state IN (
+                        'Queued','Running','WaitingEvent','WaitingUser','Stopping','Done','Failed','Cancelled'
+                    )),
+                    retry_at INTEGER,
+                    attempt_id TEXT,
+                    turn_id TEXT,
+                    through_seq INTEGER CHECK (through_seq > consumed_seq AND through_seq <= input_seq),
+                    wait_run_id TEXT,
+                    question_id TEXT,
+                    question TEXT CHECK (question IN ('Material','Clarification','VerifyEffects')),
+                    result_turn_id TEXT,
+                    failure_reason TEXT CHECK (failure_reason IN (
+                        'InvalidReport','Permission','Budget','Blocked','RetryLimit'
+                    )),
+
+                    PRIMARY KEY (scope, work_id),
+                    CHECK ((state = 'Queued') = (retry_at IS NOT NULL)),
+                    CHECK ((state IN ('Running','Stopping')) = (attempt_id IS NOT NULL)),
+                    CHECK ((attempt_id IS NULL) = (turn_id IS NULL)),
+                    CHECK ((attempt_id IS NULL) = (through_seq IS NULL)),
+                    CHECK ((state = 'WaitingEvent') = (wait_run_id IS NOT NULL)),
+                    CHECK ((state = 'WaitingUser') = (question_id IS NOT NULL)),
+                    CHECK ((question_id IS NULL) = (question IS NULL)),
+                    CHECK ((state = 'Done') = (result_turn_id IS NOT NULL)),
+                    CHECK ((state = 'Failed') = (failure_reason IS NOT NULL))
+                ) STRICT;
+
                 CREATE TABLE IF NOT EXISTS event_log (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     event_id TEXT NOT NULL UNIQUE,
@@ -1505,6 +1558,10 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 s.data_payload_hash
            FROM llm_tool_sets s
            LEFT JOIN content_payloads cp ON cp.hash = s.data_payload_hash;
+
+         CREATE INDEX IF NOT EXISTS idx_work_due ON work_items(scope, state, retry_at);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_work_active
+             ON work_items(scope, attempt_id) WHERE attempt_id IS NOT NULL;
 
          CREATE INDEX IF NOT EXISTS idx_event_log_scope
              ON event_log(scope, seq);

@@ -40,6 +40,7 @@ pub struct Store {
     pub project: std::sync::Arc<dyn ProjectStore>,
     pub blob: std::sync::Arc<dyn BlobStore>,
     pub human_ask: std::sync::Arc<dyn HumanAskStore>,
+    pub work: std::sync::Arc<dyn baybo_store::work::WorkStore>,
     pub events: sqlite::SqliteEventLog,
 }
 
@@ -96,6 +97,7 @@ impl Store {
             project: std::sync::Arc::new(sqlite::SqliteProjectStore::new(pool.clone())),
             blob: std::sync::Arc::new(blob),
             human_ask: std::sync::Arc::new(sqlite::SqliteHumanAskStore::new(pool.clone())),
+            work: std::sync::Arc::new(sqlite::SqliteWorkStore::new(pool.clone())),
             events: sqlite::SqliteEventLog::new(pool),
         })
     }

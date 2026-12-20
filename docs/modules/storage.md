@@ -11,7 +11,7 @@ Its job is:
   `TraceStore`, `CostStore`, `SecretStore`, `CronStore`, `BlobStore`,
   `ChannelSessionStore`, `ChannelBotStore`, `ChannelPairingStore`,
   `DeviceStore`, `SkillRiskStore`, `AgentProfileStore`, `ProjectStore`,
-  `DeckCardStore`, `HumanAskStore`) via sqlite
+  `DeckCardStore`, `WorkStore`, `HumanAskStore`) via sqlite
 - Provide [scoped business event readers](#business-event-log) and an append
   operation for SQLite adapters inside their existing write transactions
 - Provide `Store` for dependency injection
@@ -94,6 +94,7 @@ sqlite/session_folder.rs  → impl SessionFolderStore                   (trait +
 sqlite/task.rs            → impl TaskStore                            (trait + TaskPatch from baybo-store)
 sqlite/device.rs          → impl DeviceStore                          (trait + DeviceRow / DeviceStatus from baybo-store)
 sqlite/event_log.rs       → impl EventReplay and EventSubscription    (scoped ports from baybo_store::event_log)
+sqlite/super_agent.rs     → impl WorkStore                           (work_items and transactional Work events)
 sqlite/agent_profile.rs   → impl AgentProfileStore                    (trait + AgentProfileRow / AgentProfileUpdate from baybo-store)
 sqlite/project.rs         → impl ProjectStore                         (trait + ProjectRow / IssueRow / IssueRunRow / IssueEventRow and their update/new types from baybo-store)
 sqlite/deck.rs            → impl DeckCardStore                        (trait + DeckCardRow / DeckSnapshotRow / DeckLayoutEntry / DeckSize from baybo-store; deck_cards + latest-N-pruned deck_snapshots)
@@ -457,6 +458,42 @@ original row in the same transaction; callers receive `Inserted` versus
 comment's uncancel / mention / wake consequences finish. Non-client events are
 complete at insertion and store 1.
 
+### Super Agent work
+
+[`SqliteWorkStore`](../../crates/storage/src/sqlite/super_agent.rs) implements
+[`WorkStore`](../../crates/store/src/work.rs) for [Super Agent](super-agent.md).
+`work_items` is a strict table keyed by `(scope, work_id)`. All current
+fields have fixed shapes and use ordinary columns. The
+[row codec](../../crates/storage/src/sqlite/super_agent/columns.rs) reconstructs
+the typed spec and state without parsing JSON.
+
+| Purpose | Columns |
+| --- | --- |
+| Concurrency and progress | `version`, `input_seq`, `consumed_seq` |
+| Commitment and delivery | `goal_event_id`, `required`, `home_session_id`, `session_id`, `notify` |
+| Grant | `grant_revision`, `grant_expires_at`, `grant_expires_subus_ns`, `grant_project_run`, `grant_private_draft` |
+| Limits and usage | `attempt_limit`, `calls_per_attempt`, `retry_limit`, `remaining`, `retries` |
+| Scheduling and active claim | `state`, `retry_at`, `attempt_id`, `turn_id`, `through_seq` |
+| Waiting and settlement | `wait_run_id`, `question_id`, `question`, `result_turn_id`, `failure_reason` |
+
+The grant revision is a decimal string to preserve the full unsigned 64-bit
+range. The expiry uses Unix microseconds plus a nanosecond remainder so a
+reloaded grant compares exactly with the original. The due index uses
+`(scope, state, retry_at)`. A unique partial index covers active
+`(scope, attempt_id)` pairs. Checks enforce the fields allowed in each state,
+the active input range and the budget bounds.
+
+A versioned update and all event appends share one immediate transaction.
+Claims check due time and count outstanding reservations in scope while
+holding the writer lock. Running and Stopping retain the active ID. Ending
+an attempt checks the attempt and Turn IDs and both ends of the input range.
+An ordinary addition updates only `version` and `input_seq`. A wake also
+clears the waiting fields and sets the next due time. A concurrent addition changes the version,
+so Super Agent rereads before settling. The log's unique producer key deduplicates
+each source per item. The subject index supplies the frozen assignment range.
+Preserve the log for pending inputs, original decisions and deduplication.
+No attempt history, input list or delivery queue is copied into separate tables.
+
 ### Business event log
 
 The shared log records facts that need ordered recovery or independent readers.
@@ -464,6 +501,9 @@ The domain owns its current state, authorization and conditional writes.
 [Project settlement](project.md#observing-a-run) is the first production
 producer. The conditional ledger update, timeline entry and event share
 one transaction. Existing settlements are not backfilled.
+The Super Agent adapter publishes Work events when called. Gateway dispatch
+and [additional producers](../todo/event-log.md#adoption-and-verification)
+remain pending.
 
 On a fresh database or one that meets the [SQLite baseline](#schema-baseline-and-migrations),
 `init_db` creates the two tables with `CREATE TABLE IF NOT EXISTS`. This adds
@@ -497,7 +537,7 @@ registration is required.
 | Domain contracts | Event types | Subject function |
 | --- | --- | --- |
 | [`project`](../../crates/store/src/project.rs) | `IssueRunSettled` | `issue_run_subject(&run_id)` |
-| [`work`](../../crates/store/src/work.rs) | `WorkInputAssigned`, `AttemptClaimed`, `AttemptEnded`, `WorkCompleted`, `NotificationRequested` | `work_subject(&work_id)` |
+| [`work`](../../crates/store/src/work.rs) | `WorkInputAssigned`, `AttemptClaimed`, `AttemptEnded`, `WorkCompleted`, `WorkStateChanged`, `NotificationRequested` | `work_subject(&work_id)` |
 | [`cron`](../../crates/store/src/cron.rs) | `CronExecutionRecorded` | `cron_job_subject(&job_id)` |
 
 Each module uses `domain_events!` to generate its payload structs and
@@ -558,7 +598,8 @@ let fact = EventFact {
    Reuse the original time on retries. The domain condition remains responsible
    for preventing duplicate domain effects.
 
-The test producer `decide` shows a conditional update,
+The [Super Agent adapter](../../crates/storage/src/sqlite/super_agent.rs) uses this
+operation for each transition. The test producer `decide` shows a conditional update,
 append and a fallible follow-up write. Run
 `cargo nextest run -p baybo-storage sqlite::event_log` for the file-backed examples.
 

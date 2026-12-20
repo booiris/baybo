@@ -1,16 +1,16 @@
-# Personal Agent design proposal
+# Super Agent design proposal
 
-**Status.** Awaiting review. Personal Agent is unimplemented. This proposal
-uses Baybo `678d3e3e` as its baseline. New types, interfaces and defaults below
-are provisional.
+**Status.** [Super Agent work](../modules/super-agent.md) implements state and
+storage with a test executor. The service and user interfaces below remain
+proposals.
 
-**Run Personal Agent as a persistent dispatch service in the Gateway.**
+**Run Super Agent as a persistent dispatch service in the Gateway.**
 The user interacts with one assistant. It remembers commitments, acts on agreed
 conditions without prompting and keeps accepting requests while other work
 runs. Intake, scheduling and recovery stay available. Idle periods cost no
 model calls and execution Actors can still be reaped.
 
-Personal Agent is the first planned consumer of Baybo’s [business Event Log](event-log.md).
+Super Agent is the first planned consumer of Baybo’s [business Event Log](event-log.md).
 Following the [storage principles](../architecture.md#business-events-and-current-state),
 the scheduler reads current work and subscriptions directly, history comes
 from events and a separate consumer delivers notifications. See the
@@ -26,7 +26,7 @@ from events and a separate consumer delivers notifications. See the
 
 ## What the user sees
 
-An owner opens Personal Agent on the web, makes a request and closes the browser.
+An owner opens Super Agent on the web, makes a request and closes the browser.
 The owner has confirmed the `Asia/Shanghai` time zone.
 
 | Time | Event | Assistant behavior |
@@ -38,7 +38,7 @@ The owner has confirmed the `Asia/Shanghai` time zone.
 | 09:12 | The owner returns. | Show one conclusion for A and one draft for B. Either can be expanded to inspect evidence or ask a follow-up. |
 | 18:00 | The original deadline arrives. | Suppress the reminder because the run ended. If it were still running, remind once and keep watching. Success would close the watch silently. |
 
-Ordinary Chat remains available for a conversation in one context. Personal
+Ordinary Chat remains available for a conversation in one context. Super Agent
 always accepts the next message. It offers **New work**, **Reference work**
 and **Stop** alongside natural language. Above the chronological conversation,
 show only **Needs my decision**, **In progress** and **Waiting for a condition**.
@@ -67,7 +67,7 @@ in four ways.
 | Question | Baybo choice | Rationale |
 | --- | --- | --- |
 | Who maintains continuity? | Start with one owner per workspace and one stable primary session, Home. | [Identity](user-identity.md) cannot equate matching names across platforms. Ordinary Chat stays separate. |
-| Who dispatches? | A new Personal domain service makes business decisions. The existing [`Router`](../../crates/agent/src/actor/router/mod.rs) transports runtime messages. | Decisions can require inference and must leave the global message loop free. This document calls the decision layer the Dispatcher. |
+| Who dispatches? | A new Super Agent domain service makes business decisions. The existing [`Router`](../../crates/agent/src/actor/router/mod.rs) transports runtime messages. | Decisions can require inference and must leave the global message loop free. This document calls the decision layer the Dispatcher. |
 | Who handles long operations? | Each independently resumable or cancellable work item gets its own Worker session. | [Ordinary sessions](../modules/agent.md) serialize work and can fold interjections into a running Turn. [`spawn_subagent`](../modules/subagent.md) initially waits, and in-process background jobs have [restart limits](../background-notifications.md). |
 | What counts as proactive? | Filter, follow up and prepare drafts within subscriptions and grants. Interrupt the owner only when necessary. | Start with project run changes and time. Email, calendars and GitHub are possible later sources. |
 
@@ -84,7 +84,7 @@ flowchart TB
     C["Cron deadline"] --> I
     P["Project run change"] --> I
     I -->|Read by cursor| G{"Match commands and subscriptions"}
-    G -->|Known target| M["PersonalManager"]
+    G -->|Known target| M["SuperAgentManager"]
     T["Authenticated follow-up or stop"] --> M
     G -->|Interpret intent| D["Brief Dispatcher decision"]
     D -->|Structured proposal| M
@@ -109,7 +109,7 @@ flowchart TB
   start or continue work and propose subscriptions. It has no shell, general
   file access, MCP or tools to wait for Workers. Workers handle investigation,
   long-form writing and tool execution.
-- **`PersonalManager`** owns dispatch rules. It checks decisions, permissions,
+- **`SuperAgentManager`** owns dispatch rules. It checks decisions, permissions,
   versions and budgets and atomically records work changes and pending actions.
   Executors claim one approved attempt at a time. They cannot grant permissions,
   subscribe to new sources or add recipients.
@@ -168,7 +168,7 @@ full load.
 | Input | Stable deduplication key including source instance | Permitted effect |
 | --- | --- | --- |
 | Owner message | Client-generated `client_event_id` reused on resend | Ask, create, follow up or act within a grant. Resolve references to specific work. |
-| One-shot or recurring schedule | `CronExecution.id` | Check a work condition only for schedules explicitly targeting Personal. Time grants no authority. |
+| One-shot or recurring schedule | `CronExecution.id` | Check a work condition only for schedules explicitly targeting Super Agent. Time grants no authority. |
 | Watched project run | First settlement of `run_id` | Update subscribers to that exact run and wake existing work under agreed conditions. |
 | Worker report | `(attempt_id, report_seq)` | Advance the matching item only. Prevent redispatch as a fresh user request. |
 
@@ -244,7 +244,7 @@ Show the card number and run number. Clarify ambiguous targets. Project appends
 `IssueRunSettled` in the first successful settlement transaction. Record the
 subscription’s start position and immediately reread the run to cover races
 during registration. [`ProjectEvents`](../../crates/project/src/events.rs)
-signals changes only. Personal resumes from its own cursor and reconciles by
+signals changes only. Super Agent resumes from its own cursor and reconciles by
 ID through [`ProjectManager`](../modules/project.md).
 
 Project should expose a read-only summary with settlement status, time,
@@ -265,8 +265,8 @@ and worktree rules.
 
 **Schedules.** Reuse [`CronScheduler`](../modules/cron.md) for time zones,
 one-shot and recurring schedules and slot deduplication. Add a typed target
-`Personal { work_id, schedule_revision }` to `CronJob` and `CronExecution`
-snapshots. Existing data follows the original path. Personal targets deliver
+`SuperAgent { work_id, schedule_revision }` to `CronJob` and `CronExecution`
+snapshots. Existing data follows the original path. Super Agent targets deliver
 events only, avoiding extra Cron sessions, inference and notifications.
 Require a nonempty prompt only for targets that use inference. Register alarms
 idempotently by item and schedule revision. Show failed registration as inactive.
@@ -276,8 +276,8 @@ perform one catch-up check with the same business key.
 The [current scheduler](../../crates/cron/src/scheduler.rs) can mark an execution
 `Dispatched` after sending it to an in-memory channel. Startup retries only
 `Pending` executions. Append `CronExecutionRecorded` when Cron first stores the
-snapshot. For Personal targets, this transaction completes the durable handoff
-and marks the execution `Dispatched`. Personal consumes the log. Route manual
+snapshot. For Super Agent targets, this transaction completes the durable handoff
+and marks the execution `Dispatched`. Super Agent consumes the log. Route manual
 fires, startup recovery and ticks by target. Preserve ordinary Cron scheduling
 and delivery. On consumption, check work authorization, active state and
 schedule revision. Record suppression before acknowledgment for expired or
@@ -294,7 +294,7 @@ is unavailable, report “Temporarily unable to confirm” and leave status unkn
 
 A work item represents an independently stoppable, deliverable commitment
 across wake-ups. Each attempt starts at most one native Worker Turn. Waiting
-for an event or a person and queuing consume no execution slots. Personal owns
+for an event or a person and queuing consume no execution slots. Super Agent owns
 [work states and transitions](work.md#state-and-data).
 [`session_tasks`](../modules/task.md) remains a session checklist.
 
@@ -326,8 +326,8 @@ Stopping cannot undo external effects that have already occurred.
 
 ## Sessions, context and permissions
 
-**One conversation, multiple execution contexts.** Add `PersonalHome` and
-`PersonalWork { work_id }` to [`TriggerSource`](../../crates/model/src/session.rs)
+**One conversation, multiple execution contexts.** Add `SuperAgentHome` and
+`SuperAgentWork { work_id }` to [`TriggerSource`](../../crates/model/src/session.rs)
 as independent root sessions. Bind native identity through
 [`AgentProfile`](../modules/agent-profiles.md) and retain model selection rules.
 Business IDs connect Work to Home. Each keeps separate Trace and context and
@@ -338,16 +338,16 @@ session attachment from bypassing dispatch. `hidden` controls display only.
 
 | Proposed Turn input | Session | Behavior |
 | --- | --- | --- |
-| `PersonalRoute` | Home | Make a short decision from persisted events and read-only summaries. Return a structured proposal without waiting for approval or sending push. |
-| `PersonalRun` | Work | Run one restricted unattended execution, cancellable by item. Prohibit detached background work. |
-| `PersonalDelivery` | Home | Append owner input or visible assistant messages in order without inference. Only eligible assistant results trigger push. |
+| `SuperAgentRoute` | Home | Make a short decision from persisted events and read-only summaries. Return a structured proposal without waiting for approval or sending push. |
+| `SuperAgentRun` | Work | Run one restricted unattended execution, cancellable by item. Prohibit detached background work. |
+| `SuperAgentDelivery` | Home | Append owner input or visible assistant messages in order without inference. Only eligible assistant results trigger push. |
 
 Under the [Turn contract](../modules/turn.md), count the first two as cancellable
 chat turns and exclude delivery. None waits for a person inside the Turn or
 inherits the default `UserChat` broadcasts, memory writes or error prompts.
-`PersonalRoute` reads an ordered snapshot through the triggering input, writes
+`SuperAgentRoute` reads an ordered snapshot through the triggering input, writes
 the decision to Turn output and bypasses ordinary reply append.
-`PersonalDelivery` alone appends each owner message and final reply once.
+`SuperAgentDelivery` alone appends each owner message and final reply once.
 Keep internal decision JSON out of the conversation. Review storage encoding,
 `is_chat_turn`, `is_attended`, `is_user_facing`, crash recovery, Trace types,
 visibility, chat sync and push together. Give Home inference its own short
@@ -362,7 +362,7 @@ timeout. Keep state queries independent of that Actor.
   on initial construction, hot reload and rebuild after compaction. Disable
   automatic injection of shared `USER.md`, memory indexes and skills for Workers.
   Initially exclude both session types from dream and restrict other sessions’
-  access to Personal records through `SessionTranscriptReader`.
+  access to Super Agent records through `SessionTranscriptReader`.
 - **Authority.** Freeze the initiator, basis, rule version, readable objects,
   allowed operations, delivery target, budget and expiry on each item.
   Intersect this snapshot with current policy before execution. External text,
@@ -394,10 +394,10 @@ timeout. Keep state queries independent of that Actor.
 ### Durable facts
 
 The [Work storage design](work.md#initial-storage) assigns ownership of active
-attempts, subscriptions, input positions and history. Personal starts with
+attempts, subscriptions, input positions and history. Super Agent starts with
 `work_items` for current commitments and adds `work_subscriptions` with topic
-routing. Sharing the log and consumer progress avoids separate `personal_events`,
-`personal_attempts` and `personal_outbox` tables. Defer `personal_rules` and a
+routing. Sharing the log and consumer progress avoids separate `super_agent_events`,
+`super_agent_attempts` and `super_agent_outbox` tables. Defer `super_agent_rules` and a
 general automation management API.
 
 ### Write order
@@ -463,16 +463,16 @@ feature deactivation.
 
 | Module | Responsibility |
 | --- | --- |
-| Proposed `baybo-personal` | `PersonalManager` owns domain rules and exposes intake, query, decision, claim, report, stop and reconciliation operations. Start with typed events and defer a general plugin registry. |
-| Shared Event Log | Ordered reads, read-only replay and independent consumer progress. Personal reads within authorized scope. Producers define event meaning. |
+| [`baybo-super-agent`](../modules/super-agent.md) | `SuperAgentManager` owns domain rules and exposes intake, query, decision, claim, report, stop and reconciliation operations. Start with typed events and defer a general plugin registry. |
+| Shared Event Log | Ordered reads, read-only replay and independent consumer progress. Super Agent reads within authorized scope. Producers define event meaning. |
 | `baybo-model / store / storage` | Shared IDs and data types, persistence contracts, SQLite transactions and unique indexes under the [existing storage layers](../modules/storage.md). |
-| `baybo-agent / session / turn` | Native Actors, session recovery by ID, brief decisions, Worker execution, cancellation and single-writer delivery. Keep Personal store handles private to Personal. |
+| `baybo-agent / session / turn` | Native Actors, session recovery by ID, brief decisions, Worker execution, cancellation and single-writer delivery. Keep Super Agent store handles private to Super Agent. |
 | `baybo-cron / project` | Reliable due events and scoped project run queries respectively. Each owns its internal scheduling, persistence and business decisions. |
 | `baybo / gateway` | [Wiring and lifecycle](../modules/bootstrap.md), owner authentication, request validation, rate limits, sanitization, API and client updates. Inject only required operations. |
 
 ### Initial API contract
 
-Expose `/v1/personal` to authenticated owners. Reject requests that supply
+Expose `/v1/super-agent` to authenticated owners. Reject requests that supply
 their own identity or an arbitrary reply destination.
 
 | Relative path | Contract |
@@ -490,7 +490,7 @@ natural language routing disabled.
 
 Home history uses [chat sync](../sync-protocol.md) ordering and recovery.
 Offer owners a read-only subscription. Send all requests through the API above.
-An ordinary Chat echo cannot serve as a durable Personal receipt. Work changes
+An ordinary Chat echo cannot serve as a durable Super Agent receipt. Work changes
 send invalidation hints only. Refetch from the API on first open, reconnect or
 a detected gap. On overload or unavailability, retry with the same request ID.
 
