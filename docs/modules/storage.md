@@ -456,16 +456,39 @@ complete at insertion and store 1.
 
 [`SqliteWorkStore`](../../crates/storage/src/sqlite/super_agent.rs) implements
 [`WorkStore`](../../crates/store/src/work.rs) for [Super Agent](super-agent.md).
-`init_db` adds one table on fresh and baseline databases. The primary key
-is `(scope, work_id)`. Version and the assignment and consumption positions
-are columns. The typed JSON stores the commitment, limits, Worker session,
-remaining attempts and state. Generated columns expose the state tag,
-retry time in Unix microseconds and active attempt ID for indexing.
+`work_items` is a strict table keyed by `(scope, work_id)`. All current
+fields have fixed shapes and use ordinary columns. The
+[row codec](../../crates/storage/src/sqlite/super_agent/columns.rs) reconstructs
+the typed spec and state without parsing JSON.
+
+| Purpose | Columns |
+| --- | --- |
+| Concurrency and progress | `version`, `input_seq`, `consumed_seq` |
+| Commitment and delivery | `goal_event_id`, `required`, `home_session_id`, `session_id`, `notify` |
+| Grant | `grant_revision`, `grant_expires_at`, `grant_expires_subus_ns`, `grant_project_run`, `grant_private_draft` |
+| Limits and usage | `attempt_limit`, `calls_per_attempt`, `retry_limit`, `remaining`, `retries` |
+| Scheduling and active claim | `state`, `retry_at`, `attempt_id`, `turn_id`, `through_seq` |
+| Waiting and settlement | `wait_run_id`, `question_id`, `question`, `result_turn_id`, `failure_reason` |
+
+The grant revision is a decimal string to preserve the full unsigned 64-bit
+range. The expiry uses Unix microseconds plus a nanosecond remainder so a
+reloaded grant compares exactly with the original. The due index uses
+`(scope, state, retry_at)`. A unique partial index covers active
+`(scope, attempt_id)` pairs. Checks enforce the fields allowed in each state,
+the active input range and the budget bounds.
+
+On opening a database with the earlier `work_items.data` column, `init_db`
+converts each row and rebuilds both indexes in one immediate transaction.
+An invalid row aborts the conversion and preserves the old table. The new
+layout has no `data` column, so reopening skips conversion. Migration emits
+no business events and leaves sessions and transcripts intact.
 
 A versioned update and all event appends share one immediate transaction.
 Claims check due time and count outstanding reservations in scope while
 holding the writer lock. Running and Stopping retain the active ID. Ending
-an attempt also checks that ID. A concurrent addition changes the version,
+an attempt checks the attempt and Turn IDs and both ends of the input range.
+An ordinary addition updates only `version` and `input_seq`. A wake also
+clears the waiting fields and sets the next due time. A concurrent addition changes the version,
 so Super Agent rereads before settling. The log's unique producer key deduplicates
 each source per item. The subject index supplies the frozen assignment range.
 Preserve the log for pending inputs, original decisions and deduplication.

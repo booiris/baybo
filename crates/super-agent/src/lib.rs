@@ -9,7 +9,7 @@ use std::sync::Arc;
 use baybo_model::event_log::EventScope;
 use baybo_model::{AttemptId, EventId, SessionId, TurnId, WorkId};
 use baybo_store::project::IssueRunSettled;
-use baybo_store::work::{Commit, WorkChange, WorkData, WorkInputAssigned, WorkRow, WorkStore};
+use baybo_store::work::{Commit, WorkChange, WorkInputAssigned, WorkRow, WorkStore};
 use baybo_turn::TurnIdle;
 use chrono::{DateTime, Utc};
 
@@ -98,8 +98,8 @@ impl SuperAgentManager {
             version: row.version,
             input_seq: row.input_seq,
             consumed_seq: row.consumed_seq,
-            remaining: row.data.remaining,
-            state: row.data.state,
+            remaining: row.remaining,
+            state: row.state,
         })
     }
 
@@ -130,24 +130,22 @@ impl SuperAgentManager {
                 version: 1,
                 input_seq: 1,
                 consumed_seq: 0,
-                data: WorkData {
-                    spec: spec.clone(),
-                    session_id: SessionId::with_prefix("super-agent-"),
-                    remaining: spec.attempt_limit,
-                    retries: 0,
-                    state: WorkState::Queued { retry_at: now },
-                },
+                spec: spec.clone(),
+                session_id: SessionId::with_prefix("super-agent-"),
+                remaining: spec.attempt_limit,
+                retries: 0,
+                state: WorkState::Queued { retry_at: now },
             };
             if self
                 .store
-                .commit(row, WorkChange::Assign(goal), now)
+                .commit(row, WorkChange::Create(goal), now)
                 .await?
                 == Commit::Saved
             {
                 return Ok(());
             }
         }
-        if self.row(id).await?.data.spec == spec {
+        if self.row(id).await?.spec == spec {
             Ok(())
         } else {
             Err(Error::Conflict)
@@ -185,10 +183,10 @@ impl SuperAgentManager {
             if let Some(existing) = self.store.assignment(&self.scope, id, source).await? {
                 return Ok(existing.input_seq);
             }
-            match (&row.data.state, answer) {
-                (WorkState::Queued { .. } | WorkState::Running { .. }, None) => {}
+            let wake = match (&row.state, answer) {
+                (WorkState::Queued { .. } | WorkState::Running { .. }, None) => false,
                 (WorkState::WaitingUser { question_id, .. }, Some(key)) if *question_id == key => {
-                    row.data.state = WorkState::Queued { retry_at: now };
+                    true
                 }
                 (WorkState::WaitingEvent { run_id }, None)
                     if event
@@ -196,19 +194,20 @@ impl SuperAgentManager {
                         .map_err(|_| Error::InvalidInput)?
                         .is_some_and(|e| e.run_id == *run_id) =>
                 {
-                    row.data.state = WorkState::Queued { retry_at: now };
+                    true
                 }
                 _ => return Err(Error::InvalidInput),
-            }
+            };
+            let change = if wake {
+                row.state = WorkState::Queued { retry_at: now };
+                WorkChange::Wake(source)
+            } else {
+                WorkChange::Assign(source)
+            };
             row.version += 1;
             row.input_seq += 1;
             let seq = row.input_seq;
-            if self
-                .store
-                .commit(row, WorkChange::Assign(source), now)
-                .await?
-                == Commit::Saved
-            {
+            if self.store.commit(row, change, now).await? == Commit::Saved {
                 return Ok(seq);
             }
         }
@@ -234,10 +233,10 @@ impl SuperAgentManager {
         {
             return Err(Error::InvalidRange);
         }
-        let spec = &row.data.spec;
+        let spec = &row.spec;
         Ok(ExecutionRequest {
             work_id: row.id,
-            session_id: row.data.session_id.clone(),
+            session_id: row.session_id.clone(),
             attempt,
             goal: spec.goal,
             required: spec.required,
@@ -254,12 +253,12 @@ impl SuperAgentManager {
         now: DateTime<Utc>,
     ) -> Result<Option<ExecutionRequest>> {
         let mut row = self.row(id).await?;
-        if !matches!(row.data.state, WorkState::Queued {retry_at} if retry_at <= now)
-            || row.data.remaining == 0
+        if !matches!(row.state, WorkState::Queued {retry_at} if retry_at <= now)
+            || row.remaining == 0
         {
             return Ok(None);
         }
-        if !authorized(&row.data.spec.grant, current, now) {
+        if !authorized(&row.spec.grant, current, now) {
             return Err(Error::Denied);
         }
         let active = Attempt {
@@ -269,8 +268,8 @@ impl SuperAgentManager {
             through_seq: row.input_seq.min(row.consumed_seq + MAX_INPUTS),
         };
         let request = self.request(&row, active).await?;
-        row.data.state = WorkState::Running { active };
-        row.data.remaining -= 1;
+        row.state = WorkState::Running { active };
+        row.remaining -= 1;
         row.version += 1;
         let change = WorkChange::Claim {
             active_limit: self.active_limit.get(),
@@ -286,10 +285,10 @@ impl SuperAgentManager {
         now: DateTime<Utc>,
     ) -> Result<ExecutionRequest> {
         let row = self.row(id).await?;
-        if !matches!(row.data.state, WorkState::Running {active} if active == attempt) {
+        if !matches!(row.state, WorkState::Running {active} if active == attempt) {
             return Err(Error::StaleAttempt);
         }
-        if !authorized(&row.data.spec.grant, current, now) {
+        if !authorized(&row.spec.grant, current, now) {
             return Err(Error::Denied);
         }
         self.request(&row, attempt).await
@@ -299,7 +298,7 @@ impl SuperAgentManager {
     pub async fn stop(&self, id: WorkId, now: DateTime<Utc>) -> Result<Option<ExecutionRequest>> {
         for _ in 0..MAX_CONFLICTS {
             let mut row = self.row(id).await?;
-            let (state, decision) = match row.data.state {
+            let (state, decision) = match row.state {
                 WorkState::Done { .. } | WorkState::Cancelled | WorkState::Failed { .. } => {
                     return Ok(None);
                 }
@@ -311,7 +310,7 @@ impl SuperAgentManager {
                 }
                 _ => (WorkState::Cancelled, Decision::Suppressed),
             };
-            row.data.state = state;
+            row.state = state;
             row.version += 1;
             if self
                 .store
@@ -319,7 +318,7 @@ impl SuperAgentManager {
                 .await?
                 == Commit::Saved
             {
-                return match row.data.state {
+                return match row.state {
                     WorkState::Stopping { active } => self.request(&row, active).await.map(Some),
                     _ => Ok(None),
                 };
@@ -363,7 +362,7 @@ impl SuperAgentManager {
     ) -> Result<Settlement> {
         for _ in 0..MAX_CONFLICTS {
             let mut row = self.row(id).await?;
-            let decision = match (&row.data.state, execution) {
+            let decision = match (&row.state, execution) {
                 (WorkState::Running { active }, Some((result, grant))) if *active == attempt => {
                     conclude(&mut row, attempt, result, grant, now)?
                 }
@@ -371,7 +370,7 @@ impl SuperAgentManager {
                     if execution.is_some() {
                         return Ok(Settlement::Suppressed);
                     }
-                    row.data.state = WorkState::Cancelled;
+                    row.state = WorkState::Cancelled;
                     Decision::Suppressed
                 }
                 _ => {
@@ -385,7 +384,7 @@ impl SuperAgentManager {
             };
             row.version += 1;
             let notify = match decision {
-                Decision::Completed => row.data.spec.notify,
+                Decision::Completed => row.spec.notify,
                 Decision::WaitingUser | Decision::Failed(_) => true,
                 _ => false,
             };

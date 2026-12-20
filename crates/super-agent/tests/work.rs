@@ -597,3 +597,60 @@ async fn failed_assignment_and_claim_preserve_the_previous_version_and_capacity(
     assert_eq!((x.unwrap(), y.unwrap()), (2, 2));
     assert_eq!(db.claim(id).await.inputs.len(), 2);
 }
+
+#[tokio::test]
+async fn additions_only_update_input_position_and_version() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let id = db.create("goal").await;
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TRIGGER immutable_work_fields BEFORE UPDATE OF
+            goal_event_id, required, session_id, home_session_id, notify,
+            grant_revision, grant_expires_at, grant_expires_subus_ns, grant_project_run,
+            grant_private_draft, attempt_limit, calls_per_attempt, retry_limit
+        ON work_items BEGIN SELECT RAISE(ABORT, 'rewrote commitment'); END;
+        CREATE TRIGGER assignment_fields BEFORE UPDATE OF
+            consumed_seq, remaining, retries, state, retry_at, attempt_id, turn_id, through_seq,
+            question_id, question, wait_run_id, result_turn_id, failure_reason
+        ON work_items WHEN NEW.input_seq != OLD.input_seq
+        BEGIN SELECT RAISE(ABORT, 'rewrote execution'); END;
+    "#,
+    )
+    .unwrap();
+    let manager = &db.manager;
+    manager
+        .assign(id, db.source("queued").await, NOW)
+        .await
+        .unwrap();
+    let first = db.claim(id).await;
+    manager
+        .assign(id, db.source("running").await, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        manager
+            .redeliver(id, first.attempt, &grant(), NOW)
+            .await
+            .unwrap(),
+        first
+    );
+    manager
+        .settle(id, first.attempt, ready(&first), &grant(), NOW)
+        .await
+        .unwrap();
+    let next = db.claim(id).await;
+    assert_eq!(next.attempt.after_seq, 2);
+    assert_eq!(next.attempt.through_seq, 3);
+    manager.stop(id, NOW).await.unwrap();
+    manager
+        .confirm_exit(id, next.attempt, TurnIdle::Exited, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.snapshot(id).await.unwrap().state,
+        WorkState::Cancelled
+    );
+}

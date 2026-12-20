@@ -12,20 +12,9 @@ use super::event_log::{EVENT, append_in_tx};
 use super::row::RowDecoder;
 use super::time::to_us;
 
-const WORK: RowDecoder<WorkRow> = RowDecoder {
-    table: "work_items",
-    key: "work_id",
-    decode: |row| {
-        Ok(WorkRow {
-            scope: EventScope(row.get("scope")?),
-            id: row.get::<_, String>("work_id")?.parse()?,
-            version: row.get::<_, i64>("version")?.try_into()?,
-            input_seq: row.get::<_, i64>("input_seq")?.try_into()?,
-            consumed_seq: row.get::<_, i64>("consumed_seq")?.try_into()?,
-            data: serde_json::from_str(row.get_ref("data")?.as_str()?)?,
-        })
-    },
-};
+mod columns;
+use columns::WORK;
+pub(super) use columns::copy_legacy_rows;
 
 pub struct SqliteWorkStore {
     pool: SqlitePool,
@@ -80,7 +69,7 @@ impl WorkStore for SqliteWorkStore {
                 let mut stmt = conn.prepare(
                     r#"SELECT work_id FROM work_items
                    WHERE scope=?1 AND work_id>?2
-                   AND (active_id IS NOT NULL OR (state='Queued' AND retry_at<=?3))
+                   AND (attempt_id IS NOT NULL OR (state='Queued' AND retry_at<=?3))
                    ORDER BY work_id LIMIT ?4"#,
                 )?;
                 let rows = stmt.query(params![
@@ -246,53 +235,89 @@ struct Write {
 impl Write {
     fn save(&self, tx: &Transaction<'_>) -> anyhow::Result<Commit> {
         let row = &self.row;
-        let data = serde_json::to_string(&row.data)?;
         let id = row.id.to_string();
-        let claim = matches!(self.change, WorkChange::Claim { .. });
-        if let WorkChange::Claim { active_limit } = self.change {
-            let count: u32 = tx.query_row(
-                "SELECT count(*) FROM work_items WHERE scope=?1 AND active_id IS NOT NULL",
-                [&row.scope.0],
-                |r| r.get(0),
-            )?;
-            if count >= active_limit {
-                return Ok(Commit::AtCapacity);
+        let scope = &row.scope.0;
+        let version = i64::try_from(row.version)?;
+        let changed = match self.change {
+            WorkChange::Create(_) => columns::insert(tx, row)?,
+            WorkChange::Assign(_) => tx.execute(
+                r#"UPDATE work_items SET version=?3, input_seq=?4
+                   WHERE scope=?1 AND work_id=?2 AND version=?3-1 AND input_seq=?4-1
+                     AND state IN ('Running','Queued')"#,
+                params![scope, id, version, i64::try_from(row.input_seq)?],
+            )?,
+            WorkChange::Wake(_) => {
+                let WorkState::Queued { retry_at } = row.state else {
+                    anyhow::bail!("wake requires queued work");
+                };
+                tx.execute(
+                    r#"UPDATE work_items SET version=?3, input_seq=?4, state='Queued',
+                              retry_at=?5, wait_run_id=NULL, question_id=NULL, question=NULL
+                       WHERE scope=?1 AND work_id=?2 AND version=?3-1 AND input_seq=?4-1
+                         AND state IN ('WaitingUser','WaitingEvent')"#,
+                    params![
+                        scope,
+                        id,
+                        version,
+                        i64::try_from(row.input_seq)?,
+                        to_us(retry_at)
+                    ],
+                )?
             }
-        }
-        let changed = if row.version == 1 && matches!(self.change, WorkChange::Assign(_)) {
-            tx.execute(
-                r#"INSERT INTO work_items(scope,work_id,version,input_seq,consumed_seq,data)
-                   VALUES (?1,?2,1,1,0,?3) ON CONFLICT(scope,work_id) DO NOTHING"#,
-                params![row.scope.0, id, data],
-            )?
-        } else {
-            let ending = match self.change {
-                WorkChange::End { attempt, .. } => Some(attempt.attempt_id.to_string()),
-                _ => None,
-            };
-            tx.execute(
-                r#"UPDATE work_items SET version=?3, input_seq=?4, consumed_seq=?5, data=?6
+            WorkChange::Claim { active_limit } => {
+                let count: u32 = tx.query_row(
+                    "SELECT count(*) FROM work_items WHERE scope=?1 AND attempt_id IS NOT NULL",
+                    [scope],
+                    |r| r.get(0),
+                )?;
+                if count >= active_limit {
+                    return Ok(Commit::AtCapacity);
+                }
+                let active = self.claimed()?;
+                tx.execute(
+                    r#"UPDATE work_items SET version=?3, state='Running', retry_at=NULL,
+                              attempt_id=?4, turn_id=?5, through_seq=?6, remaining=?9
+                       WHERE scope=?1 AND work_id=?2 AND version=?3-1 AND state='Queued'
+                         AND retry_at<=?7 AND consumed_seq=?8 AND remaining=?9+1"#,
+                    params![
+                        scope,
+                        id,
+                        version,
+                        active.attempt_id.to_string(),
+                        active.turn_id.to_string(),
+                        i64::try_from(active.through_seq)?,
+                        to_us(self.now),
+                        i64::try_from(active.after_seq)?,
+                        row.remaining,
+                    ],
+                )?
+            }
+            WorkChange::Stop(Decision::Stopping) => tx.execute(
+                r#"UPDATE work_items SET version=?3, state='Stopping'
+                   WHERE scope=?1 AND work_id=?2 AND version=?3-1 AND state='Running'"#,
+                params![scope, id, version],
+            )?,
+            WorkChange::Stop(_) => tx.execute(
+                r#"UPDATE work_items SET version=?3, state='Cancelled', retry_at=NULL,
+                          wait_run_id=NULL, question_id=NULL, question=NULL
                    WHERE scope=?1 AND work_id=?2 AND version=?3-1
-                   AND (NOT ?7 OR (state='Queued' AND retry_at<=?8 AND active_id IS NULL))
-                   AND (?9 IS NULL OR active_id=?9)"#,
-                params![
-                    row.scope.0,
-                    id,
-                    i64::try_from(row.version)?,
-                    i64::try_from(row.input_seq)?,
-                    i64::try_from(row.consumed_seq)?,
-                    data,
-                    claim,
-                    to_us(self.now),
-                    ending
-                ],
-            )?
+                     AND state IN ('Queued','WaitingUser','WaitingEvent')"#,
+                params![scope, id, version],
+            )?,
+            WorkChange::End { attempt, .. } => columns::end_attempt(tx, row, attempt)?,
         };
         Ok(if changed == 1 {
             Commit::Saved
         } else {
             Commit::Stale
         })
+    }
+
+    fn claimed(&self) -> anyhow::Result<Attempt> {
+        let WorkState::Running { active } = self.row.state else {
+            anyhow::bail!("missing active claim");
+        };
+        Ok(active)
     }
 
     fn append<E: Event + PartialEq>(
@@ -318,7 +343,9 @@ impl Write {
         let work_id = row.id;
         let version = row.version;
         match self.change {
-            WorkChange::Assign(source_event_id) => {
+            WorkChange::Create(source_event_id)
+            | WorkChange::Assign(source_event_id)
+            | WorkChange::Wake(source_event_id) => {
                 self.append(
                     tx,
                     self.primary,
@@ -332,9 +359,7 @@ impl Write {
                 )?;
             }
             WorkChange::Claim { .. } => {
-                let WorkState::Running { active } = row.data.state else {
-                    anyhow::bail!("missing active claim");
-                };
+                let active = self.claimed()?;
                 self.append(
                     tx,
                     self.primary,
@@ -344,7 +369,7 @@ impl Write {
                         work_id,
                         attempt_id: active.attempt_id,
                         turn_id: active.turn_id,
-                        session_id: row.data.session_id.clone(),
+                        session_id: row.session_id.clone(),
                         through_seq: active.through_seq,
                     },
                 )?;
@@ -413,7 +438,7 @@ impl Write {
                         NotificationRequested {
                             work_id,
                             result_version: version,
-                            home_session_id: row.data.spec.home.clone(),
+                            home_session_id: row.spec.home.clone(),
                         },
                     )?;
                 }
@@ -422,3 +447,6 @@ impl Write {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -70,15 +70,15 @@ fn evaluate(
         question_id: active.attempt_id,
         question,
     };
-    let spec = &row.data.spec;
+    let spec = &row.spec;
     let report = match execution {
         Execution::InvalidReport => return failed(Failure::InvalidReport),
         Execution::UncertainEffects => return ask(Question::VerifyEffects),
         Execution::RetrySafe => {
-            if row.data.retries >= spec.retry_limit {
+            if row.retries >= spec.retry_limit {
                 return failed(Failure::RetryLimit);
             }
-            let delay = Duration::seconds(1 << row.data.retries.min(MAX_BACKOFF_EXPONENT));
+            let delay = Duration::seconds(1 << row.retries.min(MAX_BACKOFF_EXPONENT));
             return WorkState::Queued {
                 retry_at: now
                     .checked_add_signed(delay)
@@ -120,12 +120,12 @@ pub(crate) fn conclude(
 ) -> crate::Result<Decision> {
     if let Execution::Report(report) = execution
         && (report.work_id != row.id
-            || report.session_id != row.data.session_id
+            || report.session_id != row.session_id
             || report.attempt != active)
     {
         return Err(crate::SuperAgentError::StaleAttempt);
     }
-    let mut next = if authorized(&row.data.spec.grant, current, now) {
+    let mut next = if authorized(&row.spec.grant, current, now) {
         evaluate(row, active, execution, now)
     } else {
         WorkState::Failed {
@@ -133,7 +133,7 @@ pub(crate) fn conclude(
         }
     };
     match next {
-        WorkState::Queued { .. } => row.data.retries += 1,
+        WorkState::Queued { .. } => row.retries += 1,
         WorkState::Failed { .. } => {}
         WorkState::WaitingUser {
             question: Question::VerifyEffects,
@@ -141,14 +141,13 @@ pub(crate) fn conclude(
         } => {}
         _ => {
             row.consumed_seq = active.through_seq;
-            row.data.retries = 0;
+            row.retries = 0;
             if row.input_seq > active.through_seq {
                 next = WorkState::Queued { retry_at: now };
             }
         }
     }
-    if row.data.remaining == 0 && !matches!(next, WorkState::Done { .. } | WorkState::Failed { .. })
-    {
+    if row.remaining == 0 && !matches!(next, WorkState::Done { .. } | WorkState::Failed { .. }) {
         next = WorkState::Failed {
             reason: Failure::Budget,
         };
@@ -161,7 +160,7 @@ pub(crate) fn conclude(
         WorkState::Failed { reason } => Decision::Failed(reason),
         _ => unreachable!("execution cannot request cancellation or start work"),
     };
-    row.data.state = next;
+    row.state = next;
     Ok(decision)
 }
 

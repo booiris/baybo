@@ -51,6 +51,11 @@ from the runtime. A model cannot set them or classify its own retry safety.
 | Stopping | Redelivery is forbidden and ordinary results are suppressed. Only confirmed exit of the matching attempt commits Cancelled and releases capacity. |
 | Done, Failed, Cancelled | No automatic reopening. Continuing requires a new ID and authorization. |
 
+The [work row](storage.md#super-agent-work) holds the current commitment in
+typed columns. While an attempt is active, `consumed_seq` is its exclusive
+lower bound (`after_seq`). It stays fixed until settlement, including during
+stopping and recovery. Only the upper bound needs a separate `through_seq`.
+
 Work orders events by assignment. If source 11 arrives before 10, their input
 numbers are 1 and 2. Each claim freezes at most 64 inputs in
 `(after_seq, through_seq]`. Missing or inconsistent ranges fail closed.

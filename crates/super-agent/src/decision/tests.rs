@@ -1,6 +1,6 @@
 use baybo_model::event_log::EventScope;
 use baybo_model::{AttemptId, EventId};
-use baybo_store::work::{WorkData, WorkSpec};
+use baybo_store::work::WorkSpec;
 
 use super::*;
 
@@ -36,22 +36,20 @@ fn running() -> (WorkRow, WorkerReport) {
         version: 4,
         input_seq: 2,
         consumed_seq: 1,
-        data: WorkData {
-            spec: WorkSpec {
-                goal: EventId::new(),
-                required: Deliverable::Summary,
-                grant,
-                home: SessionId::new(),
-                notify: true,
-                attempt_limit: 3,
-                calls_per_attempt: std::num::NonZeroU32::MIN,
-                retry_limit: 1,
-            },
-            session_id: report.session_id.clone(),
-            remaining: 1,
-            retries: 0,
-            state: WorkState::Running { active: attempt },
+        spec: WorkSpec {
+            goal: EventId::new(),
+            required: Deliverable::Summary,
+            grant,
+            home: SessionId::new(),
+            notify: true,
+            attempt_limit: 3,
+            calls_per_attempt: std::num::NonZeroU32::MIN,
+            retry_limit: 1,
         },
+        session_id: report.session_id.clone(),
+        remaining: 1,
+        retries: 0,
+        state: WorkState::Running { active: attempt },
     };
     (row, report)
 }
@@ -59,7 +57,7 @@ fn running() -> (WorkRow, WorkerReport) {
 #[test]
 fn malformed_reports_cannot_complete_or_escalate() {
     let (row, report) = running();
-    let grant = &row.data.spec.grant;
+    let grant = &row.spec.grant;
     let mut value = serde_json::to_value(&report).unwrap();
     value["outcome"]["command"] = "test".into();
     assert_eq!(Execution::structured(value), Execution::InvalidReport);
@@ -129,7 +127,7 @@ fn wrong_identity_and_range_do_not_settle() {
                 &mut row,
                 report.attempt,
                 &Execution::Report(invalid),
-                &before.data.spec.grant,
+                &before.spec.grant,
                 NOW
             )
             .is_err()
@@ -141,7 +139,7 @@ fn wrong_identity_and_range_do_not_settle() {
 #[test]
 fn retry_and_grant_limits_fail_closed() {
     let (mut row, report) = running();
-    let grant = row.data.spec.grant.clone();
+    let grant = row.spec.grant.clone();
     let attempt = report.attempt;
     assert_eq!(
         conclude(
@@ -154,7 +152,7 @@ fn retry_and_grant_limits_fail_closed() {
         .unwrap(),
         Decision::Failed(Failure::Permission)
     );
-    row.data.retries = 1;
+    row.retries = 1;
     assert_eq!(
         conclude(
             &mut row.clone(),
@@ -166,8 +164,8 @@ fn retry_and_grant_limits_fail_closed() {
         .unwrap(),
         Decision::Failed(Failure::RetryLimit)
     );
-    row.data.retries = 0;
-    row.data.remaining = 0;
+    row.retries = 0;
+    row.remaining = 0;
     assert_eq!(
         conclude(&mut row, attempt, &Execution::RetrySafe, &grant, NOW).unwrap(),
         Decision::Failed(Failure::Budget)
@@ -191,7 +189,7 @@ fn blocker_requires_user_action_or_fails() {
                 &mut row.clone(),
                 report.attempt,
                 &execution,
-                &row.data.spec.grant,
+                &row.spec.grant,
                 NOW
             )
             .unwrap(),

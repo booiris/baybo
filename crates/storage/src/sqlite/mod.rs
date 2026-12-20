@@ -546,6 +546,85 @@ fn unique_conflict(error: rusqlite::Error, message: impl std::fmt::Display) -> a
     }
 }
 
+const WORK_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS work_items (
+    scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
+    work_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version > 0),
+    input_seq INTEGER NOT NULL CHECK (input_seq > 0),
+    consumed_seq INTEGER NOT NULL CHECK (consumed_seq BETWEEN 0 AND input_seq),
+
+    goal_event_id TEXT NOT NULL,
+    required TEXT NOT NULL CHECK (required IN ('Summary','PrivateDraft')),
+    home_session_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    notify INTEGER NOT NULL CHECK (notify IN (0,1)),
+    grant_revision TEXT NOT NULL CHECK (grant_revision GLOB '[1-9]*' AND grant_revision NOT GLOB '*[^0-9]*'),
+    grant_expires_at INTEGER NOT NULL,
+    grant_expires_subus_ns INTEGER NOT NULL CHECK (grant_expires_subus_ns BETWEEN 0 AND 999),
+    grant_project_run TEXT,
+    grant_private_draft INTEGER NOT NULL CHECK (grant_private_draft IN (0,1)),
+
+    attempt_limit INTEGER NOT NULL CHECK (attempt_limit > 0),
+    calls_per_attempt INTEGER NOT NULL CHECK (calls_per_attempt > 0),
+    retry_limit INTEGER NOT NULL CHECK (retry_limit >= 0),
+    remaining INTEGER NOT NULL CHECK (remaining BETWEEN 0 AND attempt_limit),
+    retries INTEGER NOT NULL CHECK (retries BETWEEN 0 AND retry_limit),
+
+    state TEXT NOT NULL CHECK (state IN (
+        'Queued','Running','WaitingEvent','WaitingUser','Stopping','Done','Failed','Cancelled'
+    )),
+    retry_at INTEGER,
+    attempt_id TEXT,
+    turn_id TEXT,
+    through_seq INTEGER CHECK (through_seq > consumed_seq AND through_seq <= input_seq),
+    wait_run_id TEXT,
+    question_id TEXT,
+    question TEXT CHECK (question IN ('Material','Clarification','VerifyEffects')),
+    result_turn_id TEXT,
+    failure_reason TEXT CHECK (failure_reason IN (
+        'InvalidReport','Permission','Budget','Blocked','RetryLimit'
+    )),
+
+    PRIMARY KEY (scope, work_id),
+    CHECK ((state = 'Queued') = (retry_at IS NOT NULL)),
+    CHECK ((state IN ('Running','Stopping')) = (attempt_id IS NOT NULL)),
+    CHECK ((attempt_id IS NULL) = (turn_id IS NULL)),
+    CHECK ((attempt_id IS NULL) = (through_seq IS NULL)),
+    CHECK ((state = 'WaitingEvent') = (wait_run_id IS NOT NULL)),
+    CHECK ((state = 'WaitingUser') = (question_id IS NOT NULL)),
+    CHECK ((question_id IS NULL) = (question IS NULL)),
+    CHECK ((state = 'Done') = (result_turn_id IS NOT NULL)),
+    CHECK ((state = 'Failed') = (failure_reason IS NOT NULL))
+) STRICT;
+"#;
+
+const WORK_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_work_due ON work_items(scope, state, retry_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_work_active
+    ON work_items(scope, attempt_id) WHERE attempt_id IS NOT NULL;
+"#;
+
+fn init_work_items(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
+    if !has_column(conn, "work_items", "data")? {
+        conn.execute_batch(WORK_TABLE)?;
+        conn.execute_batch(WORK_INDEXES)?;
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Another opener may have finished the conversion while we waited for the writer.
+    if has_column(&tx, "work_items", "data")? {
+        tx.execute_batch("ALTER TABLE work_items RENAME TO work_items_legacy")?;
+        tx.execute_batch(WORK_TABLE)?;
+        super_agent::copy_legacy_rows(&tx)?;
+        tx.execute_batch("DROP TABLE work_items_legacy")?;
+        tx.execute_batch(WORK_INDEXES)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Create all required tables if they do not already exist.
 ///
 /// Timestamp columns (`created_at`, `started_at` on `turns`, etc.) are Unix
@@ -1404,24 +1483,6 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 CREATE INDEX IF NOT EXISTS idx_issue_events_feed
                     ON issue_events(project_id, created_at DESC);
 
-                CREATE TABLE IF NOT EXISTS work_items (
-                    scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
-                    work_id TEXT NOT NULL,
-                    version INTEGER NOT NULL CHECK (version > 0),
-                    input_seq INTEGER NOT NULL CHECK (input_seq > 0),
-                    consumed_seq INTEGER NOT NULL CHECK (consumed_seq BETWEEN 0 AND input_seq),
-                    data TEXT NOT NULL CHECK (json_valid(data)),
-                    state TEXT AS (json_extract(data, '$.state.kind')) NOT NULL,
-                    retry_at INTEGER AS (json_extract(data, '$.state.retry_at')),
-                    active_id TEXT AS (json_extract(data, '$.state.active.attempt_id')),
-                    PRIMARY KEY (scope, work_id),
-                    CHECK ((state IN ('Running','Stopping')) = (active_id IS NOT NULL)),
-                    CHECK ((state = 'Queued') = (retry_at IS NOT NULL))
-                );
-                CREATE INDEX IF NOT EXISTS idx_work_due ON work_items(scope, state, retry_at);
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_work_active
-                    ON work_items(scope, active_id) WHERE active_id IS NOT NULL;
-
                 CREATE TABLE IF NOT EXISTS event_log (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     event_id TEXT NOT NULL UNIQUE,
@@ -1457,6 +1518,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
         session::SESSION_COLUMNS
     ))
     .map_err(|e| anyhow::anyhow!("invalid session schema, expected split session rows: {e}"))?;
+    init_work_items(conn)?;
     payload::install_refcount_triggers(conn)?;
 
     // Views, indexes, and triggers are installed after migrations so future

@@ -144,15 +144,6 @@ pub enum WorkState {
     Cancelled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkData {
-    pub spec: WorkSpec,
-    pub session_id: SessionId,
-    pub remaining: u32,
-    pub retries: u8,
-    pub state: WorkState,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkRow {
     pub scope: EventScope,
@@ -160,11 +151,17 @@ pub struct WorkRow {
     pub version: u64,
     pub input_seq: u64,
     pub consumed_seq: u64,
-    pub data: WorkData,
+    pub spec: WorkSpec,
+    pub session_id: SessionId,
+    pub remaining: u32,
+    pub retries: u8,
+    pub state: WorkState,
 }
 
 pub enum WorkChange {
+    Create(EventId),
     Assign(EventId),
+    Wake(EventId),
     Claim {
         active_limit: u32,
     },
