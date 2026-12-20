@@ -2,7 +2,7 @@ use baybo_store::StorageError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum PersonalError {
+pub enum SuperAgentError {
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error("invalid work specification")]

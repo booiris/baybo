@@ -1,4 +1,4 @@
-//! Scoped Personal work decisions. The scheduler owns execution and liveness.
+//! Scoped Super Agent work decisions. The scheduler owns execution and liveness.
 
 mod decision;
 mod error;
@@ -17,12 +17,12 @@ pub use baybo_store::work::{
     Attempt, Decision, Deliverable, Failure, Grant, Question, WorkSpec, WorkState,
 };
 pub use decision::{Execution, Outcome, REPORT_VERSION, WorkerReport};
-pub use error::PersonalError;
+pub use error::SuperAgentError;
 
-use PersonalError as Error;
+use SuperAgentError as Error;
 use decision::{authorized, conclude};
 
-type Result<T> = std::result::Result<T, PersonalError>;
+type Result<T> = std::result::Result<T, SuperAgentError>;
 const MAX_INPUTS: u64 = 64;
 const CANDIDATE_PAGE: u32 = 128;
 const MAX_CONFLICTS: usize = 16;
@@ -56,13 +56,13 @@ pub enum Settlement {
 }
 
 #[derive(Clone)]
-pub struct PersonalManager {
+pub struct SuperAgentManager {
     store: Arc<dyn WorkStore>,
     scope: EventScope,
     active_limit: NonZeroU32,
 }
 
-impl PersonalManager {
+impl SuperAgentManager {
     /// Assembly binds one authenticated instance and owner to a log scope.
     pub fn new(store: Arc<dyn WorkStore>, scope: EventScope, active_limit: NonZeroU32) -> Self {
         Self {
@@ -132,7 +132,7 @@ impl PersonalManager {
                 consumed_seq: 0,
                 data: WorkData {
                     spec: spec.clone(),
-                    session_id: SessionId::with_prefix("personal-"),
+                    session_id: SessionId::with_prefix("super-agent-"),
                     remaining: spec.attempt_limit,
                     retries: 0,
                     state: WorkState::Queued { retry_at: now },

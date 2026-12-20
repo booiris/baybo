@@ -1,4 +1,4 @@
-//! Personal work persistence, assignment, execution and delivery events.
+//! Super Agent work persistence, assignment, execution and delivery events.
 
 use std::num::NonZeroU32;
 
@@ -183,7 +183,7 @@ pub enum Commit {
     AtCapacity,
 }
 
-/// Persistence boundary for Personal. A write advances one version and
+/// Persistence boundary for Super Agent. A write advances one version and
 /// records all corresponding facts or has no effect.
 #[async_trait]
 pub trait WorkStore: Send + Sync {

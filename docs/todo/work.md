@@ -1,16 +1,16 @@
 # Baybo Work design and implementation plan
 
-**Status.** Step 03 implements [Personal work](../modules/personal.md)
+**Status.** Step 03 implements [Super Agent work](../modules/super-agent.md)
 on the [shared log](event-log.md). Step 04 has delivered the
 [shared Turn lifecycle](../modules/turn.md#delivery-and-ownership). The restricted
 Worker and the persistent scheduler still need integration.
 
-This plan covers work that spans turns, the first Personal execution contract
+This plan covers work that spans turns, the first Super Agent execution contract
 and the order of delivery for one workspace, one long-running Gateway and SQLite.
-[Personal Agent](personal-agent.md) describes user interactions and permissions.
+[Super Agent](super-agent.md) describes user interactions and permissions.
 The [Event Log](event-log.md) defines shared events, consumer progress and replay.
 
-Start with a common vocabulary and implement the first complete path in Personal.
+Start with a common vocabulary and implement the first complete path in Super Agent.
 To decide whether a feature needs Work, ask what Baybo still owes the user after
 every Turn and background job has ended. If an existing domain object owns that
 obligation, use it. The first release needs no global `baybo-work` crate, shared
@@ -27,7 +27,7 @@ task queue or cross-domain work table.
 The user asks, “Watch this run of Mobile #42. If it fails, find out why.
 No need to tell me if it succeeds. Remind me at 18:00 if it’s still running.”
 
-Personal confirms the exact `run_id` and permissions, then creates one work item.
+Super Agent confirms the exact `run_id` and permissions, then creates one work item.
 If the Gateway restarts at 15:00, it must still know who is waiting, what they
 are waiting for, when to check, what it may read and where to send the result.
 All agents may be idle at that point.
@@ -35,7 +35,7 @@ All agents may be idle at that point.
 ```mermaid
 sequenceDiagram
     participant U as User
-    participant W as Personal
+    participant W as Super Agent
     participant S as Project and Cron
     participant A as Worker
     U->>W: Watch this run
@@ -69,7 +69,7 @@ watch leaves the project run alone.
 | [Task](../modules/task.md) | What steps are in this session’s plan? | Model via `Task*` tools | `session_tasks` persists across turns. Checking off or removing a step leaves Work unchanged. |
 | [Background Job](../background-notifications.md) | Which command or subagent is still running? | Job manager and Supervisor | In-flight registration is local to the process. The session can persist result collection and delivery state. |
 | [Turn](../modules/turn.md) | What happened during this session execution? | `TurnLifecycle` | Execution, cancellation and terminal state for one input. A Turn may make many model or tool calls or run without inference. |
-| Attempt | Which inputs did this claim cover and which Turn may run? | Personal | From claim to settlement. At most one Worker Turn can start. Cancellation can precede startup. |
+| Attempt | Which inputs did this claim cover and which Turn may run? | Super Agent | From claim to settlement. At most one Worker Turn can start. Cancellation can precede startup. |
 | [CronJob and CronExecution](../modules/cron.md) | When should a schedule fire and which slots have fired? | Cron | The definition and each fire persist separately. Successful dispatch confirms the agreed handoff only. |
 | [Business event](event-log.md) | Which fact has committed? | Producing domain | Independent consumers can replay facts. Reading one again grants no new authority. |
 
@@ -79,7 +79,7 @@ watch leaves the project run alone.
    Use Tasks for planning and Jobs for background commands.
 2. Cron handles “Run this prompt at nine every morning.” Following an incident
    until resolution or cancellation needs durable state that the user can address.
-3. Keep a goal on an existing Issue when it fits. Create separate Personal Work
+3. Keep a goal on an existing Issue when it fits. Create separate Super Agent Work
    for “Watch this issue and report back” only if the follow-up has its own
    success criteria, permissions or stop action. Store a reference to the issue.
 4. Split a request into two items when the user can cancel, wait for and receive
@@ -95,20 +95,20 @@ continues to display progress within a Turn with its existing sync semantics.
 
 | Module | Retains ownership of | Handoff |
 | --- | --- | --- |
-| Personal | Goals, grants, open questions, subscriptions, current attempt and results | Commit events, send a bounded execution request and give Home a verifiable delivery request. |
+| Super Agent | Goals, grants, open questions, subscriptions, current attempt and results | Commit events, send a bounded execution request and give Home a verifiable delivery request. |
 | [Project](../modules/project.md#the-run-ledger) | `issues`, `issue_runs`, comments, concurrency, budgets and worktrees | Publish `IssueRunSettled` on first settlement and expose an authorized summary of the exact run. |
-| Cron | Time zones, slot deduplication, execution snapshots and ordinary delivery recovery | Only alarms targeting Personal wake Work. The same fire cannot also open a normal Cron session. |
+| Cron | Time zones, slot deduplication, execution snapshots and ordinary delivery recovery | Only alarms targeting Super Agent wake Work. The same fire cannot also open a normal Cron session. |
 | [Skills](../modules/skills-assessor.md) | Risk verdict cache and assessments recovered by content version | Continue using the local queue. Create Work only for a goal requiring follow-up across domains. |
 | Chat and Agent | Sessions, Tasks, Turns, Jobs, Trace and approvals | Execute, cancel and retrieve durable results by ID while preserving existing chat behavior. |
 
 Project can requeue an interrupted `issue_run` and reuse its session after a
-crash. Personal requires a new attempt for a retry once a Turn is terminal.
+crash. Super Agent requires a new attempt for a retry once a Turn is terminal.
 Keep the state machines separate and preserve the distinction between
-`issue_runs` and Personal attempts.
+`issue_runs` and Super Agent attempts.
 
 ## State and data
 
-These states apply only to Personal. `PersonalManager` validates transitions.
+These states apply only to Super Agent. `SuperAgentManager` validates transitions.
 SQLite conditional writes resolve races. Each work item has at most one active
 attempt. The model can submit structured proposals only.
 
@@ -134,9 +134,9 @@ The names below describe constraints. Implementation will settle the Rust types 
 
 | Durable fact | Proposed location | Constraints and queries |
 | --- | --- | --- |
-| Current commitment | Personal’s `work_items` | Address by instance, owner and `work_id`. Store goal, completion criteria, source, authorization revision, limits, state, version, next condition and result reference. Fetch bounded batches by state and due time. |
+| Current commitment | Super Agent’s `work_items` | Address by instance, owner and `work_id`. Store goal, completion criteria, source, authorization revision, limits, state, version, next condition and result reference. Fetch bounded batches by state and due time. |
 | Active attempt | Same work row | Worker session ID, current `attempt_id`, preallocated `turn_id`, `through_seq`, reservation and retry details. Use conditional writes for claim and release. |
-| Event routing | Personal’s `work_subscriptions` | Find active work by scope and `thread_key`. Allow one active subscription per topic and item. Record start position, expiry conditions and version. |
+| Event routing | Super Agent’s `work_subscriptions` | Find active work by scope and `thread_key`. Allow one active subscription per topic and item. Record start position, expiry conditions and version. |
 | Ordered input | `WorkInputAssigned` events and assignment and consumption positions on the item | Deduplicate by scope, `work_id` and source `event_id`. Read ranges in assignment order within each item and preserve source references. |
 | Execution history | `AttemptClaimed`, `AttemptEnded` and [Turn](../modules/turn.md) | Join by `attempt_id`. Turn holds execution and report, Trace holds the steps. Avoid scanning all work for history. |
 | Delivery progress | `NotificationRequested`, independent cursor and Home messages | Use the notification event ID as `source_event_id`. Uniqueness within a session proves that the append succeeded. |
@@ -165,8 +165,8 @@ does not require a shared `WorkStore` for all modules.
 | Caller | Operations | Result and boundary |
 | --- | --- | --- |
 | Authenticated Gateway | Accept, look up by receipt or ID, add input, answer and stop | Return a receipt or filtered summary. Derive the owner from authentication. Reject caller-supplied identity. |
-| Dispatcher | Submit routing proposal | Personal rechecks scope, versions and actions and returns the committed decision. |
-| Event consumer | Process input, verify subscriptions and check deadlines | Personal deduplicates and advances state. External message content grants no authority. |
+| Dispatcher | Submit routing proposal | Super Agent rechecks scope, versions and actions and returns the committed decision. |
+| Event consumer | Process input, verify subscriptions and check deadlines | Super Agent deduplicates and advances state. External message content grants no authority. |
 | Scheduler | Claim due work, reconcile and settle | Receive a bounded request with input range, permission limits, execution IDs and budget. |
 | Agent runtime | Start or retrieve a Turn by ID, cancel it and confirm exit | Use the existing Actor and Turn lifecycle. Return the persisted result without writing Work tables. |
 | Home consumer | Read the deliverable version by ID and request a transcript append | Home’s single writer appends idempotently and returns the existing or new ordinal. |
@@ -174,13 +174,13 @@ does not require a shared `WorkStore` for all modules.
 ### From intake to delivery
 
 End each database transaction before waiting on a model, network, Actor mailbox
-or cross-module call. `baybo-personal` decides allowed transitions. `baybo-store`
+or cross-module call. `baybo-super-agent` decides allowed transitions. `baybo-store`
 defines persistence operations. `baybo-storage` commits conditional writes and
 events on the same SQLite connection. Send wake-ups only after commit.
 
 1. **Accept.** Deduplicate by instance, owner and `client_event_id`. Check content
-   and target. Restricted material needs a [recoverable reference](personal-agent.md#write-order).
-   Record `PersonalInputAccepted` and the echo request before returning a receipt.
+   and target. Restricted material needs a [recoverable reference](super-agent.md#write-order).
+   Record `SuperAgentInputAccepted` and the echo request before returning a receipt.
    Reuse the receipt for an identical request and reject conflicting content.
    Assign targeted additions in the same transaction. Stops and queries bypass
    the model. A receipt can lack a `work_id` while a decision is pending.
@@ -188,7 +188,7 @@ events on the same SQLite connection. Send wake-ups only after commit.
    For new decisions, check targets, permissions and versions. Increment each
    item’s assignment sequence and append `WorkInputAssigned`. One input can go
    to multiple items. Repeated source events cannot assign it twice. Route known
-   targets directly. Only ambiguous owner input goes to `PersonalRoute`.
+   targets directly. Only ambiguous owner input goes to `SuperAgentRoute`.
 3. **Claim.** The candidate query determines order only. Check scope, `work_id`,
    version, `Queued`, due time and absence of an active attempt in a conditional
    update. The winner fixes the Worker session ID, `attempt_id`, preallocated
@@ -258,7 +258,7 @@ Unrouted free text cannot prevent an earlier result from reaching the user.
   outbound communication. Revocation blocks new calls and cancels affected
   executions. Answers to ordinary questions cannot approve tools through
   [Human Ask](../modules/human-ask.md).
-- **Limits.** Personal reserves concurrency and local call allowances during
+- **Limits.** Super Agent reserves concurrency and local call allowances during
   claim. [CostManager](../modules/cost.md) checks the model budget on each call
   and accounts for actual spend. Reconcile outstanding reservations on restart.
   Limit new inference when uncertain. Honor promised reminders that need no model.
@@ -357,13 +357,13 @@ flowchart TB
   result. Two contenders must produce one settlement event and one timeline entry.
   Provide an authorized summary by exact `project_id + issue_id + run_id`.
 
-**03 Personal work state and SQLite transactions** is implemented in
-[Personal](../modules/personal.md) with a test executor.
+**03 Super Agent work state and SQLite transactions** is implemented in
+[Super Agent](../modules/super-agent.md) with a test executor.
 
-- `PersonalManager` owns decisions. The [SQLite adapter](../modules/storage.md#personal-work)
+- `SuperAgentManager` owns decisions. The [SQLite adapter](../modules/storage.md#super-agent-work)
   commits changes to `work_items` with assignment, claim, settlement and stop
   events. Persistent services and user entry points remain pending.
-- [File-backed tests](../../crates/personal/tests/work.rs) cover competing claims,
+- [File-backed tests](../../crates/super-agent/tests/work.rs) cover competing claims,
   assignment of input 11 before 10, additions during execution, stale answers,
   late reports, capacity release and rollback on event failure.
 
@@ -385,8 +385,8 @@ flowchart TB
 
 **05 Restricted native Worker** depends on 03 and 04.
 
-- Apply [Personal session and Turn policies](personal-agent.md#sessions-context-and-permissions)
-  in `model / session / turn / agent`. Implement `PersonalRun`, structured report
+- Apply [Super Agent session and Turn policies](super-agent.md#sessions-context-and-permissions)
+  in `model / session / turn / agent`. Implement `SuperAgentRun`, structured report
   validation, context isolation and capability checks before execution. Reuse
   the model executor, Cost, Trace and cancellation paths.
 - Before enabling real model calls, verify rejection of cross-item reads,
@@ -405,10 +405,10 @@ flowchart TB
 
 **07 Owner intake, queries and Home delivery** depends on 06.
 
-- Provide [receipt and work operations](personal-agent.md#initial-api-contract)
-  in `personal / gateway / session / agent`. Start with explicit creation,
+- Provide [receipt and work operations](super-agent.md#initial-api-contract)
+  in `super-agent / gateway / session / agent`. Start with explicit creation,
   follow-up, answer and precise stop. Add restricted input storage,
-  `PersonalDelivery`, an independent delivery cursor and idempotent transcript
+  `SuperAgentDelivery`, an independent delivery cursor and idempotent transcript
   append. Return from intake without waiting for a Worker or model.
 - Recover the input and processing state by receipt after restart. Test lost
   responses, duplicates, forged ownership, unauthorized material references,
@@ -427,7 +427,7 @@ flowchart TB
 
 **09 Natural language Dispatcher** depends on 08 and can run alongside proactive follow-up.
 
-- Add `PersonalRoute` and [structured routing](personal-agent.md#routing-rules-and-model-decisions).
+- Add `SuperAgentRoute` and [structured routing](super-agent.md#routing-rules-and-model-decisions).
   Match deterministically first, clarify ambiguity and limit model proposals
   to allowed actions. Replay committed decisions without dispatching twice.
 - Cover one message creating two items, ambiguous stops, cancellation during
@@ -448,22 +448,22 @@ flowchart TB
 
 **11 Durable Cron handoff** depends on 03 and can run alongside 05 through 10.
 
-- Add a versioned Personal target to schedule definitions and execution snapshots.
+- Add a versioned Super Agent target to schedule definitions and execution snapshots.
   Keep the existing path for legacy data. Append `CronExecutionRecorded` in the
   [execution transaction](../../crates/storage/src/sqlite/cron.rs) and mark durable
-  handoff complete for Personal targets in that transaction. Cover
+  handoff complete for Super Agent targets in that transaction. Cover
   [manual fire, recovery and ticks](../../crates/cron/src/scheduler.rs).
   Keep target creation disabled until the consumer is ready.
 - Kill the process after recording execution and before advancing the schedule.
   A one-shot schedule should end and a recurring one should advance once. Verify
-  slot deduplication, stale revisions, no ordinary Cron session for Personal and
+  slot deduplication, stale revisions, no ordinary Cron session for Super Agent and
   unchanged one-shot delivery and recurring sessions.
 
 **12 Deadlines, recurring briefs and end-to-end acceptance** depends on 08, 10
 and 11. Natural language input also requires 09.
 
 - Connect schedules and subscriptions under the
-  [Personal timing policy](personal-agent.md#project-events-and-schedules).
+  [Super Agent timing policy](super-agent.md#project-events-and-schedules).
   Implement overdue checks, deduplication of failure analysis, coverage windows,
   muting and permission revocation. Use the API from 07 and UI from 08 to create,
   confirm and stop watches.
@@ -490,14 +490,14 @@ Enable capabilities incrementally behind switches that default to off. Use
 incremental migrations. Test upgrades and restarts with unfinished work.
 Verify reader support before writing new enum variants. Keep a compatible
 reader for outstanding data when older versions cannot parse it. Never fall
-back to ordinary Cron inference for Personal schedules. Preserve sessions,
+back to ordinary Cron inference for Super Agent schedules. Preserve sessions,
 history and pending work on rollback. Log only scoped IDs, state and sanitized
 reasons in logs and metrics.
 
 Run module tests for each PR and follow [testing conventions](../testing.md)
 for shared fixtures. Integration checks include `cargo nextest run --workspace`,
 Clippy, Rustdoc, affected protocol generation checks and [web tests](../web-unit-tests.md).
-See [product acceptance](personal-agent.md#phases-and-acceptance) for performance
+See [product acceptance](super-agent.md#phases-and-acceptance) for performance
 targets and measurements.
 
 ### When to share implementations

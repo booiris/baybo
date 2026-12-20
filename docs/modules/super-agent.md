@@ -1,7 +1,7 @@
-# Personal work
+# Super Agent
 
-[PersonalManager](../../crates/personal/src/lib.rs) owns one commitment across
-Turn boundaries. The [SQLite adapter](storage.md#personal-work) persists each
+[`SuperAgentManager`](../../crates/super-agent/src/lib.rs) in `baybo-super-agent`
+tracks commitments across Turns. The [SQLite adapter](storage.md#super-agent-work) persists each
 transition. This is step 03 of the [implementation plan](../todo/work.md#implementation-plan).
 Only tests drive it today. No Gateway service, Worker, Home writer, subscription,
 Cron target or public API starts here. Project issues retain their own lifecycle
@@ -11,7 +11,7 @@ and [Task](task.md) remains a session checklist.
 
 Assembly supplies `Store::work`, an authenticated instance and owner encoded
 as one `EventScope`, and a nonzero concurrency limit shared by callers in that
-scope. Keep the store inside Personal. Use trusted time and current policy
+scope. Keep the store inside Super Agent. Use trusted time and current policy
 from the runtime. A model cannot set them or classify its own retry safety.
 
 - **Routing** calls `create` with a stable Work ID and a `WorkSpec`. The goal
@@ -32,8 +32,10 @@ from the runtime. A model cannot set them or classify its own retry safety.
 - **Execution** uses `claim`, `redeliver` and `settle`. The immutable
   `ExecutionRequest` carries the Work and session IDs, attempt, goal reference,
   required deliverable, grant, per-attempt call limit and ordered source
-  references. One claim costs one local attempt and reserves one concurrent
-  slot. Redelivery spends no additional attempts. Step 05 must enforce the
+  references. New Worker session IDs use the `super-agent-` prefix. Recovery
+  reuses the persisted ID regardless of its prefix. Each new claim spends
+  one local attempt and reserves one concurrent slot. Redelivery spends no
+  additional attempts. Step 05 must enforce the
   call limit and use CostManager to account for actual spend.
 - **Stopping** uses `stop` and `confirm_exit`. The returned request from
   `stop` is for reconstructing the original cancellation target only.
@@ -65,7 +67,7 @@ original request. Authorized material reads and validating actual Turn output
 belong to step 05.
 
 Pass the trusted claim identity separately from the persisted structured
-[report](../../crates/personal/src/decision.rs). A foreign identity or range
+[report](../../crates/super-agent/src/decision.rs). A foreign identity or range
 cannot settle the active claim. Version 1 supports four proposals.
 
 | Proposal | Decision |
@@ -89,6 +91,6 @@ Use `cancel_or_create` and then `wait_until_idle` on the same Turn lifecycle.
 Timeout, unknown liveness and lost notifications leave the slot reserved.
 Only `TurnIdle::Exited` allows release. Work never removes a session or transcript.
 
-Run `cargo nextest run -p baybo-personal -p baybo-store -p baybo-storage`
-for the pure rules, [file-backed races and recovery](../../crates/personal/tests/work.rs)
+Run `cargo nextest run -p baybo-super-agent -p baybo-store -p baybo-storage`
+for the pure rules, [file-backed races and recovery](../../crates/super-agent/tests/work.rs)
 and shared log contracts.

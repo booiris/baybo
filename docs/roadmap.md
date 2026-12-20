@@ -20,17 +20,17 @@ recorded.
 
 ## Agent core
 
-- **Work across turns** — [Personal](modules/personal.md) persists Work state,
+- **Work across turns** — [Super Agent](modules/super-agent.md) persists Work state,
   claims and decisions. The shared [Turn lifecycle](modules/turn.md#delivery-and-ownership)
   already supports preallocated IDs and exit confirmation. The restricted worker
-  and persistent scheduler remain proposed. Personal Agent will track commitments
+  and persistent scheduler remain proposed. Super Agent will track commitments
   across waits and restarts. Project, Cron and Chat retain their own state
   and execution rules. See the [design](todo/work.md) and the
   [implementation plan](todo/work.md#implementation-plan).
-- **Personal Agent** — *design*. A gateway service accepts requests while
+- **Super Agent** — *design*. A gateway service accepts requests while
   independent workers run, follows subscribed events and schedules, and brings
   results and decisions back to one owner conversation. See the
-  [design proposal](todo/personal-agent.md).
+  [design proposal](todo/super-agent.md).
 - **Multi-agent chat entry point** — *in progress*. Sessions already bind to an agent
   profile (persona, skills, memory partition, LLM pin all land per-agent); what's
   missing is the chat-side surface itself: the web new-chat agent picker, a session
@@ -118,7 +118,7 @@ Beyond those recorded gaps, planned work — all *todo*:
   records when to reconsider which crate owns the probes.
 - **Shared business Event Log** — The [SQLite adapter](modules/storage.md#business-event-log)
   supports transactional append, independent readers and read-only replay.
-  Personal uses it for Work. [Project settlement](todo/event-log.md#adoption-and-verification) is pending.
+  Super Agent uses it for Work. [Project settlement](todo/event-log.md#adoption-and-verification) is pending.
 - **Crate-boundary enforcement** — *design*. The agent now uses
   `CronDeliveryLedger`. The remaining [CI check](todo/crate-boundary-gate.md)
   will flag new direct access to another domain's stores against a checked-in

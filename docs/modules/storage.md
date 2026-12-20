@@ -94,7 +94,7 @@ sqlite/session_folder.rs  → impl SessionFolderStore                   (trait +
 sqlite/task.rs            → impl TaskStore                            (trait + TaskPatch from baybo-store)
 sqlite/device.rs          → impl DeviceStore                          (trait + DeviceRow / DeviceStatus from baybo-store)
 sqlite/event_log.rs       → impl EventReplay and EventSubscription    (scoped ports from baybo_store::event_log)
-sqlite/personal.rs        → impl WorkStore                           (work_items and transactional Work events)
+sqlite/super_agent.rs     → impl WorkStore                           (work_items and transactional Work events)
 sqlite/agent_profile.rs   → impl AgentProfileStore                    (trait + AgentProfileRow / AgentProfileUpdate from baybo-store)
 sqlite/project.rs         → impl ProjectStore                         (trait + ProjectRow / IssueRow / IssueRunRow / IssueEventRow and their update/new types from baybo-store)
 sqlite/deck.rs            → impl DeckCardStore                        (trait + DeckCardRow / DeckSnapshotRow / DeckLayoutEntry / DeckSize from baybo-store; deck_cards + latest-N-pruned deck_snapshots)
@@ -452,10 +452,10 @@ original row in the same transaction; callers receive `Inserted` versus
 comment's uncancel / mention / wake consequences finish. Non-client events are
 complete at insertion and store 1.
 
-### Personal work
+### Super Agent work
 
-[`SqliteWorkStore`](../../crates/storage/src/sqlite/personal.rs) implements
-[`WorkStore`](../../crates/store/src/work.rs) for [Personal](personal.md).
+[`SqliteWorkStore`](../../crates/storage/src/sqlite/super_agent.rs) implements
+[`WorkStore`](../../crates/store/src/work.rs) for [Super Agent](super-agent.md).
 `init_db` adds one table on fresh and baseline databases. The primary key
 is `(scope, work_id)`. Version and the assignment and consumption positions
 are columns. The typed JSON stores the commitment, limits, Worker session,
@@ -466,7 +466,7 @@ A versioned update and all event appends share one immediate transaction.
 Claims check due time and count outstanding reservations in scope while
 holding the writer lock. Running and Stopping retain the active ID. Ending
 an attempt also checks that ID. A concurrent addition changes the version,
-so Personal rereads before settling. The log's unique producer key deduplicates
+so Super Agent rereads before settling. The log's unique producer key deduplicates
 each source per item. The subject index supplies the frozen assignment range.
 Preserve the log for pending inputs, original decisions and deduplication.
 No attempt history, input list or delivery queue is copied into separate tables.
@@ -475,7 +475,7 @@ No attempt history, input list or delivery queue is copied into separate tables.
 
 The shared log records facts that need ordered recovery or independent readers.
 The domain owns its current state, authorization and conditional writes.
-The Personal adapter publishes Work events when called. Gateway dispatch
+The Super Agent adapter publishes Work events when called. Gateway dispatch
 and [additional producers](../todo/event-log.md#adoption-and-verification)
 remain pending. There is no backfill.
 
@@ -572,7 +572,7 @@ let fact = EventFact {
    Reuse the original time on retries. The domain condition remains responsible
    for preventing duplicate domain effects.
 
-The [Personal adapter](../../crates/storage/src/sqlite/personal.rs) uses this
+The [Super Agent adapter](../../crates/storage/src/sqlite/super_agent.rs) uses this
 operation for each transition. The test producer `decide` shows a conditional update,
 append and a fallible follow-up write. Run
 `cargo nextest run -p baybo-storage sqlite::event_log` for the file-backed examples.

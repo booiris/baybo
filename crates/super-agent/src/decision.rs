@@ -123,7 +123,7 @@ pub(crate) fn conclude(
             || report.session_id != row.data.session_id
             || report.attempt != active)
     {
-        return Err(crate::PersonalError::StaleAttempt);
+        return Err(crate::SuperAgentError::StaleAttempt);
     }
     let mut next = if authorized(&row.data.spec.grant, current, now) {
         evaluate(row, active, execution, now)

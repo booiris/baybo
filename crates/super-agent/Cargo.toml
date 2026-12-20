@@ -1,5 +1,5 @@
 [package]
-name = "baybo-personal"
+name = "baybo-super-agent"
 version.workspace = true
 edition.workspace = true
 

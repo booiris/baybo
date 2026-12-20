@@ -5,7 +5,6 @@ use baybo_model::event_log::{EventFact, EventPosition, EventScope};
 use baybo_model::{
     AttemptId, EventId, IssueEventId, IssueId, IssueRunId, ProjectId, SessionId, TurnId, WorkId,
 };
-use baybo_personal::*;
 use baybo_storage::Store;
 use baybo_store::event_log::{Event, LoggedEvent};
 use baybo_store::project::{IssueRunOutcome, IssueRunSettled};
@@ -13,6 +12,7 @@ use baybo_store::work::{
     AttemptClaimed, AttemptEnded, NotificationRequested, WorkCompleted, WorkInputAssigned,
     work_subject,
 };
+use baybo_super_agent::*;
 use baybo_turn::TurnIdle;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
@@ -48,13 +48,13 @@ fn spec(goal: EventId) -> WorkSpec {
 
 struct Fixture {
     store: Store,
-    manager: PersonalManager,
+    manager: SuperAgentManager,
 }
 
 impl Fixture {
     async fn open(path: &Path) -> Self {
         let store = Store::open(path).await.unwrap();
-        let manager = PersonalManager::new(store.work.clone(), scope(), NonZeroU32::MIN);
+        let manager = SuperAgentManager::new(store.work.clone(), scope(), NonZeroU32::MIN);
         Self { store, manager }
     }
 
@@ -267,13 +267,13 @@ async fn retry_keeps_input_changes_both_ids_and_fences_old_reports() {
     assert!(matches!(
         m.settle(id, retry.attempt, ready(&req), &grant(), later)
             .await,
-        Err(PersonalError::StaleAttempt)
+        Err(SuperAgentError::StaleAttempt)
     ));
     let mut invalid = retry.attempt;
     invalid.turn_id = req.attempt.turn_id;
     assert!(matches!(
         m.settle(id, invalid, ready(&req), &grant(), later).await,
-        Err(PersonalError::StaleAttempt)
+        Err(SuperAgentError::StaleAttempt)
     ));
     assert_eq!(m.snapshot(id).await.unwrap(), before);
     assert!(m.claim(other, &grant(), later).await.unwrap().is_none());
@@ -420,7 +420,7 @@ async fn scope_permissions_and_report_ownership_are_checked() {
     let dir = tempdir().unwrap();
     let db = Fixture::open(&dir.path().join("db")).await;
     let m = &db.manager;
-    let other = PersonalManager::new(
+    let other = SuperAgentManager::new(
         db.store.work.clone(),
         EventScope("another".into()),
         NonZeroU32::MIN,

@@ -928,23 +928,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "baybo-personal"
-version = "0.2.1"
-dependencies = [
- "baybo-model",
- "baybo-storage",
- "baybo-store",
- "baybo-turn",
- "chrono",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
-]
-
-[[package]]
 name = "baybo-process"
 version = "0.2.1"
 dependencies = [
@@ -1229,6 +1212,23 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "baybo-super-agent"
+version = "0.2.1"
+dependencies = [
+ "baybo-model",
+ "baybo-storage",
+ "baybo-store",
+ "baybo-turn",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]
