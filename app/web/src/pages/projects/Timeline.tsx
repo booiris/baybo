@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { RiSendPlane2Line } from 'react-icons/ri';
 
+import { ComposerTextarea } from '../../components/ComposerTextarea';
 import { MarkdownBody } from '../ChatPage';
 import type { IssueAttachmentRequest } from './api';
 import {
@@ -31,10 +32,6 @@ import {
   type PendingApproval as PendingApprovalRow,
   type Tone,
 } from './timelineModel';
-
-/// How tall the composer may grow before it scrolls instead. The chat
-/// composer's number, so the two boxes behave the same.
-const COMPOSER_MAX_PX = 200;
 
 /// One node on the rail. The dot is a real element rather than a `::before`
 /// so its colour can come from the entry it belongs to.
@@ -276,16 +273,6 @@ export function Timeline({
   const query = mentionQuery(draft, caret);
   const candidates = query === null || dismissed ? [] : mentionCandidates(team, query.prefix);
 
-  // Auto-grow up to a cap, as the chat composer does: idle is one line, a
-  // multi-paragraph draft grows into it, and past the cap it scrolls rather
-  // than eating the timeline above.
-  useLayoutEffect(() => {
-    const field = box.current;
-    if (field === null) return;
-    field.style.height = 'auto';
-    field.style.height = `${String(Math.min(field.scrollHeight, COMPOSER_MAX_PX))}px`;
-  }, [draft]);
-
   // Measured after layout, from the field itself: the popup follows the caret
   // through wraps, scrolls and resizes, none of which can be worked out from
   // the offset alone.
@@ -413,10 +400,9 @@ export function Timeline({
             <AttachmentTray attachments={files.attachments} onRemove={files.remove} />
           </div>
           <div className="relative">
-            <textarea
+            <ComposerTextarea
               ref={box}
-              rows={1}
-              className="w-full resize-none bg-transparent px-4 pt-3 pb-1.5 font-sans text-sm leading-relaxed focus:outline-none placeholder:text-ink-soft/70"
+              className="px-4 pt-3 pb-1.5 font-sans leading-relaxed placeholder:text-ink-soft/70"
               placeholder="Comment…  (@ a teammate, Shift+Enter for newline)"
               value={draft}
               onChange={(event) => {

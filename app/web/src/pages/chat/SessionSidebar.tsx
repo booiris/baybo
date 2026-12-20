@@ -1,4 +1,4 @@
-import { Fragment, useLayoutEffect, useRef, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, memo, useLayoutEffect, useRef, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   RiAddLine,
@@ -549,7 +549,7 @@ interface ChatMenuState {
   y: number;
 }
 
-export function SessionSidebar({
+export const SessionSidebar = memo(function SessionSidebar({
   hidden = false,
   onShow,
   sessions,
@@ -568,7 +568,6 @@ export function SessionSidebar({
   onMoveFolder,
   onReorderFolders,
   onDeleteFolder,
-  onNewChatInFolder,
 }: {
   hidden?: boolean;
   onShow: () => void;
@@ -577,7 +576,7 @@ export function SessionSidebar({
   pendingIds: ReadonlySet<string>;
   creating: boolean;
   loading: boolean;
-  onNewChat: () => void;
+  onNewChat: (folderId?: string) => void;
   onHide: (id: string) => void;
   onTogglePin: (id: string, pinned: boolean) => void;
   /** Pin/unpin a cron GROUP — keyed by the JOB id, not a session: the bit lives
@@ -592,7 +591,6 @@ export function SessionSidebar({
   onMoveFolder: (id: string, parentId: string | null) => void;
   onReorderFolders: (parentId: string | null, orderedIds: string[]) => void;
   onDeleteFolder: (id: string) => void;
-  onNewChatInFolder: (folderId: string) => void;
 }) {
   const queueCounts = useQueueCounts();
   const { folders, expanded } = useFolders();
@@ -877,7 +875,7 @@ export function SessionSidebar({
           folder={folder}
           depth={depth}
           collapsed={folderCollapsed}
-          onNewChat={() => onNewChatInFolder(folder.id)}
+          onNewChat={() => onNewChat(folder.id)}
           renaming={renamingId === folder.id}
           renameDraft={renameDraft}
           onRenameDraft={setRenameDraft}
@@ -1179,7 +1177,7 @@ export function SessionSidebar({
           y={folderMenu.y}
           canAddSubfolder={folderMenu.folder.parent_id == null}
           onRename={() => startRename(folderMenu.folder)}
-          onNewChatHere={() => onNewChatInFolder(folderMenu.folder.id)}
+          onNewChatHere={() => onNewChat(folderMenu.folder.id)}
           onNewSubfolder={() => {
             setCreatingIn(folderMenu.folder.id);
             ensureExpanded(folderMenu.folder.id);
@@ -1208,4 +1206,4 @@ export function SessionSidebar({
       ) : null}
     </aside>
   );
-}
+});

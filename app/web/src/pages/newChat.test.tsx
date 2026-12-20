@@ -4,18 +4,21 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import { AdminAuthProvider } from '../api/auth';
 import type { ChatWsOptions } from '../api/chatWs';
+import * as messageActions from '../components/MarkdownCodeBlock';
 import { installMemoryLocalStorage } from '../test/memoryStorage';
 import { ChatPage } from './ChatPage';
 import { DraftProvider } from './chat/draftStore';
 import { FolderProvider } from './chat/folderStore';
-import { QueueProvider } from './chat/queueStore';
+import * as queueStore from './chat/queueStore';
 
+let onFrame: ChatWsOptions['onFrame'];
 const sendMessage = vi.fn();
 const setModel = vi.fn<(id: string, pin: unknown) => Promise<Response>>();
 vi.mock('../api/chatWs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../api/chatWs')>()),
   ChatWs: class {
     constructor(opts: ChatWsOptions) {
+      onFrame = opts.onFrame;
       opts.onStatus?.({ state: 'connected' });
     }
     close() {}
@@ -64,7 +67,7 @@ function mount(path: string, create: () => Promise<Response>, count = 1, schedul
   });
   render(
     <AdminAuthProvider>
-      <QueueProvider>
+      <queueStore.QueueProvider>
         <FolderProvider>
           <DraftProvider>
             <MemoryRouter initialEntries={[path]}>
@@ -75,7 +78,7 @@ function mount(path: string, create: () => Promise<Response>, count = 1, schedul
             </MemoryRouter>
           </DraftProvider>
         </FolderProvider>
-      </QueueProvider>
+      </queueStore.QueueProvider>
     </AdminAuthProvider>,
   );
   return screen.getByRole('textbox', { name: 'Message Baybo' }) as HTMLTextAreaElement;
@@ -83,7 +86,41 @@ function mount(path: string, create: () => Promise<Response>, count = 1, schedul
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
+});
+
+it('keeps IME edits out of the sidebar and transcript and sends only the committed text', async () => {
+  const sidebar = vi.spyOn(queueStore, 'useQueueCounts');
+  const copyButton = vi.spyOn(messageActions, 'CopyTextButton');
+  const input = mount('/chat/existing', vi.fn());
+  await screen.findByRole('link', { name: /Previous/ });
+  const reply = (content: string) => act(() => onFrame({
+    kind: 'message', session_id: 'existing', role: 'assistant', channel_type: 'owner', user_id: 'bot', content,
+  }));
+  reply('Earlier reply');
+  expect(sidebar).toHaveBeenCalled();
+  expect(copyButton).toHaveBeenCalled();
+  sidebar.mockClear();
+  copyButton.mockClear();
+
+  fireEvent.compositionStart(input);
+  for (const value of ['n', 'ni']) {
+    fireEvent.input(input, { target: { value }, isComposing: true });
+  }
+  expect(sidebar).not.toHaveBeenCalled();
+  expect(copyButton).not.toHaveBeenCalled();
+
+  reply('New reply');
+  expect(screen.getByText('New reply')).toBeVisible();
+  expect(input).toHaveValue('ni');
+  fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+  expect(sendMessage).not.toHaveBeenCalled();
+  fireEvent.input(input, { target: { value: '你' }, isComposing: true });
+  fireEvent.compositionEnd(input, { data: '你' });
+  expect(input).toHaveValue('你');
+  fireEvent.keyDown(input, { key: 'Enter' });
+  expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ content: '你' }));
 });
 
 it('opens a local draft on an empty account and waits for a nonempty send', async () => {
@@ -127,6 +164,7 @@ it('keeps the new draft on a create failure and retries only on submit', async (
   fireEvent.change(input, { target: { value: 'retry me' } });
   fireEvent.keyDown(input, { key: 'Enter' });
   await screen.findByRole('alert');
+  expect(input).toBeEnabled();
   expect(input).toHaveValue('retry me');
   expect(sendMessage).not.toHaveBeenCalled();
   fireEvent.keyDown(input, { key: 'Enter' });
