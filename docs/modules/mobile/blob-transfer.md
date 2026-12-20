@@ -343,8 +343,8 @@ Defense-in-depth: the blob leg also requires a Noise-IK-approved device row to e
 re-enter `stat()` before opening `blob_path(hex)` and seeking**. The obvious
 "skip the DB hit, open by hex and seek" shortcut would drop the only token gate and let a
 device holding just the bare hex pull from `offset`. `open()` is implemented as
-`open_at(_, 0)`. `stat()` treats a NULL `read_token` as fully open for backward
-compatibility, so legacy NULL-token blobs remain pullable with the bare hex.
+`open_at(_, 0)`. Every blob requires a read token. A bare digest or an empty
+token fails before the metadata lookup.
 
 ### Upload gate and limits
 

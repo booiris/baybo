@@ -111,10 +111,10 @@ async fn cards_awaiting_approval(
         let Ok(Some(session)) = state.session_manager.get(&session).await else {
             continue;
         };
-        if let Some((project_id, issue_id, _)) = session.trigger.issue()
-            && project_id == project
+        if let Some(issue) = session.trigger.issue()
+            && &issue.project_id == project
         {
-            cards.insert(issue_id.clone());
+            cards.insert(issue.issue_id.clone());
         }
     }
     cards
@@ -1800,7 +1800,7 @@ async fn resolve_approval(
             session
                 .trigger
                 .issue()
-                .map(|(_, issue_id, _)| *issue_id == issue.id)
+                .map(|trigger| trigger.issue_id == issue.id)
         })
         .unwrap_or(false);
     if !raised_here {

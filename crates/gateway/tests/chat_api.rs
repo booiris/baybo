@@ -1277,7 +1277,7 @@ async fn chat_list_returns_every_owner_session_for_a_device_caller() {
 /// about the client that actually reads it.
 #[tokio::test]
 async fn a_recurring_fire_scheduled_from_the_phone_is_listed_on_the_phone() {
-    use baybo_model::TriggerSource;
+    use baybo_model::{CronTrigger, TriggerSource};
 
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let http_config = ChannelsConfig::default();
@@ -1303,13 +1303,13 @@ async fn a_recurring_fire_scheduled_from_the_phone_is_listed_on_the_phone() {
             .create_session_with_trigger(
                 phone.clone(),
                 ChannelType::owner(),
-                TriggerSource::Cron {
+                TriggerSource::Cron(CronTrigger {
                     cron_job_id: "cj-news".into(),
                     origin_session_id: None,
                     conversation,
                     job_title: Some("Morning brief".into()),
                     project_id: None,
-                },
+                }),
             )
             .await
             .expect("create cron fire session on the device channel");
@@ -1364,7 +1364,7 @@ async fn a_recurring_fire_scheduled_from_the_phone_is_listed_on_the_phone() {
 #[tokio::test]
 async fn a_cron_group_is_labelled_by_the_live_job_title_and_falls_back_to_the_snapshot() {
     use baybo_cron::NewCronJob;
-    use baybo_model::{CronSchedule, TriggerSource};
+    use baybo_model::{CronSchedule, CronTrigger, TriggerSource};
 
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let http_config = ChannelsConfig::default();
@@ -1408,13 +1408,13 @@ async fn a_cron_group_is_labelled_by_the_live_job_title_and_falls_back_to_the_sn
         .create_session_with_trigger(
             operator.clone(),
             ChannelType::owner(),
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: job.id.clone(),
                 origin_session_id: None,
                 conversation: true,
                 job_title: Some("the name it was fired under".into()),
                 project_id: None,
-            },
+            }),
         )
         .await
         .expect("create recurring fire");
@@ -1470,7 +1470,7 @@ async fn a_cron_group_is_labelled_by_the_live_job_title_and_falls_back_to_the_sn
 /// with a `cron_job_id` no client can label — clients leave such a row flat.
 #[tokio::test]
 async fn a_pre_snapshot_fire_whose_job_is_gone_has_no_group_label() {
-    use baybo_model::TriggerSource;
+    use baybo_model::{CronTrigger, TriggerSource};
 
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let http_config = ChannelsConfig::default();
@@ -1492,13 +1492,13 @@ async fn a_pre_snapshot_fire_whose_job_is_gone_has_no_group_label() {
         .create_session_with_trigger(
             operator,
             ChannelType::owner(),
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-long-gone".into(),
                 origin_session_id: None,
                 conversation: true,
                 job_title: None,
                 project_id: None,
-            },
+            }),
         )
         .await
         .expect("create legacy fire");
@@ -2133,7 +2133,7 @@ async fn set_session_model_validates_persists_and_clears() {
 // is refused, not stored and then ignored.
 #[tokio::test]
 async fn set_session_model_refuses_a_card_run_session() {
-    use baybo_model::{IssueId, ProjectId, TriggerSource};
+    use baybo_model::{IssueId, IssueTrigger, ProjectId, TriggerSource};
 
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let state = build_admin_state(&tg);
@@ -2152,11 +2152,11 @@ async fn set_session_model_refuses_a_card_run_session() {
                 channel: ChannelType::owner(),
             },
             ChannelType::owner(),
-            TriggerSource::Issue {
+            TriggerSource::Issue(IssueTrigger {
                 project_id: ProjectId::generate(),
                 issue_id: IssueId::generate(),
                 number: 3,
-            },
+            }),
         )
         .await
         .expect("create issue session");
@@ -2261,7 +2261,9 @@ async fn list_sessions_exposes_last_user_text_preview() {
 // issue run sessions remain reachable only through their cards.
 #[tokio::test]
 async fn chat_visibility_distinguishes_recurring_private_cron_and_issue_sessions() {
-    use baybo_model::{ChannelType, IssueId, ProjectId, TriggerSource, User};
+    use baybo_model::{
+        ChannelType, CronTrigger, IssueId, IssueTrigger, ProjectId, TriggerSource, User,
+    };
 
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let state = build_admin_state(&tg);
@@ -2288,13 +2290,13 @@ async fn chat_visibility_distinguishes_recurring_private_cron_and_issue_sessions
             .create_session_with_trigger(
                 operator.clone(),
                 ChannelType::owner(),
-                TriggerSource::Cron {
+                TriggerSource::Cron(CronTrigger {
                     cron_job_id: "cj-test".into(),
                     origin_session_id: None,
                     conversation,
                     job_title: Some("Morning brief".into()),
                     project_id: None,
-                },
+                }),
             )
             .await
             .expect("create cron session");
@@ -2307,11 +2309,11 @@ async fn chat_visibility_distinguishes_recurring_private_cron_and_issue_sessions
         .create_session_with_trigger(
             operator,
             ChannelType::owner(),
-            TriggerSource::Issue {
+            TriggerSource::Issue(IssueTrigger {
                 project_id: ProjectId::generate(),
                 issue_id: IssueId::generate(),
                 number: 1,
-            },
+            }),
         )
         .await
         .expect("create issue session");
@@ -2515,7 +2517,7 @@ async fn channel_multi_attach_fans_out_to_all_subscribers() {
 #[tokio::test]
 async fn a_cron_group_pin_rides_the_job_and_reads_unpinned_once_deleted() {
     use baybo_cron::NewCronJob;
-    use baybo_model::{CronSchedule, TriggerSource};
+    use baybo_model::{CronSchedule, CronTrigger, TriggerSource};
 
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let http_config = ChannelsConfig::default();
@@ -2559,13 +2561,13 @@ async fn a_cron_group_pin_rides_the_job_and_reads_unpinned_once_deleted() {
         .create_session_with_trigger(
             operator.clone(),
             ChannelType::owner(),
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: job.id.clone(),
                 origin_session_id: None,
                 conversation: true,
                 job_title: Some("Weekly digest".into()),
                 project_id: None,
-            },
+            }),
         )
         .await
         .expect("create recurring fire");
@@ -3114,7 +3116,7 @@ async fn seed_child(
 }
 
 fn one_shot_cron() -> baybo_model::TriggerSource {
-    baybo_model::TriggerSource::Cron {
+    baybo_model::TriggerSource::Cron(baybo_model::CronTrigger {
         cron_job_id: "job-1".into(),
         origin_session_id: None,
         // A one-shot fire: a private workspace the chat list drops and the
@@ -3122,7 +3124,7 @@ fn one_shot_cron() -> baybo_model::TriggerSource {
         conversation: false,
         job_title: None,
         project_id: None,
-    }
+    })
 }
 
 #[tokio::test]
@@ -3334,13 +3336,13 @@ async fn a_subagent_under_a_recurring_cron_conversation_is_readable() {
     let fire = seed_root(
         &tg,
         ChannelType::owner(),
-        baybo_model::TriggerSource::Cron {
+        baybo_model::TriggerSource::Cron(baybo_model::CronTrigger {
             cron_job_id: "job-1".into(),
             origin_session_id: None,
             conversation: true,
             job_title: None,
             project_id: None,
-        },
+        }),
     )
     .await;
     let child = seed_child(&tg, &fire, "errand inside a recurring fire").await;

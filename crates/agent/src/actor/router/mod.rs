@@ -599,11 +599,11 @@ mod tests {
         let (agent, store) = store_with(profile.clone()).await;
 
         let mut session = bound_session(&agent);
-        session.trigger = baybo_model::TriggerSource::Issue {
+        session.trigger = baybo_model::TriggerSource::Issue(baybo_model::IssueTrigger {
             project_id: baybo_model::ProjectId::generate(),
             issue_id: baybo_model::IssueId::generate(),
             number: 7,
-        };
+        });
         session.state.last_llm = Some(LlmEntryName::from("slow"));
         session.state.last_model = Some("slow-pro".to_owned());
         session.state.last_effort = Some("low".to_owned());

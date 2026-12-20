@@ -33,8 +33,9 @@ use baybo_llm::{LlmError, LlmResponse, ModelPricing, StreamEvent, TokenUsage, To
 use baybo_memory::test_support::RecordingMemory;
 use baybo_memory::{Memory, RecalledMemory};
 use baybo_model::{
-    BlobRef, ContentBlock, MessageMetadata, MicroUsd, PendingBackgroundResult, Role, SHA256_PREFIX,
-    SessionId, SubagentExitStatus, ThinkingContent, TriggerSource,
+    BlobRef, ContentBlock, CronTrigger, IssueTrigger, MessageMetadata, MicroUsd,
+    PendingBackgroundResult, Role, SHA256_PREFIX, SessionId, SubagentExitStatus, ThinkingContent,
+    TriggerSource,
 };
 use baybo_tools::background::{BackgroundJobSink, DetachedJob};
 use baybo_tools::test_support::RecordingTool;
@@ -197,8 +198,8 @@ async fn next_turn_state(rx: &mut tokio::sync::mpsc::Receiver<AgentOutput>) -> (
 #[tokio::test(start_paused = true)]
 async fn turn_state_projector_brackets_a_slow_turn() {
     use baybo_model::{ContentBlock, TriggerKind};
-    use baybo_turn::TurnInput;
     use baybo_turn::test_support::MemoryTurnStore;
+    use baybo_turn::{ContentInput, TurnInput};
     use baybo_turn::{TurnLifecycle, TurnOutput};
 
     let session = SessionBuilder::new().build();
@@ -232,7 +233,7 @@ async fn turn_state_projector_brackets_a_slow_turn() {
         .start_turn(
             session.id.clone(),
             TriggerKind::User,
-            TurnInput::UserChat { content: vec![] },
+            TurnInput::UserChat(ContentInput { content: vec![] }),
             None,
         )
         .await
@@ -3066,7 +3067,7 @@ async fn cron_fire_is_framed_as_a_task_not_a_user_message() {
     // `TurnInput::Cron`, which `TurnLifecycle` only admits under a
     // Cron-triggered session.
     let mut session = SessionBuilder::new().build();
-    session.trigger = TriggerSource::Cron {
+    session.trigger = TriggerSource::Cron(CronTrigger {
         cron_job_id: "cj-demo".into(),
         origin_session_id: None,
         // A recurring fire: its own session is the conversation, so its reply
@@ -3074,7 +3075,7 @@ async fn cron_fire_is_framed_as_a_task_not_a_user_message() {
         conversation: true,
         job_title: Some("Demo".into()),
         project_id: None,
-    };
+    });
     let mut harness = AgentTestHarness::builder().session(session).build();
 
     // Cron dispatch is non-streaming (`delta_tx = None`) → it calls the
@@ -3203,13 +3204,13 @@ async fn cron_fire_denies_uncovered_accesses_and_never_seeds_session_approvals()
         channels: Vec::new(),
     };
     let mut session = SessionBuilder::new().build();
-    session.trigger = TriggerSource::Cron {
+    session.trigger = TriggerSource::Cron(CronTrigger {
         cron_job_id: "cj-unattended".to_string(),
         origin_session_id: None,
         conversation: true,
         job_title: Some("Unattended job".to_string()),
         project_id: None,
-    };
+    });
     let session_id = session.id.clone();
     let mut harness = AgentTestHarness::builder()
         .session(session)
@@ -3360,13 +3361,13 @@ async fn unattended_child_runs_zero_access_mcp_ungated_but_still_denies_uncovere
     let mut session = SessionBuilder::new()
         .channel(baybo_model::ChannelType::from("subagent"))
         .build();
-    session.trigger = TriggerSource::Cron {
+    session.trigger = TriggerSource::Cron(CronTrigger {
         cron_job_id: "cj-child".to_string(),
         origin_session_id: None,
         conversation: true,
         job_title: Some("Child fire".to_string()),
         project_id: None,
-    };
+    });
     let session_id = session.id.clone();
     let mut harness = AgentTestHarness::builder()
         .session(session)
@@ -3537,13 +3538,13 @@ async fn recurring_fire_that_reports_nothing_notifies_no_one() {
     }
 
     let mut session = SessionBuilder::new().build();
-    session.trigger = TriggerSource::Cron {
+    session.trigger = TriggerSource::Cron(CronTrigger {
         cron_job_id: "cj-watch".into(),
         origin_session_id: None,
         conversation: true,
         job_title: Some("Watcher".into()),
         project_id: None,
-    };
+    });
     let fire_session_id = session.id.clone();
 
     let manifest = baybo_tools::ToolManifest {
@@ -3663,13 +3664,13 @@ async fn one_shot_cron_result_lands_in_the_scheduling_conversation() {
         .create_session_with_trigger(
             harness.session.user.clone(),
             harness.session.channel.clone(),
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-dinner".into(),
                 origin_session_id: Some(origin_id.clone()),
                 conversation: false,
                 job_title: None,
                 project_id: None,
-            },
+            }),
         )
         .await
         .expect("create fire session");
@@ -3830,13 +3831,13 @@ async fn replayed_cron_result_does_not_duplicate_the_notification() {
         .create_session_with_trigger(
             harness.session.user.clone(),
             harness.session.channel.clone(),
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-1".into(),
                 origin_session_id: Some(origin_id.clone()),
                 conversation: false,
                 job_title: None,
                 project_id: None,
-            },
+            }),
         )
         .await
         .expect("create fire session");
@@ -3985,13 +3986,13 @@ async fn a_failed_recurring_fire_reports_a_real_notification_in_its_conversation
     use baybo_model::MessageSource;
 
     let mut session = SessionBuilder::new().build();
-    session.trigger = TriggerSource::Cron {
+    session.trigger = TriggerSource::Cron(CronTrigger {
         cron_job_id: "cj-news".into(),
         origin_session_id: None,
         conversation: true,
         job_title: Some("News".into()),
         project_id: None,
-    };
+    });
     let session_id = session.id.clone();
     let mut harness = AgentTestHarness::builder().session(session).build();
 
@@ -5484,11 +5485,11 @@ async fn an_issue_run_is_refused_a_tool_scoped_to_another_trigger() {
     }
 
     let mut session = SessionBuilder::new().build();
-    session.trigger = TriggerSource::Issue {
+    session.trigger = TriggerSource::Issue(IssueTrigger {
         project_id: baybo_model::ProjectId::parse("proj-a").expect("project id"),
         issue_id: baybo_model::IssueId::from("issue-1"),
         number: 7,
-    };
+    });
     let manifest = baybo_tools::ToolManifest {
         name: "report_nothing".into(),
         description: "test stand-in for a cron-only tool".into(),
@@ -5544,11 +5545,11 @@ async fn an_issue_run_is_refused_a_tool_scoped_to_another_trigger() {
 #[tokio::test]
 async fn an_issue_run_executes_as_its_own_kind_of_turn() {
     let mut session = SessionBuilder::new().build();
-    session.trigger = TriggerSource::Issue {
+    session.trigger = TriggerSource::Issue(IssueTrigger {
         project_id: baybo_model::ProjectId::parse("proj-a").expect("project id"),
         issue_id: baybo_model::IssueId::from("issue-1"),
         number: 7,
-    };
+    });
     let mut harness = AgentTestHarness::builder().session(session).build();
 
     harness.stub_llm.push_response(LlmResponse {
@@ -6080,13 +6081,13 @@ impl Tool for FollowUpSilenceProbe {
 fn cron_fire_session(conversation: bool, hidden: bool) -> baybo_model::Session {
     let mut session = SessionBuilder::new().build();
     session.state.background_notifications.cron_report_handles = vec!["bg-7".into()];
-    session.trigger = TriggerSource::Cron {
+    session.trigger = TriggerSource::Cron(CronTrigger {
         cron_job_id: "cj-watch".into(),
         origin_session_id: Some(SessionId::from("sess-origin")),
         conversation,
         job_title: Some("Watcher".into()),
         project_id: None,
-    };
+    });
     session.hidden = hidden;
     session
 }

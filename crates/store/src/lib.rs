@@ -26,6 +26,7 @@ pub mod secret;
 pub mod session;
 pub mod session_folder;
 pub mod skill_risk;
+pub mod tagged;
 pub mod task;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

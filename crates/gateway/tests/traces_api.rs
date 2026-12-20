@@ -209,9 +209,9 @@ async fn seed_llm_span(
         .start_turn(
             session_id.clone(),
             baybo_model::TriggerKind::User,
-            baybo_turn::TurnInput::UserChat {
+            baybo_turn::TurnInput::UserChat(baybo_turn::ContentInput {
                 content: vec![ContentBlock::Text("hi".into())],
-            },
+            }),
             None,
         )
         .await
@@ -360,9 +360,9 @@ async fn a_tool_span_has_no_context_to_break_down() {
         .start_turn(
             session_id.clone(),
             baybo_model::TriggerKind::User,
-            baybo_turn::TurnInput::UserChat {
+            baybo_turn::TurnInput::UserChat(baybo_turn::ContentInput {
                 content: vec![baybo_model::ContentBlock::Text("hi".into())],
-            },
+            }),
             None,
         )
         .await

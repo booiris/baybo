@@ -17,7 +17,7 @@ holding that job's history.
 A cron fire session already knows which job it belongs to. The grouping is **read** from it:
 
 ```rust
-TriggerSource::Cron { cron_job_id, origin_session_id, conversation, job_title }
+TriggerSource::Cron(CronTrigger { cron_job_id, origin_session_id, conversation, job_title, project_id })
 ```
 
 Two fields carry the feature, and neither needs a schema migration:

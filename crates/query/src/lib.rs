@@ -197,8 +197,8 @@ fn derive_session_kind(session: &Session) -> SessionKind {
         return SessionKind::Subagent;
     }
     match session.trigger {
-        baybo_model::TriggerSource::Cron { .. } => SessionKind::Cron,
-        baybo_model::TriggerSource::Issue { .. } => SessionKind::Issue,
+        baybo_model::TriggerSource::Cron(_) => SessionKind::Cron,
+        baybo_model::TriggerSource::Issue(_) => SessionKind::Issue,
         baybo_model::TriggerSource::User => SessionKind::User,
     }
 }
@@ -217,18 +217,19 @@ fn session_summary_title(session: &Session, turns: &[Turn]) -> Option<String> {
 
 fn turn_input_text(input: &TurnInput) -> Option<String> {
     let blocks = match input {
-        TurnInput::UserChat { content }
-        | TurnInput::CronNotification { content }
-        | TurnInput::SubagentNotification { content } => Some(content.as_slice()),
-        TurnInput::Spawned { initial_prompt } => Some(initial_prompt.as_slice()),
-        TurnInput::IssueRun { brief, .. } => Some(brief.as_slice()),
-        TurnInput::Cron { action_payload } => {
-            return action_payload
+        TurnInput::UserChat(message)
+        | TurnInput::CronNotification(message)
+        | TurnInput::SubagentNotification(message) => Some(message.content.as_slice()),
+        TurnInput::Spawned(spawn) => Some(spawn.initial_prompt.as_slice()),
+        TurnInput::IssueRun(run) => Some(run.brief.as_slice()),
+        TurnInput::Cron(cron) => {
+            return cron
+                .action_payload
                 .get("prompt")
                 .and_then(serde_json::Value::as_str)
                 .and_then(truncate_title_text);
         }
-        TurnInput::Compact | TurnInput::Resume { .. } | TurnInput::AskSettlement => None,
+        TurnInput::Compact | TurnInput::Resume(_) | TurnInput::AskSettlement => None,
     }?;
 
     let text = blocks
@@ -1823,14 +1824,14 @@ mod tests {
     use baybo_store::TurnStore as _;
     use baybo_trace::CompressionTrigger;
     use baybo_trace::test_support::MemoryTraceStore;
-    use baybo_turn::TurnInput;
     use baybo_turn::test_support::MemoryTurnStore;
+    use baybo_turn::{ContentInput, TurnInput};
     use std::sync::Arc;
 
     fn user_input() -> TurnInput {
-        TurnInput::UserChat {
+        TurnInput::UserChat(ContentInput {
             content: vec![ContentBlock::Text("hi".into())],
-        }
+        })
     }
 
     #[test]
@@ -1856,9 +1857,9 @@ mod tests {
         let mut first = Turn::new(
             session.id.clone(),
             TriggerKind::User,
-            TurnInput::UserChat {
+            TurnInput::UserChat(ContentInput {
                 content: vec![ContentBlock::Text(opening)],
-            },
+            }),
             None,
         );
         first.created_at = base;

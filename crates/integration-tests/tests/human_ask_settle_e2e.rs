@@ -23,7 +23,7 @@ use baybo_model::human_ask::{
 use baybo_model::{ApprovalDecision, ChatMessage, ContentBlock, ResourceAccess, TriggerKind};
 use baybo_store::HumanAskRow;
 use baybo_tools::{Tool, ToolManifest};
-use baybo_turn::TurnInput;
+use baybo_turn::{ContentInput, TurnInput};
 use chrono::Utc;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -140,9 +140,9 @@ async fn restarted(tool: &str, kind: AskKind, resolution: Option<AskResolution>)
         .start_turn(
             harness.session.id.clone(),
             TriggerKind::User,
-            TurnInput::UserChat {
+            TurnInput::UserChat(ContentInput {
                 content: vec![ContentBlock::Text("write it".to_string())],
-            },
+            }),
             None,
         )
         .await
@@ -680,9 +680,9 @@ async fn assert_skill_env_resume(expanded: bool) {
         .start_turn(
             harness.session.id.clone(),
             TriggerKind::User,
-            TurnInput::UserChat {
+            TurnInput::UserChat(ContentInput {
                 content: vec![ContentBlock::Text("load env-skill".to_string())],
-            },
+            }),
             None,
         )
         .await
@@ -801,9 +801,9 @@ async fn during_execute_unsandboxed_retry_resumes_straight_to_unsandboxed_and_do
         .start_turn(
             harness.session.id.clone(),
             TriggerKind::User,
-            TurnInput::UserChat {
+            TurnInput::UserChat(ContentInput {
                 content: vec![ContentBlock::Text("run command".to_string())],
-            },
+            }),
             None,
         )
         .await

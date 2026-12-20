@@ -541,11 +541,7 @@ impl BlobStore for SqliteBlobStore {
             .await?
             .ok_or_else(|| StorageError::NotFound(format!("blob {}", redacted_blob_id(blob_id))))?;
 
-        // Enforce the unguessable token match. Legacy blobs without a
-        // token are open (backward compatibility).
-        if let Some(expected) = meta.read_token.as_deref()
-            && expected != token
-        {
+        if meta.read_token != token {
             return Err(StorageError::NotFound(format!(
                 "blob {}",
                 redacted_blob_id(blob_id),
@@ -647,16 +643,9 @@ impl SqliteBlobStore {
     /// concurrent capability for the same content doesn't lose its
     /// bytes.
     async fn any_live_for_path(&self, hex: &str, ext: &'static str) -> Result<bool> {
-        // PK range on the digest instead of a full-table scan: `blob_id` is the
-        // primary key `sha256:<hex>.<token>`, so `[sha256:<hex>, sha256:<hex>~)`
-        // is served by the PK index and touches ONLY same-digest rows. `~`
-        // (0x7e) sorts above `.` and every hex digit; a 64-hex digest can't
-        // prefix another, so no cross-digest bleed. No trailing `.` on the lower
-        // bound keeps a legacy tokenless `sha256:<hex>` id in range. This keeps
-        // the per-delete cost O(rows-for-this-digest), so the janitor's deck
-        // sweep can't go quadratic against the whole (chat + deck) blob table.
-        let lower = format!("{SHA256_PREFIX}{hex}");
-        let upper = format!("{SHA256_PREFIX}{hex}~");
+        // '/' immediately follows '.' in SQLite's binary sort order.
+        let lower = format!("{SHA256_PREFIX}{hex}.");
+        let upper = format!("{SHA256_PREFIX}{hex}/");
         self.pool
             .interact("blobs.any_live_for_path", move |conn| {
                 let mut stmt = conn
@@ -721,13 +710,12 @@ fn unique_read_token() -> String {
     hex_encode(&bytes)
 }
 
-/// Split a `blob_id` into `(hex_digest, token)`. Legacy IDs without
-/// a token return an empty string for the second part.
-fn split_id(blob_id: &str) -> Result<(&str, &str)> {
-    let hex_all = blob_id
+pub(crate) fn split_id(blob_id: &str) -> Result<(&str, &str)> {
+    let (hex, token) = blob_id
         .strip_prefix(SHA256_PREFIX)
+        .and_then(|id| id.split_once('.'))
+        .filter(|(_, token)| !token.is_empty())
         .ok_or_else(|| StorageError::NotFound("invalid blob_id".to_string()))?;
-    let (hex, token) = hex_all.split_once('.').unwrap_or((hex_all, ""));
     if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(StorageError::NotFound(format!(
             "invalid blob_id {}",
@@ -740,6 +728,10 @@ fn split_id(blob_id: &str) -> Result<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn missing_id() -> String {
+        format!("{SHA256_PREFIX}{}.{}", "0".repeat(64), unique_read_token())
+    }
 
     async fn build() -> (SqliteBlobStore, tempfile::TempDir) {
         let tmpdir = tempfile::tempdir().unwrap();
@@ -816,7 +808,7 @@ mod tests {
     #[tokio::test]
     async fn get_missing_returns_not_found() {
         let (store, _dir) = build().await;
-        let id = format!("{SHA256_PREFIX}{}", "0".repeat(64));
+        let id = missing_id();
         let err = store.get(&id).await.unwrap_err();
         assert!(matches!(err, StorageError::NotFound(_)));
     }
@@ -845,8 +837,7 @@ mod tests {
         // Sanity: legitimate id round-trips.
         assert_eq!(store.get(&real.blob_id).await.unwrap(), b"private");
 
-        let hex_with_token = real.blob_id.strip_prefix(SHA256_PREFIX).unwrap();
-        let (hex, token) = hex_with_token.split_once('.').unwrap();
+        let (hex, token) = split_id(&real.blob_id).unwrap();
         assert_eq!(token.len(), 32, "token should be 32 hex chars (16 bytes)");
 
         // Variants an attacker could plausibly construct.
@@ -866,6 +857,8 @@ mod tests {
                 &token[1..],
             ),
         ];
+        assert!(split_id(&bad_ids[0]).is_err());
+        assert!(split_id(&bad_ids[1]).is_err());
         for bad in &bad_ids {
             match store.get(bad).await {
                 Err(StorageError::NotFound(_)) => {}
@@ -920,7 +913,7 @@ mod tests {
     #[tokio::test]
     async fn delete_missing_is_idempotent() {
         let (store, _dir) = build().await;
-        let id = format!("{SHA256_PREFIX}{}", "0".repeat(64));
+        let id = missing_id();
         store.delete(&id).await.unwrap();
         // Calling again is fine.
         store.delete(&id).await.unwrap();
@@ -1001,11 +994,7 @@ mod tests {
         // on-disk path is content-addressed by `<hex>` plus a cosmetic
         // mime-derived extension (`.txt` here) — the token never
         // appears on disk.
-        let hex_with_token = blob.blob_id.strip_prefix(SHA256_PREFIX).unwrap();
-        let hex = hex_with_token
-            .split_once('.')
-            .map(|(h, _)| h)
-            .unwrap_or(hex_with_token);
+        let (hex, _) = split_id(&blob.blob_id).unwrap();
         let shard = blob_root.join(&hex[..2]);
         let mode = std::fs::metadata(&shard).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "shard mode {mode:o}");
@@ -1035,8 +1024,7 @@ mod tests {
             .put(b"\xFF\xD8\xFF\xE0", "image/jpeg", None)
             .await
             .unwrap();
-        let hex_with_token = blob.blob_id.strip_prefix(SHA256_PREFIX).unwrap();
-        let hex = hex_with_token.split_once('.').map(|(h, _)| h).unwrap();
+        let (hex, _) = split_id(&blob.blob_id).unwrap();
         let path = dir
             .path()
             .join("blobs")
@@ -1059,8 +1047,7 @@ mod tests {
             .put(b"opaque", "application/x-baybo-foo", None)
             .await
             .unwrap();
-        let hex_with_token = blob.blob_id.strip_prefix(SHA256_PREFIX).unwrap();
-        let hex = hex_with_token.split_once('.').map(|(h, _)| h).unwrap();
+        let (hex, _) = split_id(&blob.blob_id).unwrap();
         let path = dir.path().join("blobs").join(&hex[..2]).join(hex);
         assert!(path.exists(), "expected {} to exist", path.display());
         let got = store.get(&blob.blob_id).await.unwrap();
@@ -1078,8 +1065,7 @@ mod tests {
             .put(b"opaque bytes", "application/octet-stream", None)
             .await
             .unwrap();
-        let hex_with_token = blob.blob_id.strip_prefix(SHA256_PREFIX).unwrap();
-        let hex = hex_with_token.split_once('.').map(|(h, _)| h).unwrap();
+        let (hex, _) = split_id(&blob.blob_id).unwrap();
         let shard = dir.path().join("blobs").join(&hex[..2]);
         assert!(shard.join(hex).exists(), "payload must stay at <hex>");
         assert_eq!(store.get(&blob.blob_id).await.unwrap(), b"opaque bytes");
@@ -1137,8 +1123,7 @@ mod tests {
             .put(b"shared", "application/x-baybo-foo", None)
             .await
             .unwrap();
-        let hex_with_token = first.blob_id.strip_prefix(SHA256_PREFIX).unwrap();
-        let hex = hex_with_token.split_once('.').map(|(h, _)| h).unwrap();
+        let (hex, _) = split_id(&first.blob_id).unwrap();
         let path = dir.path().join("blobs").join(&hex[..2]).join(hex);
         assert!(path.exists(), "both puts share one payload");
 
@@ -1162,8 +1147,7 @@ mod tests {
         // StorageError out of the real call, no test-only seam.
         let (store, dir) = build().await;
         let blob = store.put(b"guarded", "text/plain", None).await.unwrap();
-        let hex_with_token = blob.blob_id.strip_prefix(SHA256_PREFIX).unwrap();
-        let hex = hex_with_token.split_once('.').map(|(h, _)| h).unwrap();
+        let (hex, _) = split_id(&blob.blob_id).unwrap();
         let path = dir
             .path()
             .join("blobs")
@@ -1171,15 +1155,16 @@ mod tests {
             .join(format!("{hex}.txt"));
         assert!(path.exists(), "payload landed");
 
-        let sibling_id = format!("{SHA256_PREFIX}{hex}.{}", "e".repeat(32));
+        let token = unique_read_token();
+        let sibling_id = format!("{SHA256_PREFIX}{hex}.{token}");
         let now = now_unix();
         store
             .pool
             .interact_write("test.blobs.unreadable_mime", move |conn| {
                 conn.execute(
                     "INSERT INTO blobs (blob_id, mime_type, size, read_token, created_at, last_accessed_at) \
-                     VALUES (?1, ?2, 0, NULL, ?3, ?3)",
-                    rusqlite::params![sibling_id, vec![0xffu8, 0xfe], now],
+                     VALUES (?1, ?2, 0, ?4, ?3, ?3)",
+                    rusqlite::params![sibling_id, vec![0xffu8, 0xfe], now, token],
                 )?;
                 Ok(())
             })
@@ -1332,7 +1317,7 @@ mod tests {
     #[tokio::test]
     async fn open_returns_not_found_for_missing() {
         let (store, _dir) = build().await;
-        let id = format!("{SHA256_PREFIX}{}", "0".repeat(64));
+        let id = missing_id();
         match store.open(&id).await {
             Err(StorageError::NotFound(_)) => {}
             Err(other) => panic!("expected NotFound, got {other:?}"),

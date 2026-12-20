@@ -7,7 +7,8 @@ use baybo_human_ask::test_support::{MemoryHumanAskStore, NoResume};
 use baybo_human_ask::{AskCore, AskQueues, ChannelAskGate, HumanAskManager, HumanAskManagerConfig};
 use baybo_model::human_ask::{AskId, AskResolution};
 use baybo_model::{
-    ApprovalDecision, ApprovalResolution, ChannelType, ProjectId, SessionId, TriggerSource, User,
+    ApprovalDecision, ApprovalResolution, ChannelType, IssueTrigger, ProjectId, SessionId,
+    TriggerSource, User,
 };
 use baybo_project::{NewIssueRequest, NewProject, ProjectManager};
 use baybo_store::SessionStore;
@@ -175,11 +176,11 @@ impl Fixture {
                     ..Default::default()
                 },
                 root_session_id: session_id.clone(),
-                trigger: TriggerSource::Issue {
+                trigger: TriggerSource::Issue(IssueTrigger {
                     project_id: self.project.clone(),
                     issue_id: issue.id.clone(),
                     number: issue.number,
-                },
+                }),
                 lineage: None,
                 hidden: false,
                 pinned: false,

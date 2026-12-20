@@ -61,13 +61,13 @@ impl TimelineAskObserver {
     /// under it.
     async fn asker(&self, session_id: &SessionId) -> Option<(ProjectId, i64, IssueActor)> {
         let session = self.sessions.get(session_id).await.ok().flatten()?;
-        let (project, _, number) = session.trigger.issue()?;
+        let issue = session.trigger.issue()?;
         let actor = session
             .state
             .agent_id
             .clone()
             .map_or(IssueActor::User, IssueActor::Agent);
-        Some((project.clone(), number, actor))
+        Some((issue.project_id.clone(), issue.number, actor))
     }
 }
 

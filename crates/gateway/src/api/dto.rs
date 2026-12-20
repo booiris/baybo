@@ -579,21 +579,20 @@ impl From<baybo_turn::TurnStatus> for TurnStatus {
                 cancel_reason: None,
                 partial_artifacts: Vec::new(),
             },
-            baybo_turn::TurnStatus::Stuck { reason }
-            | baybo_turn::TurnStatus::Failed { reason } => Self {
-                kind,
-                reason: Some(reason),
-                cancel_reason: None,
-                partial_artifacts: Vec::new(),
-            },
-            baybo_turn::TurnStatus::Cancelled {
-                reason,
-                partial_artifacts,
-            } => Self {
+            baybo_turn::TurnStatus::Stuck(detail) | baybo_turn::TurnStatus::Failed(detail) => {
+                Self {
+                    kind,
+                    reason: Some(detail.reason),
+                    cancel_reason: None,
+                    partial_artifacts: Vec::new(),
+                }
+            }
+            baybo_turn::TurnStatus::Cancelled(detail) => Self {
                 kind,
                 reason: None,
-                cancel_reason: Some(reason.as_snake_case().to_string()),
-                partial_artifacts: partial_artifacts
+                cancel_reason: Some(detail.reason.as_snake_case().to_string()),
+                partial_artifacts: detail
+                    .partial_artifacts
                     .into_iter()
                     .map(|s| s.to_string())
                     .collect(),

@@ -182,6 +182,7 @@ fn preflight_schema() -> Value {
         "properties": {
             "command": {"type":"string", "description":"Bash command, e.g. bash scripts/check.sh. Do not include secrets."},
             "workdir": {"type":["string","null"], "description":"Working directory relative to work/ (default work/)."},
+            "secret_env": {"type":"array","items":{"type":"string"},"description":"User Vault names to inject as environment variables on each run. Discover names with SecretList or SecretCheck. Never pass values. Include all required names when replacing a check, or [] for none."},
             "timeout_seconds": {"type":"integer","minimum":1,"maximum":CronPreflight::MAX_TIMEOUT_SECONDS,"default":CronPreflight::default_timeout()}
         },
         "required":["command"]
@@ -190,10 +191,18 @@ fn preflight_schema() -> Value {
 
 fn preflight_approval(params: &Value) -> Option<PreExecuteAsk> {
     let check: CronPreflight = serde_json::from_value(params.get("preflight")?.clone()).ok()?;
+    let mut accesses = vec![ResourceAccess::ExecCommand {
+        command: check.command,
+    }];
+    if !check.secret_env.is_empty() {
+        accesses.push(ResourceAccess::Env {
+            vars: check.secret_env,
+        });
+    }
     Some(PreExecuteAsk {
-        description: Some("Allow this recurring Bash preflight to run directly on the gateway host without a sandbox? Referenced scripts are read afresh each time. Exit 10 suppresses the run.".into()),
+        description: Some("Allow this recurring Bash preflight to run directly on the gateway host without a sandbox? Each run reloads referenced scripts and grants them access to the listed Vault secrets. Exit 10 suppresses the run.".into()),
         params_preview: Some(params["preflight"].to_string()),
-        accesses: vec![ResourceAccess::ExecCommand { command: check.command }],
+        accesses,
         cacheable: false,
     })
 }
@@ -817,7 +826,7 @@ mod tests {
     use super::*;
     use crate::shutdown::NeverShutdown;
     use crate::test_support::InMemoryCronStore;
-    use baybo_model::{CronStatus, TriggerSource};
+    use baybo_model::{CronStatus, CronTrigger, TriggerSource};
     use tokio::sync::mpsc;
 
     fn create_tool(scheduler: Arc<CronScheduler>) -> CronCreateTool {
@@ -933,13 +942,23 @@ mod tests {
         let id = &created["id"];
         let edit = update_tool(Arc::clone(&scheduler));
         assert!(!edit.reveal_secret_params());
-        let params = json!({"id":id,"preflight":{"command":"exit 10"}});
-        assert!(
-            !edit
-                .pre_execute_ask(&params, &ctx, PreExecuteCheck::Evaluate)
-                .await
-                .unwrap()
-                .cacheable
+        let params =
+            json!({"id":id,"preflight":{"command":"exit 10","secret_env":["WATCH_TOKEN"]}});
+        let ask = edit
+            .pre_execute_ask(&params, &ctx, PreExecuteCheck::Evaluate)
+            .await
+            .unwrap();
+        assert!(!ask.cacheable);
+        assert_eq!(
+            ask.accesses,
+            vec![
+                ResourceAccess::ExecCommand {
+                    command: "exit 10".into()
+                },
+                ResourceAccess::Env {
+                    vars: vec!["WATCH_TOKEN".into()]
+                },
+            ]
         );
         update(&scheduler, params).await.unwrap();
         let unchanged = update(
@@ -949,6 +968,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(unchanged["preflight"]["command"], "exit 10");
+        assert_eq!(unchanged["preflight"]["secret_env"], json!(["WATCH_TOKEN"]));
         assert!(
             update(
                 &scheduler,
@@ -1285,13 +1305,13 @@ mod tests {
     fn origin_inherits_through_a_one_shot_fire_workspace() {
         let ctx = ctx_with_trigger(
             "cron-fire-1",
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-1".into(),
                 origin_session_id: Some("sess-user".into()),
                 conversation: false,
                 job_title: None,
                 project_id: None,
-            },
+            }),
         );
         assert_eq!(origin_session(&ctx).as_str(), "sess-user");
     }
@@ -1306,13 +1326,13 @@ mod tests {
     fn origin_is_the_recurring_fire_conversation_the_user_is_in() {
         let ctx = ctx_with_trigger(
             "cron-daily-news",
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-news".into(),
                 origin_session_id: Some("sess-somewhere-else".into()),
                 conversation: true,
                 job_title: Some("Daily news".into()),
                 project_id: None,
-            },
+            }),
         );
         assert_eq!(origin_session(&ctx).as_str(), "cron-daily-news");
     }
@@ -1324,13 +1344,13 @@ mod tests {
     fn origin_falls_back_to_the_fire_session_when_it_has_none() {
         let ctx = ctx_with_trigger(
             "cron-fire-2",
-            TriggerSource::Cron {
+            TriggerSource::Cron(CronTrigger {
                 cron_job_id: "cj-legacy".into(),
                 origin_session_id: None,
                 conversation: false,
                 job_title: None,
                 project_id: None,
-            },
+            }),
         );
         assert_eq!(origin_session(&ctx).as_str(), "cron-fire-2");
     }

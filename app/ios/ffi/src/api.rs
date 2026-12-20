@@ -451,6 +451,8 @@ pub struct CronPreflight {
     pub workdir: Option<String>,
     #[serde(default = "baybo_model::CronPreflight::default_timeout")]
     pub timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, uniffi::Record)]

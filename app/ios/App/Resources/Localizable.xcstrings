@@ -2830,6 +2830,23 @@
         }
       }
     },
+    "cronJobs.preflightSecrets": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vault secret names only, comma-separated"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅填 Vault 凭据名称，用英文逗号分隔"
+          }
+        }
+      }
+    },
     "cronJobs.preflightTimeout": {
       "extractionState": "manual",
       "localizations": {
@@ -2853,13 +2870,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Exit 10 skips this run. Exit 0 passes output to the agent. Errors also start the agent. Tests and scheduled checks run directly on the gateway host and can modify files and use the network. Clear the command to remove the check."
+            "value": "Exit 10 skips this run. Exit 0 passes output to the agent. Errors also start the agent. Tests and scheduled checks run on the gateway host with file and network access. They receive the listed secrets as environment variables. Clear the command to remove the check."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "退出码 10 跳过本次执行，0 将输出交给助手。异常时也会唤醒助手。测试和定时预检都直接在网关主机上执行，可修改文件和联网。清空命令可移除预检。"
+            "value": "退出码 10 跳过本次执行，0 将输出交给助手。异常时也会唤醒助手。测试和定时预检都在网关主机上执行，可修改文件和联网，也会通过环境变量读取所列凭据。清空命令可移除预检。"
           }
         }
       }

@@ -316,6 +316,7 @@ private struct CronPreflightSheet: View {
     let job: CronJobSummary
     @State private var command: String
     @State private var directory: String
+    @State private var secretNames: String
     @State private var timeout: Int
     @State private var busy = false
     @State private var result: String?
@@ -324,6 +325,7 @@ private struct CronPreflightSheet: View {
         self.job = job
         _command = State(initialValue: job.preflight?.command ?? "")
         _directory = State(initialValue: job.preflight?.workdir ?? "")
+        _secretNames = State(initialValue: job.preflight?.secretEnv.joined(separator: ", ") ?? "")
         _timeout = State(initialValue: Int(job.preflight?.timeoutSeconds ?? 15))
     }
 
@@ -331,7 +333,8 @@ private struct CronPreflightSheet: View {
         guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return CronPreflight(
             command: command, workdir: directory.isEmpty ? nil : directory,
-            timeoutSeconds: UInt64(timeout))
+            timeoutSeconds: UInt64(timeout),
+            secretEnv: secretNames.split { $0 == "," || $0.isWhitespace }.map(String.init))
     }
 
     var body: some View {
@@ -342,6 +345,8 @@ private struct CronPreflightSheet: View {
                         .font(.body.monospaced())
                         .lineLimit(2...8)
                     TextField(lang.t("cronJobs.preflightDir"), text: $directory)
+                    TextField(lang.t("cronJobs.preflightSecrets"), text: $secretNames, axis: .vertical)
+                        .font(.body.monospaced())
                     Stepper(value: $timeout, in: 1...60) {
                         Text(verbatim: "\(lang.t("cronJobs.preflightTimeout")) · \(timeout)")
                     }
@@ -365,6 +370,7 @@ private struct CronPreflightSheet: View {
             }
             .onChange(of: command) { result = nil }
             .onChange(of: directory) { result = nil }
+            .onChange(of: secretNames) { result = nil }
             .onChange(of: timeout) { result = nil }
             .navigationTitle(lang.t("cronJobs.preflight"))
             .navigationBarTitleDisplayMode(.inline)
