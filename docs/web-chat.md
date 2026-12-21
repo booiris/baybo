@@ -367,7 +367,11 @@ Chat and project attachments share `AttachmentMedia` for video and audio. `useAt
 
 Audio loads on visibility and uses the browser's controls. Visible video tiles fetch only `GET /v1/blobs/<blobId>/poster`. The gateway supplies a JPEG of the opening frame, skipping blank frames and allowing for fades. If the cover is unavailable the play button stays on a neutral surface. Clicking anywhere on the tile fetches the original, starts playback at zero and exposes native controls. A local draft can play from its existing object URL.
 
-Other files render as named download chips. Pressing one calls the shared authenticated `downloadBlob` path (`app/web/src/api/blobs.ts`), which fetches `GET /v1/blobs/<blobId>` with the admin bearer, creates a short-lived object URL, and triggers a browser download under the attachment filename. A direct `<a href="/v1/blobs/…">` cannot be used because it would omit the bearer and download a 401 response instead of the file.
+Click the name of a supported document in chat, the composer or a project to open a preview. A separate download control keeps the original available. The preview requests the authenticated blob only while the dialog is open. Closing aborts the fetch and releases its object URL. No third-party document viewer receives a URL or token.
+
+- Text, logs, code and configuration files show up to 256 KiB. The reader recognizes UTF-8, a declared charset and UTF-16 byte order marks, with a GB18030 fallback. HTML stays literal. Small Markdown files have a formatted view with remote images and active links disabled. JSON, CSV and TSV also offer a plain-text view.
+- PDFs up to 32 MiB use the browser's PDF viewer. Office Open XML and OpenDocument files show extracted text or tables. ZIP files show a directory listing. These archives have a 12 MiB input limit and a 4 MiB budget for selected XML parts. Tables show up to 200 rows and 40 columns.
+- Preview limits leave the original intact. Files without a preview render as named download chips. Pressing one calls the shared authenticated `downloadBlob` path (`app/web/src/api/blobs.ts`), which fetches `GET /v1/blobs/<blobId>` with the admin bearer, creates a short-lived object URL, and triggers a browser download under the attachment filename. A direct `<a href="/v1/blobs/…">` cannot be used because it would omit the bearer and download a 401 response instead of the file.
 
 ### Per-session model picker
 
@@ -523,7 +527,7 @@ it renders `MessageBubble` / `CompactionDivider` / `StoppedIndicator` /
 
 Each bubble's timestamp sits at the bottom corner on the side its message is aligned to — an assistant reply's bottom-left (`self-start`), a user message's bottom-right (`self-end`); a notice row keeps `self-start` with the rest of the agent-side content. It is formatted by `formatTimestampShort` (line 3868: `HH:MM` same-day, else `MM-DD HH:MM`) with a full locale tooltip from `formatTimestampTooltip`. `createdAt` is the persisted `session_messages.created_at` for history rows; for live WS frames (the wire shape omits it) it is the receive time, stamped at first delta rather than at the final `Message` so the shown time matches when the bubble appeared.
 
-**Inline attachments** render above the message body through `AttachmentList`. Optimistic sends, live messages and REST history all carry attachment references. Images open in the viewer, audio and video play inline, and other files have download chips. Rows marked `hasAttachments` without usable references fall back to `[attachment]`.
+**Inline attachments** render above the message body through `AttachmentList`. Optimistic sends, live messages and REST history all carry attachment references. Images open in the viewer, audio and video play inline, and documents open in a preview dialog. Every document retains a download action. Rows marked `hasAttachments` without usable references fall back to `[attachment]`.
 
 **Image viewer**: the thumbnail is capped by **height** (`max-h-48`, 192px) and not by width, so a tall portrait lands ~130px wide inside the 896px band — small enough that it is not the place the image gets looked at. Clicking it opens `ImageLightbox` (`app/web/src/pages/chat/ImageLightbox.tsx`), a `createPortal` full-screen overlay at `z-[60]`:
 

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, ClipboardEvent, DragEvent } from 'react';
-import { RiAttachment2, RiCloseLine, RiDownloadLine, RiFileLine, RiLoader4Line } from 'react-icons/ri';
+import { RiAttachment2, RiCloseLine, RiFileLine, RiLoader4Line } from 'react-icons/ri';
 
 import { useAuth } from '../../api/auth';
-import { downloadBlob, uploadBlob, useBlobUrl } from '../../api/blobs';
+import { uploadBlob, useBlobUrl } from '../../api/blobs';
+import { AttachmentFile } from '../chat/AttachmentFile';
 import { StoredAttachment } from '../chat/AttachmentList';
 import { AttachmentMedia, mediaKind } from '../chat/AttachmentMedia';
 import { ImageLightbox } from '../chat/ImageLightbox';
@@ -410,29 +411,16 @@ function TrayChip({
       className={`${CHIP} ${a.status === 'error' ? 'border-err text-err' : ''}`}
       title={`${name} · ${humanSize(a.size)}`}
     >
-      {a.status === 'uploading' ? (
-        <RiLoader4Line className="text-sm shrink-0 animate-spin" />
+      {a.status === 'ready' && blobId !== undefined ? (
+        <AttachmentFile blobId={blobId} name={name} mimeType={a.mimeType}
+          sizeLabel={humanSize(a.size)} baseUrl={baseUrl} adminToken={token} />
       ) : (
-        <RiFileLine className="text-sm shrink-0" />
-      )}
-      {/* The name is the download, for the same reason the timeline's
-          read-only chip is one: a file the page cannot draw has no other way
-          out of the card. A sibling of the ✕ rather than wrapping it — a
-          button inside a button is not a thing. */}
-      {a.status === 'ready' && a.blobId !== undefined ? (
-        <button
-          type="button"
-          title={`${name} · ${a.mimeType} · ${humanSize(a.size)} — click to download`}
-          onClick={() => {
-            void downloadBlob(baseUrl, a.blobId ?? '', token, name);
-          }}
-          className="flex min-w-0 items-center gap-1 truncate hover:underline"
-        >
+        <>
+          {a.status === 'uploading'
+            ? <RiLoader4Line className="text-sm shrink-0 animate-spin" />
+            : <RiFileLine className="text-sm shrink-0" />}
           <span className="truncate">{name}</span>
-          <RiDownloadLine className="shrink-0 text-ink-soft" />
-        </button>
-      ) : (
-        <span className="truncate">{name}</span>
+        </>
       )}
       {remove}
     </span>

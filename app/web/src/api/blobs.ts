@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 
-export async function fetchBlob(
+async function requestBlob(
   baseUrl: string,
   blobId: string,
   token: string | null,
   signal?: AbortSignal,
   resource: 'original' | 'poster' = 'original',
-): Promise<Blob> {
+): Promise<Response> {
   const base = baseUrl.replace(/\/+$/, '');
   const suffix = resource === 'poster' ? '/poster' : '';
   const res = await fetch(`${base}/v1/blobs/${encodeURIComponent(blobId)}${suffix}`, {
@@ -17,7 +17,46 @@ export async function fetchBlob(
   if (resource === 'poster' && res.headers.get('content-type') !== 'image/jpeg') {
     throw new Error('Invalid video poster');
   }
-  return res.blob();
+  return res;
+}
+
+export async function fetchBlob(...args: Parameters<typeof requestBlob>): Promise<Blob> {
+  return (await requestBlob(...args)).blob();
+}
+
+// The blob endpoint supports resumed downloads (bytes=N-), not a bounded
+// range. Cancel as soon as we know the preview is only a prefix.
+export async function fetchBlobPreview(
+  baseUrl: string, blobId: string, token: string | null, limit: number, signal: AbortSignal,
+) {
+  const res = await requestBlob(baseUrl, blobId, token, signal);
+  if (!res.body) throw new Error('Missing file body');
+  const reader = res.body.getReader();
+  const parts: Uint8Array[] = [];
+  let length = 0;
+  let truncated = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = Math.min(value.byteLength, limit - length);
+      parts.push(value.subarray(0, take));
+      length += take;
+      if (take < value.byteLength) {
+        truncated = true;
+        break;
+      }
+    }
+  } finally {
+    await reader.cancel();
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const part of parts) {
+    bytes.set(part, offset);
+    offset += part.byteLength;
+  }
+  return { bytes, truncated };
 }
 
 // Attachment URLs belong to the mounted preview. Videos can be large enough

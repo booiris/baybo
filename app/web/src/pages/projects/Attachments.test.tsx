@@ -86,8 +86,8 @@ describe('a stored file on the page', () => {
     render(<AttachmentList attachments={[stored()]} />);
     // The whole point: before this the dashboard could attach a PDF and then
     // offer no way at all to open it.
-    const chip = screen.getByRole('button', { name: /report\.pdf/ });
-    expect(chip).toHaveAttribute('title', expect.stringContaining('click to download'));
+    expect(screen.getByRole('button', { name: 'report.pdf' })).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(screen.getByRole('button', { name: 'Download report.pdf' })).toBeEnabled();
   });
 
   it('draws an image instead of naming it', () => {
@@ -148,8 +148,9 @@ describe('a stored file on the page', () => {
     // Exact, not a regex: "Remove spec.pdf" is a button on the same chip.
     expect(screen.getByRole('button', { name: 'spec.pdf' })).toHaveAttribute(
       'title',
-      expect.stringContaining('click to download'),
+      expect.stringContaining('click to preview'),
     );
+    expect(screen.getByRole('button', { name: 'Download spec.pdf' })).toBeEnabled();
     // And the ✕ is still its own control, not swallowed by it.
     expect(screen.getByRole('button', { name: 'Remove spec.pdf' })).toBeInTheDocument();
   });

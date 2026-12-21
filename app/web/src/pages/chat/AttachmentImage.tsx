@@ -14,15 +14,17 @@ import { ImageLightbox } from './ImageLightbox';
 export function AttachmentImage({
   blobId,
   alt,
+  mimeType,
   baseUrl,
   adminToken,
 }: {
   blobId: string;
   alt: string;
+  mimeType?: string;
   baseUrl: string;
   adminToken: string | null;
 }) {
-  const { url, failed } = useAttachmentUrl(blobId, baseUrl, adminToken);
+  const { url, failed } = useAttachmentUrl(blobId, baseUrl, adminToken, { mimeType });
   const [viewing, setViewing] = useState<string | null>(null);
 
   if (failed) {

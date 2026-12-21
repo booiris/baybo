@@ -73,6 +73,8 @@ import type { components } from '../api/schema';
 import { historyReader, HISTORY_PAGE_LIMIT, type HistoryPage } from './chat/historyPages';
 import { MessageHistory } from './chat/MessageHistory';
 import { formatTimestampShort, formatTimestampTooltip } from './chat/messageTime';
+import { AttachmentFile } from './chat/AttachmentFile';
+import { documentFormat } from './chat/attachmentFormat';
 import { ATTACHMENT_PLACEHOLDER, AttachmentList } from './chat/AttachmentList';
 import { ModelPicker } from './chat/ModelPicker';
 import { sessionModelPin, type SessionModelPin } from './chat/modelPin';
@@ -3571,16 +3573,21 @@ export function ChatPage() {
                           a.status === 'error' ? 'bg-err/10 text-err' : 'bg-canvas text-ink'
                         }`}
                       >
-                        {a.status === 'uploading' ? (
-                          <RiLoader4Line className="text-xs animate-spin shrink-0" />
-                        ) : a.status === 'error' ? (
-                          <RiCloseLine className="text-xs shrink-0" />
+                        {a.status === 'ready' && documentFormat(a.filename, a.mime) !== null ? (
+                          <AttachmentFile blobId={a.blobId} name={a.filename} mimeType={a.mime}
+                            baseUrl={baseUrl} adminToken={adminToken} />
                         ) : (
-                          <RiAttachmentLine className="text-xs shrink-0" />
+                          <>
+                            {a.status === 'uploading' ? (
+                              <RiLoader4Line className="text-xs animate-spin shrink-0" />
+                            ) : a.status === 'error' ? (
+                              <RiCloseLine className="text-xs shrink-0" />
+                            ) : (
+                              <RiAttachmentLine className="text-xs shrink-0" />
+                            )}
+                            <span className="truncate" title={a.filename}>{a.filename}</span>
+                          </>
                         )}
-                        <span className="truncate" title={a.filename}>
-                          {a.filename}
-                        </span>
                         <button
                           type="button"
                           onClick={() => removeAttachment(a.localId)}

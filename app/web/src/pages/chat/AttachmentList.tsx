@@ -1,9 +1,8 @@
-import { RiDownloadLine, RiFileLine } from 'react-icons/ri';
-
-import { downloadBlob } from '../../api/blobs';
 import type { WireAttachment } from '../../api/chatWs';
+import { AttachmentFile } from './AttachmentFile';
 import { AttachmentImage } from './AttachmentImage';
 import { AttachmentMedia, mediaKind } from './AttachmentMedia';
+import { mediaMime } from './attachmentFormat';
 
 export const ATTACHMENT_PLACEHOLDER = '[attachment]';
 
@@ -29,25 +28,18 @@ export function StoredAttachment({
   sizeLabel?: string;
   chipClassName?: string;
 }) {
-  if (kind === 'image') {
-    return <AttachmentImage blobId={blobId} alt={name} {...source} />;
+  const mime = mediaMime(name, mimeType);
+  if (kind === 'image' || mime.toLowerCase().startsWith('image/')) {
+    return <AttachmentImage blobId={blobId} alt={name} mimeType={mime} {...source} />;
   }
-  const media = kind === 'audio' ? 'audio' : mediaKind(mimeType);
+  const media = kind === 'audio' ? 'audio' : mediaKind(mime);
   if (media !== null) {
-    return <AttachmentMedia blobId={blobId} kind={media} mimeType={mimeType} name={name} {...source} />;
+    return <AttachmentMedia blobId={blobId} kind={media} mimeType={mime} name={name} {...source} />;
   }
-  const description = [name, mimeType, sizeLabel].filter(Boolean).join(' · ');
   return (
-    <button
-      type="button"
-      title={`${description} — click to download`}
-      onClick={() => void downloadBlob(source.baseUrl, blobId, source.adminToken, name)}
-      className={chipClassName}
-    >
-      <RiFileLine className="shrink-0 text-sm" />
-      <span className="truncate">{name}</span>
-      <RiDownloadLine className="shrink-0 text-sm text-ink-soft" />
-    </button>
+    <span className={chipClassName}>
+      <AttachmentFile blobId={blobId} name={name} mimeType={mimeType} sizeLabel={sizeLabel} {...source} />
+    </span>
   );
 }
 
