@@ -14,6 +14,7 @@ import { useTranslation } from "react-i18next";
 import {
   copyText,
   fetchHistory,
+  isRetargeting,
   log,
   persistState,
   postJumpVisible,
@@ -249,9 +250,6 @@ const ROW_ID_ATTR = "data-row-id";
 const BOTTOM_TOLERANCE_PX = 1;
 const JUMP_BUTTON_DISTANCE_PX = 96;
 
-/// A flick can coast for a couple of seconds after the drag ends. A tap
-/// dismissing the keyboard leaves follow enabled when the field refocuses.
-const TOUCH_COAST_GRACE_MS = 3000;
 const TOUCH_DRAG_SLOP_PX = 2;
 
 /// Cap on the jump-to-latest smooth glide. Browsers finish a smooth scroll well
@@ -289,6 +287,10 @@ function scrollEl(): HTMLElement | null {
 // for one frame before clamping it. Always target the reachable bottom.
 function maxScrollTop(el: HTMLElement): number {
   return Math.max(0, el.scrollHeight - el.clientHeight);
+}
+
+function aboveBottom(top: number, bottom: number): boolean {
+  return bottom - top > BOTTOM_TOLERANCE_PX;
 }
 
 /// The blocks a long row is held by when it straddles the top edge — one agent
@@ -2333,11 +2335,25 @@ export function Transcript({
   // newest writes below (stream deltas and resizes) fight the drag on the
   // main-frame scroller. Suspend them while touching.
   const userTouchingRef = useRef(false);
-  // When the last drag ended — the coast-grace clock (TOUCH_COAST_GRACE_MS).
-  // -Infinity, NOT 0: performance.now() is near zero on a fresh page, and a 0
-  // start would read the whole first grace-window of a cold open as "a finger
-  // just lifted" — exactly the window the drift re-pin exists to protect.
-  const lastDragEndAt = useRef(Number.NEGATIVE_INFINITY);
+  // A scroll can arrive before the resize observer, or without touch events
+  // during native momentum. Compare against the edge we actually followed.
+  const pinnedBottom = useRef(0);
+  const resizeFrame = useRef<number | null>(null);
+  const cancelResizeCheck = useCallback(() => {
+    if (resizeFrame.current !== null) cancelAnimationFrame(resizeFrame.current);
+    resizeFrame.current = null;
+  }, []);
+  const pinAfterLayout = useCallback((el: HTMLElement, measuredBottom?: number) => {
+    if (!followRef.current || userTouchingRef.current) return;
+    const bottom = measuredBottom ?? maxScrollTop(el);
+    const previous = pinnedBottom.current;
+    pinnedBottom.current = bottom;
+    const distance = bottom - el.scrollTop;
+    // Leave UIKit's rubber-band alone. A shrinking spacer can also put the
+    // old offset past the end, but in that case the edge itself moved.
+    if (Math.abs(distance) <= BOTTOM_TOLERANCE_PX || (distance < 0 && bottom >= previous)) return;
+    el.scrollTop = bottom;
+  }, []);
   const touchStartY = useRef<number | undefined>(undefined);
   const draggedVertically = useRef(false);
   // Document scrollTop captured at touchstart, so touchend can tell a deliberate
@@ -2361,31 +2377,19 @@ export function Transcript({
     postJumpVisible(visible, sessionId);
   }, [sessionId]);
   useLayoutEffect(() => { reportJump(false); }, [reportJump]);
-  // True while the jump-to-latest smooth glide is in flight. The glide fires
-  // scroll events that still read as "off the edge"; onScroll holds the
-  // follow/button state while this is set so the button doesn't flicker back.
-  const glidingRef = useRef(false);
-  const glideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(glideTimer.current), []);
-
-  // Arm the glide window around a programmatic move to the newest edge: the
-  // move's scroll event (and any events from layout still settling after it)
-  // reads a transient off-edge gap, and outside a glide onScroll would take
-  // that reading at face value and disarm following. Settles the moment a
-  // scroll lands in the follow band, or re-evaluates honestly at the cap.
-  const armPinGlide = useCallback(() => {
-    glidingRef.current = true;
-    followRef.current = true;
-    clearTimeout(glideTimer.current);
-    glideTimer.current = setTimeout(() => {
-      glidingRef.current = false;
-      const el = scrollEl();
-      if (!el) return;
-      const distance = maxScrollTop(el) - el.scrollTop;
-      followRef.current = distance <= BOTTOM_TOLERANCE_PX;
-      reportJump(distance > JUMP_BUTTON_DISTANCE_PX);
-    }, GLIDE_SETTLE_CAP_MS);
+  const updateFollow = useCallback((top: number, bottom: number) => {
+    followRef.current = !aboveBottom(top, bottom);
+    if (followRef.current) pinnedBottom.current = bottom;
+    reportJump(bottom - top > JUMP_BUTTON_DISTANCE_PX);
   }, [reportJump]);
+
+  const glideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancelGlide = useCallback(() => {
+    clearTimeout(glideTimer.current);
+    glideTimer.current = undefined;
+  }, []);
+  useEffect(() => cancelGlide, [cancelGlide]);
+
   // Which row the jump ring is blooming around, and the replay nonce that lets
   // it bloom again on a repeat jump to the same row (see MessageRow's `flash`).
   const [flash, setFlash] = useState({ id: "", nonce: 0 });
@@ -2479,7 +2483,8 @@ export function Transcript({
       const el = scrollEl();
       if (!el || !followRef.current || userTouchingRef.current) return true;
       const bottom = maxScrollTop(el);
-      if (Math.abs(el.scrollTop - bottom) < 1) return true;
+      pinnedBottom.current = bottom;
+      if (Math.abs(el.scrollTop - bottom) <= BOTTOM_TOLERANCE_PX) return true;
       el.scrollTop = bottom;
       return false;
     });
@@ -2493,17 +2498,8 @@ export function Transcript({
   // still visible.
   useLayoutEffect(() => {
     const el = scrollEl();
-    if (
-      el &&
-      followRef.current &&
-      !prependAnchor.current &&
-      !replaceAnchor.current &&
-      !userTouchingRef.current
-    ) {
-      const bottom = maxScrollTop(el);
-      if (el.scrollTop !== bottom) el.scrollTop = bottom;
-    }
-  }, [messages, streaming, turnActive]);
+    if (el && !prependAnchor.current && !replaceAnchor.current) pinAfterLayout(el);
+  }, [messages, streaming, turnActive, pinAfterLayout]);
 
   // Hand every newly mounted row over to `content-visibility: auto` two frames
   // after it was laid out at its real height (styles.css). Snapshot the rows
@@ -2547,19 +2543,16 @@ export function Transcript({
         delete row.dataset.cv;
       }
       if (!userTouchingRef.current) {
-        if (followRef.current) el.scrollTop = maxScrollTop(el);
+        if (followRef.current) pinAfterLayout(el);
         else if (before !== null) restoreRowAnchor(before);
       }
       stampFreshRows();
     }, CV_REFRESH_DEBOUNCE_MS);
-  }, [stampFreshRows, captureRowAnchor]);
+  }, [stampFreshRows, captureRowAnchor, pinAfterLayout]);
 
-  // The spacer receives the final composer height. WebKit lays it out once
-  // while the native scroll layer animates the resulting offset change.
   useEffect(() => {
     const box = logRef.current;
-    const space = composerSpaceRef.current;
-    if (!box || !space) return;
+    if (!box) return;
 
     const pinAfterResize = () => {
       const el = scrollEl();
@@ -2573,13 +2566,23 @@ export function Transcript({
       } else if (!followRef.current) {
         reportJump(bottom - el.scrollTop > JUMP_BUTTON_DISTANCE_PX);
       }
-      if (followRef.current && !userTouchingRef.current && el.scrollTop !== bottom) {
-        el.scrollTop = bottom;
-      }
+      pinAfterLayout(el, bottom);
+      // WebKit can replay an old native offset one frame after committing
+      // the new range. Verify once after that commit. A scroll never arms
+      // another check, and even a touch that ends in this window cancels it.
+      cancelResizeCheck();
+      if (!followRef.current || userTouchingRef.current || glideTimer.current !== undefined) return;
+      resizeFrame.current = requestAnimationFrame(() => {
+        resizeFrame.current = requestAnimationFrame(() => {
+          resizeFrame.current = null;
+          pinAfterLayout(el);
+        });
+      });
     };
-    const spacerObserver = new ResizeObserver(pinAfterResize);
-    spacerObserver.observe(space);
-    // A height-only window resize can move the bottom without resizing either sibling.
+    // WebKit can resolve env(safe-area-inset-top) after the first paint.
+    // That changes the log's padding without resizing either content box.
+    const pageObserver = new ResizeObserver(pinAfterResize);
+    pageObserver.observe(document.body);
     window.addEventListener("resize", pinAfterResize);
     const stopHoldingPlace = holdPlaceAcrossWidth(
       box,
@@ -2587,27 +2590,27 @@ export function Transcript({
       () => (followRef.current ? null : captureRowAnchor(logRef.current)),
       ({ widthChanged, before }) => {
         if (widthChanged) scheduleCvRefresh();
-        pinAfterResize();
         if (widthChanged && before !== null && !followRef.current && !userTouchingRef.current) {
           restoreRowAnchor(before);
         }
       },
     );
     return () => {
-      spacerObserver.disconnect();
+      cancelResizeCheck();
+      pageObserver.disconnect();
       window.removeEventListener("resize", pinAfterResize);
       stopHoldingPlace();
     };
-  }, [scheduleCvRefresh, reportJump, captureRowAnchor]);
+  }, [scheduleCvRefresh, reportJump, captureRowAnchor, pinAfterLayout, cancelResizeCheck]);
 
   // Track finger-down (on the document — the whole page is the scroller now) so
   // the pin-to-newest writes yield to a drag. Passive — never blocks the scroll.
   useEffect(() => {
     const down = (event: TouchEvent) => {
       userTouchingRef.current = true;
+      cancelResizeCheck();
       touchStartY.current = event.touches.length > 0 ? event.touches[0].clientY : undefined;
       draggedVertically.current = false;
-      lastDragEndAt.current = Number.NEGATIVE_INFINITY;
       // Any touch at all disarms a pending jump re-seat. Checking
       // `userTouchingRef` at the deadline is not enough: it is already false
       // during momentum scrolling and after any drag that ended inside the
@@ -2622,25 +2625,24 @@ export function Transcript({
       if (event.touches.length > 0 && touchStartY.current !== undefined &&
           Math.abs(event.touches[0].clientY - touchStartY.current) > TOUCH_DRAG_SLOP_PX) {
         draggedVertically.current = true;
-        glidingRef.current = false;
-        clearTimeout(glideTimer.current);
+        cancelGlide();
       }
     };
-    const up = () => {
+    const up = (event: TouchEvent) => {
       userTouchingRef.current = false;
       const el = scrollEl();
       if (!el) return;
-      // Catch up to the newest edge on lift ONLY for a hold at the bottom where
-      // content actually GREW while pins were suspended — NOT for a deliberate
-      // upward drag (must stay put), and NOT for a plain tap (re-pinning it
-      // scrolls inside the touchend handler, so WebKit cancels the tap's
-      // synthetic click — taps on work blocks / buttons then need several tries).
-      const draggedUp = el.scrollTop < touchStartScrollTop.current - BOTTOM_TOLERANCE_PX;
-      const grew = el.scrollHeight - touchStartScrollHeight.current > 1;
-      if (draggedVertically.current || (draggedUp && el.scrollHeight === touchStartScrollHeight.current)) {
-        lastDragEndAt.current = performance.now();
+      const bottom = maxScrollTop(el);
+      const top = el.scrollTop;
+      // WebKit can hand the drag to the native scroller before delivering
+      // either a touchmove or a changed offset. Only a stationary hold catches up.
+      if (event.type === "touchcancel" || draggedVertically.current ||
+          aboveBottom(top, Math.min(touchStartScrollTop.current, bottom))) {
+        cancelGlide();
+        updateFollow(top, bottom);
+      } else if (el.scrollHeight - touchStartScrollHeight.current > BOTTOM_TOLERANCE_PX) {
+        pinAfterLayout(el, bottom);
       }
-      if (followRef.current && !draggedUp && grew) el.scrollTop = maxScrollTop(el);
     };
     window.addEventListener("touchstart", down, { passive: true });
     window.addEventListener("touchmove", move, { passive: true });
@@ -2652,7 +2654,7 @@ export function Transcript({
       window.removeEventListener("touchend", up);
       window.removeEventListener("touchcancel", up);
     };
-  }, []);
+  }, [cancelGlide, cancelResizeCheck, pinAfterLayout, updateFollow]);
 
   // Every commit can mount rows. Keyed on `compactionPoints` too — a divider
   // landing re-keys (remounts) its row.
@@ -2668,24 +2670,15 @@ export function Transcript({
     const anchor = prependAnchor.current;
     const el = scrollEl();
     if (!anchor || !el) return;
-    // A prepend under a FOLLOWING reader — the cold-open deferred-head drain,
-    // which runs while the viewport sits pinned to the newest edge — re-pins
-    // instead of restoring the arithmetic anchor. The arithmetic assumes every
-    // height change sits above the viewport, but the prepended markdown keeps
-    // reflowing after this write (font swap, KaTeX, max-content code blocks),
-    // and on real WebKit the drift left the reader ~hundreds of px off the
-    // bottom — the "cold open no longer lands at the bottom" regression.
-    // While following, the newest edge IS the reader's place; onScroll's
-    // drift re-pin holds it there through the post-write reflow. (A scroll-up
-    // page can't take this branch: paging requires scrolling up past the
-    // follow threshold first.)
+    // A reader can request an older page while still at the bottom. Keep
+    // following through late reflows of the prepended markdown.
     if (followRef.current && !userTouchingRef.current) {
-      el.scrollTop = maxScrollTop(el);
+      pinAfterLayout(el);
     } else {
       el.scrollTop = anchor.prevScrollTop + (el.scrollHeight - anchor.prevScrollHeight);
     }
     prependAnchor.current = null;
-  }, [messages, armPinGlide]);
+  }, [messages, pinAfterLayout]);
 
   // After a REPLACE, put the row the reader was on back under the same pixel.
   // Declared AFTER the prepend anchor so a history page and a REPLACE landing in
@@ -2700,8 +2693,8 @@ export function Transcript({
     // The rebuild dropped the row — there is nothing left to hold a position
     // against, which is the baseline repair path's whole premise. Newest edge.
     followRef.current = true;
-    el.scrollTop = maxScrollTop(el);
-  }, [messages]);
+    pinAfterLayout(el);
+  }, [messages, pinAfterLayout]);
 
   // ---- work-frame commit coalescing ----------------------------------------
   // reasoning / tool / status / notice frames arrive one wire frame per task
@@ -3809,12 +3802,6 @@ export function Transcript({
   };
 
   const handleBottomInset = () => {
-    const el = scrollEl();
-    if (el && followRef.current && !userTouchingRef.current && maxScrollTop(el) - el.scrollTop <= BOTTOM_TOLERANCE_PX) {
-      // A completed return gesture has no momentum left to protect. The next
-      // off-edge scroll can be the keyboard enlarging the spacer.
-      lastDragEndAt.current = Number.NEGATIVE_INFINITY;
-    }
     if (!layoutReady) setLayoutReady(true);
   };
 
@@ -3910,48 +3897,23 @@ export function Transcript({
       if (!el) return;
       const bottom = maxScrollTop(el);
       const top = el.scrollTop;
-      const distance = bottom - top;
-      const follow = distance <= BOTTOM_TOLERANCE_PX;
-      const coasting = performance.now() - lastDragEndAt.current < TOUCH_COAST_GRACE_MS;
-      if (glidingRef.current) {
-        // Mid-glide positions still read "off the edge" — hold the state
-        // jumpToLatest pinned until the glide lands in the follow band.
-        if (follow) {
-          glidingRef.current = false;
-          clearTimeout(glideTimer.current);
-        }
-      } else if (follow) {
-        followRef.current = true;
-        if (!userTouchingRef.current) lastDragEndAt.current = Number.NEGATIVE_INFINITY;
-        reportJump(false);
-      } else if (userTouchingRef.current && followRef.current && !draggedVertically.current &&
-                 top >= Math.min(touchStartScrollTop.current, bottom) - BOTTOM_TOLERANCE_PX) {
-        // A tap that dismisses the keyboard changes the document's inset
-        // under a stationary finger. Keep its follow intent through the tap.
-        return;
-      } else if (
-        userTouchingRef.current ||
-        !followRef.current ||
-        coasting
-      ) {
-        // Off the edge under a finger (a drag leaving the bottom), already not
-        // following (momentum from that drag, an outline jump parked in
-        // history — those disarm explicitly), or within the coast grace of a
-        // lifted finger — a flick so fast its first scroll event lands after
-        // touchend must still read as the reader leaving, not as drift. The
-        // reader left; respect it.
-        followRef.current = false;
-        reportJump(distance > JUMP_BUTTON_DISTANCE_PX);
-      } else {
-        // Off-edge reading under a FOLLOWING reader with no finger down: the
-        // EDGE moved, not the reader — late reflow under a pin (the drained
-        // head's fonts/KaTeX/max-content code settling, a big keyboard inset
-        // landing in one frame). Taken at face value this disarmed following
-        // on cold open and left the thread parked short of the bottom, with
-        // every later growth compounding the gap. Re-pin instead: content can
-        // never scroll the reader away — only fingers and explicit jumps do.
-        el.scrollTop = bottom;
+      const atBottom = !aboveBottom(top, bottom);
+      if (glideTimer.current !== undefined) {
+        if (!atBottom) return;
+        cancelGlide();
       }
+      if (!atBottom && followRef.current) {
+        // Writing scrollTop from a scroll event fights native deceleration
+        // and can generate another off-edge event on every frame. If only
+        // the layout grew, leave the correction to the resize observer.
+        if (!layoutReady || isRetargeting()) return;
+        if (userTouchingRef.current) {
+          if (!draggedVertically.current && !aboveBottom(top, touchStartScrollTop.current)) return;
+        } else if (bottom !== pinnedBottom.current || resizeFrame.current !== null) {
+          return;
+        }
+      }
+      updateFollow(top, bottom);
       // Only a reader who has left the newest edge is asking for history —
       // under a pin the band would page a short thread at every open. And
       // after a failed fetch, scrolling alone doesn't retry: the band is a
@@ -3967,7 +3929,7 @@ export function Transcript({
     };
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
-  }, [loadOlder, reportJump]);
+  }, [cancelGlide, layoutReady, loadOlder, updateFollow]);
 
   // Bridge events call the LATEST handlers through this ref (assigned each
   // render), so the subscription registers once without re-subscribing per
@@ -4037,16 +3999,19 @@ export function Transcript({
     [],
   );
 
-  // Jump-to-latest: glide (not teleport) back to the newest edge, re-arming
-  // following and hiding the button up front — onScroll holds both while the
-  // glide flag is set. Landing normally settles via onScroll entering the
-  // follow band; the cap timer settles a cancelled glide (see
-  // GLIDE_SETTLE_CAP_MS).
+  // Ignore intermediate offsets until the glide lands. A cancelled smooth
+  // scroll can stop short without a final event, so recheck at the cap.
   function jumpToLatest() {
     const el = scrollEl();
     if (!el) return;
-    armPinGlide();
+    cancelResizeCheck();
+    cancelGlide();
+    followRef.current = true;
     reportJump(false);
+    glideTimer.current = setTimeout(() => {
+      glideTimer.current = undefined;
+      updateFollow(el.scrollTop, maxScrollTop(el));
+    }, GLIDE_SETTLE_CAP_MS);
     el.scrollTo({ top: maxScrollTop(el), behavior: "smooth" });
   }
 
@@ -4168,8 +4133,7 @@ export function Transcript({
   /// mount's own pin and the deferred head drain have run first, and re-seated
   /// once after late layout (images, KaTeX) settles.
   function parkRow(rowId: string, offset: number) {
-    clearTimeout(glideTimer.current);
-    glidingRef.current = false;
+    cancelGlide();
     followRef.current = false;
     const place = () => {
       if (userTouchingRef.current) return;
@@ -4204,12 +4168,7 @@ export function Transcript({
       resendOutline(outlinePostRef.current);
       return;
     }
-    // Cancel an in-flight jump-to-latest glide, but never SET glidingRef: its
-    // only self-clear is onScroll entering the bottom follow band, which an
-    // upward jump never reaches — it would latch follow/showJump for the whole
-    // GLIDE_SETTLE_CAP_MS.
-    clearTimeout(glideTimer.current);
-    glidingRef.current = false;
+    cancelGlide();
     // Synchronously, BEFORE any scroll write: the mount pin, the follow layout
     // effect, the resize observers and the touchend catch-up all pin to the
     // bottom while this is true.
