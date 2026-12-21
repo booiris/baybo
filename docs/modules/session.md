@@ -50,8 +50,13 @@ A spawned session's `trigger` is **inherited from the root** session (so a subag
 `worker_root_with_agent` binds the durable session ID, Work, authenticated
 owner, source channel and native profile. Reentry verifies the entire binding.
 Legacy `worker_root` uses the internal channel and built-in profile.
-Ordinary get-or-create rejects reserved new IDs and persisted Worker triggers,
-including legacy IDs. A native child inherits the root and Work trigger.
+Ordinary get-or-create and `lookup_for_chat` share a check that rejects
+reserved new IDs and persisted Worker triggers, including legacy IDs.
+An existing ordinary session keeps working even if its ID has the reserved
+prefix. A native child inherits the root and Work trigger.
+`lookup_for_chat` returns `None` only for a free ID. Callers still check the
+channel and any surface-specific rules. Chat `/stop` and model changes use
+`ensure_chat_control` to apply the check without creating rows.
 Only a matching execution scope can run that child. Normal model switches,
 chat history, search, dream collection and cross-session transcript reads
 exclude Worker conversations. The [executor](agent.md#native-worker)

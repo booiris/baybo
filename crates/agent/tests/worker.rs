@@ -100,6 +100,14 @@ impl Fixture {
     }
 
     fn config(&self, read: MaterialReader) -> WorkerConfig {
+        self.config_with_tools(read, |_| {})
+    }
+
+    fn config_with_tools(
+        &self,
+        read: MaterialReader,
+        configure: impl FnOnce(&mut ToolRegistry),
+    ) -> WorkerConfig {
         let policy = self.policy.clone();
         let trace = self.store.trace.clone();
         let security = Arc::new(SecurityGateway::new(
@@ -140,6 +148,7 @@ impl Fixture {
         let (tool, manifest) =
             baybo_skills::build_skill_tool(skills.clone(), Arc::new(baybo_skills::AlwaysPass));
         registry.register(tool, manifest);
+        configure(&mut registry);
         let registry = Arc::new(registry);
         let core = Arc::new(AskCore::new(self.store.human_ask.clone()));
         let asks = Arc::new(HumanAskManager::from_config(HumanAskManagerConfig {
@@ -1045,6 +1054,48 @@ async fn scoped_read_pins_the_file_and_denies_other_adapters_even_with_free_perm
 }
 
 #[tokio::test]
+async fn replacing_read_by_name_does_not_grant_the_adapter_scoped_access() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let replacement = Arc::new(baybo_tools::test_support::RecordingTool::new(
+        baybo_tools::READ_TOOL_NAME,
+    ));
+    let worker = Worker::from_config(db.config_with_tools(
+        Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })),
+        |registry| registry.register(replacement.clone(), replacement.manifest()),
+    ));
+    for access in [WorkAccess::ReadOnly, WorkAccess::Inherit] {
+        db.authorize(access);
+        let req = db.claim().await;
+        db.tool(baybo_tools::READ_TOOL_NAME, json!({}));
+        if access == WorkAccess::Inherit {
+            db.stub.push_response(reply(ready(&req)));
+        }
+        worker.deliver(&req).await.unwrap();
+        let decision = if access == WorkAccess::Inherit {
+            assert_eq!(replacement.invocations().len(), 1);
+            Decision::Completed
+        } else {
+            assert!(replacement.invocations().is_empty());
+            assert!(db.stub.captured_requests()[0].tools.is_empty());
+            Decision::Failed(Failure::Blocked)
+        };
+        assert_eq!(
+            worker.settle(&req, WAIT).await.unwrap(),
+            Some(Settlement::Applied(decision))
+        );
+        assert_eq!(
+            db.store
+                .work
+                .has_effect(&EventScope(OWNER.into()), req.work_id, req.attempt.turn_id)
+                .await
+                .unwrap(),
+            access == WorkAccess::Inherit
+        );
+    }
+}
+
+#[tokio::test]
 async fn unattended_approval_denial_blocks_without_executing_or_claiming_success() {
     let dir = tempdir().unwrap();
     let db = Fixture::open(&dir.path().join("db")).await;
@@ -1145,6 +1196,12 @@ async fn native_child_contributes_to_the_same_budget_and_returns_only_to_parent(
             serde_json::to_string(&calls[1].messages)
                 .unwrap()
                 .contains("child-only")
+        );
+        assert!(
+            !serde_json::to_string(&calls[1].messages)
+                .unwrap()
+                .contains(&req.attempt.turn_id.to_string()),
+            "child inherited the root report template"
         );
         let expected = if limit == 3 {
             assert!(
@@ -1419,7 +1476,7 @@ async fn startup_recovery_never_replays_an_orphan_after_a_real_write() {
     let file = WorkspacePaths::new(dir.path().to_owned())
         .work_dir()
         .join("receipt");
-    let req = {
+    let (req, owner) = {
         let db = Fixture::open(&path).await;
         db.authorize(WorkAccess::Inherit);
         let worker = db.worker();
@@ -1438,20 +1495,22 @@ async fn startup_recovery_never_replays_an_orphan_after_a_real_write() {
             }) => result.unwrap(),
         }
         drop(delivery);
-        assert_eq!(
-            db.turns
-                .wait_until_idle(&req.attempt.turn_id, WAIT)
-                .await
-                .unwrap(),
-            TurnIdle::Exited
-        );
-        req
+        (req, db.turns.clone())
     };
     let db = Fixture::open(&path).await;
     *db.policy.write() = req.grant.clone();
     let recovery =
         baybo_agent::recovery::TurnRecovery::new(db.store.trace.clone(), db.turns.clone());
     assert_eq!(recovery.on_startup().await.turns_cancelled, 1);
+    // An orphan with an open row and a drained task registry is Unconfirmed.
+    // Check exit on the original lifecycle once recovery has closed the row.
+    assert_eq!(
+        owner
+            .wait_until_idle(&req.attempt.turn_id, WAIT)
+            .await
+            .unwrap(),
+        TurnIdle::Exited
+    );
     let worker = db.worker();
     assert_eq!(worker.deliver(&req).await.unwrap(), Delivery::Terminal);
     assert_eq!(

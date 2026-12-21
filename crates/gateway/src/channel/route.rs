@@ -417,11 +417,10 @@ pub(super) async fn run_inbound_loop<R: super::adapter::FrameSource>(
                     );
                     continue;
                 };
-                let admitted = match state.session_manager.get(&session_id).await {
-                    Ok(Some(session)) => {
-                        !session.trigger.is_worker() && session.channel == *channel_type
-                    }
-                    Ok(None) => !session_id.has_worker_prefix(),
+                let admitted = match state.session_manager.lookup_for_chat(&session_id).await {
+                    Ok(Some(session)) => session.channel == *channel_type,
+                    Ok(None) => true,
+                    Err(baybo_session::SessionError::NotFound(_)) => false,
                     Err(e) => {
                         tracing::warn!(error = %e, %session_id, "subscribe channel check failed");
                         false

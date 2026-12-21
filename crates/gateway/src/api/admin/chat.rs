@@ -3022,6 +3022,17 @@ fn parse_create_session_request(body: &Bytes) -> Result<CreateSessionRequest> {
     Ok(request)
 }
 
+async fn lookup_chat_session(state: &AdminState, sid: &SessionId) -> Result<Option<Session>> {
+    state
+        .session_manager
+        .lookup_for_chat(sid)
+        .await
+        .map_err(|error| match error {
+            SessionError::NotFound(_) => GatewayError::NotFound(format!("chat session {sid}")),
+            other => GatewayError::Internal(format!("load chat session: {other}")),
+        })
+}
+
 async fn create_or_load_chat_session(
     state: &AdminState,
     requested_session_id: Option<String>,
@@ -3044,12 +3055,7 @@ async fn create_or_load_chat_session(
     // if that profile has since been deleted or moved to an external
     // framework — validation belongs to the create half only.
     let sid = SessionId::from(session_id.as_str());
-    if let Some(existing) = state
-        .session_manager
-        .get(&sid)
-        .await
-        .map_err(|e| GatewayError::Internal(format!("load requested chat session: {e}")))?
-    {
+    if let Some(existing) = lookup_chat_session(state, &sid).await? {
         // Scope by channel only (`owner` for every chat caller). One gateway is
         // one owner; web/device identity is an authentication concern, not a
         // partition within the owner's conversations.
@@ -3058,10 +3064,6 @@ async fn create_or_load_chat_session(
         }
         return Ok(existing);
     }
-    if sid.has_worker_prefix() {
-        return Err(GatewayError::NotFound(format!("chat session {session_id}")));
-    }
-
     let binding = resolve_agent_binding(state, requested_agent_id.as_deref()).await?;
     state
         .session_manager
@@ -3153,13 +3155,10 @@ async fn load_scoped_chat_session(
 ) -> Result<(SessionId, Session)> {
     let sid = SessionId::from(session_id);
     let not_found = || GatewayError::NotFound(format!("chat session {session_id}"));
-    let session = state
-        .session_manager
-        .get(&sid)
-        .await
-        .map_err(|e| GatewayError::Internal(format!("load session: {e}")))?
+    let session = lookup_chat_session(state, &sid)
+        .await?
         .ok_or_else(not_found)?;
-    if session.trigger.is_worker() || session.channel != chat_list_channel(authed) {
+    if session.channel != chat_list_channel(authed) {
         return Err(not_found());
     }
     Ok((sid, session))

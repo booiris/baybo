@@ -183,26 +183,8 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, params: Value, ctx: &ToolContext) -> crate::Result<ToolOutput> {
-        Self::read(params, ctx, None).await
-    }
-}
-
-impl ReadTool {
-    /// Restrict this invocation to regular files below a trusted directory.
-    /// Walk from a pinned directory descriptor, never reopening a checked path.
-    pub async fn read_within(
-        params: Value,
-        ctx: &ToolContext,
-        root: PathBuf,
-    ) -> crate::Result<ToolOutput> {
-        Self::read(params, ctx, Some(root)).await
-    }
-
-    async fn read(
-        params: Value,
-        ctx: &ToolContext,
-        root: Option<PathBuf>,
-    ) -> crate::Result<ToolOutput> {
+        let root = (ctx.read_scope == crate::ReadScope::WorkspaceFiles)
+            .then(|| ctx.workspace_paths.work_dir());
         let p: Params =
             serde_json::from_value(params).map_err(|e| ToolError::InvalidParams(e.to_string()))?;
         let offset = p.offset.filter(|offset| *offset > 0);
@@ -533,6 +515,34 @@ mod tests {
             paginate_numbered("a\nb", Some(99), Some(1)),
             "(empty or range out of bounds)"
         );
+    }
+
+    #[tokio::test]
+    async fn the_same_read_adapter_enforces_the_callers_file_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_with(Arc::new(StubResolver::Content("virtual".into())));
+        ctx.workspace_paths = baybo_workspace::WorkspacePaths::new(dir.path().to_owned());
+        let root = ctx.workspace_paths.work_dir();
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let file = root.join("note");
+        tokio::fs::write(&file, "on disk").await.unwrap();
+        let read = json!({"file_path": file});
+        let ToolOutput::Text(normal) = ReadTool.execute(read.clone(), &ctx).await.unwrap() else {
+            panic!()
+        };
+        assert!(normal.contains("virtual"));
+
+        ctx.read_scope = crate::ReadScope::WorkspaceFiles;
+        let ToolOutput::Text(scoped) = ReadTool.execute(read, &ctx).await.unwrap() else {
+            panic!()
+        };
+        assert!(scoped.contains("on disk"));
+        assert!(matches!(
+            ReadTool
+                .execute(json!({"file_path":dir.path().join("outside")}), &ctx)
+                .await,
+            Err(ToolError::Denied { .. })
+        ));
     }
 
     #[tokio::test]

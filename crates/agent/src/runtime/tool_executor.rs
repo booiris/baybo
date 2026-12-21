@@ -500,6 +500,17 @@ pub struct ExecutedTool {
     pub handed_over: Option<baybo_tools::background::HandedOver>,
 }
 
+impl ExecutedTool {
+    fn rejected(error: impl Into<anyhow::Error>) -> Self {
+        Self {
+            output: Err(error.into()),
+            approval: None,
+            abandoned: false,
+            handed_over: None,
+        }
+    }
+}
+
 /// What a turn lets its calls leave running past it, fixed for the turn.
 /// Forwarded verbatim to the [`baybo_tools::ToolContext`] fields of the same
 /// meaning, which document the rules.
@@ -845,6 +856,7 @@ impl ToolExecutor {
     #[allow(clippy::too_many_arguments)]
     pub async fn execute(
         &self,
+        scope: &crate::runtime::execution::ExecutionContext,
         tool_name: &str,
         params: Value,
         session_id: &SessionId,
@@ -892,69 +904,41 @@ impl ToolExecutor {
         via_invoke: bool,
         pre_execute: PreExecuteGate,
     ) -> ExecutedTool {
-        let work = super::worker::current();
-        let allowed = match &work {
-            Some(run) => {
-                run.matches(session_trigger) && run.allows(tool_name) && run.check().await.is_ok()
-            }
-            None => !session_trigger.is_worker(),
-        };
-        if !allowed {
-            if let Some(run) = &work {
-                run.block();
-            }
-            return ExecutedTool {
-                output: Err(ToolError::Denied {
-                    tool: tool_name.into(),
-                    reason: "tool outside active Work scope".into(),
-                }
-                .into()),
-                approval: None,
-                abandoned: false,
-                handed_over: None,
-            };
-        }
         debug!(tool = tool_name, "executing tool");
-
         let registration = self.tool_registry.get_with_manifest(tool_name);
+        if let Err(e) = scope
+            .authorize_tool(
+                session_trigger,
+                tool_name,
+                registration.as_ref().map(|(tool, _)| tool.as_ref()),
+            )
+            .await
+        {
+            return ExecutedTool::rejected(e);
+        }
         if let Some((_, Some(manifest))) = registration.as_ref() {
             if let Err(e) = self.validate_trust(tool_name, manifest) {
-                return ExecutedTool {
-                    output: Err(e),
-                    approval: None,
-                    abandoned: false,
-                    handed_over: None,
-                };
+                return ExecutedTool::rejected(e);
             }
             // The channel-restricted tool is already omitted from the LLM's
             // list for this session; refusing here closes the gap a
             // hallucinated or skill-body-prompted name would slip through.
             if !manifest.allows_channel(&user.channel) {
-                return ExecutedTool {
-                    output: Err(anyhow::anyhow!(
-                        "security: tool '{}' is not available on channel '{}'",
-                        tool_name,
-                        user.channel.as_str()
-                    )),
-                    approval: None,
-                    abandoned: false,
-                    handed_over: None,
-                };
+                return ExecutedTool::rejected(anyhow::anyhow!(
+                    "security: tool '{}' is not available on channel '{}'",
+                    tool_name,
+                    user.channel.as_str()
+                ));
             }
         }
         // Registry omission is not an enforcement boundary for hallucinated calls.
         if let Some((tool, _)) = registration.as_ref()
             && !tool.trigger_scope().allows_trigger(session_trigger)
         {
-            return ExecutedTool {
-                output: Err(anyhow::anyhow!(
-                    "security: tool '{}' is not available to this session",
-                    tool_name
-                )),
-                approval: None,
-                abandoned: false,
-                handed_over: None,
-            };
+            return ExecutedTool::rejected(anyhow::anyhow!(
+                "security: tool '{}' is not available to this session",
+                tool_name
+            ));
         }
         let (pinned_tool, pinned_manifest) = match registration {
             Some((tool, manifest)) => (Some(tool), manifest),
@@ -1185,7 +1169,8 @@ impl ToolExecutor {
                     ),
                     // `ReadTool` consults this before the filesystem; today
                     // just the session transcript. Cheap clone (Arc bump).
-                    virtual_reads: self.virtual_reads.clone(),
+                    virtual_reads: scope.virtual_reads(self.virtual_reads.clone(), session_id),
+                    read_scope: scope.read_scope(),
                     // Read-before-write tracker is always wired for the
                     // interactive agent loop, so `Edit`/`Write` enforce the
                     // contract here (unlike the background-summary pass).
@@ -1194,7 +1179,9 @@ impl ToolExecutor {
                     overrun_to_background: background.overrun_to_background,
                     background_jobs: self.background_jobs.clone(),
                     background_control: self.background_control.clone(),
-                    background_dispatch: Default::default(),
+                    background_dispatch: baybo_tools::background::DispatchRecord::new(
+                        scope.tracker(),
+                    ),
                     notify_silence,
                     checkout_root: checkout.as_ref().map(|c| c.root.clone()),
                     agent_handle,
@@ -1326,31 +1313,7 @@ impl ToolExecutor {
                     let tool = pinned_tool.as_ref().ok_or_else(|| {
                         ToolError::NotFound(format!("tool not found: {tool_name_owned}"))
                     })?;
-                    if let Some(work) = &work {
-                        if work
-                            .before_tool(tool.as_ref(), self.workspace_paths.root())
-                            .await
-                            .is_err()
-                        {
-                            work.block();
-                            return Err(ToolError::Denied {
-                                tool: tool_name_owned.clone(),
-                                reason: "Work authorization required".into(),
-                            });
-                        }
-                        if work.request.grant.access() == baybo_super_agent::WorkAccess::ReadOnly {
-                            let result = baybo_tools::builtin::read::ReadTool::read_within(
-                                execution_params,
-                                &ctx,
-                                self.workspace_paths.work_dir(),
-                            )
-                            .await;
-                            if matches!(result, Err(ToolError::Denied { .. })) {
-                                work.block();
-                            }
-                            return result;
-                        }
-                    }
+                    scope.before_execute(tool.as_ref(), &ctx).await?;
                     if resume_during_execute {
                         let resumer = tool.during_execute_resumer().ok_or_else(|| {
                             ToolError::Execution(format!(
@@ -1363,7 +1326,7 @@ impl ToolExecutor {
                         tool.execute(execution_params, &ctx).await
                     }
                 };
-                let result = deadline.run(execution).await;
+                let result = deadline.run(scope.invoke(execution)).await;
 
                 // A tool can raise its own prompts mid-execution (through
                 // `ctx.approval`), and those come AFTER the pre-execute gate —
@@ -1511,9 +1474,11 @@ impl ToolExecutor {
         .await;
 
         let outcome = approval_outcome;
+        let approval = outcome.map(|o| o.decision);
+        scope.record_approval(approval);
         ExecutedTool {
             output,
-            approval: outcome.map(|o| o.decision),
+            approval,
             abandoned: outcome.is_some_and(|o| o.resolution == ApprovalResolution::Abandoned)
                 || question_outcome == Some(QuestionOutcomeKind::Abandoned),
             handed_over,
@@ -2332,6 +2297,7 @@ mod tests {
             fixture
                 .executor
                 .execute(
+                    &Default::default(),
                     CAPTURE_TOOL,
                     json!({}),
                     &session_id,
@@ -2798,6 +2764,7 @@ mod tests {
 
         let executed = executor
             .execute(
+                &Default::default(),
                 &tool_name,
                 json!({}),
                 &session_id,
@@ -3176,6 +3143,7 @@ mod tests {
 
         let executed = executor
             .execute(
+                &Default::default(),
                 GATED_TOOL,
                 json!({}),
                 &session_id,
@@ -3600,6 +3568,7 @@ mod tests {
         //    file untouched, risk_judge trace events flushed.
         let executed = executor
             .execute(
+                &Default::default(),
                 "Bash",
                 params.clone(),
                 &session_id,
@@ -3667,6 +3636,7 @@ mod tests {
         let original_accesses = recorded.lock()[0].0.accesses.clone();
         let executed_resumed = executor
             .execute(
+                &Default::default(),
                 "Bash",
                 params,
                 &session_id,
@@ -3815,6 +3785,7 @@ mod tests {
         // 1. Missing env var errors without ever prompting.
         let missing_res = executor
             .execute(
+                &Default::default(),
                 baybo_skills::tools::SKILL_TOOL_NAME,
                 json!({ "skill": "missing-env" }),
                 &session_id,
@@ -3853,6 +3824,7 @@ mod tests {
         //    runs the skill and does not cache the env grant.
         let present_res = executor
             .execute(
+                &Default::default(),
                 baybo_skills::tools::SKILL_TOOL_NAME,
                 json!({ "skill": "present-env" }),
                 &session_id,
@@ -3994,6 +3966,7 @@ mod tests {
 
         let executed = executor
             .execute(
+                &Default::default(),
                 "Bash",
                 params.clone(),
                 &session_id,
@@ -4054,6 +4027,7 @@ mod tests {
         let original_accesses = recorded.lock()[0].0.accesses.clone();
         let executed_resumed = executor
             .execute(
+                &Default::default(),
                 "Bash",
                 params,
                 &session_id,
@@ -4174,6 +4148,7 @@ mod tests {
 
         let executed = executor
             .execute(
+                &Default::default(),
                 "Bash",
                 json!({ "command": "printf 'retried-ok\\n'" }),
                 &session_id,
@@ -4403,6 +4378,7 @@ mod tests {
         for tool_name in ["plain_tool", "resumable_tool"] {
             let executed = executor
                 .execute(
+                    &Default::default(),
                     tool_name,
                     json!({}),
                     &session_id,
@@ -4627,6 +4603,7 @@ mod tests {
 
         let attended_exec = executor
             .execute(
+                &Default::default(),
                 "stub_ask",
                 json!({}),
                 &session_id,
@@ -4685,6 +4662,7 @@ mod tests {
         // Unattended turn: `ctx.question` is None, gate is never called.
         let unattended_exec = executor
             .execute(
+                &Default::default(),
                 "stub_ask",
                 json!({}),
                 &session_id,
@@ -4746,6 +4724,7 @@ mod tests {
 
         let executed = executor
             .execute(
+                &Default::default(),
                 "stub_ask",
                 json!({}),
                 &session_id,
@@ -4830,6 +4809,7 @@ mod tests {
 
         let executed = executor
             .execute(
+                &Default::default(),
                 "stub_ask",
                 json!({}),
                 &session_id,

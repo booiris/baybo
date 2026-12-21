@@ -1170,14 +1170,14 @@ async fn resolve_origin(
     origin_session_id: Option<&SessionId>,
 ) -> Option<Session> {
     let origin_id = origin_session_id?;
-    let session = match session_manager.get(origin_id).await {
+    let session = match session_manager.lookup_for_chat(origin_id).await {
         Ok(session) => session?,
         Err(e) => {
             warn!(session_id = %origin_id, error = %e, "failed to load cron origin session");
             return None;
         }
     };
-    if session.trigger.is_worker() || session.trigger.is_private_cron_session() {
+    if session.trigger.is_private_cron_session() {
         return None;
     }
     Some(session)

@@ -345,9 +345,12 @@ it registers.
 ### Gateway DTOs and shared model types
 
 Administrative trace labels include `super_agent_work` and
-`super_agent_run`. Turn DTOs withhold Worker output. Chat attachment,
-subscription and push exclude Worker roots. No public Worker dispatcher
-is installed.
+`super_agent_run`. Turn DTOs withhold Worker output. Chat attachment and
+subscription use [`SessionManager::lookup_for_chat`](session.md#worker-sessions)
+before checking the channel. The TurnState projector requires a resolved
+session, so a preallocated Turn with no session row emits no Chat frame.
+Worker roots and their native children remain private, including on push.
+No public Worker dispatcher is installed.
 
 Route handlers call the manager `pub async fn` methods directly
 (`SessionManager`, `TurnLifecycle`, `CronScheduler`,

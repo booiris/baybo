@@ -27,6 +27,7 @@ use tracing::{debug, info, warn};
 
 use crate::runtime::compression::CompressionRunner;
 use crate::runtime::error_recovery::ErrorHandler;
+use crate::runtime::execution::ExecutionContext;
 use crate::runtime::progress_ledger::{ProgressVerdict, TurnProgressMonitor, tool_call_succeeded};
 use crate::runtime::progress_observer::{
     ObserverState, ProgressObserverRunner, build_observer_prompt, channel_wants_progress,
@@ -459,27 +460,25 @@ impl baybo_tools::SessionNotifier for DeltaTxNotifier {
 /// `?`) so the `with_step` wrapper sees a clean `Ok(...)` either way
 /// and closes the step before the parent loop runs the next thing.
 enum IterationOutcome {
-    /// Final assistant response — caller returns this from `run_inner`.
-    /// `outgoing.content` is both the channel-bound reply and the persisted
-    /// assistant turn: text / thinking, plus any media the turn's tools
-    /// produced (`ToolOutput::WithAttachments`) folded in at the tail.
-    Final { outgoing: OutgoingMessage },
+    Final {
+        content: Vec<ContentBlock>,
+    },
     /// LLM emitted tool calls; loop continues. `task_mutated` is `true`
     /// when one of this iteration's tool calls changed the planning
     /// checklist, so the caller refreshes the reminder before the next
     /// LLM call.
-    Continue { task_mutated: bool },
+    Continue {
+        task_mutated: bool,
+    },
 }
 
-/// Captured inputs for the deferred `Memory::on_turn_complete` write. Built
-/// inside `with_turn`'s body at the Final-iteration boundary and returned up
-/// so `run()` can fire `turn_complete_write` **after** `with_turn`
-/// commits the turn — otherwise a cancel-race in `with_turn`'s post-body
-/// window could let a memorized turn outlive a `Cancelled` turn row.
-struct PendingMemoryWrite {
-    user_input: Vec<ContentBlock>,
-    final_output: Vec<ContentBlock>,
+/// The caller decides which answer is safe to commit to history and memory.
+struct LoopAnswer {
+    content: Vec<ContentBlock>,
+    memory_input: Option<Vec<ContentBlock>>,
 }
+
+type PendingMemoryWrite = futures::future::BoxFuture<'static, ()>;
 
 pub struct UserInterjectionInput {
     pub content: Vec<ContentBlock>,
@@ -548,6 +547,7 @@ fn cron_prompt_blocks(action_payload: &serde_json::Value) -> Vec<ContentBlock> {
 }
 
 pub struct AgentLoop {
+    pub(crate) execution: ExecutionContext,
     /// Currently-active client, re-resolved from `llm_pool` at the
     /// start of each turn ([`Self::refresh_active_llm`]) so a config
     /// hot-reload takes effect on the next message.
@@ -755,6 +755,7 @@ impl AgentLoop {
         context_manager.set_active_model_audio_delivery(llm_client.audio_delivery());
 
         Self {
+            execution: ExecutionContext::default(),
             llm_client,
             lite_client,
             llm_pool,
@@ -954,14 +955,7 @@ impl AgentLoop {
         // other turn (see `AgentActor::dispatch_cron_prompt`).
         cron_report: Option<crate::runtime::cron_report_turn::CronReportTurn>,
     ) -> anyhow::Result<OutgoingMessage> {
-        anyhow::ensure!(
-            !matches!(turn_input, TurnInput::SuperAgentRun(_))
-                && (!session.trigger.is_worker()
-                    || (matches!(turn_input, TurnInput::Spawned(_))
-                        && session.lineage.is_some()
-                        && super::worker::current().is_some_and(|run| run.owns(session)))),
-            "worker requires an active Work claim"
-        );
+        self.execution.admit_turn(session, &turn_input)?;
         self.refresh_active_llm();
         // Memory recall query (and write eligibility) for this turn — `None`
         // for kinds that don't participate (Spawned / notification).
@@ -973,21 +967,6 @@ impl AgentLoop {
             input: turn_input,
             parent_turn_id,
         };
-        // Capture what the post-`with_turn` memory spawn needs from `self`
-        // and `session` before the closure takes `&mut self` + `&mut session`
-        // by move — once `with_turn`'s body runs we can no longer touch either
-        // directly out here.
-        let memory_handle = self.memory.clone();
-        let memory_user_id = session.user.id.clone();
-        let memory_session_id = session.id.clone();
-        let memory_agent_id = session.state.agent_id_or_builtin();
-        // The `on_turn_complete` spawn is intentionally OUTSIDE `with_turn`'s
-        // body: `with_turn`'s post-body window can still mark the turn
-        // `Cancelled`, in which case the
-        // body's Ok is suppressed and `with_turn` returns Err — so a spawn
-        // launched inside the body would persist memory for a turn the
-        // runtime later treats as cancelled. Carry `PendingMemoryWrite` up
-        // through `with_turn`'s `T` and fire only once it has returned Ok.
         let cancellation = &TurnCancellation {
             tokens,
             observed: OnceLock::new(),
@@ -997,7 +976,7 @@ impl AgentLoop {
             cancellation.tokens.turn.clone(),
             spec,
             |turn_id| async move {
-                let (outgoing, pending) = self
+                let answer = self
                     .run_inner(
                         session,
                         span_recorder,
@@ -1010,6 +989,25 @@ impl AgentLoop {
                         cron_report.clone(),
                     )
                     .await?;
+                let (content, ordinal, pending) = match answer {
+                    Some(answer) => {
+                        let ordinal = self.context_manager.append(&ChatMessage::assistant(answer.content.clone())).await?;
+                        let write = self.memory_write(session, turn_id, span_recorder, answer.memory_input, &answer.content);
+                        (answer.content, Some(ordinal), write)
+                    }
+                    None => (vec![ContentBlock::Text(
+                        "I've reached the maximum number of processing steps. Please try again with a simpler request.".into(),
+                    )], None, None),
+                };
+                let outgoing = OutgoingMessage {
+                    session_id: session.id.clone(),
+                    user_id: session.user.id.clone(),
+                    channel: session.channel.clone(),
+                    content,
+                    reply_to: None,
+                    metadata: Default::default(),
+                    ordinal,
+                };
                 let output = if cron_report
                     .as_ref()
                     .is_some_and(|turn| turn.silence.requested())
@@ -1032,29 +1030,15 @@ impl AgentLoop {
                         ordinal: outgoing.ordinal,
                     }
                 };
-                let pending_with_id = pending.map(|p| (turn_id, p));
-                Ok((output, (outgoing, pending_with_id)))
+                Ok((output, (outgoing, pending)))
             },
             |e| cancellation.classify(e),
         )
         .await?;
         // Past the cancel-race window — `with_turn` returned Ok, so the turn
         // row is `Complete`. Safe to bill the memory write against it.
-        if let Some((turn_id, write)) = pending_write
-            && let Some(memory_handle) = memory_handle
-        {
-            tokio::spawn(Self::turn_complete_write(
-                memory_handle,
-                MemoryScope {
-                    user_id: memory_user_id,
-                    session_id: memory_session_id,
-                    turn_id,
-                    agent_id: memory_agent_id,
-                },
-                span_recorder.clone(),
-                write.user_input,
-                write.final_output,
-            ));
+        if let Some(write) = pending_write {
+            tokio::spawn(write);
         }
         Ok(outgoing)
     }
@@ -1071,7 +1055,7 @@ impl AgentLoop {
         memory_query: Option<Vec<ContentBlock>>,
         turn_kind: TurnInputKind,
         cron_report: Option<crate::runtime::cron_report_turn::CronReportTurn>,
-    ) -> anyhow::Result<(OutgoingMessage, Option<PendingMemoryWrite>)> {
+    ) -> anyhow::Result<Option<LoopAnswer>> {
         let cancel_token = cancellation.tokens.turn.clone();
         // Title generation stays `UserChat`-only: a `Resume` turn's session
         // already has its opening message titled.
@@ -1102,7 +1086,7 @@ impl AgentLoop {
         }
         // Accumulates this turn's user-authored input (initial prompt + any
         // mid-turn interjections) for the `on_turn_complete` write at turn end.
-        let mut turn_user_input: Vec<ContentBlock> = memory_query.clone().unwrap_or_default();
+        let mut turn_user_input = memory_query;
         // Media the turn's tools produced (`ToolOutput::WithAttachments`),
         // folded into the final assistant row so it persists. Dropped on any
         // non-`Final` exit: attachments are durable only when the turn is.
@@ -1160,10 +1144,7 @@ impl AgentLoop {
             // compress / tool-call before observing the cancel. Tools
             // and the LLM still get the token via their own paths;
             // this catches the orchestration-layer wait windows.
-            if let Some(work) = super::worker::current() {
-                work.check().await?;
-                anyhow::ensure!(!work.blocked(), "work action blocked");
-            }
+            self.execution.before_iteration().await?;
             if cancellation.origin().is_some() {
                 warn!(turn_id = %turn_id, iterations, "cancel observed at iteration boundary; aborting loop");
                 return Err(anyhow::anyhow!("agent loop cancelled"));
@@ -1187,7 +1168,7 @@ impl AgentLoop {
                 // Recall against each freshly-drained interjection so the next
                 // LLM call also sees memory relevant to the steering message,
                 // and fold it into this turn's input for the end-of-turn write.
-                if memory_query.is_some() {
+                if let Some(turn_user_input) = &mut turn_user_input {
                     for content in &drained {
                         self.recall_and_inject(
                             content,
@@ -1206,11 +1187,7 @@ impl AgentLoop {
             // compression gate, so the gate charges the reminder's tokens to the
             // budget and the list rides this request's tail. Only fires on
             // iteration 1 and after a checklist mutation; cheap indexed read.
-            if task_reminder_dirty
-                && super::worker::current().is_none_or(|run| {
-                    run.request.grant.access() == baybo_super_agent::WorkAccess::Inherit
-                })
-            {
+            if task_reminder_dirty && self.execution.shared_context() {
                 self.refresh_task_reminder(session, delta_tx.as_ref(), inject_task_reminder)
                     .await;
                 task_reminder_dirty = false;
@@ -1252,28 +1229,18 @@ impl AgentLoop {
             .await?;
 
             match outcome {
-                IterationOutcome::Final { outgoing } => {
-                    if turn_kind == TurnInputKind::SuperAgentRun
-                        && let Some(work) = super::worker::current()
-                    {
-                        let results = work.drain().await?;
-                        if !results.is_empty() {
-                            self.context_manager
-                                .append(&ChatMessage::agent_context(results))
-                                .await?;
-                            continue;
-                        }
+                IterationOutcome::Final { content } => {
+                    let results = self.execution.pending_results(&session.id).await?;
+                    if !results.is_empty() {
+                        self.context_manager
+                            .append(&ChatMessage::agent_context(results))
+                            .await?;
+                        continue;
                     }
-                    // Capture the memory write inputs and return them up to
-                    // `run()` — the actual `turn_complete_write` fires
-                    // **after** `with_turn` accepts the turn, so a cancel-race
-                    // in `with_turn`'s post-body window can't memorize a
-                    // cancelled turn.
-                    let pending = memory_query.is_some().then(|| PendingMemoryWrite {
-                        user_input: std::mem::take(&mut turn_user_input),
-                        final_output: outgoing.content.clone(),
-                    });
-                    return Ok((outgoing, pending));
+                    return Ok(Some(LoopAnswer {
+                        content,
+                        memory_input: turn_user_input,
+                    }));
                 }
                 IterationOutcome::Continue { task_mutated } => {
                     // Continue to the next LLM iteration; `run_iteration`
@@ -1291,9 +1258,6 @@ impl AgentLoop {
                     // Observe only after a resolved tool round: the snapshot is
                     // coherent (no dangling tool_use) and never spawned for a
                     // turn that just ended on the final answer.
-                    if session.trigger.is_worker() {
-                        continue;
-                    }
                     self.maybe_run_progress_observer(
                         session,
                         span_recorder,
@@ -1310,33 +1274,7 @@ impl AgentLoop {
             }
         }
 
-        // If we exhausted iterations, return what we have. `turn_attachments`
-        // is dropped with the rest of this turn's locals: this path persists
-        // no assistant row, so folding media into `content` would deliver it
-        // live and then lose it on the next resync.
-        let content = vec![ContentBlock::Text(
-            "I've reached the maximum number of processing steps. Please try again with a simpler request.".to_string(),
-        )];
-        // Max-iterations fallback. No assistant row was persisted at
-        // the loop end — the early-return path inside `run_iteration`
-        // is the only one that calls `append_context_message`, so
-        // there's no ordinal to stamp here. `on_turn_complete` is also
-        // deliberately NOT fired on this path (`PendingMemoryWrite` is
-        // `None`): memory writes only on a clean `IterationOutcome::Final`,
-        // so a budget-exhausted (or cancelled / errored, which `?`-return
-        // earlier) turn is never memorized.
-        Ok((
-            OutgoingMessage {
-                session_id: session.id.clone(),
-                user_id: session.user.id.clone(),
-                channel: session.channel.clone(),
-                content,
-                reply_to: None,
-                metadata: Default::default(),
-                ordinal: None,
-            },
-            None,
-        ))
+        Ok(None)
     }
 
     /// Persist cancellation-safe partial blocks, excluding dangling tool uses.
@@ -1427,9 +1365,7 @@ impl AgentLoop {
         self.context_manager.set_progress_observation(None);
 
         // If no tool calls, we have the final response.
-        if let Some(work) = super::worker::current() {
-            work.check().await?;
-        }
+        self.execution.check().await?;
         if response.tool_calls.is_empty() {
             // Use content_blocks when available, falling back to the
             // text string.
@@ -1451,27 +1387,8 @@ impl AgentLoop {
                 "conversation loop complete"
             );
 
-            // The reply blocks are both the channel-bound content and the
-            // persisted assistant row. Capture the persisted ordinal so the
-            // channel adapter can stamp the live `Frame::Message`.
-            let assistant_msg = ChatMessage::assistant(response_blocks.clone());
-            let ordinal = if turn.kind == TurnInputKind::SuperAgentRun {
-                // Only the validated, sanitized report body belongs in history.
-                None
-            } else {
-                Some(self.context_manager.append(&assistant_msg).await?)
-            };
-
             return Ok(IterationOutcome::Final {
-                outgoing: OutgoingMessage {
-                    session_id: session.id.clone(),
-                    user_id: session.user.id.clone(),
-                    channel: session.channel.clone(),
-                    content: response_blocks,
-                    reply_to: None,
-                    metadata: Default::default(),
-                    ordinal,
-                },
+                content: response_blocks,
             });
         }
 
@@ -1622,12 +1539,7 @@ impl AgentLoop {
             (None, default_summary)
         };
         let call_approval = executed.approval;
-        if let Some(work) = super::worker::current() {
-            work.check().await?;
-            if call_approval == Some(ApprovalDecision::Deny) {
-                work.block();
-            }
-        }
+        self.execution.check().await?;
 
         // Count a grouped job into its barrier cohort so the turn-end seal
         // knows the member total. Only a job actually handed to the
@@ -1953,20 +1865,9 @@ impl AgentLoop {
         // user prompt, assistant turn — stays separately inspectable.
         // Merging is a transport concern, not a storage one.
         let mut messages = self.context_manager.messages_for_llm();
-        if let Some(work) = super::worker::current() {
-            work.check().await?;
-            if session.id == work.request.session_id {
-                let instructions = ContentBlock::Text(work.instructions()?);
-                if let Some(system) = messages
-                    .first_mut()
-                    .filter(|m| m.role == baybo_model::Role::System)
-                {
-                    system.content.push(instructions);
-                } else {
-                    messages.insert(0, ChatMessage::system(vec![instructions]));
-                }
-            }
-        }
+        self.execution
+            .prepare_request(&session.id, &mut messages)
+            .await?;
         let request = ChatRequest {
             messages,
             temperature: None,
@@ -2302,6 +2203,31 @@ impl AgentLoop {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Poll only after the Turn commits. A cancellation can still win after
+    /// the loop returns, in which case dropping the future skips the write.
+    fn memory_write(
+        &self,
+        session: &Session,
+        turn_id: TurnId,
+        recorder: &Arc<SpanRecorder>,
+        user_input: Option<Vec<ContentBlock>>,
+        answer: &[ContentBlock],
+    ) -> Option<PendingMemoryWrite> {
+        let scope = MemoryScope {
+            user_id: session.user.id.clone(),
+            session_id: session.id.clone(),
+            turn_id,
+            agent_id: session.state.agent_id_or_builtin(),
+        };
+        Some(Box::pin(Self::turn_complete_write(
+            self.memory.clone()?,
+            scope,
+            recorder.clone(),
+            user_input?,
+            answer.to_vec(),
+        )))
     }
 
     /// Run only after the Turn commits. Chat detaches this write and Work
@@ -2847,7 +2773,7 @@ impl AgentLoop {
                 session.state.tool_allowlist.as_deref(),
             )
             .into_iter()
-            .filter(|td| super::worker::current().is_none_or(|work| work.allows(&td.name)))
+            .filter(|td| self.execution.offers(&td.name, &self.tool_registry))
             .map(|td| ToolDefinitionForLlm {
                 name: td.name,
                 description: td.description,

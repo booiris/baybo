@@ -72,14 +72,6 @@ pub struct Worker {
     config: Arc<WorkerConfig>,
 }
 
-tokio::task_local! {
-    static CURRENT: Arc<Execution>;
-}
-
-pub(crate) fn current() -> Option<Arc<Execution>> {
-    CURRENT.try_with(Arc::clone).ok()
-}
-
 // Transfer the reservation only after the last root future is dropped.
 // No task may add a new child after its own tracker entry is released.
 struct OwnedTasks {
@@ -103,6 +95,36 @@ impl Drop for OwnedTasks {
     }
 }
 
+struct PrivateTranscript {
+    claim: Arc<Execution>,
+    session: SessionId,
+}
+
+#[async_trait::async_trait]
+impl super::virtual_read::SessionTranscript for PrivateTranscript {
+    async fn transcript_from(
+        &self,
+        session_id: &SessionId,
+        from_ordinal: i64,
+    ) -> Result<Vec<baybo_store::StoredMessage>> {
+        ensure!(*session_id == self.session, "no such session transcript");
+        self.claim.check().await?;
+        let request = &self.claim.request;
+        Ok(self
+            .claim
+            .config
+            .sessions
+            .worker_transcript_from(
+                session_id,
+                &request.session_id,
+                request.work_id,
+                &self.claim.config.owner,
+                from_ordinal,
+            )
+            .await?)
+    }
+}
+
 pub(crate) struct Execution {
     config: Arc<WorkerConfig>,
     pub request: ExecutionRequest,
@@ -114,6 +136,25 @@ pub(crate) struct Execution {
 }
 
 impl Execution {
+    pub fn transcript_reader(
+        self: &Arc<Self>,
+        session: &SessionId,
+    ) -> Option<Arc<dyn baybo_tools::VirtualReadResolver>> {
+        let agent = self
+            .request
+            .grant
+            .agent
+            .as_ref()
+            .filter(|agent| agent.access == WorkAccess::Inherit)?;
+        Some(Arc::new(super::virtual_read::SessionTranscriptReader::new(
+            Arc::new(PrivateTranscript {
+                claim: self.clone(),
+                session: session.clone(),
+            }),
+            baybo_workspace::WorkspacePaths::new(&agent.workspace),
+        )))
+    }
+
     pub fn owns(&self, session: &Session) -> bool {
         session.root_session_id == self.request.session_id
             && session.user.id == self.config.owner
@@ -147,14 +188,6 @@ impl Execution {
         Ok(())
     }
 
-    pub fn allows(&self, name: &str) -> bool {
-        match self.request.grant.access() {
-            WorkAccess::Inherit => true,
-            WorkAccess::ReadOnly => name == baybo_tools::READ_TOOL_NAME,
-            WorkAccess::MaterialsOnly | WorkAccess::Deny => false,
-        }
-    }
-
     pub fn block(&self) {
         self.blocked.store(true, Ordering::Release);
     }
@@ -177,18 +210,14 @@ impl Execution {
                 .is_some_and(|a| a.workspace == workspace),
             "workspace mismatch"
         );
-        if !(tool as &dyn std::any::Any).is::<baybo_tools::builtin::read::ReadTool>() {
-            ensure!(
-                self.request.grant.access() == WorkAccess::Inherit,
-                "unscoped adapter"
-            );
+        if !tool.is_native_read() {
             self.config.manager.begin_effect(&self.request).await?;
             self.check().await?;
         }
         Ok(())
     }
 
-    pub async fn scope<F: Future>(self: Arc<Self>, future: F) -> F::Output {
+    pub async fn scope<F: Future>(self: &Arc<Self>, future: F) -> F::Output {
         let execution = self.clone();
         let guard: LlmCallGuard = Arc::new(move || {
             if !execution.authorized() {
@@ -204,14 +233,11 @@ impl Execution {
                     LlmError::GuardRejected("Work call budget exhausted".into())
                 })
         });
-        let future = baybo_tools::background::track_jobs(self.tasks.clone(), future);
-        CURRENT
-            .scope(self, baybo_llm::guard::with_call_guard(guard, future))
-            .await
+        baybo_llm::guard::with_call_guard(guard, future).await
     }
 
     async fn while_authorized<F: Future>(self: &Arc<Self>, future: F) -> Result<F::Output> {
-        let body = self.clone().scope(future);
+        let body = self.scope(future);
         tokio::pin!(body);
         let mut tick = tokio::time::interval(POLICY_POLL);
         loop {
@@ -439,7 +465,7 @@ impl Worker {
 
     async fn execute(
         &self,
-        execution: &Execution,
+        execution: &Arc<Execution>,
     ) -> Result<(TurnOutput, Option<BoxFuture<'static, ()>>)> {
         let request = &execution.request;
         execution.check().await?;
@@ -484,7 +510,7 @@ impl Worker {
         let mut agent = (self.config.build)(&session);
         let result = Box::pin(agent.run_worker(
             &mut session,
-            execution,
+            execution.clone(),
             Arc::new(recorder.metadata_only()),
             brief,
         ))

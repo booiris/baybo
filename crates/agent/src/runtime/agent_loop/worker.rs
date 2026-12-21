@@ -1,16 +1,14 @@
 use super::*;
 use crate::runtime::worker::Execution;
-use baybo_super_agent::WorkAccess;
-use futures::future::BoxFuture;
 
 impl AgentLoop {
     pub(crate) async fn run_worker(
         &mut self,
         session: &mut Session,
-        work: &Execution,
+        work: Arc<Execution>,
         recorder: Arc<SpanRecorder>,
         brief: Vec<ContentBlock>,
-    ) -> anyhow::Result<(TurnOutput, Option<BoxFuture<'static, ()>>)> {
+    ) -> anyhow::Result<(TurnOutput, Option<PendingMemoryWrite>)> {
         let request = &work.request;
         anyhow::ensure!(
             self.context_manager.session_id() == &request.session_id && work.owns(session),
@@ -26,7 +24,8 @@ impl AgentLoop {
                 "worker context binding mismatch"
             );
         }
-        let inherit = request.grant.access() == WorkAccess::Inherit;
+        self.execution = ExecutionContext::claimed(work.clone());
+        let inherit = self.execution.shared_context();
         work.check().await?;
         if !inherit {
             self.context_manager.restrict_to_materials();
@@ -63,12 +62,13 @@ impl AgentLoop {
             )
             .await;
         let (content, pending) = match result {
-            Ok((outgoing, pending)) => (outgoing.content, pending),
+            Ok(Some(answer)) => (answer.content, answer.memory_input),
+            Ok(None) => (Vec::new(), None),
             Err(_) if work.blocked() => (Vec::new(), None),
             Err(error) => return Err(error),
         };
         let output = work.validate(&content).await?;
-        let mut write: Option<BoxFuture<'static, ()>> = None;
+        let mut write = None;
         if let Some(output) = &output {
             let text = match &output.body {
                 Some(body) => body.clone(),
@@ -79,23 +79,8 @@ impl AgentLoop {
             self.context_manager
                 .append(&ChatMessage::assistant(answer.clone()))
                 .await?;
-            if let Some(pending) = pending
-                && output.body.is_some()
-                && let Some(memory) = self.memory.clone()
-            {
-                let scope = MemoryScope {
-                    user_id: session.user.id.clone(),
-                    session_id: session.id.clone(),
-                    turn_id,
-                    agent_id: session.state.agent_id_or_builtin(),
-                };
-                write = Some(Box::pin(Self::turn_complete_write(
-                    memory,
-                    scope,
-                    recorder,
-                    pending.user_input,
-                    answer,
-                )));
+            if output.body.is_some() {
+                write = self.memory_write(session, turn_id, &recorder, pending, &answer);
             }
         }
         Ok((

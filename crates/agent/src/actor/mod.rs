@@ -388,18 +388,6 @@ impl AgentActor {
 
     /// Run the actor's message processing loop.
     async fn run(mut self, mut mailbox: mailbox::MailboxReceiver<AgentMessage>) {
-        if self.durable.session.trigger.is_worker() {
-            let Some(work) = crate::runtime::worker::current() else {
-                return;
-            };
-            if self.durable.session.lineage.is_none()
-                || !work.owns(&self.durable.session)
-                || work.check().await.is_err()
-            {
-                return;
-            }
-            self.volatile.span_recorder = Arc::new(self.volatile.span_recorder.metadata_only());
-        }
         let session_id = self.durable.session.id.clone();
         info!(session_id = %session_id, "agent actor started");
 

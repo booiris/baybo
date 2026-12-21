@@ -407,17 +407,24 @@ Every refusal a tool or the executor reports to the model is therefore worded fr
 
 ### Work restrictions
 
-The [native Worker](agent.md#native-worker) shares the registry and executor.
-An extra Work ceiling filters offered schemas and is enforced again on the
-resolved call. The executor checks the pinned adapter before entering its
-execution method. A tool called Read cannot substitute for the built-in
-adapter in a read-only Work. The Tool trait includes `Any` for this concrete
-type check. Scoped reads open each path component with `openat` and
+The [execution context](agent.md#execution-context) applies the same
+restriction to discovery and the pinned adapter after `ToolInvoke` resolution.
+`Tool::is_native_read` uses `Any` to check the concrete adapter. Registering
+another tool named Read cannot grant it scoped access. The executor records
+possible effects before invoking any other adapter and observes a typed
+denial before error sanitization turns it into text.
+
+The native `ReadTool::execute` uses `ToolContext::read_scope`.
+`ReadScope::Session` permits the supplied virtual resolver and ordinary file
+access. `ReadScope::WorkspaceFiles` skips virtual reads and opens regular
+files beneath the work directory using descriptor-relative `openat` and
 `NOFOLLOW`. A permission waiver leaves this check in force.
 
-`background::track_jobs` counts each terminal future from the foreground
-window through handover and cleanup. Worker Jobs have the normal handles
-and control operations. The parent Turn consumes their results privately.
+`background::DispatchRecord` can carry the owner's task tracker. It counts
+each terminal future from the foreground window through handover and cleanup.
+The supervisor registers all jobs under their normal handles for `JobList`
+and `JobStop`. A common escort handles cancellation, shutdown and cleanup.
+It sends notifications to actors or returns results to the owning Turn.
 
 ### Bash permission policy
 

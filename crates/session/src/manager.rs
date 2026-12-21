@@ -165,14 +165,8 @@ impl SessionManager {
         channel: ChannelType,
         binding: Option<AgentBinding>,
     ) -> Result<Session> {
-        if let Some(session) = self.store.get(session_id).await? {
-            if session.trigger.is_worker() {
-                return Err(SessionError::NotFound(format!("session {session_id}")));
-            }
+        if let Some(session) = self.chat_session(session_id).await? {
             return Ok(session);
-        }
-        if session_id.has_worker_prefix() {
-            return Err(SessionError::InvalidArgument("reserved session id".into()));
         }
         self.create_bound_session(
             session_id.clone(),
@@ -244,15 +238,31 @@ impl SessionManager {
         Ok(session)
     }
 
-    pub async fn ensure_not_worker(&self, id: &SessionId) -> Result<()> {
-        let reserved = match self.get(id).await? {
-            Some(session) => session.trigger.is_worker(),
-            None => id.has_worker_prefix(),
-        };
-        if reserved {
-            return Err(SessionError::NotFound(format!("session {id}")));
+    /// Stored identity takes precedence over the prefix, including legacy IDs.
+    async fn chat_session(&self, id: &SessionId) -> Result<Option<Session>> {
+        match self.get(id).await? {
+            Some(session) if session.trigger.is_worker() => {
+                Err(SessionError::NotFound(format!("session {id}")))
+            }
+            None if id.has_worker_prefix() => {
+                Err(SessionError::InvalidArgument("reserved session id".into()))
+            }
+            session => Ok(session),
         }
-        Ok(())
+    }
+
+    /// Resolve an address for Chat without creating it. Only an unreserved,
+    /// unused ID returns `None`. Callers still enforce channel and surface policy.
+    pub async fn lookup_for_chat(&self, id: &SessionId) -> Result<Option<Session>> {
+        self.chat_session(id).await.map_err(|err| match err {
+            SessionError::InvalidArgument(_) => SessionError::NotFound(format!("session {id}")),
+            other => other,
+        })
+    }
+
+    /// Out-of-band commands can target an idle, unallocated chat ID.
+    pub async fn ensure_chat_control(&self, id: &SessionId) -> Result<()> {
+        self.lookup_for_chat(id).await.map(drop)
     }
 
     /// Mint a brand-new session with an explicit `TriggerSource`. Used
@@ -458,15 +468,10 @@ impl SessionManager {
     }
 
     async fn require_transcript(&self, id: &SessionId) -> Result<()> {
-        if self
-            .store
-            .get(id)
+        self.lookup_for_chat(id)
             .await?
-            .is_none_or(|s| s.trigger.is_worker())
-        {
-            return Err(SessionError::NotFound(format!("session {id}")));
-        }
-        Ok(())
+            .map(drop)
+            .ok_or_else(|| SessionError::NotFound(format!("session {id}")))
     }
 
     /// Return the active transcript for the session — non-superseded
@@ -925,7 +930,7 @@ impl SessionManager {
         session_id: &SessionId,
         llm: Option<&LlmEntryName>,
     ) -> Result<()> {
-        self.ensure_not_worker(session_id).await?;
+        self.ensure_chat_control(session_id).await?;
         let updated = self.store.set_last_llm(session_id, llm).await?;
         if !updated {
             return Err(SessionError::NotFound(format!("session {session_id}")));
@@ -939,7 +944,7 @@ impl SessionManager {
     /// [`baybo_store::SessionStore::set_last_model`]. Returns
     /// `Err(NotFound)` when the session id is unknown.
     pub async fn set_last_model(&self, session_id: &SessionId, model: Option<&str>) -> Result<()> {
-        self.ensure_not_worker(session_id).await?;
+        self.ensure_chat_control(session_id).await?;
         let updated = self.store.set_last_model(session_id, model).await?;
         if !updated {
             return Err(SessionError::NotFound(format!("session {session_id}")));
@@ -956,7 +961,7 @@ impl SessionManager {
         session_id: &SessionId,
         effort: Option<&str>,
     ) -> Result<()> {
-        self.ensure_not_worker(session_id).await?;
+        self.ensure_chat_control(session_id).await?;
         let updated = self.store.set_last_effort(session_id, effort).await?;
         if !updated {
             return Err(SessionError::NotFound(format!("session {session_id}")));
@@ -1378,8 +1383,15 @@ mod tests {
     async fn worker_prefix_reserves_new_ids_but_preserves_existing_user_sessions() {
         let store = Arc::new(MemorySessionStore::new());
         let mgr = SessionManager::new(store.clone(), Arc::new(MemorySessionFolderStore::new()));
+        let unused = SessionId::new();
+        mgr.ensure_chat_control(&unused).await.unwrap();
+        assert!(mgr.get(&unused).await.unwrap().is_none());
         let id = SessionId::new_worker();
-        assert!(mgr.ensure_not_worker(&id).await.is_err());
+        assert!(matches!(
+            mgr.lookup_for_chat(&id).await,
+            Err(SessionError::NotFound(_))
+        ));
+        assert!(mgr.ensure_chat_control(&id).await.is_err());
         assert!(
             mgr.get_or_create(&id, test_user(), ChannelType::tui())
                 .await
@@ -1392,7 +1404,7 @@ mod tests {
         legacy.id = id.clone();
         legacy.root_session_id = id.clone();
         store.save(&legacy).await.unwrap();
-        mgr.ensure_not_worker(&id).await.unwrap();
+        mgr.ensure_chat_control(&id).await.unwrap();
         assert_eq!(
             mgr.get_or_create(&id, test_user(), ChannelType::tui())
                 .await

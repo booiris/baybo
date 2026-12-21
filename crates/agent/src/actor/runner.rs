@@ -9,20 +9,27 @@ use crate::actor::{AgentActor, AgentMessage};
 use crate::recovery::TurnRecovery;
 
 pub(super) async fn run_actor(
-    actor: AgentActor,
+    mut actor: AgentActor,
     mailbox: MailboxReceiver<AgentMessage>,
     recovery: TurnRecovery,
+    execution: crate::runtime::execution::ExecutionContext,
 ) {
     let session_id = actor.durable.session.id.clone();
     let user_id = actor.durable.session.user.id.clone();
     let channel = actor.durable.session.channel.clone();
     let response_tx = actor.volatile.response_tx.clone();
     let supervisor = actor.volatile.supervisor.clone();
-    let running = actor.run(mailbox);
-    let result = match crate::runtime::worker::current() {
-        Some(work) => tokio::spawn(work.scope(running)),
-        None => tokio::spawn(running),
-    }
+    let result = tokio::spawn(async move {
+        if let Err(error) = execution
+            .admit_actor(&actor.durable.session, &mut actor.volatile.span_recorder)
+            .await
+        {
+            warn!(%error, "actor admission denied");
+            return;
+        }
+        actor.volatile.agent_loop.execution = execution.clone();
+        execution.run(actor.run(mailbox)).await;
+    })
     .await;
     if let Some(supervisor) = supervisor {
         supervisor.remove_closed_mailbox(&session_id);

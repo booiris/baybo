@@ -416,6 +416,22 @@ impl NotifySilence {
     }
 }
 
+/// Filesystem boundary enforced by the native Read adapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadScope {
+    #[default]
+    Session,
+    WorkspaceFiles,
+}
+
+impl dyn Tool {
+    /// Only the native adapter enforces descriptor-relative reads. A tool
+    /// registered under the same name cannot assert this property.
+    pub fn is_native_read(&self) -> bool {
+        (self as &dyn std::any::Any).is::<builtin::ReadTool>()
+    }
+}
+
 /// Context injected into tool execution by the agent layer.
 pub struct ToolContext {
     pub session_id: SessionId,
@@ -519,6 +535,7 @@ pub struct ToolContext {
     /// the real filesystem. The resolver self-enforces access control via
     /// [`VirtualReadAccess`].
     pub virtual_reads: Option<Arc<dyn VirtualReadResolver>>,
+    pub read_scope: ReadScope,
     /// Read-before-write tracker enforcing the `Read`→`Edit`/`Write`
     /// contract. `Read` records each file's fingerprint here; `Edit`
     /// (always) and `Write` (when overwriting an existing file) refuse to
@@ -644,6 +661,7 @@ impl ToolContext {
             lite_llm: None,
             secrets: None,
             virtual_reads: None,
+            read_scope: ReadScope::Session,
             read_tracker: None,
             // Inert on its own — nothing backgrounds until a test also wires
             // `background_jobs`, so defaulting to eligible keeps a fixture

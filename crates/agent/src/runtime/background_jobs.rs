@@ -12,11 +12,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use baybo_model::PendingBackgroundResult;
 use baybo_session::SessionManager;
 use baybo_tools::background::{BackgroundJobSink, DetachedJob};
 use baybo_tools::{BackgroundJobControl, BackgroundJobInfo};
 use futures::FutureExt;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::actor::AgentMessage;
 use crate::actor::supervisor::{AgentSupervisor, InFlightJob};
@@ -53,22 +54,16 @@ impl BackgroundJobSink for BackgroundJobManager {
         // Registering and spawning the escort happen with no await between
         // them: `adopt` runs inside a tool call the agent loop may drop at any
         // await, and a registered job with no escort would never clear.
-        if let Some(work) = super::worker::current() {
-            work.tasks.clone().spawn(escort(sup, job, Some(work)));
-            return;
-        }
-        let session_manager = Arc::clone(&self.session_manager);
-        tokio::spawn(async move {
-            // A job going to the background is activity on the parent: it
-            // keeps the session's recency honest while nothing else is said.
-            if let Err(e) = session_manager.touch(&job.parent).await {
-                warn!(
-                    parent_session_id = %job.parent,
-                    error = %e,
-                    "background job: failed to touch parent session"
-                );
+        let execution = super::execution::ExecutionContext::caller();
+        let delivery = execution.job_delivery();
+        let sessions = self.session_manager.clone();
+        execution.spawn(async move {
+            if matches!(delivery, JobDelivery::Notify)
+                && let Err(error) = sessions.touch(&job.parent).await
+            {
+                warn!(parent_session_id = %job.parent, %error, "background job: failed to touch parent session");
             }
-            escort(sup, job, None).await;
+            escort(sup, job, delivery).await;
         });
     }
 }
@@ -94,16 +89,20 @@ impl BackgroundJobControl for BackgroundJobManager {
     }
 }
 
+pub(super) enum JobDelivery {
+    Notify,
+    InTurn {
+        cancel: tokio_util::sync::CancellationToken,
+        finish: Box<dyn FnOnce(Option<PendingBackgroundResult>) + Send>,
+    },
+}
+
 /// See the job to its end, then deliver its result to the parent — unless
 /// `/stop` / `JobStop` drained its in-flight entry, or the process is
 /// shutting down. The entry is cleared only AFTER delivery, so the reaper
 /// cannot tear the parent down between the job ending and its result
 /// reaching the mailbox.
-async fn escort(
-    supervisor: AgentSupervisor,
-    job: DetachedJob,
-    work: Option<Arc<super::worker::Execution>>,
-) {
+async fn escort(supervisor: AgentSupervisor, job: DetachedJob, delivery: JobDelivery) {
     let shutdown = supervisor.root_token();
     let DetachedJob {
         handle,
@@ -116,83 +115,56 @@ async fn escort(
     // A job that panics still has to leave the registry, or its parent stays
     // pinned against the reaper and listed in `JobList` forever.
     let mut result = std::panic::AssertUnwindSafe(result).catch_unwind();
+    let owner_cancel = match &delivery {
+        JobDelivery::Notify => None,
+        JobDelivery::InTurn { cancel, .. } => Some(cancel.clone()),
+    };
+    let stopped = async {
+        match owner_cancel {
+            Some(token) => tokio::select! {
+                _ = token.cancelled() => {},
+                _ = shutdown.cancelled() => {},
+            },
+            None => shutdown.cancelled().await,
+        }
+    };
     let outcome = tokio::select! {
         biased;
-        _ = async { match &work {
-            Some(work) => work.cancel.cancelled().await,
-            None => std::future::pending().await,
-        }} => {
-            cancel.cancel();
-            let _ = result.await;
-            None
-        }
-        _ = shutdown.cancelled() => {
+        _ = stopped => {
             cancel.cancel();
             let _ = result.await;
             None
         }
         outcome = &mut result => Some(outcome),
-    };
-    if let Some(work) = work {
-        if supervisor.is_background_job_in_flight(&parent, &handle) {
-            match outcome {
-                Some(Ok(pending)) if !shutdown.is_cancelled() => work.results.lock().push(pending),
-                _ => work.block(),
+    }
+    .filter(|_| !shutdown.is_cancelled());
+    let active = supervisor.is_background_job_in_flight(&parent, &handle);
+    match delivery {
+        JobDelivery::InTurn { finish, .. } => {
+            if active {
+                finish(outcome.and_then(Result::ok));
             }
         }
-        supervisor.note_background_job_finished(&parent, &handle);
-        return;
-    }
-    let Some(outcome) = outcome.filter(|_| !shutdown.is_cancelled()) else {
-        supervisor.note_background_job_finished(&parent, &handle);
-        debug!(
-            parent_session_id = %parent,
-            %handle,
-            "background job stopped during process shutdown; suppressing delivery"
-        );
-        return;
-    };
-    let Ok(mut pending) = outcome else {
-        warn!(
-            parent_session_id = %parent,
-            %handle,
-            "background job panicked; nothing to deliver"
-        );
-        // Told before the entry clears, like a result: the reaper must not
-        // take the parent in between.
-        supervisor
-            .route(&parent, AgentMessage::BackgroundJobLost(handle.clone()))
-            .await;
-        supervisor.note_background_job_finished(&parent, &handle);
-        return;
-    };
-    if !supervisor.is_background_job_in_flight(&parent, &handle) {
-        debug!(
-            parent_session_id = %parent,
-            %handle,
-            "background job was stopped; suppressing delivery"
-        );
-        // No result is delivered, but the parent may be a cron fire waiting
-        // on this job's report: without this it would wait until a restart
-        // and then announce the job as lost.
-        supervisor
-            .route(&parent, AgentMessage::BackgroundJobStopped(handle))
-            .await;
-        return;
-    }
-    pending.group = cohort;
-    let delivered = supervisor
-        .route(
-            &parent,
-            AgentMessage::BackgroundJobFinished(Box::new(pending)),
-        )
-        .await;
-    if !delivered {
-        warn!(
-            parent_session_id = %parent,
-            %handle,
-            "background job result could not be routed — parent actor not registered"
-        );
+        JobDelivery::Notify => {
+            let message = match outcome {
+                None => None,
+                Some(Err(_)) => {
+                    warn!(%parent, %handle, "background job panicked");
+                    Some(AgentMessage::BackgroundJobLost(handle.clone()))
+                }
+                // A recurring fire may be waiting for the job's report.
+                Some(Ok(_)) if !active => Some(AgentMessage::BackgroundJobStopped(handle.clone())),
+                Some(Ok(mut pending)) => {
+                    pending.group = cohort;
+                    Some(AgentMessage::BackgroundJobFinished(Box::new(pending)))
+                }
+            };
+            if let Some(message) = message
+                && !supervisor.route(&parent, message).await
+            {
+                warn!(%parent, %handle, "background job parent actor not registered");
+            }
+        }
     }
     supervisor.note_background_job_finished(&parent, &handle);
 }

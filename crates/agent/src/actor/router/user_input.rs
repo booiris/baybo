@@ -80,9 +80,9 @@ impl Router {
         // A busy actor cannot read its mailbox. Stop running work before the
         // rate and cost gates, leaving completed notifications queued.
         if is_stop_command(&incoming.message.content) {
-            // This path skips get_or_create. Worker::stop must record
-            // Stopping before cancelling a Work's Turn and background jobs.
-            self.session_manager.ensure_not_worker(&session_id).await?;
+            self.session_manager
+                .ensure_chat_control(&session_id)
+                .await?;
             // Carry the command text + send time so the persisted control events
             // record what the user did and when.
             self.handle_stop(
@@ -326,7 +326,7 @@ impl Router {
     /// nothing — the row stays resolved, and the session's next turn or the
     /// next boot applies it.
     pub(super) async fn handle_resume_ask(&self, req: baybo_model::human_ask::ResumeRequest) {
-        let session = match self.session_manager.get(&req.session_id).await {
+        let session = match self.session_manager.lookup_for_chat(&req.session_id).await {
             Ok(Some(session)) => session,
             Ok(None) => {
                 warn!(session_id = %req.session_id, ask_id = %req.ask_id, "resume for a session that does not exist");

@@ -105,6 +105,29 @@ Use [cancellation and exit confirmation](turn.md#cancellation-and-exit-confirmat
 before releasing an execution slot. Chat `/stop` logs an unconfirmed exit
 and retains its bounded best-effort control-event anchoring behavior.
 
+### Execution context
+
+Each `AgentLoop` holds an [`ExecutionContext`](../../crates/agent/src/runtime/execution.rs).
+The default preserves the session's existing policy. An admitted Work adds
+its frozen claim and live authorization checks. The context checks actor
+and Turn admission, filters offered tools, checks the resolved adapter and
+supplies the call's read scope, transcript reader and task tracker.
+`ToolExecutor::execute` takes the context explicitly. Direct ordinary callers
+can pass `&ExecutionContext::default()`. That context cannot run a Work session.
+
+The subagent spawner and background job sink are shared across sessions.
+Their callbacks capture the calling context during the tool invocation.
+The supervisor passes it to the child runner before hydration. Spawned
+tasks receive their owner explicitly because a Tokio task-local value
+does not follow `spawn`. The child shares cancellation and the call budget.
+Only the root receives the report template and waits for collected results.
+
+`run_inner` returns answer blocks and optional memory input. The caller
+commits the assistant row, using the ordinary reply for Chat and the
+validated report content for Work. Exhausting iterations produces no
+assistant row. Both paths prepare the same deferred memory write and run
+it only after Turn completion wins the cancellation race.
+
 ### Native Worker
 
 [Worker](../../crates/agent/src/runtime/worker.rs) admits a [frozen claim](super-agent.md#native-execution-and-step-06-handoff)
@@ -113,8 +136,12 @@ through `with_turn_id`. Only the insert winner opens the Work session. The
 the same `AgentLoop::run_inner` as Chat. This preserves model resolution,
 recovery, iteration limits, compaction and the ordinary ToolExecutor.
 The root has no Chat mailbox. Chat cannot open it or submit a Worker input.
+The TurnState projector checks the stored session through
+[`lookup_for_chat`](session.md#worker-sessions) before broadcasting. This
+also covers native children whose Turn kind is `Spawned`. The projector
+skips unbound Turns and failed lookups because it cannot verify a destination.
 Chat `/stop` bypasses ordinary session creation and can reach active Turns
-and background jobs directly. The router checks `ensure_not_worker` before
+and background jobs directly. The router checks [`ensure_chat_control`](session.md#worker-sessions) before
 touching either or writing control events. For a running Work,
 [`Worker::stop`](super-agent.md#native-execution-and-step-06-handoff)
 records `Stopping` before cancellation and waits for confirmed exit before

@@ -118,25 +118,20 @@ impl baybo_subagent::SubagentSpawner for ActorSubagentSpawner {
             Err(e) => return self.failed(&fan_out_root, format!("load parent session: {e}")),
         };
 
-        if parent.trigger.is_worker() {
-            let Some(work) = super::worker::current() else {
-                return self.failed(&fan_out_root, "no active Work claim".into());
-            };
-            if !work.owns(&parent)
-                || work.check().await.is_err()
-                || !matches!(request.backend, SubagentBackend::Baybo)
-            {
-                work.block();
-                return self.failed(
-                    &fan_out_root,
-                    "child cannot enforce Work policy and call budget".into(),
-                );
-            }
+        let scope = super::execution::ExecutionContext::caller();
+        if let Err(error) = scope.admit_child(&parent, &request.backend).await {
+            return self.failed(&fan_out_root, error.to_string());
         }
+        let anchor = scope
+            .cancel_token()
+            .unwrap_or_else(|| self.anchor(&parent_ctx));
         let spawned = match request.backend.clone() {
-            SubagentBackend::Baybo => self.spawn_baybo_subagent(parent, parent_ctx, request).await,
+            SubagentBackend::Baybo => {
+                self.spawn_baybo_subagent(parent, parent_ctx, request, anchor)
+                    .await
+            }
             SubagentBackend::External { external_kind } => {
-                self.spawn_external_subagent(parent, parent_ctx, request, external_kind)
+                self.spawn_external_subagent(parent, parent_ctx, request, external_kind, anchor)
                     .await
             }
         };
@@ -167,9 +162,6 @@ impl ActorSubagentSpawner {
     /// on the parent's per-turn scope. Either way the parent stops it through
     /// the run's own `cancel` while it waits in the foreground.
     fn anchor(&self, parent_ctx: &SubagentParentContext) -> CancellationToken {
-        if let Some(work) = super::worker::current() {
-            return work.cancel.clone();
-        }
         if parent_ctx.background_eligible {
             self.actor_root_token.clone()
         } else {
@@ -184,8 +176,8 @@ impl ActorSubagentSpawner {
         parent: Session,
         parent_ctx: SubagentParentContext,
         request: SubagentSpawnRequest,
+        effective_parent_token: CancellationToken,
     ) -> SpawnedSubagent {
-        let effective_parent_token = self.anchor(&parent_ctx);
         let SubagentParentContext {
             turn_id: parent_turn_id,
             span_id: parent_span_id,
@@ -289,8 +281,8 @@ impl ActorSubagentSpawner {
         parent_ctx: SubagentParentContext,
         request: SubagentSpawnRequest,
         kind: ExternalAgentKind,
+        anchor: CancellationToken,
     ) -> SpawnedSubagent {
-        let anchor = self.anchor(&parent_ctx);
         let SubagentParentContext {
             turn_id: parent_turn_id,
             span_id: parent_span_id,
