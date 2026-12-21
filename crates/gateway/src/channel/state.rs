@@ -45,6 +45,7 @@ pub struct TunnelHttpState {
 /// field is an `Arc` or a clone-cheap handle.
 #[derive(Clone)]
 pub struct WsChannelState {
+    pub(crate) video_posters: Arc<super::VideoPosters>,
     pub registry: Arc<ChannelRegistry>,
     pub incoming_tx: mpsc::Sender<RouterInbound>,
     pub tokens: ChannelTokenTable,
@@ -166,6 +167,7 @@ impl WsChannelState {
             chat_legs: Arc::new(ChatLegs::new(FIRST_TRANSPORT_MESSAGE_DEADLINE)),
             device_links: deps.device_links.clone(),
             blob_store: deps.stores.blob.clone(),
+            video_posters: Arc::clone(&deps.video_posters),
             task_store: deps.stores.task.clone(),
             turn_lifecycle: Arc::clone(&deps.turn_lifecycle),
             tunnel_http: TunnelHttpState {

@@ -256,7 +256,7 @@ pub async fn build_test_deps(admin_bind: SocketAddr) -> TestGateway {
 
     let deck_manager = baybo_deck::DeckManager::from_config(baybo_deck::DeckManagerConfig {
         store: stores.deck.clone(),
-        process_manager,
+        process_manager: Arc::clone(&process_manager),
         vault: Arc::clone(&secret_vault),
         events: Arc::new(crate::deck_events::GatewayDeckEvents::new(Arc::clone(
             &channel_registry,
@@ -297,6 +297,7 @@ pub async fn build_test_deps(admin_bind: SocketAddr) -> TestGateway {
         stores.session.clone(),
     );
     let deps = GatewayDeps {
+        video_posters: Arc::new(crate::channel::VideoPosters::new(process_manager)),
         ask_channels: baybo_human_ask::AskChannels::new(ask_core, ask_queues),
         human_asks,
         config,

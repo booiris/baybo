@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { act, render, renderHook, screen } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
 
 import { AttachmentList, AttachmentTray, attachmentName, isImage, readyRequests, useAttachmentDraft } from './Attachments';
 import type { DraftAttachment, IssueAttachment } from './Attachments';
@@ -86,8 +86,8 @@ describe('a stored file on the page', () => {
     render(<AttachmentList attachments={[stored()]} />);
     // The whole point: before this the dashboard could attach a PDF and then
     // offer no way at all to open it.
-    const chip = screen.getByRole('button', { name: /report\.pdf/ });
-    expect(chip).toHaveAttribute('title', expect.stringContaining('click to download'));
+    expect(screen.getByRole('button', { name: 'report.pdf' })).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(screen.getByRole('button', { name: 'Download report.pdf' })).toBeEnabled();
   });
 
   it('draws an image instead of naming it', () => {
@@ -95,6 +95,34 @@ describe('a stored file on the page', () => {
       <AttachmentList attachments={[stored({ mime_type: 'image/png', filename: 'shot.png' })]} />,
     );
     expect(screen.queryByRole('button', { name: /shot\.png/ })).toBeNull();
+  });
+
+  it('loads inline media on the timeline and reuses a local clip in the draft', () => {
+    render(<AttachmentList attachments={[stored({ mime_type: 'audio/mpeg', filename: 'note.mp3' })]} />);
+    expect(screen.getByRole('status', { name: 'Loading note.mp3' })).toBeInTheDocument();
+    fetchMock.mockClear();
+    render(
+      <AttachmentTray
+        attachments={[{
+          localId: 'a1',
+          filename: 'clip.mp4',
+          mimeType: 'video/mp4',
+          size: 4096,
+          status: 'ready',
+          blobId: 'sha256:abc.def',
+          previewUrl: 'blob:local/clip',
+        }]}
+        onRemove={vi.fn()}
+      />,
+    );
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+    fireEvent.click(screen.getByRole('button', { name: 'Play clip.mp4' }));
+    expect(screen.getByLabelText('clip.mp4')).toHaveAttribute('src', 'blob:local/clip');
+    expect(screen.getByRole('button', { name: 'Remove clip.mp4' })).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      'http://gw/v1/blobs/sha256%3Aabc.def/poster', expect.anything(),
+    );
+    play.mockRestore();
   });
 
   it('gives a description’s non-image a way out too, not just a comment’s', () => {
@@ -120,8 +148,9 @@ describe('a stored file on the page', () => {
     // Exact, not a regex: "Remove spec.pdf" is a button on the same chip.
     expect(screen.getByRole('button', { name: 'spec.pdf' })).toHaveAttribute(
       'title',
-      expect.stringContaining('click to download'),
+      expect.stringContaining('click to preview'),
     );
+    expect(screen.getByRole('button', { name: 'Download spec.pdf' })).toBeEnabled();
     // And the ✕ is still its own control, not swallowed by it.
     expect(screen.getByRole('button', { name: 'Remove spec.pdf' })).toBeInTheDocument();
   });

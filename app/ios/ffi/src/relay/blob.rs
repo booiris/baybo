@@ -23,15 +23,18 @@ const HEADER_CONTENT_LENGTH: &str = "content-length";
 const HEADER_CONTENT_SHA256: &str = "x-baybo-content-sha256";
 const HEADER_RANGE: &str = "range";
 
+async fn open_blob_leg() -> Result<LegIo, String> {
+    let record = load_paired_record()?.ok_or("not paired; pair a gateway first")?;
+    let local = StaticKeypair::from_parts(record.noise_public, record.noise_secret);
+    dial_tunnel_leg(&record, &local, remote_host_protocol::relay::LegClass::Blob).await
+}
+
 async fn download_to_path(
     blob_id: &str,
     entry: &blob_helper::BlobCacheEntry,
     progress: blob_helper::ProgressSink,
 ) -> Result<(), String> {
-    let record = load_paired_record()?.ok_or("not paired; pair a gateway first")?;
-    let local = StaticKeypair::from_parts(record.noise_public, record.noise_secret);
-    let mut leg =
-        dial_tunnel_leg(&record, &local, remote_host_protocol::relay::LegClass::Blob).await?;
+    let mut leg = open_blob_leg().await?;
 
     let (mut hasher, resume_from) = blob_helper::hash_existing_part(entry).await?;
     let mut headers = Vec::new();
@@ -198,10 +201,7 @@ async fn open_upload_leg(
     deck_card: Option<&str>,
     report_progress: bool,
 ) -> Result<LegIo, String> {
-    let record = load_paired_record()?.ok_or("not paired; pair a gateway first")?;
-    let local = StaticKeypair::from_parts(record.noise_public, record.noise_secret);
-    let mut leg =
-        dial_tunnel_leg(&record, &local, remote_host_protocol::relay::LegClass::Blob).await?;
+    let mut leg = open_blob_leg().await?;
 
     let mut headers = vec![
         TunnelHeader::new(HEADER_CONTENT_TYPE, mime_type),
@@ -267,6 +267,13 @@ async fn download_blob_bytes(
 
 #[allow(clippy::manual_async_fn)]
 impl GatewayBlobClient for super::GatewayApi {
+    async fn get_poster(&self, path: String) -> Result<Vec<u8>, String> {
+        let mut leg = open_blob_leg().await?;
+        let body = fetch_poster(&mut leg, path).await;
+        leg.close().await;
+        body
+    }
+
     fn upload_blob(
         &self,
         bytes: Vec<u8>,
@@ -292,5 +299,48 @@ impl GatewayBlobClient for super::GatewayApi {
         progress: blob_helper::ProgressSink,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, String>> + Send + '_ {
         async move { download_blob_bytes(blob_id, progress).await }
+    }
+}
+
+async fn fetch_poster<F: super::tunnel::TunnelFrames>(
+    leg: &mut LegIo<F>,
+    path: String,
+) -> Result<Vec<u8>, String> {
+    leg.send(&TunnelRequest::Head {
+        request_id: BLOB_REQUEST_ID,
+        method: "GET".into(),
+        path,
+        headers: Vec::new(),
+        body_len: None,
+        report_progress: false,
+    })
+    .await?;
+    let head = leg.expect_response_head(BLOB_REQUEST_ID).await?;
+    crate::gateway_api::check_poster_response(head.status, head.body_len)?;
+    Ok(leg
+        .collect_response_body(BLOB_REQUEST_ID, head.body_len)
+        .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tunnel::testing::{ScriptedFrames, body, head};
+    use super::*;
+
+    #[tokio::test]
+    async fn poster_body_must_match_a_bounded_successful_response() {
+        let jpeg = [0xff, 0xd8, 0xff, 0xd9];
+        for (status, len) in [(200, 4), (200, 3), (200, 5), (200, u64::MAX), (404, 4)] {
+            let mut leg = LegIo::new(ScriptedFrames::new(vec![vec![
+                head(BLOB_REQUEST_ID, status, len),
+                body(BLOB_REQUEST_ID, &jpeg),
+            ]]));
+            let response = fetch_poster(&mut leg, "/v1/blobs/clip/poster".into()).await;
+            if status == 200 && len == jpeg.len() as u64 {
+                assert_eq!(response.unwrap(), jpeg);
+            } else {
+                assert!(response.is_err());
+            }
+        }
     }
 }

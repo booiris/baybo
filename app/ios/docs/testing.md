@@ -422,7 +422,7 @@ without touching `app/ios` at all.
   ~5.5s / ~10s); it drives the exact web reducer the native path drives, only the
   bytes are fake.
 
-  The video's `ready` makes its card request a poster, served locally (flat
+  The visible video card independently requests a poster, served locally (flat
   1280×720 PNG + fake 1:23 duration, ~600ms later) — so the downloaded tile
   (poster + play disc + duration chip) screenshots headlessly too; real playback
   and real poster generation still need real blobs (a live session). Once the

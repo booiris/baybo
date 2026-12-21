@@ -29,7 +29,8 @@ by side against the same manager graph:
    (mode `0o600`) so the TUI and spawned sidecars discover it without
    a config roundtrip. The listener hosts `GET /v1/channel-ws` (upgrades
    authed requests to a WebSocket) plus the blob endpoints (`POST
-   /v1/blobs`, `GET /v1/blobs/{blob_id}`) via `channel::routes()` merging
+   /v1/blobs`, `GET /v1/blobs/{blob_id}` and `GET /v1/blobs/{blob_id}/poster`)
+   via `channel::routes()` merging
    `blobs::routes()`. The built-in TUI and every out-of-process sidecar
    plugin speak this one protocol. `127.0.0.1` binding is hardcoded —
    config cannot loosen it to `0.0.0.0`.
@@ -995,6 +996,7 @@ GET    /readyz                          managers ready (no auth)
 GET    /v1/channel-ws                   WebSocket upgrade (MessagePack frames)
 POST   /v1/blobs                        upload non-text media → blob_id
 GET    /v1/blobs/:blob_id               fetch media bytes by blob_id
+GET    /v1/blobs/:blob_id/poster        fetch a JPEG preview of a video
 ```
 
 The `/v1/channel-ws` + `/v1/blobs` handlers are mounted on **both**
@@ -1004,6 +1006,16 @@ admin listener uses the admin/device bearer path: browser chat tabs with
 only the admin token are marked `Web`, while direct device requests carrying
 `x-baybo-device-id` are marked `Device` only if the bearer is the admin
 token or that device's approved auth token.
+
+`channel::video_poster` checks the blob's read token and video MIME type
+on every request. FFmpeg reads the local blob and scales the opening frame
+to fit 768 × 768. For a black or white opening it allows 450 ms for a fade
+and looks for a usable frame within the first four seconds. Very short
+clips can use their last visible frame.
+The gateway shares up to 64 JPEGs by local content path. Concurrent
+requests for a frame share one job, with two decoders per gateway and
+a ten-second request budget. A missing decoder (503) or an unusable
+frame (422) leaves the attachment playable via its original URL.
 
 The WS protocol is defined by [`baybo_channels::wire::Frame`]
 (tagged on `kind`, MessagePack-named). The client opens with a
@@ -1303,6 +1315,7 @@ crates/gateway/
 │   │   ├── adapter.rs       #   Sidecar — SessionEvent→Frame translator + outbound pump; attaches to Channel
 │   │   ├── api_tunnel.rs    #   gateway responder for E2E API-tunnel relay legs
 │   │   ├── blobs.rs         #   POST /v1/blobs + GET /v1/blobs/{id}
+│   │   ├── video_poster.rs  #   GET /v1/blobs/{id}/poster
 │   │   ├── boot.rs          #   install_channels / build_channel; per-channel ChannelAskGate over AskQueues
 │   │   ├── bot_reconciler.rs#   reconciles StartBot/StopBot rosters to Multiplexed sidecars
 │   │   ├── carrier/         #   a relay binding's direct carriers (the binding scope's CarrierRuntime):

@@ -107,6 +107,9 @@ pub(crate) trait GatewayJsonClient {
 pub(crate) const HEADER_DECK_CARD: &str = "x-baybo-deck-card";
 
 pub(crate) trait GatewayBlobClient {
+    fn get_poster(&self, path: String)
+    -> impl Future<Output = Result<Vec<u8>, String>> + Send + '_;
+
     /// `deck_card = Some(card_id)` for a deck picker upload (stamps
     /// `deck:<card_id>`); `None` for an ordinary chat attachment.
     fn upload_blob(
@@ -2397,6 +2400,33 @@ pub(crate) async fn upload_file<C: GatewayBlobClient + Sync>(
     client
         .upload_blob_file(path, mime_type, deck_card, progress)
         .await
+}
+
+const MAX_POSTER_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn check_poster_response(status: u16, len: Option<u64>) -> Result<(), String> {
+    if status != 200 {
+        return Err(format!("poster unavailable: HTTP {status}"));
+    }
+    if !matches!(len, Some(1..=MAX_POSTER_BYTES)) {
+        return Err("invalid poster length".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn video_poster<C: GatewayBlobClient + Sync>(
+    client: &C,
+    blob_id: &str,
+) -> Result<Vec<u8>, String> {
+    if !crate::blob_helper::is_valid_blob_id_shape(blob_id) {
+        return Err("invalid blob id".into());
+    }
+    let path = format!("{PATH_BLOBS}/{blob_id}/poster");
+    let bytes = client.get_poster(path).await?;
+    if !bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]) {
+        return Err("invalid JPEG poster".into());
+    }
+    Ok(bytes)
 }
 
 pub(crate) async fn download_blob_bytes<C: GatewayBlobClient + Sync>(

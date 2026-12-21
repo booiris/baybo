@@ -1,11 +1,34 @@
 import Foundation
 import Testing
+import UIKit
 
 @testable import Baybo
 
 @Suite @MainActor
 struct TranscriptMediaTests {
     private static let blobId = "sha256:avatar.tok"
+
+    @Test func aPosterNeverReadsOrDownloadsTheMovie() async throws {
+        let client = FakeBayboClient()
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        let jpeg = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 16), format: format)
+            .jpegData(withCompressionQuality: 0.8) { ctx in
+                UIColor.blue.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 16))
+            }
+        client.videoPosters[Self.blobId] = jpeg
+        let sink = BlobSink()
+        let media = TranscriptMedia(client: client)
+        media.attach(sink)
+        media.requestVideoPoster(id: 1, blobId: Self.blobId, filename: "clip.mp4", mimeType: "video/mp4")
+        #expect(await waitUntil { sink.poster != nil })
+        #expect(sink.poster?.data == jpeg.base64EncodedString())
+        #expect(sink.poster?.width == 32)
+        #expect(sink.poster?.height == 16)
+        #expect(client.blobCachedReadCalls.isEmpty)
+        #expect(client.blobDownloadCalls.isEmpty)
+    }
 
     @Test func aCachedDisplayBlobNeverTouchesTheDownloadPath() async throws {
         let client = FakeBayboClient()
@@ -64,7 +87,11 @@ private final class BlobSink: WebMediaSink {
 
     func audioState(blobId: String, state: String, position: Double, duration: Double) {}
 
+    private(set) var poster: (data: String?, width: Int, height: Int)?
+
     func videoPoster(
         id: Int, dataBase64: String?, width: Int, height: Int, durationMs: Int, error: String?
-    ) {}
+    ) {
+        poster = (dataBase64, width, height)
+    }
 }

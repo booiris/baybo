@@ -645,8 +645,7 @@ const posterPending = new Map<
   { resolve: (poster: VideoPoster) => void; reject: (err: Error) => void }
 >();
 
-/// Ask native for a downloaded video's poster frame (AVAssetImageGenerator on
-/// the cached file) plus its natural size and duration. The caller owns the
+/// Request the gateway JPEG through native's separate poster cache. The caller owns the
 /// object URL and must revoke it.
 export function requestVideoPoster(
   blobId: string,

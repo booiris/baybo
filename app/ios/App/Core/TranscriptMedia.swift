@@ -1,4 +1,3 @@
-import AVFoundation
 import Foundation
 import UIKit
 import UniformTypeIdentifiers
@@ -48,6 +47,11 @@ final class TranscriptMedia {
         self.bridge = nil
     }
 
+    private func attachmentBytes(blobId: String) async throws -> Data {
+        if let cached = await client.blobReadCached(blobId: blobId) { return cached }
+        return try await client.blobDownloadBytes(blobId: blobId, progress: nil)
+    }
+
     func requestBlob(id: Int, blobId: String) {
         #if DEBUG
             // `-baybo-demo-images` serves its own bytes — an image is the one
@@ -56,15 +60,7 @@ final class TranscriptMedia {
         #endif
         Task {
             do {
-                let bytes: Data
-                if let cached = await client.blobReadCached(blobId: blobId) {
-                    bytes = cached
-                } else {
-                    // A thumbnail fetch: nobody is watching the byte count, and the
-                    // core skips the tick machinery entirely for a nil observer.
-                    bytes = try await client.blobDownloadBytes(
-                        blobId: blobId, progress: nil)
-                }
+                let bytes = try await attachmentBytes(blobId: blobId)
                 // Encode off the main actor: base64 of a large blob (up to
                 // 100 MiB) would stall every tap for seconds.
                 let (encoded, mime) = await Task.detached(priority: .userInitiated) {
@@ -156,8 +152,6 @@ final class TranscriptMedia {
         }
     }
 
-    /// Answer the card's mount-time probe. The blob cache lives in the OS temp
-    /// dir, so this is asked every mount rather than remembered.
     func queryFileState(blobId: String) {
         if fileDownloads.contains(blobId) {
             pushFileState(blobId: blobId, state: "loading")
@@ -165,6 +159,7 @@ final class TranscriptMedia {
         }
         Task {
             let cached = await client.blobIsCached(blobId: blobId)
+            guard !fileDownloads.contains(blobId) else { return }
             pushFileState(blobId: blobId, state: cached ? "ready" : "idle")
         }
     }
@@ -182,7 +177,8 @@ final class TranscriptMedia {
                 _ = try await client.blobDownloadBytes(
                     blobId: blobId,
                     progress: BlobProgressForwarder { [weak self] loaded, total in
-                        self?.pushFileState(
+                        guard let self, self.fileDownloads.contains(blobId) else { return }
+                        self.pushFileState(
                             blobId: blobId, state: "loading", loaded: loaded, total: total)
                     })
                 pushFileState(blobId: blobId, state: "ready")
@@ -312,24 +308,21 @@ final class TranscriptMedia {
         }
     }
 
-    /// A video card asking for its poster: first frame + natural size +
-    /// duration, generated off the materialised file (AVAssetImageGenerator
-    /// needs a pathed asset, and the extension picks the demuxer).
     func requestVideoPoster(id: Int, blobId: String, filename: String, mimeType: String) {
         #if DEBUG
             if serveDemoVideoPosterIfRequested(id: id, blobId: blobId) { return }
         #endif
         Task {
             do {
-                let url = try await materializePreviewFile(
-                    blobId: blobId, filename: filename, mimeType: mimeType)
-                let poster = try await Self.loadOrGeneratePoster(for: url)
+                let jpeg = try await client.blobVideoPoster(blobId: blobId)
+                let (encoded, width, height) = try await Task.detached {
+                    guard let image = UIImage(data: jpeg)?.cgImage else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    return (jpeg.base64EncodedString(), image.width, image.height)
+                }.value
                 pushVideoPoster(
-                    id: id,
-                    dataBase64: poster.jpeg.base64EncodedString(),
-                    width: poster.width,
-                    height: poster.height,
-                    durationMs: poster.durationMs)
+                    id: id, dataBase64: encoded, width: width, height: height, durationMs: 0)
             } catch {
                 pushVideoPoster(
                     id: id, dataBase64: nil, width: 0, height: 0, durationMs: 0,
@@ -338,77 +331,8 @@ final class TranscriptMedia {
         }
     }
 
-    private struct GeneratedPoster {
-        let jpeg: Data
-        let width: Int
-        let height: Int
-        let durationMs: Int
-    }
-
-    private struct PosterMeta: Codable {
-        let width: Int
-        let height: Int
-        let durationMs: Int
-    }
-
-    private struct PosterEncodeError: Error, LocalizedError {
-        var errorDescription: String? { "poster frame could not be encoded" }
-    }
-
-    /// Poster cache beside the materialised file (`poster.jpg` + `poster.json`
-    /// in the digest dir): the tile re-requests its poster on EVERY remount
-    /// (session switch, relaunch), and AVAssetImageGenerator + JPEG encode are
-    /// too heavy to re-run each time. tmp-resident like the preview file — a
-    /// purge just regenerates.
-    private nonisolated static func loadOrGeneratePoster(for url: URL) async throws
-        -> GeneratedPoster
-    {
-        let dir = url.deletingLastPathComponent()
-        let jpegURL = dir.appendingPathComponent("poster.jpg")
-        let metaURL = dir.appendingPathComponent("poster.json")
-        if let jpeg = try? Data(contentsOf: jpegURL),
-            let metaData = try? Data(contentsOf: metaURL),
-            let meta = try? JSONDecoder().decode(PosterMeta.self, from: metaData)
-        {
-            return GeneratedPoster(
-                jpeg: jpeg, width: meta.width, height: meta.height,
-                durationMs: meta.durationMs)
-        }
-        let poster = try await generateVideoPoster(url: url)
-        let meta = PosterMeta(
-            width: poster.width, height: poster.height, durationMs: poster.durationMs)
-        try? poster.jpeg.write(to: jpegURL, options: .atomic)
-        try? JSONEncoder().encode(meta).write(to: metaURL, options: .atomic)
-        return poster
-    }
-
-    /// First frame, downscaled — the tile is ~19rem wide; a full 4K frame
-    /// base64'd over the bridge would be pure waste.
-    private nonisolated static func generateVideoPoster(url: URL) async throws -> GeneratedPoster {
-        let asset = AVURLAsset(url: url)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 1024, height: 1024)
-        let duration = try await asset.load(.duration)
-        let (cgImage, _) = try await generator.image(at: CMTime(value: 0, timescale: 600))
-        guard let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.72) else {
-            throw PosterEncodeError()
-        }
-        return GeneratedPoster(
-            jpeg: jpeg,
-            width: cgImage.width,
-            height: cgImage.height,
-            durationMs: duration.isNumeric ? Int(duration.seconds * 1000) : 0)
-    }
-
-    /// In-flight materialisations by target path: a poster request and a play
-    /// tap for the same blob share one byte round-trip instead of holding the
-    /// whole video in memory twice.
     private var previewMaterializations: [URL: Task<URL, Error>] = [:]
 
-    /// The preview-file path without re-reading the blob when the named file is
-    /// already on disk — poster generation and playback ask repeatedly for the
-    /// same materialisation.
     private func materializePreviewFile(
         blobId: String, filename: String, mimeType: String
     ) async throws -> URL {
@@ -426,8 +350,10 @@ final class TranscriptMedia {
             return try await inFlight.value
         }
         let task = Task {
-            let bytes = try await client.blobDownloadBytes(blobId: blobId, progress: nil)
-            try bytes.write(to: url, options: .atomic)
+            let bytes = try await attachmentBytes(blobId: blobId)
+            try await Task.detached(priority: .userInitiated) {
+                try bytes.write(to: url, options: .atomic)
+            }.value
             return url
         }
         previewMaterializations[url] = task

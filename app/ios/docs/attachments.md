@@ -31,9 +31,7 @@ The directory is excluded from backup (a blob runs to 100 MiB and is always re-f
 
 ### Every card is viewport-gated, not just the image
 
-`useNearViewport` (`Transcript.tsx`) is the load-once IntersectionObserver gate the image tile always had, lifted to serve **every** attachment card: `useFileState` and `useAudioState` take it, so `queryFileState` / `queryAudioState` — and therefore `requestVideoPoster`, which waits on `ready` — fire only once the card is within the preload band.
-
-A restored thread mounts every card it holds at once, and each ungated one is a bridge round trip on the app's MAIN thread, landing squarely in the window the transcript is trying to paint its first frame in: a post out and an `evaluateJavaScript` back apiece, plus an `AVAssetImageGenerator` per downloaded video. A long conversation carries dozens; the reader can see two or three. Nothing is lost by waiting — a card can only be downloaded or played by being tapped, which needs it on screen.
+`useNearViewport` in `attachments.tsx` defers bridge requests until a card approaches the viewport. A restored thread mounts all its rows, so this keeps disk queries and media decoding off the initial render path for distant attachments. Video tiles request their JPEG only once visible.
 
 ### Per-blob state subscription
 
@@ -157,9 +155,10 @@ Engaged: drags scrub locally, commit ONE `audioSeek` on lift, and the committed 
 
 ### Tile states
 
-- **Undownloaded**: a blank surface with a centered download disc and `1:23 · 24 MB` in a corner chip — the LENGTH rides the wire like audio's (`ContentBlock::File` carries `duration_ms` for videos; `AttachFile` probes mp4/mov via the `mp4` crate and webm/mkv via `matroska`), the size is what a tap commits to, and once the bytes are local the chip drops to just the length.
-- **While fetching**: the disc becomes a DETERMINATE progress ring (the attachment declares its total; the corner chip counts bytes).
-- **Downloaded**: native supplies a poster frame + duration over `requestVideoPoster` (`AVAssetImageGenerator` on the materialised file, first frame downscaled to ≤1024px JPEG — cached as `poster.jpg` + `poster.json` beside the preview file, because the tile re-requests on EVERY remount and the generator is too heavy to re-run each time) and the disc becomes a play glyph.
+- On first visibility the tile queries the original's cache state and independently calls `requestVideoPoster`. The size and optional wire duration appear in the corner chip.
+- `blobVideoPoster` serves the cached JPEG or fetches it from the gateway over the active direct or relay connection. The gateway skips blank opening frames and allows for fades. A missing poster leaves a neutral tile with the same controls.
+- The Rust core stores the image as `<digest>.poster.jpg` beside the original's cache entry. Viewing a poster never starts or resumes a video download.
+- Tapping an uncached tile downloads the video. The tile keeps its cover under a progress ring and byte counts. A failed transfer waits for a tap to retry. Once local, the clip can play immediately.
 
 ### The player
 
@@ -167,7 +166,7 @@ Tapping a downloaded tile posts `playVideo` → `ChatStore.videoPlayback` presen
 
 Chat audio is stopped before the video presents (two engines over one AVAudioSession fight), and `playVideo` bails if the bridge detached while the file materialised — the user backed out, and presenting late would arm a stale `fullScreenCover` for the NEXT entry.
 
-Poster/play materialisations coalesce in-flight per target path (`previewMaterializations`) so a poster request racing a play tap doesn't hold the video in memory twice.
+Playback and share requests coalesce in flight per target path (`previewMaterializations`).
 
 ### Reserved ratio
 
