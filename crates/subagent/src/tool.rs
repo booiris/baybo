@@ -58,11 +58,6 @@ pub const DEFAULT_MAX_SUBAGENT_DEPTH: u32 = 3;
 /// spin up a hundred siblings.
 pub const DEFAULT_MAX_SUBAGENTS_PER_ROOT: u32 = 8;
 
-/// Cycle-protection cap on the lineage walk. A corrupt chain (e.g.
-/// from a buggy migration) shouldn't be allowed to spin the executor
-/// forever. Pegged well above any realistic depth.
-const MAX_LINEAGE_WALK_HOPS: u32 = 128;
-
 const STATIC_DESCRIPTION: &str = r#"Spawn a child subagent — a fresh, independent agent session — for a focused, decomposable sub-task. The call blocks until its final message, which is all you get back; intermediate tool output is not surfaced.
 
 Pick the most specific `subagent_type` from the catalogue below, falling back to `general-purpose` only when none fits. Each spawn is a fresh LLM cost stream, so use them sparingly — but when sub-tasks are independent, emit their `spawn_subagent` blocks IN ONE message so they run concurrently rather than serialising. A subagent may spawn its own, under a hard depth cap; one or two specialists per parent is the shape that pays.
@@ -108,16 +103,6 @@ struct ParsedSpawn {
     /// The call's background options. The spawner never sees them: how the
     /// parent waits is `baybo_tools::background::run`'s business.
     background: BackgroundRequest,
-}
-
-/// The two subagent-admission gate inputs [`SpawnSubagentTool::lineage_gate_inputs`]
-/// derives from the parent: the parent's `depth` (the depth gate compares it
-/// against the nesting cap) and the `root_session_id` (the fan-out gate keys
-/// on it). Only `depth` needs the lineage walk; the root is denormalized on
-/// the parent row.
-struct LineageGateInputs {
-    depth: u32,
-    root_session_id: SessionId,
 }
 
 fn parse_spawn_request(value: &Value, registry: &SubagentRegistry) -> Result<ParsedSpawn, String> {
@@ -254,63 +239,6 @@ impl SpawnSubagentTool {
             max_subagents_per_root,
             description_cache: parking_lot::Mutex::new(None),
         }
-    }
-
-    /// Walk the parent's lineage chain, returning the number of
-    /// ancestors above it AND the root session id. `0` ⇒ parent is a
-    /// root session (root_id == parent_id). A corrupt chain that
-    /// exceeds [`MAX_LINEAGE_WALK_HOPS`] surfaces as
-    /// `ToolError::Execution` so the LLM sees a clean failure
-    /// instead of hanging the executor.
-    async fn lineage_gate_inputs(
-        &self,
-        parent_session_id: &SessionId,
-    ) -> baybo_tools::Result<LineageGateInputs> {
-        let parent = self
-            .sessions
-            .get(parent_session_id)
-            .await
-            .map_err(|e| ToolError::Execution(format!("load session for depth check: {e}")))?
-            .ok_or_else(|| {
-                ToolError::Execution(format!(
-                    "lineage walk hit unknown session '{parent_session_id}' — store inconsistency"
-                ))
-            })?;
-        // `Session.root_session_id` is denormalized at create-time, so
-        // the root can be read off the parent row without traversing
-        // the chain. Depth still needs the walk.
-        let root_session_id = parent.root_session_id.clone();
-        let mut current_id = parent_session_id.clone();
-        let mut depth: u32 = 0;
-        let mut current = Some(parent);
-        for _ in 0..MAX_LINEAGE_WALK_HOPS {
-            let session = match current.take() {
-                Some(s) => s,
-                None => self
-                    .sessions
-                    .get(&current_id)
-                    .await
-                    .map_err(|e| {
-                        ToolError::Execution(format!("load session for depth check: {e}"))
-                    })?
-                    .ok_or_else(|| {
-                        ToolError::Execution(format!(
-                            "lineage walk hit unknown session '{current_id}' — store inconsistency"
-                        ))
-                    })?,
-            };
-            let Some(parent_link) = session.lineage else {
-                return Ok(LineageGateInputs {
-                    depth,
-                    root_session_id,
-                });
-            };
-            depth = depth.saturating_add(1);
-            current_id = parent_link.parent_session_id;
-        }
-        Err(ToolError::Execution(format!(
-            "lineage walk exceeded {MAX_LINEAGE_WALK_HOPS} hops starting at '{parent_session_id}'; possible cycle"
-        )))
     }
 
     /// Return the rendered description (static body + dynamic
@@ -541,10 +469,11 @@ impl Tool for SpawnSubagentTool {
         let run_time = baybo_tools::background::requested_run_time(&params, &background, ctx)
             .map_err(ToolError::InvalidParams)?;
 
-        let LineageGateInputs {
-            depth,
-            root_session_id,
-        } = self.lineage_gate_inputs(&ctx.session_id).await?;
+        let (root_session_id, depth) = self
+            .sessions
+            .subagent_scope(&ctx.session_id)
+            .await
+            .map_err(|e| ToolError::Execution(format!("load subagent lineage: {e}")))?;
         if depth >= self.max_depth {
             return Err(ToolError::SubagentDepthExceeded {
                 current_depth: depth,

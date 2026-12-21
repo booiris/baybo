@@ -56,8 +56,12 @@ pub(super) fn encode(session: &Session) -> serde_json::Result<(&'static str, Str
     Ok((session.trigger.kind().as_str(), json))
 }
 
+pub(super) fn trigger_kind(kind: &str) -> serde_json::Result<TriggerKind> {
+    TriggerKind::deserialize(kind.into_deserializer())
+}
+
 fn decode_data(kind: &str, json: &str) -> serde_json::Result<SessionData> {
-    match TriggerKind::deserialize(kind.into_deserializer())? {
+    match trigger_kind(kind)? {
         TriggerKind::User => SessionData::decode_with(json, |Empty {}| TriggerSource::User),
         TriggerKind::Cron => SessionData::decode_with(json, TriggerSource::Cron),
         TriggerKind::Issue => SessionData::decode_with(json, TriggerSource::Issue),

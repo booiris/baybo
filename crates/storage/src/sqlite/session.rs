@@ -6,8 +6,8 @@ use rusqlite::OptionalExtension;
 
 use super::{SqlitePool, row::RowDecoder};
 use baybo_model::{
-    AgentFramework, AgentProfileId, ChatMessage, ControlEvent, ControlEventKind, FolderId,
-    LineageKind, LlmEntryName, Session, SessionId, TriggerKind,
+    AgentFramework, AgentProfileId, ChannelType, ChatMessage, ControlEvent, ControlEventKind,
+    FolderId, LineageKind, LlmEntryName, Session, SessionId, TriggerKind,
 };
 use baybo_store::StorageError;
 use baybo_store::session::{
@@ -1671,30 +1671,33 @@ impl SessionStore for SqliteSessionStore {
             .await
     }
 
-    async fn session_channels(
+    async fn session_routes(
         &self,
         session_ids: &[SessionId],
-    ) -> Result<Vec<(SessionId, String)>> {
+    ) -> Result<Vec<(SessionId, ChannelType, TriggerKind)>> {
         if session_ids.is_empty() {
             return Ok(Vec::new());
         }
         let keys: Vec<String> = session_ids.iter().map(|s| s.as_str().to_string()).collect();
         self.pool
-            .interact("sessions.session_channels", move |conn| {
+            .interact("sessions.session_routes", move |conn| {
                 let placeholders = super::in_placeholders(keys.len());
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT id, channel FROM sessions \
+                    "SELECT id, channel, trigger_kind FROM sessions \
                      WHERE id IN ({placeholders}) AND channel IS NOT NULL"
                 ))?;
-                let rows = stmt
-                    .query_map(rusqlite::params_from_iter(keys.iter()), |row| {
+                RowDecoder {
+                    table: "sessions",
+                    key: "id",
+                    decode: |row| {
                         Ok((
-                            SessionId::from(row.get::<_, String>("id")?),
-                            row.get::<_, String>("channel")?,
+                            SessionId::from(row.get_ref("id")?.as_str()?),
+                            ChannelType::from(row.get_ref("channel")?.as_str()?),
+                            data::trigger_kind(row.get_ref("trigger_kind")?.as_str()?)?,
                         ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
+                    },
+                }
+                .complete(stmt.query(rusqlite::params_from_iter(keys.iter()))?)
             })
             .await
     }

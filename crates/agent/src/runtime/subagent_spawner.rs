@@ -518,7 +518,7 @@ fn validate_resume_session(
             "resume_session_id {resume_id:?} is not a subagent session"
         ));
     };
-    if lineage.parent_session_id != parent.id {
+    if !child.is_direct_child_of(parent) {
         return Err(format!(
             "resume_session_id {resume_id:?} belongs to a different parent session"
         ));
@@ -1106,6 +1106,23 @@ mod resume_validation_tests {
 
     fn claude_request() -> baybo_model::SubagentBackendKind {
         baybo_model::SubagentBackendKind::External(ExternalAgentKind::Claude)
+    }
+
+    #[test]
+    fn resume_requires_the_same_work_even_with_a_matching_parent_id() {
+        let mut parent = mk_parent("p");
+        let mut child = mk_child("c", "p", LineageKind::Subagent, Some(baybo_tag()));
+        parent.trigger = TriggerSource::SuperAgentWork {
+            work_id: baybo_model::WorkId::new(),
+        };
+        child.trigger = TriggerSource::SuperAgentWork {
+            work_id: baybo_model::WorkId::new(),
+        };
+        assert!(
+            validate_resume_session(&child, &parent, baybo_request(), "general-purpose").is_err()
+        );
+        child.trigger = parent.trigger.clone();
+        validate_resume_session(&child, &parent, baybo_request(), "general-purpose").unwrap();
     }
 
     #[test]

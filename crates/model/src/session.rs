@@ -161,8 +161,24 @@ pub enum TriggerSource {
 }
 
 impl TriggerSource {
+    pub fn work_id(&self) -> Option<crate::WorkId> {
+        match self {
+            Self::SuperAgentWork { work_id } => Some(*work_id),
+            Self::User | Self::Cron(_) | Self::Issue(_) => None,
+        }
+    }
+
     pub fn is_worker(&self) -> bool {
-        matches!(self, Self::SuperAgentWork { .. })
+        self.work_id().is_some()
+    }
+
+    /// The global chat list, attachment, unread badge and push share this set.
+    pub fn is_chat_conversation(&self) -> bool {
+        match self {
+            Self::User => true,
+            Self::Cron(_) => self.is_cron_conversation(),
+            Self::Issue(_) | Self::SuperAgentWork { .. } => false,
+        }
     }
 
     /// Kind discriminator for this trigger.
@@ -206,9 +222,8 @@ impl TriggerSource {
     /// [`Session`], which is the only place that knows it.
     pub fn can_host_background_jobs(&self) -> bool {
         match self {
-            TriggerSource::User => true,
-            TriggerSource::Cron(_) => self.is_cron_conversation(),
-            Self::SuperAgentWork { .. } => true,
+            Self::User | Self::SuperAgentWork { .. } => true,
+            Self::Cron(_) => self.is_cron_conversation(),
             Self::Issue(_) => false,
         }
     }
@@ -405,6 +420,17 @@ pub struct Session {
 pub const MAX_SESSION_TITLE_LEN: usize = 80;
 
 impl Session {
+    /// The parent link, root and inherited business trigger must all agree.
+    pub fn is_direct_child_of(&self, parent: &Session) -> bool {
+        self.id != parent.id
+            && self
+                .lineage
+                .as_ref()
+                .is_some_and(|link| link.parent_session_id == parent.id)
+            && self.root_session_id == parent.root_session_id
+            && self.trigger == parent.trigger
+    }
+
     /// Whether this session can receive results from detached subagents
     /// and `Bash` commands. Work permissions can further restrict these tools.
     ///
@@ -1071,6 +1097,7 @@ mod tests {
             Some("sess-origin")
         );
         assert!(back.is_cron_conversation());
+        assert!(back.is_chat_conversation());
         assert!(!back.is_private_cron_session());
         assert_eq!(back.cron_job_title(), Some("Morning brief"));
     }
@@ -1102,6 +1129,12 @@ mod tests {
             job_title: None,
             project_id: Some(project_id.clone()),
         });
+        let work_id = crate::WorkId::new();
+        let worker = TriggerSource::SuperAgentWork { work_id };
+        assert_eq!(worker.work_id(), Some(work_id));
+        assert!(!worker.is_chat_conversation());
+        assert!(!cron.is_chat_conversation());
+        assert!(TriggerSource::User.is_chat_conversation());
         assert_eq!(cron.project(), Some(&project_id));
         assert!(!cron.is_issue_session());
         assert!(!TriggerSource::User.is_issue_session());
@@ -1126,6 +1159,7 @@ mod tests {
         assert!(!issue.is_cron_conversation());
         assert_eq!(issue.project(), Some(&project_id));
         assert!(issue.is_issue_session());
+        assert!(!issue.is_chat_conversation());
         assert_eq!(issue.issue().map(|issue| issue.number), Some(7));
     }
 

@@ -3267,6 +3267,86 @@ async fn a_grandchild_is_readable_through_its_own_parent() {
     .await;
 }
 
+async fn owner_worker(tg: &baybo_gateway::test_support::TestGateway) -> baybo_model::Session {
+    tg.deps
+        .session_manager
+        .worker_root_with_agent(
+            &SessionId::from("legacy-work-session"),
+            baybo_model::WorkId::new(),
+            "owner",
+            ChannelType::owner(),
+            baybo_model::AgentProfileId::builtin(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn owner_worker_lineage_is_private_on_every_chat_read() {
+    let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
+    let router = build_router(build_admin_state(&tg));
+    let root = owner_worker(&tg).await;
+    let child = seed_child(&tg, &root, "private task").await;
+    let grandchild = seed_child(&tg, &child, "private detail").await;
+
+    for id in [&child.id, &grandchild.id] {
+        for uri in [
+            format!("/v1/chat/sessions/{id}/subagents"),
+            format!("/v1/chat/subagents/{id}"),
+            format!("/v1/chat/subagents/{id}/sync"),
+        ] {
+            get(&router, &uri, StatusCode::NOT_FOUND).await;
+        }
+    }
+    for path in ["", "/sync", "/subagents"] {
+        get(
+            &router,
+            &format!("/v1/chat/sessions/{}{path}", root.id),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    let list = get(
+        &router,
+        "/v1/chat/sessions?include_cron=true&include_hidden=true",
+        StatusCode::OK,
+    )
+    .await;
+    assert!(list["items"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn owner_worker_in_a_chat_batch_prevents_every_write() {
+    let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
+    let router = build_router(build_admin_state(&tg));
+    let sessions = &tg.deps.session_manager;
+    let chat = seed_root(&tg, ChannelType::owner(), baybo_model::TriggerSource::User).await;
+    let work = owner_worker(&tg).await;
+    let ids = [&chat.id, &work.id];
+    for id in ids {
+        sessions
+            .append_session_message(
+                id,
+                &ChatMessage::assistant(vec![ContentBlock::Text("unread".into())]),
+            )
+            .await
+            .unwrap();
+    }
+    for op in ["read", "hide"] {
+        post(
+            &router,
+            &format!("/v1/chat/sessions/{op}"),
+            Body::from(json!({"session_ids":ids}).to_string()),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    for id in ids {
+        assert_eq!(sessions.unread_reply_count(id, 99).await.unwrap(), 1);
+        assert!(!sessions.get(id).await.unwrap().unwrap().hidden);
+    }
+}
+
 #[tokio::test]
 async fn a_subagent_under_a_non_owner_root_is_not_readable() {
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;

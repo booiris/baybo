@@ -25,7 +25,7 @@ The conversation transcript itself is **not** carried on `Session`. It lives in 
 
 - Lifecycle: `create_session` / `create_session_with_trigger` / `create_spawned_session` / `get_or_create` / `get` / `list` / `list_by_channel` / `idle_sessions` / `touch`. `idle_sessions(threshold)` only **returns** the IDs of sessions idle past the threshold — it never deletes a row (its sole consumer is the actor reaper, which evicts in-memory actors, not rows).
 - Transcript brokerage (thin pass-throughs to `SessionStore`): `append_session_message`, `append_session_message_idempotent`, `apply_session_compaction`, `load_active_session_message_rows`, its value-only `load_active_session_messages` projection, `record_token_anchor` / `load_token_anchor` (the context budget's durable provider count, see [`context.md`](context.md)), `active_index_of_ordinal`, `count_active_messages`, `latest_session_ordinal`, `load_session_messages_with_supersede`, `history`, `full_transcript`. The idempotent append atomically claims a per-session `source_event_id` for crash-replayed internal notifications; ordinary turn rows use the regular append. The agent loop keeps the in-memory `ContextManager` synchronized with both outcomes.
-- Chat-list + sync surface: the per-row toggles `set_hidden` / `set_pinned` / `set_archived` / `set_folder` / `set_title` / `set_title_if_absent` / `set_user_title` / `set_last_llm` / `set_read_cursor` / `unread_reply_count`; the title pair is asymmetric on purpose — `set_user_title` validates a user-submitted name (trim, collapse interior whitespace, non-empty, `MAX_SESSION_TITLE_LEN`, reporting `SessionError::InvalidArgument` → 400) and overwrites, while `set_title_if_absent` is the only path a machine-generated title may take, so a title pass that resolves after a rename cannot clobber it; folder CRUD `list_folders` / `create_folder` / `rename_folder` / `reparent_folder` / `reorder_folders` / `delete_folder` (depth and cycle validation live here, not in the store); pagination and point lookups `history_tail` / `history_since` / `find_message_ordinal_by_platform_msg_id`; the grouped chat-list reads `chat_list_scan` (first-line previews + second-line tail windows + unread counts for a whole visible list in three window-function queries) / `session_titles` / `session_channels`; and control events `append_control_event` / `list_control_events` / `list_control_events_in_range` (page-scoped).
+- Chat-list + sync surface: the per-row toggles `set_hidden` / `set_pinned` / `set_archived` / `set_folder` / `set_title` / `set_title_if_absent` / `set_user_title` / `set_last_llm` / `set_read_cursor` / `unread_reply_count`; the title pair is asymmetric on purpose — `set_user_title` validates a user-submitted name (trim, collapse interior whitespace, non-empty, `MAX_SESSION_TITLE_LEN`, reporting `SessionError::InvalidArgument` → 400) and overwrites, while `set_title_if_absent` is the only path a machine-generated title may take, so a title pass that resolves after a rename cannot clobber it; folder CRUD `list_folders` / `create_folder` / `rename_folder` / `reparent_folder` / `reorder_folders` / `delete_folder` (depth and cycle validation live here, not in the store); pagination and point lookups `history_tail` / `history_since` / `find_message_ordinal_by_platform_msg_id`; the grouped chat-list reads `chat_list_scan` (first-line previews + second-line tail windows + unread counts for a whole visible list in three window-function queries) / `session_titles` / `ensure_chat_sessions`; and control events `append_control_event` / `list_control_events` / `list_control_events_in_range` (page-scoped).
 
 ## Chat search (titles and transcripts)
 
@@ -57,6 +57,9 @@ prefix. A native child inherits the root and Work trigger.
 `lookup_for_chat` returns `None` only for a free ID. Callers still check the
 channel and any surface-specific rules. Chat `/stop` and model changes use
 `ensure_chat_control` to apply the check without creating rows.
+`ensure_chat_sessions` checks a whole batch against the same trigger rule
+and the caller's channel. `SessionStore::session_routes` supplies IDs,
+channels and trigger kinds in one query without decoding session blobs.
 Only a matching execution scope can run that child. Normal model switches,
 chat history, search, dream collection and cross-session transcript reads
 exclude Worker conversations. The [executor](agent.md#native-worker)
@@ -67,6 +70,15 @@ that same session. It checks the calling session, Work, root and owner.
 ### Root-session ancestry
 
 `Session.root_session_id` is self-referential when the session has no `Lineage` parent, and otherwise transitively points to the topmost ancestor. This lets ancestry queries (cost roll-ups, audit aggregation) hit one row instead of recursing.
+
+`SessionManager::subagent_scope` returns the root ID and depth after
+walking parent links. `chat_subagent` and `chat_subagents` share the walk
+for detail, sync and listing. Every link must agree on the root and
+inherited trigger. A missing parent, inconsistent link or failure to reach
+the root within 128 reads denies the operation. Chat also requires an
+admitted session and a root on the requested channel. Private Cron
+workspaces cannot expose descendants. A child page validates its direct
+links before returning titles.
 
 ### Actor-model write serialization
 
@@ -86,6 +98,7 @@ dedicated, explicitly gated policy surface rather than a general store verb.
 `SessionId` is a caller-supplied opaque string. Machine-triggered and spawned producers prefix a UUID v4 so logs and admin listings can recognize them at a glance; user sessions stay bare-UUID:
 - TUI / CLI: bare UUID v4 (`SessionId::new()`) — one id per process start (`baybo tui` / `baybo prompt`, overridable with `--session`), plus a fresh one per `/new` conversation. The `cli-` prefix survives only in test fixtures.
 - Cron: `cron-<uuid>` — minted fresh by `create_session_with_trigger` on every fire, so each firing gets an isolated session with a clean transcript; continuity across fires is deferred to long-term memory, not a shared session (`Router::handle_cron_trigger`).
+- Worker sessions use `SessionId::new_worker()` at Work creation and retain that ID across attempts.
 - Subagent: minted by `create_spawned_session` as `subagent-<uuid>` — a fresh UUID prefixed by the lineage kind (not derived from the parent's id; the parent link lives in `Lineage`).
 
 `SessionManager::create_session` generates a bare UUID v4 only when no id is requested. A spawned session's `trigger` equals its root session's `trigger` by construction — `create_spawned_session` copies the parent's trigger.

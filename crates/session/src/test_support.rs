@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use baybo_model::{
     ChannelType, ChatMessage, ControlEvent, ControlEventKind, FolderId, LineageKind, Session,
-    SessionId,
+    SessionId, TriggerKind,
 };
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -718,16 +718,16 @@ impl SessionStore for MemorySessionStore {
             .collect())
     }
 
-    async fn session_channels(
+    async fn session_routes(
         &self,
         session_ids: &[SessionId],
-    ) -> Result<Vec<(SessionId, String)>> {
+    ) -> Result<Vec<(SessionId, ChannelType, TriggerKind)>> {
         let data = self.data.lock();
         Ok(session_ids
             .iter()
             .filter_map(|id| {
                 data.get(id)
-                    .map(|s| (id.clone(), s.channel.as_str().to_string()))
+                    .map(|s| (id.clone(), s.channel.clone(), s.trigger.kind()))
             })
             .collect())
     }

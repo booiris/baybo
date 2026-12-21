@@ -50,7 +50,7 @@ use baybo_channels::{STOP_CANCELLED_REPLY_LINE, STOP_COMMAND_NAME, StampedEvent}
 use baybo_model::human_ask::AskStepSummary;
 use baybo_model::{
     AgentBinding, AgentFramework, ApprovalDecision, ChannelType, ChatMessage, ContentBlock,
-    ControlEvent, ControlEventKind, FolderId, FolderSummary, LineageKind, Role, Session, SessionId,
+    ControlEvent, ControlEventKind, FolderId, FolderSummary, Role, Session, SessionId,
     TOOL_DENIED_INFIX, TOOL_DENIED_PREFIX, TOOL_RESULT_ERROR_PREFIX, ThinkingContent, User,
 };
 use baybo_session::SessionError;
@@ -1081,8 +1081,10 @@ async fn list_sessions(
     let visible: Vec<Session> = scoped
         .into_iter()
         .filter(|s| query.include_hidden || !s.hidden)
-        .filter(|s| !s.trigger.is_issue_session() && !s.trigger.is_worker())
-        .filter(|s| query.include_cron || !s.trigger.is_private_cron_session())
+        .filter(|s| {
+            s.trigger.is_chat_conversation()
+                || (query.include_cron && s.trigger.is_private_cron_session())
+        })
         .collect();
     // One grouped scan for every per-session aggregate the sidebar
     // needs (first-line previews, second-line tail windows, unread
@@ -1704,7 +1706,7 @@ async fn list_subagents(
     authed: Option<Extension<AuthedClient>>,
 ) -> Result<Json<ChatSubagentList>> {
     let authed = authed.as_ref().map(|ext| &ext.0);
-    let (sid, _parent) = load_readable_parent_session(&state, &session_id, authed).await?;
+    let sid = SessionId::from(session_id.as_str());
 
     // Both halves of the cursor or neither: a partial one would silently page
     // from a different place than the client meant.
@@ -1716,10 +1718,9 @@ async fn list_subagents(
     // trick `build_history_page` uses.
     let mut children = state
         .session_manager
-        .store()
-        .list_lineage_children_page(&sid, before, SUBAGENT_PAGE + 1)
+        .chat_subagents(&sid, &chat_list_channel(authed), before, SUBAGENT_PAGE + 1)
         .await
-        .map_err(|e| GatewayError::Internal(format!("list subagent children: {e}")))?;
+        .map_err(|error| subagent_error(&sid, error))?;
     let has_more_older = children.len() > SUBAGENT_PAGE;
     children.truncate(SUBAGENT_PAGE);
     // The store pages NEWEST first (that is the direction a cursor walks); the
@@ -2960,7 +2961,7 @@ async fn delete_folder(
     // refetch converges it).
     broadcast_folders(&state).await?;
     for sid in affected {
-        let Ok(Some(session)) = state.session_manager.get(&sid).await else {
+        let Ok(Some(session)) = state.session_manager.lookup_for_chat(&sid).await else {
             continue;
         };
         broadcast_session_patch(
@@ -3056,10 +3057,10 @@ async fn create_or_load_chat_session(
     // framework — validation belongs to the create half only.
     let sid = SessionId::from(session_id.as_str());
     if let Some(existing) = lookup_chat_session(state, &sid).await? {
-        // Scope by channel only (`owner` for every chat caller). One gateway is
+        // Scope to the chat channel (`owner` for every chat caller). One gateway is
         // one owner; web/device identity is an authentication concern, not a
         // partition within the owner's conversations.
-        if existing.channel != channel_type || is_excluded_from_global_chat(&existing) {
+        if existing.channel != channel_type || !existing.trigger.is_chat_conversation() {
             return Err(GatewayError::NotFound(format!("chat session {session_id}")));
         }
         return Ok(existing);
@@ -3164,96 +3165,25 @@ async fn load_scoped_chat_session(
     Ok((sid, session))
 }
 
-/// Bound on the lineage walk in [`load_readable_subagent_session`]. Mirrors
-/// `spawn_subagent`'s own depth-check cap and exists for the same reason: a
-/// corrupt chain must terminate the walk rather than spin. Real chains are
-/// three deep (`DEFAULT_MAX_SUBAGENT_DEPTH`).
-const MAX_LINEAGE_WALK_HOPS: u32 = 128;
+fn subagent_error(id: &SessionId, error: SessionError) -> GatewayError {
+    match error {
+        SessionError::NotFound(_) => GatewayError::NotFound(format!("subagent session {id}")),
+        other => GatewayError::Internal(format!("load subagent lineage: {other}")),
+    }
+}
 
-/// Load a subagent child session and admit it only if a client could already
-/// open the conversation it ultimately descends from.
-///
-/// Walking the lineage chain — rather than reading the denormalised
-/// `root_session_id` in one hop — is deliberate. That column is written at
-/// genesis and read by no query anywhere (`idx_sessions_root` was dropped in
-/// the 2026-07 audit for exactly that reason), so promoting it to a permission
-/// decision would make a single bad write a silent authorization bug with
-/// nothing to catch it. `parent_session_id` is indexed and is the same chain
-/// `spawn_subagent`'s depth cap already trusts.
-///
-/// The root must ALSO not be a hidden cron fire. Production fire sessions are
-/// minted on the cron job's own channel, so a job scheduled from an owner
-/// conversation yields an owner-channel fire session — and a one-shot fire is
-/// a private workspace the chat list drops and the attach path 404s. Testing
-/// only `channel == owner` would open a side door into a conversation no
-/// client is meant to reach. The rule is "the root is a session you could
-/// already open", not "the root is on the owner channel".
-///
-/// Every rejection returns the SAME `NotFound` body as an unknown id, for the
-/// reason [`load_scoped_chat_session`] documents.
 async fn load_readable_subagent_session(
     state: &AdminState,
     session_id: &str,
     authed: Option<&AuthedClient>,
 ) -> Result<(SessionId, Session)> {
     let sid = SessionId::from(session_id);
-    let not_found = || GatewayError::NotFound(format!("subagent session {session_id}"));
-    let load = |id: SessionId| async move {
-        state
-            .session_manager
-            .get(&id)
-            .await
-            .map_err(|e| GatewayError::Internal(format!("load session: {e}")))
-    };
-
-    let child = load(sid.clone()).await?.ok_or_else(not_found)?;
-    // A session with no lineage is not a subagent, whatever else it is. This
-    // route must never become a second way to read an ordinary conversation.
-    match child.lineage.as_ref().map(|l| &l.kind) {
-        Some(LineageKind::Subagent) => {}
-        None => return Err(not_found()),
-    }
-
-    let mut root = child.clone();
-    for _ in 0..MAX_LINEAGE_WALK_HOPS {
-        let Some(lineage) = root.lineage.clone() else {
-            break;
-        };
-        root = load(lineage.parent_session_id)
-            .await?
-            .ok_or_else(not_found)?;
-    }
-    // Still parented after the cap ⇒ a cycle or a chain far beyond anything
-    // `spawn_subagent` can produce. Refuse rather than admit on a walk that
-    // never reached a root.
-    if root.lineage.is_some() {
-        return Err(not_found());
-    }
-    if root.channel != chat_list_channel(authed) || root.trigger.is_private_cron_session() {
-        return Err(not_found());
-    }
+    let child = state
+        .session_manager
+        .chat_subagent(&sid, &chat_list_channel(authed))
+        .await
+        .map_err(|error| subagent_error(&sid, error))?;
     Ok((sid, child))
-}
-
-/// Resolve a session that may be either an ordinary owner-chat conversation or
-/// a readable subagent child. Only the child LISTING needs this: drilling from
-/// a child into its own children asks the same question of an id that is not
-/// on the owner channel.
-/// A hidden one-shot cron fire is refused HERE as well, even though
-/// `load_scoped_chat_session` admits it: that route already serves the fire by
-/// id, but nothing ever hands a client one, and enumerating its children would
-/// be exposure with no legitimate caller. Falling through to the subagent path
-/// makes the refusal automatic — a fire session has no lineage, so it fails
-/// there — and returns the identical `NotFound` body.
-async fn load_readable_parent_session(
-    state: &AdminState,
-    session_id: &str,
-    authed: Option<&AuthedClient>,
-) -> Result<(SessionId, Session)> {
-    match load_scoped_chat_session(state, session_id, authed).await {
-        Ok((sid, session)) if !session.trigger.is_private_cron_session() => Ok((sid, session)),
-        _ => load_readable_subagent_session(state, session_id, authed).await,
-    }
 }
 
 /// Batch form of [`load_scoped_chat_session`]'s scope check: one grouped
@@ -3270,17 +3200,14 @@ async fn check_scoped_chat_sessions(
         .iter()
         .map(|s| SessionId::from(s.as_str()))
         .collect();
-    let channels = state
+    state
         .session_manager
-        .session_channels(&sids)
+        .ensure_chat_sessions(&sids, &chat_list_channel(authed))
         .await
-        .map_err(|e| GatewayError::Internal(format!("load sessions: {e}")))?;
-    let want = chat_list_channel(authed);
-    for sid in &sids {
-        if channels.get(sid).map(String::as_str) != Some(want.as_str()) {
-            return Err(GatewayError::NotFound(format!("chat session {sid}")));
-        }
-    }
+        .map_err(|error| match error {
+            SessionError::NotFound(message) => GatewayError::NotFound(message),
+            other => GatewayError::Internal(format!("load sessions: {other}")),
+        })?;
     Ok(sids)
 }
 
@@ -3315,17 +3242,6 @@ pub(crate) fn broadcast_session_list_stale(state: &AdminState, channel: &Channel
     if let Some(sub) = channel.as_subscribed() {
         sub.broadcast_list_stale();
     }
-}
-
-/// Whether a session belongs outside the global chat surface.
-///
-/// Private cron workspaces have no conversation of their own. An issue
-/// session is reached through its card and transcript, never through the
-/// global chat list.
-pub(crate) fn is_excluded_from_global_chat(session: &Session) -> bool {
-    session.trigger.is_worker()
-        || session.trigger.is_issue_session()
-        || session.trigger.is_private_cron_session()
 }
 
 async fn transcript_attachments(

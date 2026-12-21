@@ -2361,17 +2361,20 @@ mod tests {
                 .filter_map(|id| sessions.get(id).map(|s| (id.clone(), s.title.clone())))
                 .collect())
         }
-        async fn session_channels(
+        async fn session_routes(
             &self,
             session_ids: &[SessionId],
-        ) -> std::result::Result<Vec<(SessionId, String)>, baybo_store::StorageError> {
+        ) -> std::result::Result<
+            Vec<(SessionId, ChannelType, TriggerKind)>,
+            baybo_store::StorageError,
+        > {
             let sessions = self.sessions.lock();
             Ok(session_ids
                 .iter()
                 .filter_map(|id| {
                     sessions
                         .get(id)
-                        .map(|s| (id.clone(), s.channel.as_str().to_string()))
+                        .map(|s| (id.clone(), s.channel.clone(), s.trigger.kind()))
                 })
                 .collect())
         }
