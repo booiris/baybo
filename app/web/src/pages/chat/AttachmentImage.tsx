@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { RiImageLine, RiLoader4Line } from 'react-icons/ri';
 
+import { useAttachmentUrl } from '../../api/blobs';
 import { ImageLightbox } from './ImageLightbox';
 
 // Renders a blob-backed image attachment. `<img>` can't carry the
@@ -21,35 +22,8 @@ export function AttachmentImage({
   baseUrl: string;
   adminToken: string | null;
 }) {
-  const [url, setUrl] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
-  const [viewing, setViewing] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
-    let objectUrl: string | null = null;
-    // A refetch (the admin token landing, a different blob) revokes the URL the
-    // viewer is showing — close it rather than leave a broken image full-screen.
-    setViewing(false);
-    void (async () => {
-      try {
-        const base = (baseUrl || '').replace(/\/+$/, '');
-        const res = await fetch(`${base}/v1/blobs/${encodeURIComponent(blobId)}`, {
-          headers: { Authorization: `Bearer ${adminToken ?? ''}` },
-        });
-        if (!res.ok) throw new Error(`blob ${res.status}`);
-        const blob = await res.blob();
-        if (cancelled) return;
-        objectUrl = URL.createObjectURL(blob);
-        setUrl(objectUrl);
-      } catch {
-        if (!cancelled) setFailed(true);
-      }
-    })();
-    return () => {
-      cancelled = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [blobId, baseUrl, adminToken]);
+  const { url, failed } = useAttachmentUrl(blobId, baseUrl, adminToken);
+  const [viewing, setViewing] = useState<string | null>(null);
 
   if (failed) {
     return (
@@ -59,7 +33,7 @@ export function AttachmentImage({
       </span>
     );
   }
-  if (!url) {
+  if (url === null) {
     return (
       <div className="flex items-center justify-center h-24 w-24 bg-canvas border border-line rounded-md">
         <RiLoader4Line className="text-lg animate-spin text-ink-soft" />
@@ -70,7 +44,7 @@ export function AttachmentImage({
     <>
       <button
         type="button"
-        onClick={() => setViewing(true)}
+        onClick={() => setViewing(url)}
         title={`View ${alt}`}
         className="block p-0 border-0 bg-transparent rounded-md cursor-zoom-in max-w-full"
       >
@@ -80,7 +54,7 @@ export function AttachmentImage({
           className="max-h-48 max-w-full rounded-md border border-line object-contain"
         />
       </button>
-      {viewing ? <ImageLightbox url={url} alt={alt} onClose={() => setViewing(false)} /> : null}
+      {viewing === url ? <ImageLightbox url={url} alt={alt} onClose={() => setViewing(null)} /> : null}
     </>
   );
 }

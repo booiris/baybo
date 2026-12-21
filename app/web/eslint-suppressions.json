@@ -37,14 +37,6 @@
       "count": 81
     }
   },
-  "src/pages/chat/AttachmentImage.tsx": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 2
-    },
-    "@typescript-eslint/strict-boolean-expressions": {
-      "count": 2
-    }
-  },
   "src/pages/chat/FolderContextMenu.tsx": {
     "@typescript-eslint/strict-boolean-expressions": {
       "count": 1

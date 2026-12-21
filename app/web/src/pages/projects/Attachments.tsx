@@ -4,7 +4,8 @@ import { RiAttachment2, RiCloseLine, RiDownloadLine, RiFileLine, RiLoader4Line }
 
 import { useAuth } from '../../api/auth';
 import { downloadBlob, uploadBlob, useBlobUrl } from '../../api/blobs';
-import { AttachmentImage } from '../chat/AttachmentImage';
+import { StoredAttachment } from '../chat/AttachmentList';
+import { AttachmentMedia, mediaKind } from '../chat/AttachmentMedia';
 import { ImageLightbox } from '../chat/ImageLightbox';
 import type { components } from '../../api/schema';
 
@@ -20,7 +21,7 @@ export type IssueAttachmentRequest = components['schemas']['IssueAttachmentReque
 /// direction for a duplicate to fail in.
 export const MAX_ISSUE_ATTACHMENTS = 16;
 
-/// Whether a file is one the dashboard can draw rather than only name.
+/// Whether a file needs a thumbnail in the upload tray.
 ///
 /// Derived from the mime on this side of the wire; the server does the same
 /// derivation on its own side for the model's content blocks. Two readings
@@ -62,10 +63,7 @@ export type DraftAttachment = {
   size: number;
   status: 'uploading' | 'ready' | 'error';
   blobId?: string;
-  /// Object URL of the **local** file, for an image the operator just picked
-  /// — so the thumbnail is on screen before the upload is, which is what
-  /// chat's composer does. Absent for a file adopted from the card, which
-  /// has no local `File` to point at and is fetched by blob id instead.
+  /// A newly picked image or recording can preview directly from the local file.
   previewUrl?: string;
 };
 
@@ -111,7 +109,9 @@ export function useAttachmentDraft(projectId: string) {
       for (const file of files.slice(0, Math.max(room, 0))) {
         const localId = `a${String(nextLocalId++)}`;
         const mimeType = file.type || 'application/octet-stream';
-        const previewUrl = isImage(mimeType) ? URL.createObjectURL(file) : undefined;
+        const previewUrl = isImage(mimeType) || mediaKind(mimeType) !== null
+          ? URL.createObjectURL(file)
+          : undefined;
         setAttachments((prev) => [
           ...prev,
           {
@@ -311,6 +311,9 @@ function TrayChip({
   const [viewing, setViewing] = useState(false);
   const name = draftName(a);
   const drawable = isImage(a.mimeType);
+  const kind = mediaKind(a.mimeType);
+  const { blobId } = a;
+  const playable = kind !== null && a.status === 'ready' && blobId !== undefined;
   // A freshly picked file already has a local URL; one adopted from the card
   // has only a blob id and must be fetched. `useBlobUrl` no-ops on null.
   const fetched = useBlobUrl(
@@ -328,7 +331,7 @@ function TrayChip({
         onRemove(a.localId);
       }}
       className={
-        drawable
+        drawable || playable
           ? 'absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-line bg-surface text-ink hover:bg-err hover:text-white'
           : 'shrink-0 text-ink-soft hover:text-err'
       }
@@ -336,6 +339,23 @@ function TrayChip({
       <RiCloseLine className={drawable ? 'text-[11px]' : 'text-sm'} />
     </button>
   );
+
+  if (playable) {
+    return (
+      <div className="relative max-w-full">
+        <AttachmentMedia
+          kind={kind}
+          blobId={blobId}
+          mimeType={a.mimeType}
+          name={name}
+          previewUrl={a.previewUrl}
+          baseUrl={baseUrl}
+          adminToken={token}
+        />
+        {remove}
+      </div>
+    );
+  }
 
   if (drawable) {
     return (
@@ -437,39 +457,24 @@ export function AttachmentTray({
   );
 }
 
-/// Stored files, as a reader sees them: images drawn, everything else a chip
-/// that downloads.
 export function AttachmentList({ attachments }: { attachments: IssueAttachment[] }) {
   const { baseUrl, token } = useAuth();
   if (attachments.length === 0) return null;
   return (
-    <div className="flex flex-wrap gap-2">
-      {attachments.map((a) => {
-        const name = attachmentName(a);
-        return isImage(a.mime_type) ? (
-          <AttachmentImage
-            key={a.blob_id}
-            blobId={a.blob_id}
-            alt={name}
-            baseUrl={baseUrl}
-            adminToken={token}
-          />
-        ) : (
-          <button
-            key={a.blob_id}
-            type="button"
-            title={`${name} · ${a.mime_type} · ${humanSize(a.size)} — click to download`}
-            onClick={() => {
-              void downloadBlob(baseUrl, a.blob_id, token, name);
-            }}
-            className={`${CHIP} hover:bg-brand`}
-          >
-            <RiFileLine className="text-sm shrink-0" />
-            <span className="truncate">{name}</span>
-            <RiDownloadLine className="text-sm shrink-0 text-ink-soft" />
-          </button>
-        );
-      })}
+    <div className="flex flex-wrap items-start gap-2">
+      {attachments.map((a) => (
+        <StoredAttachment
+          key={a.blob_id}
+          blobId={a.blob_id}
+          kind={isImage(a.mime_type) ? 'image' : 'file'}
+          mimeType={a.mime_type}
+          name={attachmentName(a)}
+          sizeLabel={humanSize(a.size)}
+          chipClassName={`${CHIP} hover:bg-brand`}
+          baseUrl={baseUrl}
+          adminToken={token}
+        />
+      ))}
     </div>
   );
 }

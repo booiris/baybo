@@ -368,6 +368,12 @@ The upload path flipped the gateway's receive-only posture (`authorize_upload` n
 The companion is a SwiftUI app (`app/ios/`): a Rust FFI core (`app/ios/ffi/`) that runs the
 Noise IK **initiator**, and a native Swift UI.
 
+Visible video tiles request `GET /v1/blobs/{id}/poster` over authenticated
+direct HTTP or a one-shot blob leg. The Rust core validates the response
+length and JPEG markers and caches the image as `<digest>.poster.jpg` in
+the active gateway's cache. A poster hit leaves the original file and its
+resume offset untouched. Tapping download starts the ordinary blob transfer.
+
 - **Rust core** (`app/ios/ffi/src/relay/blob.rs`): a blob-leg client that dials
   `/content/join` with `x-relay-leg-class: blob`, runs the Noise IK initiator and the API
   tunnel protocol, writes response `Body` chunks to a temp file at `offset`, verifies

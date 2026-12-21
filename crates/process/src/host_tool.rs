@@ -51,6 +51,10 @@ impl HostTool {
         Self::resolve("bun", BUN_BINARY_ENV)
     }
 
+    pub fn ffmpeg() -> Self {
+        Self::resolve("ffmpeg", "BAYBO_FFMPEG_BIN")
+    }
+
     pub fn node() -> Self {
         Self::resolve("node", NODE_BINARY_ENV)
     }

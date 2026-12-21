@@ -348,6 +348,10 @@ impl<F: TunnelFrames> LegIo<F> {
                             body.len()
                         )));
                     }
+                    let next = offset.saturating_add(data.len() as u64);
+                    if body_len.is_some_and(|len| next > len || (last && next != len)) {
+                        return Err(LegError::dead("response body length mismatch"));
+                    }
                     body.extend(data);
                     if last {
                         return Ok(body);

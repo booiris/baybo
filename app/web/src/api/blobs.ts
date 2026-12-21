@@ -1,11 +1,62 @@
 import { useEffect, useState } from 'react';
 
-/// Blobs an `<img>` cannot fetch for itself.
-///
-/// `GET /v1/blobs/{id}` is bearer-gated and an `<img src>` carries no
-/// Authorization header, so the bytes are fetched here and handed over as an
-/// object URL.
-///
+export async function fetchBlob(
+  baseUrl: string,
+  blobId: string,
+  token: string | null,
+  signal?: AbortSignal,
+  resource: 'original' | 'poster' = 'original',
+): Promise<Blob> {
+  const base = baseUrl.replace(/\/+$/, '');
+  const suffix = resource === 'poster' ? '/poster' : '';
+  const res = await fetch(`${base}/v1/blobs/${encodeURIComponent(blobId)}${suffix}`, {
+    headers: { Authorization: `Bearer ${token ?? ''}` },
+    signal,
+  });
+  if (!res.ok) throw new Error(`blob ${res.status}`);
+  if (resource === 'poster' && res.headers.get('content-type') !== 'image/jpeg') {
+    throw new Error('Invalid video poster');
+  }
+  return res.blob();
+}
+
+// Attachment URLs belong to the mounted preview. Videos can be large enough
+// that retaining them in the page-wide avatar cache would exhaust the tab.
+export function useAttachmentUrl(
+  blobId: string | null,
+  baseUrl: string,
+  token: string | null,
+  { mimeType, resource }: { mimeType?: string; resource?: 'original' | 'poster' } = {},
+) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setUrl(null);
+    setFailed(false);
+    if (blobId === null) return;
+    const controller = new AbortController();
+    let owned: string | undefined;
+    void fetchBlob(baseUrl, blobId, token, controller.signal, resource).then(
+      (blob) => {
+        if (controller.signal.aborted) return;
+        const media = mimeType !== undefined && blob.type !== mimeType
+          ? blob.slice(0, blob.size, mimeType)
+          : blob;
+        owned = URL.createObjectURL(media);
+        setUrl(owned);
+      },
+      () => {
+        if (!controller.signal.aborted) setFailed(true);
+      },
+    );
+    return () => {
+      controller.abort();
+      if (owned !== undefined) URL.revokeObjectURL(owned);
+    };
+  }, [baseUrl, blobId, token, mimeType, resource]);
+  return { url, failed };
+}
+
 /// The URLs are cached for the life of the page and never revoked. One
 /// avatar is drawn on every card its owner holds, on every comment it wrote
 /// and again in the roster; revoking on unmount would refetch the same bytes
@@ -26,13 +77,7 @@ export async function blobObjectUrl(
   const key = `${base}|${blobId}`;
   const already = loaded.get(key);
   if (already !== undefined) return already;
-  const pending = (async () => {
-    const res = await fetch(`${base}/v1/blobs/${encodeURIComponent(blobId)}`, {
-      headers: { Authorization: `Bearer ${token ?? ''}` },
-    });
-    if (!res.ok) throw new Error(`blob ${res.status}`);
-    return URL.createObjectURL(await res.blob());
-  })();
+  const pending = fetchBlob(base, blobId, token).then((blob) => URL.createObjectURL(blob));
   loaded.set(key, pending);
   void pending.catch(() => loaded.delete(key));
   return pending;
@@ -73,27 +118,15 @@ export async function uploadBlob(
 
 /// Save a blob to disk under a real name.
 ///
-/// The counterpart every non-image attachment needs and the dashboard has
-/// never had: `GET /v1/blobs/{id}` is bearer-gated, so an `<a href>` to it
-/// downloads a 401 page. The bytes come through the same authenticated
-/// fetch the thumbnails use, then a synthetic anchor carries the filename.
+/// The blob endpoint requires a bearer even for downloads, so a plain link
+/// to the gateway would download a 401 response.
 export async function downloadBlob(
   baseUrl: string,
   blobId: string,
   token: string | null,
   filename: string,
 ): Promise<void> {
-  // Its own fetch, deliberately **not** `blobObjectUrl`: that map is a cache
-  // for pictures the page keeps re-drawing, and it neither evicts nor revokes.
-  // This path is reached only for a file the page will never draw — an image
-  // gets a thumbnail, not a download chip — so routing through it would pin a
-  // 50 MB log in the tab for the rest of the session to serve one click.
-  const base = (baseUrl || '').replace(/\/+$/, '');
-  const res = await fetch(`${base}/v1/blobs/${encodeURIComponent(blobId)}`, {
-    headers: { Authorization: `Bearer ${token ?? ''}` },
-  });
-  if (!res.ok) throw new Error(`blob ${String(res.status)}`);
-  const url = URL.createObjectURL(await res.blob());
+  const url = URL.createObjectURL(await fetchBlob(baseUrl, blobId, token));
   const link = document.createElement('a');
   link.href = url;
   link.download = filename;
