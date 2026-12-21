@@ -229,6 +229,10 @@ function revealAfterRetarget(): void {
   document.documentElement.classList.remove(RETARGET_VEIL_CLASS);
 }
 
+export function isRetargeting(): boolean {
+  return document.documentElement.classList.contains(RETARGET_VEIL_CLASS);
+}
+
 export function revealTranscript(sessionId: string | undefined, align: () => boolean): (() => void) | undefined {
   const html = document.documentElement;
   const current = () => sessionId === undefined || initPayload?.sessionId === sessionId;
@@ -239,7 +243,7 @@ export function revealTranscript(sessionId: string | undefined, align: () => boo
   };
   if (!current()) return;
   align();
-  if (!html.classList.contains(RETARGET_VEIL_CLASS)) {
+  if (!isRetargeting()) {
     reveal();
     return;
   }
@@ -250,7 +254,7 @@ export function revealTranscript(sessionId: string | undefined, align: () => boo
   const settle = () => {
     if (!current()) return;
     const aligned = align();
-    if ((lastFrameAligned && aligned) || !html.classList.contains(RETARGET_VEIL_CLASS)) {
+    if ((lastFrameAligned && aligned) || !isRetargeting()) {
       reveal();
       return;
     }
