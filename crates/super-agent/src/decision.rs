@@ -113,6 +113,9 @@ fn evaluate(
     let report = match execution {
         Execution::InvalidReport => return failed(Failure::InvalidReport),
         Execution::UncertainEffects => return ask(Question::VerifyEffects),
+        Execution::RetrySafe if row.effect_turn == Some(active.turn_id) => {
+            return ask(Question::VerifyEffects);
+        }
         Execution::RetrySafe => {
             if row.retries >= spec.retry_limit {
                 return failed(Failure::RetryLimit);

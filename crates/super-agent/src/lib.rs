@@ -127,6 +127,7 @@ impl SuperAgentManager {
                 session_id: SessionId::new_worker(),
                 remaining: spec.attempt_limit,
                 retries: 0,
+                effect_turn: None,
                 state: WorkState::Queued { retry_at: now },
             };
             if self
@@ -305,8 +306,8 @@ impl SuperAgentManager {
         current: &Grant,
         now: DateTime<Utc>,
     ) -> Result<ExecutionRequest> {
-        let row = self.row(id).await?;
-        if !matches!(row.state, WorkState::Running {active} if active == attempt) {
+        let (row, active) = self.running(id).await?;
+        if active != attempt {
             return Err(Error::StaleAttempt);
         }
         if !authorized(&row.spec.grant, current, now) {
@@ -370,16 +371,6 @@ impl SuperAgentManager {
         current: &Grant,
         now: DateTime<Utc>,
     ) -> Result<Settlement> {
-        let execution = if execution == Execution::RetrySafe
-            && self
-                .store
-                .has_effect(&self.scope, id, attempt.turn_id)
-                .await?
-        {
-            Execution::UncertainEffects
-        } else {
-            execution
-        };
         self.finish(id, attempt, Some((&execution, current)), now)
             .await
     }

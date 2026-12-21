@@ -287,6 +287,17 @@ impl Fixture {
         self.worker_with(Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })))
     }
 
+    async fn has_effect(&self, request: &ExecutionRequest) -> bool {
+        self.store
+            .work
+            .load(&EventScope(OWNER.into()), request.work_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .effect_turn
+            == Some(request.attempt.turn_id)
+    }
+
     async fn source(&self) -> EventId {
         let key = WorkId::new().to_string();
         self.store
@@ -968,13 +979,7 @@ async fn ordinary_agent_and_unrestricted_worker_read_edit_test_and_revise() {
     };
     assert_eq!(names(0), names(6));
     assert!(names(6).iter().any(|t| t == "Bash"));
-    assert!(
-        db.store
-            .work
-            .has_effect(&EventScope(OWNER.into()), req.work_id, req.attempt.turn_id)
-            .await
-            .unwrap()
-    );
+    assert!(db.has_effect(&req).await);
 }
 
 #[tokio::test]
@@ -1043,13 +1048,7 @@ async fn scoped_read_pins_the_file_and_denies_other_adapters_even_with_free_perm
             "{tool}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "allowed-contents");
-        assert!(
-            !db.store
-                .work
-                .has_effect(&EventScope(OWNER.into()), req.work_id, req.attempt.turn_id)
-                .await
-                .unwrap()
-        );
+        assert!(!db.has_effect(&req).await);
     }
 }
 
@@ -1084,14 +1083,7 @@ async fn replacing_read_by_name_does_not_grant_the_adapter_scoped_access() {
             worker.settle(&req, WAIT).await.unwrap(),
             Some(Settlement::Applied(decision))
         );
-        assert_eq!(
-            db.store
-                .work
-                .has_effect(&EventScope(OWNER.into()), req.work_id, req.attempt.turn_id)
-                .await
-                .unwrap(),
-            access == WorkAccess::Inherit
-        );
+        assert_eq!(db.has_effect(&req).await, access == WorkAccess::Inherit);
     }
 }
 
@@ -1137,6 +1129,18 @@ async fn failed_turn_reopens_for_verification_after_write_but_retries_after_nati
         db.stub
             .push_response_err(baybo_llm::LlmError::Auth("interrupted".into()));
         assert!(worker.deliver(&req).await.is_err());
+        assert!(
+            matches!(
+                db.turns
+                    .get(&req.attempt.turn_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                baybo_turn::TurnStatus::Failed(_)
+            ),
+            "cleanup must preserve the provider failure"
+        );
         if effect {
             assert_eq!(std::fs::read_to_string(file).unwrap(), "written once");
         }

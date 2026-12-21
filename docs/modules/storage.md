@@ -496,7 +496,10 @@ databases create the table on open. No session or Work rows are rewritten.
 The nullable `effect_turn` marks the latest attempt to cross an effectful
 adapter boundary. A conditional write requires that exact Running Turn.
 A crash after marking and before execution therefore requires verification
-too. This field holds current retry evidence and adds no attempt history.
+too. `WorkStore::load` reads `WorkRow.effect_turn` in the same join as the
+grant. Ending an attempt compares both the Work version and this marker.
+An intervening first effect makes the settlement stale and leaves the event
+log untouched. This field holds current retry evidence and adds no attempt history.
 
 [`SqliteWorkStore`](../../crates/storage/src/sqlite/super_agent.rs) implements
 [`WorkStore`](../../crates/store/src/work.rs) for [Super Agent](super-agent.md).

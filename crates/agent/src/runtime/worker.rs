@@ -12,8 +12,8 @@ use baybo_model::{
     WorkId,
 };
 use baybo_super_agent::{
-    ExecutionRequest, Grant, OUTPUT_VERSION, Outcome, REPORT_VERSION, Settlement,
-    SuperAgentManager, Verification, WorkAccess, WorkState, WorkerOutput, WorkerReport,
+    ExecutionRequest, Grant, Settlement, SuperAgentManager, Verification, WorkAccess, WorkState,
+    WorkerOutput,
 };
 use baybo_trace::SpanRecorder;
 use baybo_turn::{CancelReason, TurnCancellationGuard, TurnIdle, TurnLifecycle, TurnOutput};
@@ -75,17 +75,38 @@ pub struct Worker {
 // Transfer the reservation only after the last root future is dropped.
 // No task may add a new child after its own tracker entry is released.
 struct OwnedTasks {
-    cancel: CancellationToken,
-    tasks: TaskTracker,
+    execution: Arc<Execution>,
     reservation: Option<TurnCancellationGuard>,
+}
+
+impl OwnedTasks {
+    fn new(
+        config: &Arc<WorkerConfig>,
+        request: &ExecutionRequest,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            execution: Arc::new(Execution {
+                config: config.clone(),
+                request: request.clone(),
+                cancel,
+                tasks: TaskTracker::new(),
+                results: Mutex::default(),
+                remaining: AtomicU32::new(request.call_limit.get()),
+                blocked: AtomicBool::new(false),
+            }),
+            reservation: Some(config.turns.retain_execution(request.attempt.turn_id)),
+        }
+    }
 }
 
 impl Drop for OwnedTasks {
     fn drop(&mut self) {
-        self.cancel.cancel();
-        self.tasks.close();
-        if !self.tasks.is_empty() && self.reservation.is_some() {
-            let tasks = self.tasks.clone();
+        self.execution.cancel.cancel();
+        let tasks = &self.execution.tasks;
+        tasks.close();
+        if !tasks.is_empty() {
+            let tasks = tasks.clone();
             let reservation = self.reservation.take();
             tokio::spawn(async move {
                 tasks.wait().await;
@@ -162,7 +183,7 @@ impl Execution {
     }
 
     pub fn matches(&self, trigger: &TriggerSource) -> bool {
-        matches!(trigger, TriggerSource::SuperAgentWork { work_id } if *work_id == self.request.work_id)
+        trigger.work_id() == Some(self.request.work_id)
     }
 
     fn authorized(&self) -> bool {
@@ -176,15 +197,8 @@ impl Execution {
 
     pub async fn check(&self) -> Result<()> {
         ensure!(self.authorized(), "worker access denied");
-        ensure!(
-            self.config
-                .manager
-                .running_request(self.request.work_id)
-                .await?
-                == self.request
-                && self.authorized(),
-            "worker access denied"
-        );
+        self.config.manager.check_running(&self.request).await?;
+        ensure!(self.authorized(), "worker access denied");
         Ok(())
     }
 
@@ -280,35 +294,14 @@ impl Execution {
     }
 
     pub fn instructions(&self) -> Result<String> {
-        Ok(INSTRUCTIONS.replace("{{template}}", &serde_json::to_string(&self.template())?))
-    }
-
-    fn template(&self) -> WorkerOutput {
-        let request = &self.request;
-        WorkerOutput {
-            version: OUTPUT_VERSION,
-            report: WorkerReport {
-                version: REPORT_VERSION,
-                work_id: request.work_id,
-                session_id: request.session_id.clone(),
-                attempt: request.attempt,
-                grant_revision: request.grant.revision,
-                outcome: Outcome::Ready {
-                    result: request.attempt.turn_id,
-                    deliverable: request.required,
-                },
-            },
-            body: Some(String::new()),
-        }
+        let template = WorkerOutput::template(&self.request);
+        Ok(INSTRUCTIONS.replace("{{template}}", &serde_json::to_string(&template)?))
     }
 
     pub async fn validate(&self, content: &[ContentBlock]) -> Result<Option<WorkerOutput>> {
         self.check().await?;
         if self.blocked() {
-            let mut output = self.template();
-            output.report.outcome = Outcome::Blocked { missing: None };
-            output.body = None;
-            return Ok(Some(output));
+            return Ok(Some(WorkerOutput::blocked(&self.request)));
         }
         if content
             .iter()
@@ -367,30 +360,22 @@ impl Worker {
             );
         }
         let token = CancellationToken::new();
-        let execution = Arc::new(Execution {
-            config: self.config.clone(),
-            request: request.clone(),
-            cancel: token.clone(),
-            tasks: TaskTracker::new(),
-            results: Mutex::default(),
-            remaining: AtomicU32::new(request.call_limit.get()),
-            blocked: AtomicBool::new(false),
-        });
-        let mut owned = OwnedTasks {
-            cancel: token.clone(),
-            tasks: execution.tasks.clone(),
-            reservation: None,
-        };
+        // Drop the task owner only after the Turn has classified its exit.
+        // Earlier cleanup would turn a provider failure into a cancellation.
+        let mut owned = None;
         let run = scope::with_turn_id(&self.config.turns, id, token.clone(), spec, |_| async {
-            owned.reservation = Some(self.config.turns.retain_execution(id));
-            execution
-                .while_authorized(Box::pin(self.execute(&execution)))
+            let execution = &owned
+                .insert(OwnedTasks::new(&self.config, request, token))
+                .execution;
+            let (output, write) = execution
+                .while_authorized(Box::pin(self.execute(execution)))
                 .await?
-                .map_err(|_| anyhow!("worker execution failed"))
+                .map_err(|_| anyhow!("worker execution failed"))?;
+            Ok((output, (execution, write)))
         })
         .await?;
         Ok(match run {
-            TurnRun::Executed(write) => {
+            TurnRun::Executed((execution, write)) => {
                 if let Some(write) = write
                     && execution.check().await.is_ok()
                 {

@@ -211,6 +211,8 @@ pub struct WorkRow {
     pub session_id: SessionId,
     pub remaining: u32,
     pub retries: u8,
+    /// Last effectful Turn observed at load. End must compare it along with the version.
+    pub effect_turn: Option<TurnId>,
     pub state: WorkState,
 }
 
@@ -246,13 +248,6 @@ pub trait WorkStore: Send + Sync {
         id: WorkId,
         turn: TurnId,
     ) -> Result<bool, StorageError>;
-    async fn has_effect(
-        &self,
-        scope: &EventScope,
-        id: WorkId,
-        turn: TurnId,
-    ) -> Result<bool, StorageError>;
-
     async fn candidates(
         &self,
         scope: &EventScope,

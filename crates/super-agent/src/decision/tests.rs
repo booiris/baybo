@@ -50,6 +50,7 @@ fn running() -> (WorkRow, WorkerReport) {
         session_id: report.session_id.clone(),
         remaining: 1,
         retries: 0,
+        effect_turn: None,
         state: WorkState::Running { active: attempt },
     };
     (row, report)

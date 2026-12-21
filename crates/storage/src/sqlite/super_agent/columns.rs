@@ -58,6 +58,10 @@ pub(super) const WORK: RowDecoder<WorkRow> = RowDecoder {
             session_id: SessionId::from(row.get_ref("session_id")?.as_str()?),
             remaining: row.get("remaining")?,
             retries: row.get("retries")?,
+            effect_turn: row
+                .get::<_, Option<String>>("effect_turn")?
+                .map(|id| id.parse())
+                .transpose()?,
             state: read_state(row, consumed_seq)?,
         })
     },
@@ -273,6 +277,8 @@ pub(super) fn end_attempt(
            WHERE scope=:scope AND work_id=:id AND version=:version-1
              AND attempt_id=:attempt AND turn_id=:turn
              AND consumed_seq=:after_seq AND through_seq=:through
+             AND (SELECT effect_turn FROM work_agent_scopes
+                  WHERE scope=:scope AND work_id=:id) IS :effect_turn
              AND (state='Stopping')=(:state='Cancelled')"#,
         named_params! {
             ":scope": row.scope.0,
@@ -289,6 +295,7 @@ pub(super) fn end_attempt(
             ":failure": state.failure,
             ":attempt": attempt.attempt_id.to_string(),
             ":turn": attempt.turn_id.to_string(),
+            ":effect_turn": row.effect_turn.map(|id| id.to_string()),
             ":after_seq": i64::try_from(attempt.after_seq)?,
             ":through": i64::try_from(attempt.through_seq)?,
         },

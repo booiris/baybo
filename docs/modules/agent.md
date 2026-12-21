@@ -29,6 +29,8 @@ agent/src/
 ├── external_agent/           # claude / codex CLI subagents + version probe
 ├── runtime/                  # per-turn execution core
 │   ├── agent_loop.rs         # AgentLoop, AgentLoopConfig
+│   ├── execution.rs          # execution context shared with native children and Jobs
+│   ├── worker.rs             # claim delivery, owned tasks and result recovery
 │   ├── tool_executor.rs      # ToolExecutor + approval gate; wires virtual-file providers into ToolContext
 │   ├── virtual_read.rs       # SessionTranscriptReader: VirtualReadResolver serving the transcript (ReadTool consults it)
 │   ├── compression.rs        # compaction LLM call: step/span, cost, retry
@@ -131,8 +133,10 @@ it only after Turn completion wins the cancellation race.
 ### Native Worker
 
 [Worker](../../crates/agent/src/runtime/worker.rs) admits a [frozen claim](super-agent.md#native-execution-and-step-06-handoff)
-through `with_turn_id`. Only the insert winner opens the Work session. The
-[Worker entry point](../../crates/agent/src/runtime/agent_loop/worker.rs) calls
+through `with_turn_id`. Only the insert winner creates the task tracker,
+call counter and execution reservation or opens the Work session. The owner
+outlives Turn settlement so cleanup cannot reclassify a provider failure as
+cancellation. The [Worker entry point](../../crates/agent/src/runtime/agent_loop/worker.rs) calls
 the same `AgentLoop::run_inner` as Chat. This preserves model resolution,
 recovery, iteration limits, compaction and the ordinary ToolExecutor.
 The root has no Chat mailbox. Chat cannot open it or submit a Worker input.
@@ -159,7 +163,9 @@ Home delivery, titles, push and progress narration stay separate.
 The execution scope carries the frozen authority, live policy lookup,
 cancellation token, shared call counter and owned tasks. Recheck authority at
 material and context boundaries, model binding and invocation, execution of
-the resolved tool, result persistence and retrieval. Revocation interrupts
+the resolved tool, result persistence and retrieval. During execution,
+`check_running` checks the current Work row against the admitted claim.
+The immutable input batch stays in memory through these checks. Revocation interrupts
 ongoing work. The additional LLM guard follows the bound client into tool
 tasks. Native children enter the same scope. Every provider call still
 passes the ordinary CostManager gate, including retries and compression.

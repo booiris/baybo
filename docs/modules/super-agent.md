@@ -81,7 +81,12 @@ and the **same** process-wide Turn lifecycle, including the cancellation registr
    authorized run before returning a summary.
 2. Pass the unmodified `claim` result to `deliver`. Its `turn_spec()` freezes
    every field, including ordered input references. A forged request cannot
-   reserve a fresh ID. `Executed` means the terminal write won. `Active` only
+   reserve a fresh ID. Admission reconstructs the batch and verification
+   reference from the event log. During execution `check_running` reads only the
+   current row and compares the attempt, session, goal, deliverable, grant and
+   call limit. Later assignments leave that attempt valid. This check assumes
+   the original request already passed admission.
+   `Executed` means the terminal write won. `Active` only
    identifies a nonterminal row. Never infer liveness or allocate another
    attempt from that answer. `Terminal` does no work. On error inspect the
    original Turn ID, since a write can outlive its response.
@@ -94,6 +99,8 @@ and the **same** process-wide Turn lifecycle, including the cancellation registr
    A failed or interrupted Turn with this marker requires verification.
    The native Read adapter needs no marker. Unknown adapters are treated
    conservatively. Even an explicit RetrySafe settlement checks the marker.
+   If a concurrent adapter marks the Turn after that read, the conditional
+   settlement fails and the manager repeats the decision with fresh evidence.
 4. Call `result(id)` only for the winning Done result. It checks the current
    grant, decision, original claim, full spec and product again. No read calls
    the model. Home must independently verify the recipient and delivery version.
@@ -109,6 +116,9 @@ cancellation, repeat the matching cancellation on the owning lifecycle to
 signal the live scope. Confirm exit there before releasing the slot.
 
 `TurnOutput::Structured.value` stores a strict version 1 `WorkerOutput`.
+`WorkerOutput::template` and `WorkerOutput::blocked` bind the same claim
+identity and versions used for validation and recovery. The template's
+empty body cannot pass as a finished result.
 Its `report` is a strict `WorkerReport` and its sibling `body` contains
 nonblank sanitized text exclusively for Ready. The attempted Work, session,
 range, grant revision, result Turn and requested type must agree. A malformed

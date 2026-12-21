@@ -1,12 +1,13 @@
 use baybo_model::WorkId;
+use baybo_store::work::WorkRow;
 use baybo_turn::{Turn, TurnInput, TurnOutput, TurnStatus};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::decision::authorized;
 use crate::{
-    Decision, Error, Execution, ExecutionRequest, Grant, Outcome, Result, Settlement,
-    SuperAgentManager, Verification, WorkState, WorkerReport,
+    Attempt, Decision, Error, Execution, ExecutionRequest, Grant, Outcome, REPORT_VERSION, Result,
+    Settlement, SuperAgentManager, Verification, WorkState, WorkerReport,
 };
 
 pub const OUTPUT_VERSION: u32 = 1;
@@ -21,6 +22,37 @@ pub struct WorkerOutput {
 }
 
 impl WorkerOutput {
+    fn for_request(request: &ExecutionRequest, outcome: Outcome, body: Option<String>) -> Self {
+        Self {
+            version: OUTPUT_VERSION,
+            report: WorkerReport {
+                version: REPORT_VERSION,
+                work_id: request.work_id,
+                session_id: request.session_id.clone(),
+                attempt: request.attempt,
+                grant_revision: request.grant.revision,
+                outcome,
+            },
+            body,
+        }
+    }
+
+    /// The empty placeholder must be filled before this can pass validation.
+    pub fn template(request: &ExecutionRequest) -> Self {
+        Self::for_request(
+            request,
+            Outcome::Ready {
+                result: request.attempt.turn_id,
+                deliverable: request.required,
+            },
+            Some(String::new()),
+        )
+    }
+
+    pub fn blocked(request: &ExecutionRequest) -> Self {
+        Self::for_request(request, Outcome::Blocked { missing: None }, None)
+    }
+
     /// Only the trusted reader can produce this outcome. It is outside the
     /// model report schema so a model cannot classify its own effects.
     pub fn unresolved_verification(verification: &Verification) -> serde_json::Value {
@@ -52,14 +84,35 @@ impl WorkerOutput {
 }
 
 impl SuperAgentManager {
-    /// Recover a frozen identity even if authorization has expired. This alone
-    /// never permits reading materials or invoking the model.
-    pub async fn running_request(&self, id: WorkId) -> Result<ExecutionRequest> {
+    pub(super) async fn running(&self, id: WorkId) -> Result<(WorkRow, Attempt)> {
         let row = self.row(id).await?;
         let WorkState::Running { active } = row.state else {
             return Err(Error::StaleAttempt);
         };
+        Ok((row, active))
+    }
+
+    /// Recover a frozen identity even if authorization has expired. This alone
+    /// never permits reading materials or invoking the model.
+    pub async fn running_request(&self, id: WorkId) -> Result<ExecutionRequest> {
+        let (row, active) = self.running(id).await?;
         self.request(&row, active).await
+    }
+
+    /// Recheck an already admitted request against current state. Only admission
+    /// and recovery need to reconstruct its immutable input range from the log.
+    pub async fn check_running(&self, request: &ExecutionRequest) -> Result<()> {
+        let (row, active) = self.running(request.work_id).await?;
+        if active != request.attempt
+            || row.session_id != request.session_id
+            || row.spec.grant != request.grant
+            || row.spec.goal != request.goal
+            || row.spec.required != request.required
+            || row.spec.calls_per_attempt != request.call_limit
+        {
+            return Err(Error::StaleAttempt);
+        }
+        Ok(())
     }
 
     /// Fence the attempt before crossing an effectful adapter boundary.
