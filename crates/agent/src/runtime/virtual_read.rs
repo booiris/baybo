@@ -66,8 +66,9 @@ impl SessionTranscript for crate::SessionManager {
 /// hands out so a recurring pass over a long-lived conversation renders only
 /// what is new to it. See [`Self::named_session`].
 ///
-/// The session manager excludes Worker roots, including compacted rows.
-/// Ordinary transcripts remain shared within the single-owner installation.
+/// Ordinary sessions share transcripts within the single-owner installation
+/// and cannot read Worker sessions. Under `Inherit`, a Worker can recover
+/// compacted rows from its own session only.
 pub struct SessionTranscriptReader {
     transcript: Arc<dyn SessionTranscript>,
     workspace: WorkspacePaths,

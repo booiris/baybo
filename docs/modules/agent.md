@@ -113,6 +113,12 @@ through `with_turn_id`. Only the insert winner opens the Work session. The
 the same `AgentLoop::run_inner` as Chat. This preserves model resolution,
 recovery, iteration limits, compaction and the ordinary ToolExecutor.
 The root has no Chat mailbox. Chat cannot open it or submit a Worker input.
+Chat `/stop` bypasses ordinary session creation and can reach active Turns
+and background jobs directly. The router checks `ensure_not_worker` before
+touching either or writing control events. For a running Work,
+[`Worker::stop`](super-agent.md#native-execution-and-step-06-handoff)
+records `Stopping` before cancellation and waits for confirmed exit before
+releasing the execution slot.
 
 The bounded brief contains verification evidence first, then the goal,
 ordered inputs and any granted project summary. Read the verification
@@ -273,19 +279,20 @@ Cron jobs flow through the Actor model and observability chain: `CronScheduler` 
 
 ### Background jobs
 
-Whether a turn may **create** background work — a `Bash` command that converts to background on timeout, or a subagent that converts (or is dispatched with `background=true`) instead of blocking — is `Session::can_host_background_jobs`, fixed for the session's life. A background result is delivered by an autonomous notification turn, so the session has to be a live, registered conversation the user can open:
+`Session::can_host_background_jobs` determines whether the session can host detached `Bash` commands and subagents. How the result returns depends on the parent.
 
-- Top-level `TriggerSource::User` sessions qualify.
+- A [Worker root](#native-worker) can start jobs when Work permissions allow. The Worker reviews results in its current Turn before reporting.
+- A top-level `TriggerSource::User` session receives results through its actor in a notification turn.
 - So does a **recurring cron fire's own conversation** (`TriggerSource::is_cron_conversation`): it is listed, replyable, pushable, and its actor is registered with the supervisor exactly so a reply reaches it (see [`cron.md`](cron.md)). The fire's own turn may start work in the background on purpose (`background` / `group`): it reports what it has, ends, and the analysed result arrives as a follow-up. A call in that turn that merely overruns its `timeout_ms` is killed instead (`ToolContext::overrun_to_background` is `false` for a `TurnInputKind::Cron` turn), so a fire never pushes "results will follow" for work it did not choose to background. The actor hands the fire's turn (and its report's) a `runtime::cron_report_turn::CronReportTurn` — the `report_nothing` silence handle plus a record the agent loop appends every hand-over to as it happens, so a turn that then fails still accounts for its work; no other turn gets one. After the fire turn the actor stores the recorded handles as `BackgroundNotificationState::cron_report_handles` (see [`cron.md`](cron.md) for the full rules). A batch carrying only those handles is the fire's report: it may be silenced with `report_nothing`, does not stream, un-hides the conversation, pushes through a zero-inference `CronNotification` turn completed on the reply row (background notification turns themselves never push), and, if its review keeps failing, ends in a framed failure notice rather than silence. A batch with work a user started by replying reports like any chat's. A fire whose reply is blank but that started background work reports "results will follow" instead of "produced no output".
 - A **one-shot** fire's workspace is invisible and deliberately unregistered, a **subagent** session's turn ends with the child, and a card's run has nowhere to notify; all three are out and keep kill-on-timeout.
 
-Because the bit is session-fixed, so are the parameter schemas offered to the model (`ToolSchemaContext::background_eligible`), which keeps the prompt-cache prefix stable across a session's turns. A background result's own notification turn stays eligible, so the agent reacting to one job may dispatch the next.
+The session's eligibility stays fixed across turns. `ToolSchemaContext::background_eligible` keeps the background options in the tool schemas stable for prompt caching. A notification turn stays eligible, so the agent reacting to one job may dispatch the next.
 
-The bit reaches the work through `ToolContext::background_eligible`, which `baybo_tools::background::run` — the one foreground-window / hand-over lifecycle every background-capable tool goes through (see [`tools.md`](tools.md) → *Background jobs as a capability*) — reads; `spawn_subagent` also forwards it on `SubagentParentContext` so the spawner knows whether to anchor the child to the process-wide token. `runtime::background_jobs::BackgroundJobManager` is the one sink they hand work to: it registers each job in the supervisor's in-flight registry (keyed by handle), escorts it, and routes `BackgroundJobFinished`. `background_jobs` / `background_control` on the same context are *capability* handles, `None` only where no manager is wired — never a policy switch. Observing existing jobs is not creating work, so `JobList` / `JobStop` ignore the gate entirely.
+[`baybo_tools::background::run`](tools.md#background-jobs-as-a-capability) reads `ToolContext::background_eligible`. `spawn_subagent` forwards the same bit on `SubagentParentContext`. `runtime::background_jobs::BackgroundJobManager` registers each job by handle in the supervisor. The escort routes `BackgroundJobFinished` to a parent actor or queues the result in the Work execution scope. `JobList` and `JobStop` use the shared registry to manage existing jobs.
 
 ### Background-result notifications
 
-Detached subagents and detached `Bash` commands share one durable notification pipeline, implemented in `actor/background_notification.rs`. `SessionState::background_notifications` owns three explicit stages: grouped results waiting on a barrier, completed results buffered before transcript commit, and one active transcript-backed delivery ledger. The active delivery and fresh buffered results may coexist; the older batch always settles first.
+For Chat and recurring cron conversations, detached subagents and detached `Bash` commands share the durable notification pipeline in `actor/background_notification.rs`. `SessionState::background_notifications` holds grouped results waiting on a barrier, completed results buffered before transcript commit, and one active transcript-backed delivery ledger. The active delivery and freshly buffered results may coexist. The older batch always settles first.
 
 Detached command escorts also select the process-wide shutdown token. Shutdown kills the child and clears its process registry and ledger without publishing `BackgroundJobFinished`; partial stdout/stderr remains available for inspection. A command terminated because Baybo is stopping is not reported as a task failure and never enters the durable notification aggregate.
 

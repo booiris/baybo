@@ -405,25 +405,17 @@ pub struct Session {
 pub const MAX_SESSION_TITLE_LEN: usize = 80;
 
 impl Session {
-    /// Whether a turn in this session may create background work (detached
-    /// subagents and detached `Bash` commands): whether a job's completion
-    /// notification could land here.
+    /// Whether this session can receive results from detached subagents
+    /// and `Bash` commands. Work permissions can further restrict these tools.
     ///
-    /// Delivering a background result means running an autonomous
-    /// notification turn in a conversation the user can open and read, so
-    /// the requirement is a live, registered, user-visible conversation.
-    /// Top-level user sessions qualify, and so does a recurring cron fire's
-    /// own conversation: it is listed, replyable and pushable, and its actor
-    /// is registered with the supervisor exactly so a reply reaches it (see
-    /// `agent::actor::router::cron`). A one-shot fire's workspace is
-    /// invisible and deliberately unregistered, and a subagent session's
-    /// turn ends with the child, so both keep blocking / kill-on-timeout.
+    /// Top-level user sessions and recurring cron conversations can receive
+    /// a follow-up notification turn through their registered actor (see
+    /// [`BackgroundNotificationState::cron_report_handles`]). A Worker root
+    /// collects results in the same Turn before submitting its report.
+    /// Subagent sessions cannot host jobs, even with a Worker trigger.
     ///
-    /// That includes a recurring fire's own turn: it reports what it has,
-    /// and the result arrives as a follow-up (see
-    /// [`BackgroundNotificationState::cron_report_handles`]). Fixed for the
-    /// session's life, which keeps the offered tool schemas — and so the
-    /// prompt-cache prefix — stable across its turns.
+    /// This session property stays fixed across turns so the tool schemas
+    /// and prompt-cache prefix can stay stable.
     pub fn can_host_background_jobs(&self) -> bool {
         self.trigger.can_host_background_jobs()
             && match &self.lineage {

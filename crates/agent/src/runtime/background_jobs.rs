@@ -1,17 +1,13 @@
-//! Runtime side of background jobs: the [`BackgroundJobSink`] every
-//! background-capable tool hands its work to once it runs past its turn, and
-//! the escort that sees each job to its end and routes an
-//! [`AgentMessage::BackgroundJobFinished`] back to the parent session.
-//! Whether a turn may create background work at all is
-//! [`baybo_model::Session::can_host_background_jobs`]; the foreground window
-//! before a job gets here is [`baybo_tools::background::run`].
+//! Tools hand detached work to [`BackgroundJobSink`] through
+//! [`baybo_tools::background::run`] when the session
+//! [can host jobs](baybo_model::Session::can_host_background_jobs).
+//! The escort sends [`AgentMessage::BackgroundJobFinished`] to a parent
+//! actor or returns the result to the Worker for review in the same Turn.
 //!
-//! The escort uses the supervisor's in-flight registry for two things:
-//! pinning the parent against the idle reaper while the job runs, and `/stop`
-//! suppression — `/stop` / `JobStop` cancel the registered token and drain
-//! the entry, so the escort sees the job end and skips delivery (a
-//! user-stopped result must not surface). Process shutdown cancels the job
-//! too, and is never reported as a failure.
+//! The supervisor registry keeps parent actors live. Chat `/stop` and
+//! `JobStop` remove the entry and cancel its token to suppress delivery.
+//! A Worker escort also observes Work cancellation and waits for the job
+//! to exit. Process shutdown cancels jobs on both paths.
 
 use std::sync::Arc;
 

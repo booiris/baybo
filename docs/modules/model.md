@@ -34,11 +34,15 @@ Contents:
 
 ### Worker roots
 
-`TriggerSource::SuperAgentWork { work_id }` identifies an independent Work
-root. Its `TriggerKind` serializes as `super_agent_work`. It has no project
-or cron identity and cannot host detached jobs or model pins. A reserved
-`SessionId::new_worker()` prefix prevents a client taking a new ID before
-dispatch. The stored trigger determines isolation on recovery.
+`TriggerSource::SuperAgentWork { work_id }` identifies a Work root and is
+inherited by its native children. Its `TriggerKind` serializes as
+`super_agent_work`. These sessions have no project or cron identity and
+cannot pin a model. A [Worker root](agent.md#native-worker) can host detached
+jobs when Work permissions allow. It collects their results in the same Turn.
+Subagent sessions cannot host detached jobs.
+
+The reserved `SessionId::new_worker()` prefix prevents a client taking a new
+ID before dispatch. The stored trigger determines isolation on recovery.
 
 ### Business event declarations
 

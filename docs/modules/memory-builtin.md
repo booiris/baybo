@@ -521,7 +521,9 @@ months-old conversation is an index range scan costing what that tail costs.
 
 ### Reading other conversations
 
-Worker roots are excluded from dream selection and transcript reads.
+Dream selection and cross-session transcript reads exclude Worker sessions.
+Under `Inherit`, a [Worker](session.md#worker-sessions) can read its own
+transcript, including rows superseded by compaction.
 For ordinary conversations, `SessionTranscriptReader` has no identity check. This was own-session-only, then
 briefly same-person-only, and neither survived contact with real data: keying
 on the caller's identity denied the pass most of the conversations it exists
