@@ -67,6 +67,7 @@ use crate::{GatewayError, Result};
 /// originals so the same managers can be shared with the router / TUI
 /// / cron loop.
 pub struct GatewayDeps {
+    pub video_posters: Arc<crate::channel::VideoPosters>,
     pub config: Arc<BayboConfig>,
     /// Path to the on-disk `baybo.json` the gateway was loaded from, if
     /// any. Needed by `PUT/DELETE /v1/config` so remote clients can

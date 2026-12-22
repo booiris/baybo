@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Baybo's browser MCP sidecar is a thin wrapper around chrome-devtools-mcp:
-// we call its `createMcpServer` programmatically with hardened args
+// we call its `McpServer.from` programmatically with hardened args
 // (telemetry off, isolation/persistence both via a dedicated userDataDir
 // + a dedicated Chrome binary) and connect a StdioServerTransport.
 //
@@ -18,22 +18,9 @@
 // a temp userDataDir auto-deleted on close, which conflicts with the
 // "persistent across Baybo restarts" property the operator gets by
 // default. We achieve "isolated from the user's real Chrome profile"
-// via `userDataDir` pointed at an Baybo-managed cache path + an
+// via `userDataDir` pointed at a Baybo-managed cache path + an
 // `executablePath` pointing at a Chrome under Baybo's cache (not the
 // user's system browser).
-//
-// Chrome auto-install + non-blocking ready: on first boot, if no
-// Chrome is found under Baybo's cache, we kick off a download of
-// Chrome for Testing 'stable' into `$XDG_CACHE_HOME/baybo/browser/chrome/`
-// via @puppeteer/browsers in the background. The MCP server connects
-// immediately so the gateway sees the full tool list and the LLM can
-// reason about browser availability. Any `tools/call` arriving while
-// the download is in progress is intercepted by `GuardingTransport`
-// and answered with a synthetic "Chrome installing, X%" response —
-// the LLM gets actionable progress and can retry. Once the download
-// completes, the `args.executablePath` field is mutated in place, and
-// CDDM's `getContext()` (which re-reads `serverArgs.executablePath`
-// on every tool call) picks up the new path on the next attempt.
 //
 // Operator-facing knobs all live in `baybo.json:browser.*`:
 // - `enable`, `chrome_path`, `sandbox`, `profile_dir` flow through
@@ -45,13 +32,13 @@
 
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readlinkSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir, hostname as osHostname, tmpdir } from "node:os";
+import { hostname as osHostname, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { createMcpServer } from "chrome-devtools-mcp";
+import { BrowserManager, McpServer, ServerConfig } from "chrome-devtools-mcp";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -61,14 +48,8 @@ import {
   ListToolsRequestSchema,
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
-import {
-  Browser,
-  computeExecutablePath,
-  detectBrowserPlatform,
-  getInstalledBrowsers,
-  install,
-  resolveBuildId,
-} from "@puppeteer/browsers";
+import { cachedChrome, chromeCacheDir, installStableChrome, scheduleHostUpdates } from "./chrome.js";
+import { browserCacheDir, isPidAlive } from "./updates.js";
 
 import type { CreateMcpServerArgs } from "chrome-devtools-mcp";
 
@@ -80,12 +61,10 @@ import {
   HOST_GATEWAY_ALIAS,
   checkDockerAvailable,
   describeDeadContainer,
-  isPidAlive,
   probeCdpEndpoint,
   spawnContainer,
   supportsHostGateway,
   sweepStaleContainers,
-  sweepStaleImages,
 } from "./docker.js";
 import { createLogger, errText } from "./log.js";
 import { type BrowserMode, type HintContext, annotateBrowserError } from "./net_hints.js";
@@ -114,6 +93,10 @@ const BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   "list_webmcp_tools",
   "execute_webmcp_tool",
   "take_memory_snapshot",
+  "screencast_start",
+  "screencast_stop",
+  "set_logpoints",
+  "get_css_styles",
 ]);
 
 function proxyToolError(text: string): CallToolResult {
@@ -195,28 +178,9 @@ function envValue(name: string): string | undefined {
   return raw !== undefined && raw.length > 0 ? raw : undefined;
 }
 
-function xdgCacheHome(): string {
-  return envValue("XDG_CACHE_HOME") ?? join(homedir(), ".cache");
-}
-
-function defaultProfileDir(): string {
-  return join(xdgCacheHome(), "baybo", "browser", "profile");
-}
-
 /** The Chrome user-data dir, however the operator configured it. */
 function resolvedProfileDir(): string {
-  return envValue("BAYBO_BROWSER_PROFILE_DIR") ?? defaultProfileDir();
-}
-
-function defaultChromeCacheDir(): string {
-  // The gateway's connect_stdio strips inherited env (env_clear), so an
-  // operator-set BAYBO_BROWSER_CACHE_DIR does NOT reach the runtime
-  // sidecar — only the standalone `pnpm install-chrome` script (which
-  // runs in the operator's shell, not via the gateway) honours it. Read
-  // is intentionally absent here so the runtime path always uses the
-  // canonical `$XDG_CACHE_HOME/baybo/browser/chrome/` and stays in sync
-  // with the install script's default branch.
-  return join(xdgCacheHome(), "baybo", "browser", "chrome");
+  return envValue("BAYBO_BROWSER_PROFILE_DIR") ?? join(browserCacheDir(), "profile");
 }
 
 const logger = createLogger("[browser-mcp]");
@@ -233,96 +197,6 @@ process.stderr.on("error", ignoreBrokenPipe);
 const execFileAsync = promisify(execFile);
 
 /**
- * Synchronous fast path: if a Chrome is already on disk (operator
- * pinned via `baybo.json:browser.chrome_path`, plumbed to us as
- * `BAYBO_BROWSER_CHROME_PATH` by the Rust profile builder; or cached
- * from a previous run), return its path. Returns `null` if nothing
- * is available — the caller then kicks off the background download
- * via {@link installChromeInBackground}.
- *
- * `BAYBO_BROWSER_CHROME_PATH` is an internal IPC channel between the
- * gateway and the sidecar; operators configure the path through
- * `baybo.json:browser.chrome_path` only.
- */
-async function findExistingChrome(): Promise<string | null> {
-  const pinned = envValue("BAYBO_BROWSER_CHROME_PATH");
-  if (pinned !== undefined) {
-    if (existsSync(pinned)) {
-      log(`using configured Chrome: ${pinned}`);
-      return pinned;
-    }
-    log(
-      `baybo.json:browser.chrome_path=${pinned} does not exist on disk; ` +
-        `falling through to cache lookup`,
-    );
-  }
-
-  const cacheDir = defaultChromeCacheDir();
-  mkdirSync(cacheDir, { recursive: true });
-
-  const platform = detectBrowserPlatform();
-  if (platform === undefined) {
-    throw new Error(
-      "@puppeteer/browsers detectBrowserPlatform returned null — unsupported OS/arch combo. " +
-        "Set baybo.json:browser.chrome_path to a Chrome binary you have available.",
-    );
-  }
-
-  const installed = await getInstalledBrowsers({ cacheDir });
-  const cached = installed.find((b) => b.browser === Browser.CHROME);
-  if (cached) {
-    log(`using cached Chrome: buildId=${cached.buildId} path=${cached.executablePath}`);
-    return cached.executablePath;
-  }
-
-  return null;
-}
-
-/**
- * Long-running async path: download Google Chrome for Testing 'stable'
- * into Baybo's cache and update `state` in place so the
- * {@link GuardingTransport} can surface progress. Resolves to the
- * installed executable path on success; throws on failure.
- */
-async function installChromeInBackground(state: InstallState): Promise<string> {
-  const cacheDir = defaultChromeCacheDir();
-  const platform = detectBrowserPlatform();
-  if (platform === undefined) {
-    throw new Error("@puppeteer/browsers: unsupported platform for auto-install");
-  }
-  log(`no Chrome in ${cacheDir}; resolving Chrome for Testing 'stable' buildId for ${platform}`);
-  const buildId = await resolveBuildId(Browser.CHROME, platform, "stable");
-  state.buildId = buildId;
-  log(`downloading Chrome for Testing buildId=${buildId} platform=${platform} -> ${cacheDir}`);
-
-  let lastReport = -1;
-  await install({
-    cacheDir,
-    browser: Browser.CHROME,
-    buildId,
-    downloadProgressCallback: (downloaded: number, total: number): void => {
-      if (total <= 0) return;
-      const percent = Math.floor((downloaded / total) * 100);
-      state.percent = percent;
-      if (percent >= lastReport + 10) {
-        const mb = (n: number): string => (n / (1024 * 1024)).toFixed(1);
-        log(`download ${percent}% (${mb(downloaded)}/${mb(total)} MiB)`);
-        lastReport = percent;
-      }
-    },
-  });
-
-  const exe = computeExecutablePath({
-    cacheDir,
-    browser: Browser.CHROME,
-    buildId,
-    platform,
-  });
-  log(`Chrome installed at ${exe}`);
-  return exe;
-}
-
-/**
  * Ceiling on Chrome's HTTP cache, in bytes.
  *
  * Chrome's default is a fraction of free disk, which on a server means
@@ -334,8 +208,9 @@ async function installChromeInBackground(state: InstallState): Promise<string> {
  */
 const DISK_CACHE_BYTES = 256 * 1024 * 1024;
 
-function buildArgs(executablePath: string | undefined): ServerArgs {
+function buildArgs(): ServerArgs {
   const userDataDir = resolvedProfileDir();
+  const workDir = envValue("BAYBO_BROWSER_WORK_DIR");
   mkdirSync(userDataDir, { recursive: true });
 
   const viewport = parseViewport(envValue("BAYBO_BROWSER_VIEWPORT"));
@@ -356,7 +231,6 @@ function buildArgs(executablePath: string | undefined): ServerArgs {
     usageStatistics: false,
     performanceCrux: false,
     userDataDir,
-    executablePath,
     viewport,
     chromeArg: chromeArg.length > 0 ? chromeArg : undefined,
     redactNetworkHeaders: true,
@@ -367,6 +241,10 @@ function buildArgs(executablePath: string | undefined): ServerArgs {
     // category; `categoryNavigationAutomation` (its human label) was a
     // no-op knob.
     categoryNavigation: true,
+    categoryInput: true,
+    javascriptEvaluation: true,
+    fileNavigations: true,
+    filesystemRoot: workDir ? [workDir] : [],
     categoryDebugging: true,
     // Drops `emulate` (CPU/network/device emulation) + `resize_page`.
     // Viewport is fixed at sidecar boot via `BAYBO_BROWSER_VIEWPORT`, and
@@ -381,43 +259,8 @@ function buildArgs(executablePath: string | undefined): ServerArgs {
     categoryNetwork: true,
     categoryExtensions: false,
     slim: false,
-    // Adds an optional `pageId` parameter to every page-scoped CDDM
-    // tool. When the agent passes it, the call routes to that exact
-    // page instead of CDDM's process-global "selected page" — which
-    // is the only thing that lets multiple Baybo agents share one
-    // browser sidecar without their navigations / clicks / snapshots
-    // tripping over each other (a select_page+act sequence is no
-    // longer racy because CDDM's own toolMutex serialises every call,
-    // but routing per-call by id removes the need for select_page in
-    // the first place).
-    //
-    // Caveat — CDDM 0.23.0 inconsistency: page-scoped tools fall back
-    // to the selected page when `pageId` is omitted (build/src/index.js
-    // pre-resolves with `params.pageId && getPageById(...) :
-    // getSelectedMcpPage()`), but `evaluate_script` is registered as
-    // non-page-scoped and re-resolves inside its own handler without
-    // that fallback (build/src/tools/script.js: `experimentalPageIdRouting
-    // ? getPageById(pageId) : getSelectedMcpPage()` — `getPageById(undefined)`
-    // throws "No page found"). So once routing is on, **`evaluate_script`
-    // requires `pageId`**. Our injected `browser/read_page` tool
-    // surfaces this in its schema + threads `pageId` through to the
-    // underlying `evaluate_script` call.
-    //
-    // For per-agent cookie/storage isolation (not just per-call page
-    // targeting), agents should additionally pass `isolatedContext:
-    // "<agent-id>"` to `new_page` — CDDM creates a Puppeteer
-    // BrowserContext per name, giving each agent its own cookie jar.
-    experimentalPageIdRouting: true,
-    // Machine-readable twin of the `## Pages` prose. The page budget
-    // needs the page table, and the prose is formatted for a model — its
-    // shape is not a contract. Off by default when CDDM is driven
-    // programmatically (only its own CLI passes the flag), and
-    // `ToolHandler` attaches `structuredContent` solely when it is set,
-    // so without this the budget can never read a page list at all.
-    //
-    // `stripStructuredContent` removes it again on the way out: it is a
-    // verbatim duplicate of text the model already has, and every
-    // browser result would otherwise carry a second copy.
+    pageIdRouting: true,
+    // The page budget reads structuredContent.pages before the proxy strips it.
     experimentalStructuredContent: true,
   };
 }
@@ -472,9 +315,9 @@ class GuardingTransport {
     this.ensureBrowser = ensureBrowser;
     this.real.onmessage = (msg: unknown): void => {
       if (this.state.phase !== "ready" && isToolCallRequest(msg)) {
-        // Start only after args can name the final target; later calls retry failures.
-        this.ensureBrowser();
+        // Report the last failure before ensureBrowser resets the state for a retry.
         void this.sendSyntheticReply(msg);
+        this.ensureBrowser();
         return;
       }
       this.onmessage?.(msg);
@@ -501,7 +344,7 @@ class GuardingTransport {
           : "";
         text =
           `Browser is still being prepared for first-time setup: downloading Chrome${buildSuffix}, ` +
-          `${this.state.percent}% complete. The download is ~175 MiB and runs in the background. ` +
+          `${this.state.percent}% complete. The download runs in the background. ` +
           `Please retry this tool call in a few seconds.`;
         break;
       }
@@ -512,8 +355,7 @@ class GuardingTransport {
         break;
       case "docker-building-image":
         text =
-          `Browser docker image is being built for the first time (Chrome + Xvfb + deps, ~300 MiB image, ` +
-          `takes 1-3 minutes). Subsequent boots reuse the cached image. Please retry shortly.`;
+          `Building the browser Docker image can take several minutes. Please retry shortly.`;
         break;
       case "docker-starting-container":
         text =
@@ -566,18 +408,7 @@ class GuardingTransport {
   }
 }
 
-/**
- * Existing host-headless flow: look for Chrome on disk; if missing,
- * kick off a background download via @puppeteer/browsers and let
- * `GuardingTransport` surface progress while CDDM connects with a
- * pending executablePath. Mutates `state` and `args.executablePath`
- * in place.
- *
- * Extracted from the docker pivot so this codepath stays pixel-
- * identical to pre-docker behaviour for operators who don't flip
- * `browser.docker.enable`.
- */
-async function runHostFallback(state: InstallState, args: ServerArgs): Promise<void> {
+async function runHostFallback(state: InstallState, args: ServerArgs, signal: AbortSignal): Promise<void> {
   // Puppeteer reads process.env at spawn time, so calling this here
   // (not at import time) is fine.
   applyFontconfigOverride();
@@ -594,25 +425,23 @@ async function runHostFallback(state: InstallState, args: ServerArgs): Promise<v
     log(`profile dir prep failed: ${(e as Error).message}`);
   }
 
-  let initialPath: string | null = null;
-  try {
-    initialPath = await findExistingChrome();
-  } catch (e) {
-    state.phase = "failed";
-    state.error = e instanceof Error ? e.message : String(e);
+  const pinned = envValue("BAYBO_BROWSER_CHROME_PATH");
+  if (pinned) {
+    if (!existsSync(pinned)) throw new Error(`Configured Chrome does not exist: ${pinned}`);
+    args.executablePath = pinned;
+    return;
   }
 
-  if (initialPath !== null) {
-    state.phase = "ready";
-  } else if (state.phase !== "failed") {
+  const cacheDir = chromeCacheDir();
+  let browser = await cachedChrome(cacheDir);
+  if (browser) {
+    log(`using cached Chrome ${browser.buildId}`);
+  } else {
     state.phase = "installing";
+    browser = await installChromeWithRetry(state, signal);
   }
-
-  args.executablePath = initialPath ?? undefined;
-
-  if (state.phase === "installing") {
-    void installChromeWithRetry(state, args);
-  }
+  args.executablePath = browser.executablePath;
+  await scheduleHostUpdates(cacheDir, browser, signal);
 }
 
 /**
@@ -629,31 +458,19 @@ const CHROME_INSTALL_ATTEMPTS = 4;
 /** Linear backoff base between install attempts (15s, 30s, 45s). */
 const CHROME_INSTALL_RETRY_BASE_MS = 15_000;
 
-async function installChromeWithRetry(state: InstallState, args: ServerArgs): Promise<void> {
-  for (let attempt = 1; attempt <= CHROME_INSTALL_ATTEMPTS; attempt += 1) {
+async function installChromeWithRetry(state: InstallState, signal: AbortSignal) {
+  for (let attempt = 1; ; attempt += 1) {
     try {
-      const exe = await installChromeInBackground(state);
-      args.executablePath = exe;
-      state.phase = "ready";
-      state.percent = 100;
-      state.error = undefined;
-      log("Chrome ready; browser tools are live");
-      return;
+      return await installStableChrome(chromeCacheDir(), signal, (version, percent) => {
+        state.buildId = version;
+        state.percent = percent;
+      });
     } catch (e) {
-      const reason = errText(e);
-      if (attempt === CHROME_INSTALL_ATTEMPTS) {
-        state.phase = "failed";
-        state.error = reason;
-        logger.error(`Chrome install failed after ${attempt} attempts: ${reason}`);
-        return;
-      }
+      if (signal.aborted || attempt >= CHROME_INSTALL_ATTEMPTS) throw e;
       const delayMs = CHROME_INSTALL_RETRY_BASE_MS * attempt;
       state.percent = 0;
-      logger.warn(
-        `Chrome install attempt ${attempt}/${CHROME_INSTALL_ATTEMPTS} failed (${reason}); ` +
-          `retrying in ${Math.round(delayMs / 1000)}s`,
-      );
-      await sleep(delayMs);
+      logger.warn(`Chrome install attempt ${attempt} failed (${errText(e)}), retrying in ${delayMs / 1000}s`);
+      await sleep(delayMs, undefined, { signal });
     }
   }
 }
@@ -897,6 +714,7 @@ interface DockerSpawnOutcome {
 async function trySpawnDocker(
   state: InstallState,
   args: ServerArgs,
+  signal: AbortSignal,
 ): Promise<DockerSpawnOutcome> {
   state.phase = "docker-checking";
   const check = await checkDockerAvailable();
@@ -916,12 +734,6 @@ async function trySpawnDocker(
   }
   await sweepStaleContainers();
 
-  // Docker mode uses consumer Google Chrome installed inside the image
-  // via apt (NOT @puppeteer/browsers / Chrome for Testing). Image is
-  // pinned by `baybo-browser:<sha256(Dockerfile + entrypoint.sh)[..12]>`
-  // and gets whatever Chrome stable was current at build time. No host-
-  // side Chrome version lookup needed — the only network call is the
-  // initial `wget` inside the Dockerfile, which docker handles.
   const operatorImageTag = envValue("BAYBO_BROWSER_DOCKER_IMAGE_TAG");
 
   const profileDir = resolvedProfileDir();
@@ -937,9 +749,10 @@ async function trySpawnDocker(
     log(`profile dir prep failed: ${(e as Error).message}`);
   }
 
-  const workDir = existingDir(envValue("BAYBO_BROWSER_DOCKER_WORK_DIR"));
+  const workDir = existingDir(args.filesystemRoot[0]);
   const opts: DockerSpawnOptions = {
     dockerDir: dockerDirPath(),
+    signal,
     imageTag: operatorImageTag,
     profileDir,
     fontDir: pickFirstExistingDir(envValue("BAYBO_BROWSER_EXTRA_FONT_DIRS")),
@@ -954,11 +767,6 @@ async function trySpawnDocker(
     },
   };
   const handle = await spawnContainer(opts);
-  // After the spawn, so a freshly built image is already pinned by a
-  // running container and the sweep can never race it away.
-  void sweepStaleImages(handle.imageTag).catch((e: unknown) => {
-    logDebug(`image sweep failed: ${errText(e)}`);
-  });
 
   // CDDM ignores `headless` in connect-mode; set false anyway so the
   // boot summary reads correctly and the operator's mental model
@@ -1135,21 +943,13 @@ function dockerHealer(
   // The boot `opts` reports progress by assigning `state.phase`, which is
   // right at boot and wrong here: it would overwrite the watchdog's
   // `recovering` phase with `docker-building-image`, telling the agent its
-  // browser is in "first-time setup, takes 1-3 minutes" when what actually
+  // browser is in "first-time setup" when what actually
   // happened is a crash mid-session. Recovery reports to the log instead.
   //
-  // `imageTag` is pinned to whatever boot actually resolved, which is not
-  // always the deterministic tag: when a boot build fails, `resolveImageTag`
-  // falls back to an older cached `baybo-browser:*`. Without pinning it here
-  // the deterministic tag stays absent from disk, so every single repair would
-  // re-enter the build — minutes of work on the one path that has to stay
-  // responsive. `neverBuild` is the backstop for the case where even the
-  // pinned image has since been pruned: fail fast and let escalation re-boot
-  // the sidecar, which is where a first build belongs.
+  // Pin recovery to the adopted image. No image lookup or build on this path.
   const recoveryOpts: DockerSpawnOptions = {
     ...opts,
     imageTag: bootImageTag,
-    neverBuild: true,
     onPhase: (p) => logDebug(`recovery: ${p}`),
   };
   return {
@@ -1177,23 +977,7 @@ function dockerHealer(
       await sweepStaleContainers();
       const next = await spawnContainer(recoveryOpts);
       setHandle(next);
-      // CDDM re-reads `serverArgs.browserUrl` inside getContext() on every
-      // tool call, so repointing it here is all it takes for the next
-      // connection to find the replacement container — whose published port
-      // is a fresh ephemeral one, hence the mutation rather than a reuse.
-      //
-      // This only lands because the old connection is already gone. CDDM
-      // caches the browser in a module-level singleton guarded on
-      // `browser?.connected` alone: on a cache hit it returns the cached
-      // instance and discards every argument, including a changed
-      // browserUrl. Force-removing the container above is what drops that
-      // connection and makes the next `ensureBrowserConnected` honour the new
-      // URL. Two corollaries for anyone editing this: never try to switch
-      // *modes* (launched ↔ connected) at runtime — the guard ignores mode
-      // entirely and would hand back the wrong browser — and don't reach for
-      // CDDM's `closeBrowser` to force the issue: it isn't exported from the
-      // package entry, and a deep import would be inlined by esbuild as a
-      // second module instance with its own singleton, silently doing nothing.
+      // BrowserManager reads the shared config again once the old CDP socket drops.
       args.browserUrl = next.cdpUrl;
       log(`container replaced: ${next.containerName} at ${next.cdpUrl}`);
       // A container whose CDP port answers can still be unreachable through
@@ -1261,25 +1045,25 @@ async function resolveBrowserTarget(
   state: InstallState,
   args: ServerArgs,
   selection: ModeSelection,
+  signal: AbortSignal,
 ): Promise<BrowserTarget> {
   switch (selection.mode) {
     case "cdp_url": {
       log(`docker.cdp_url set; connecting to existing CDP at ${selection.cdpUrl}`);
       args.browserUrl = selection.cdpUrl;
       args.headless = false;
-      state.phase = "ready";
       return { mode: "cdp_url", dockerHandle: null, dockerOpts: null };
     }
     case "docker": {
       try {
-        const outcome = await trySpawnDocker(state, args);
-        state.phase = "ready";
+        const outcome = await trySpawnDocker(state, args, signal);
         return { mode: "docker", dockerHandle: outcome.handle, dockerOpts: outcome.opts };
       } catch (e) {
+        signal.throwIfAborted();
         log(`docker mode unavailable: ${errText(e)}; falling back to host-headless`);
         state.phase = "installing";
         state.error = undefined;
-        await runHostFallback(state, args);
+        await runHostFallback(state, args, signal);
         return { mode: "host", dockerHandle: null, dockerOpts: null };
       }
     }
@@ -1291,7 +1075,7 @@ async function resolveBrowserTarget(
             "Chrome. Falling back to host-headless with native macOS Chrome.",
         );
       }
-      await runHostFallback(state, args);
+      await runHostFallback(state, args, signal);
       return { mode: "host", dockerHandle: null, dockerOpts: null };
     }
   }
@@ -1300,13 +1084,16 @@ async function resolveBrowserTarget(
 async function main(): Promise<void> {
   // Keep MCP available while browser startup is deferred until first use.
   const state: InstallState = { phase: "idle", percent: 0 };
-  const args = buildArgs(undefined);
+  // createMcpServer snapshots its arguments. Use the same resolved object
+  // as BrowserManager for deferred startup and ephemeral CDP port changes.
+  const config = new ServerConfig({ cliArgs: {}, fileArgs: {}, resolved: buildArgs() });
+  const args = config.resolved;
   let dockerHandle: DockerHandle | null = null;
   let dockerOpts: DockerSpawnOptions | null = null;
   const selection = configuredMode();
   let mode: BrowserMode = selection.mode;
 
-  const { server: cddmServer } = await createMcpServer(args, {});
+  const cddmServer = await McpServer.from(config, { browserManager: new BrowserManager(config) });
 
   // Proxy layer: CDDM speaks MCP on one end of an in-process transport
   // pair; we drive it via a Client on the other end. Our outer Server
@@ -1329,12 +1116,7 @@ async function main(): Promise<void> {
   // built after the client it probes through.
   let watchdog: BrowserWatchdog | null = null;
 
-  // Every call that reaches CDDM is recorded, so the watchdog can stand down
-  // while the agent is actively browsing: real traffic proves the browser
-  // answers better than any probe, and CDDM serialises tool calls behind one
-  // mutex, so a probe fired mid-call would queue and then time out against a
-  // perfectly healthy browser. Rejections that never touch the browser
-  // (unknown page id, blocked tool) deliberately don't count.
+  // An exclusive liveness probe can queue behind active page operations.
   const activity = new BrowserActivity();
   const throughCddm = async <T>(run: () => Promise<T>): Promise<T> => {
     activity.begin();
@@ -1357,11 +1139,6 @@ async function main(): Promise<void> {
   // Mode is known before startup; container mounts are filled in afterwards.
   const hintCtx: HintContext = { mode };
 
-  // Eviction rides `throughCddm` like any other traffic: it is real work
-  // on the same serialised mutex, so a probe fired during it would queue
-  // behind three round-trips and then time out against a healthy browser.
-  // `BrowserActivity` counts in-flight calls, so the nesting under the
-  // `new_page` that triggered it is harmless.
   const pageBudget = new PageBudget({
     maxPages: MAX_PAGES,
     listPages: () => throughCddm(() => listOpenPages(cddmClient)),
@@ -1413,9 +1190,7 @@ async function main(): Promise<void> {
     if (req.params.name === READ_PAGE_TOOL.name) {
       if (typeof pageIdRaw !== "number") {
         return proxyToolError(
-          "read_page requires a numeric `pageId`. CDDM's evaluate_script " +
-            "handler does not fall back to the selected page; call list_pages " +
-            "to find the page id and pass it in.",
+          "read_page requires a numeric pageId. Call list_pages to find the page ID.",
         );
       }
       const res = await throughCddm(() => handleReadPage(cddmClient, { pageId: pageIdRaw }));
@@ -1429,12 +1204,21 @@ async function main(): Promise<void> {
     }
 
     const forward = async (): Promise<CallToolResult> => {
-      const result = await throughCddm(() =>
-        cddmClient.callTool({
+      const result = await throughCddm(async () => {
+        // Headless Chrome 159 can stall indefinitely capturing a background
+        // tab. Only change focus in our own headless browser.
+        if (mode === "host" && req.params.name === "take_screenshot" && typeof pageIdRaw === "number") {
+          const selected = await cddmClient.callTool({
+            name: "select_page",
+            arguments: { pageId: pageIdRaw, bringToFront: true },
+          });
+          if (selected.isError === true) return selected;
+        }
+        return cddmClient.callTool({
           name: req.params.name,
           arguments: req.params.arguments,
-        }),
-      );
+        });
+      });
       if (req.params.name === CDDM_CLOSE_PAGE_TOOL && typeof pageIdRaw === "number") {
         pageBudget.noteClosed(pageIdRaw);
       }
@@ -1492,6 +1276,7 @@ async function main(): Promise<void> {
     ensureBrowserStarted();
   });
 
+  const lifetime = new AbortController();
   let shuttingDown = false;
   // Match the docker stop timeout (5s graceful + slack for `docker rm`) without
   // letting a wedged daemon pin the gateway's own shutdown indefinitely.
@@ -1499,6 +1284,7 @@ async function main(): Promise<void> {
   const shutdown = (): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    lifetime.abort();
     // Quiesce any repair already in flight before snapshotting the container:
     // otherwise it can publish a replacement after teardown has passed it.
     watchdog?.stop();
@@ -1542,7 +1328,7 @@ async function main(): Promise<void> {
   logger.debug(
     `chrome-devtools-mcp proxy ready: browser_start=deferred userDataDir=${args.userDataDir} ` +
       `viewport=${args.viewport !== undefined ? `${args.viewport.width}x${args.viewport.height}` : "<chrome default>"} ` +
-      `page_id_routing=${args.experimentalPageIdRouting === true ? "on" : "off"} ` +
+      `page_id_routing=${args.pageIdRouting === true ? "on" : "off"} ` +
       // Load-bearing, not cosmetic: without the flag CDDM emits no
       // `structuredContent`, the page budget can never read a page list,
       // and the tab cap silently degrades to a no-op. Reported so the
@@ -1627,7 +1413,7 @@ async function main(): Promise<void> {
     browserStart = (async () => {
       let target: BrowserTarget;
       try {
-        target = await resolveBrowserTarget(state, args, selection);
+        target = await resolveBrowserTarget(state, args, selection, lifetime.signal);
       } catch (e) {
         browserStart = undefined;
         failStart(e, "; the next browser tool call retries it");
@@ -1635,10 +1421,11 @@ async function main(): Promise<void> {
       }
       if (shuttingDown) {
         // Stop targets that resolve after shutdown begins.
-        void target.dockerHandle?.stop();
+        await target.dockerHandle?.stop();
         return;
       }
       mode = target.mode;
+      state.phase = "ready";
       dockerHandle = target.dockerHandle;
       dockerOpts = target.dockerOpts;
       hintCtx.mode = mode;

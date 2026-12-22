@@ -526,7 +526,10 @@ jobs:
       # tsc --noEmit across the channel SDK + channel/tool sidecars
       - run: pnpm -r --if-present run check
       # node --test suites (channel SDK, channel + browser sidecars)
-      - run: pnpm -r --if-present run test
+      - name: Test sidecars with Chrome Stable
+        run: |
+          chrome="$(command -v google-chrome || command -v google-chrome-stable)"
+          BAYBO_TEST_CHROME_PATH="$chrome" pnpm -r --if-present run test
 
   # ---------------------------------------------------------------------------
   # iOS. The app lives in two islands the jobs above deliberately cannot see:

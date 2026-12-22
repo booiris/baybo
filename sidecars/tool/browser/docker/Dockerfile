@@ -12,13 +12,6 @@
 # matches what real users have installed and so is harder to flag as
 # automated infrastructure.
 #
-# Build context is `sidecars/tool/browser/docker/`. Tag is computed by the TS
-# wrapper as `baybo-browser:<sha256(Dockerfile + entrypoint.sh)[..12]>` —
-# any Baybo update that changes either file triggers a rebuild and pulls
-# whatever Chrome stable was current at build time. To force a refresh
-# of an unchanged image (e.g. to pick up a Chrome security update),
-# operators run `docker rmi baybo-browser:<tag>` and restart Baybo.
-
 FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -47,22 +40,14 @@ RUN apt-get update \
       fonts-noto-color-emoji \
  && rm -rf /var/lib/apt/lists/*
 
-# Install consumer Google Chrome from Google's official .deb. We pull
-# `_current` (whatever's stable at build time) because pinning a specific
-# version doesn't gain much: the image tag is hashed from Dockerfile +
-# entrypoint, so an Baybo update that changes either auto-rebuilds and
-# pulls fresh Chrome. For deliberate refreshes between Baybo updates,
-# operators `docker rmi baybo-browser:<tag>` and restart.
-#
-# Trust path: HTTPS to dl.google.com (cert-pinned by the system CA
-# bundle). `apt install /tmp/chrome.deb` resolves dependencies through
-# the regular apt index.
-#
-# Note: Chrome's EULA applies. For automated/CI use this is the operator's
-# responsibility to accept. We don't auto-update; the install is one-shot
-# at image build time.
+# Both arguments come from Google's stable amd64 package index. Scope them
+# to this layer so updates reuse Xvfb, fonts and the rest of the base.
+ARG CHROME_VERSION
+ARG CHROME_SHA256
 RUN wget -q -O /tmp/chrome.deb \
-      https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+      "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_${CHROME_VERSION}_amd64.deb" \
+ && echo "${CHROME_SHA256}  /tmp/chrome.deb" | sha256sum -c - \
+ && test "$(dpkg-deb -f /tmp/chrome.deb Version)" = "${CHROME_VERSION}" \
  && apt-get update \
  && apt-get install -y --no-install-recommends /tmp/chrome.deb \
  && rm /tmp/chrome.deb \

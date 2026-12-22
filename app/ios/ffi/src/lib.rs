@@ -1611,6 +1611,21 @@ impl BayboClient {
         .await
     }
 
+    /// A JPEG preview never fills the original video's download or resume file.
+    pub async fn blob_video_poster(
+        self: Arc<Self>,
+        blob_id: String,
+    ) -> Result<Vec<u8>, BayboError> {
+        runtime::run(async move {
+            blob_helper::cached_video_poster(&blob_id, || async {
+                let client = self.gateway_client()?;
+                gateway_api::video_poster(&client, &blob_id).await
+            })
+            .await
+        })
+        .await
+    }
+
     /// One-shot iOS display serve (deck imagery or a transcript HTML preview):
     /// validate the id shape, then return cache-first bytes under `max_bytes`.
     /// Collapses the scheme handler's shape check + cache stat + cache read +

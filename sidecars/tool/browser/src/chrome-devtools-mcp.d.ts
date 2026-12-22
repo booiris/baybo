@@ -24,20 +24,27 @@ declare module "chrome-devtools-mcp" {
     categoryNetwork: boolean;
     categoryExtensions: boolean;
     slim: boolean;
-    experimentalPageIdRouting?: boolean | undefined;
+    pageIdRouting: boolean;
+    categoryInput: boolean;
+    javascriptEvaluation: boolean;
+    fileNavigations: boolean;
+    filesystemRoot: string[];
+    browserUrl?: string;
     experimentalStructuredContent?: boolean | undefined;
-    [extra: string]: unknown;
   }
 
-  export interface CreateMcpServerOptions {
-    logFile?: unknown;
+  export class ServerConfig {
+    constructor(init: { cliArgs: object; fileArgs: object; resolved: CreateMcpServerArgs });
+    readonly resolved: CreateMcpServerArgs;
   }
 
-  export function createMcpServer(
-    args: CreateMcpServerArgs,
-    options: CreateMcpServerOptions,
-  ): Promise<{
-    server: { connect(transport: unknown): Promise<void>; close(): Promise<void> };
-    clearcutLogger: unknown;
-  }>;
+  export class BrowserManager {
+    constructor(config: ServerConfig);
+  }
+
+  export class McpServer {
+    static from(config: ServerConfig, options: { browserManager: BrowserManager }): Promise<McpServer>;
+    connect(transport: unknown): Promise<void>;
+    close(): Promise<void>;
+  }
 }

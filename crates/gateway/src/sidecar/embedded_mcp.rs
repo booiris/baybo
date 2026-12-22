@@ -23,10 +23,8 @@ use crate::sidecar::SidecarRuntime;
 /// When no families fire, the returned vec is empty and the reconciler
 /// just runs with the user-configured `.mcp.json` entries.
 ///
-/// `workspace_paths` lets per-domain composition reach into the
-/// workspace layout — currently used to pin `<work>/.fonts` as a Chrome
-/// fontconfig search dir so user-dropped fonts (notably CJK) render in
-/// screenshots without operator intervention.
+/// `workspace_paths` supplies the browser profile, the work root for
+/// file tools and optional Docker mount, and the font search directory.
 ///
 /// Adding a future tool-domain MCP server (code_exec, db_query, …) is
 /// one more entry in the array literal — `runtime::build_managers`
@@ -49,9 +47,6 @@ pub fn collect_profiles(
         .profile_dir
         .as_deref()
         .unwrap_or(workspace_browser_profile.as_path());
-    // Read-only view of the agent's own work dir, so a `file://` URL for
-    // an artefact the agent just wrote resolves inside the container.
-    // Opt-out leaves the container with no view of the workspace at all.
     let browser_work_dir = workspace_paths.work_dir();
     [runtime.bundle_for("browser").and_then(|bundle| {
         browser_mcp_profile(BrowserProfileParams {
@@ -68,11 +63,8 @@ pub fn collect_profiles(
             docker_cdp_url: config.browser.docker.cdp_url.as_deref(),
             docker_web_vnc_port: config.browser.docker.web_vnc_port,
             docker_image_tag: config.browser.docker.image_tag.as_deref(),
-            docker_work_dir: config
-                .browser
-                .docker
-                .mount_work_dir
-                .then_some(browser_work_dir.as_path()),
+            work_dir: &browser_work_dir,
+            docker_mount_work_dir: config.browser.docker.mount_work_dir,
             docker_memory_limit_mb: config.browser.docker.memory_limit_mb,
         })
     })]
@@ -130,6 +122,13 @@ mod tests {
         let profiles = collect_profiles(&rt, &cfg, &ws());
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].server_name, "browser");
+        assert_eq!(
+            profiles[0]
+                .extra_env
+                .get("BAYBO_BROWSER_WORK_DIR")
+                .map(String::as_str),
+            Some("/tmp/baybo-test-workspace/work"),
+        );
         let font_dirs = profiles[0]
             .extra_env
             .get("BAYBO_BROWSER_EXTRA_FONT_DIRS")
@@ -231,7 +230,7 @@ mod tests {
         assert_eq!(
             profiles[0]
                 .extra_env
-                .get("BAYBO_BROWSER_DOCKER_WORK_DIR")
+                .get("BAYBO_BROWSER_WORK_DIR")
                 .expect("work dir is mounted by default"),
             "/tmp/baybo-test-workspace/work",
         );
@@ -251,9 +250,7 @@ mod tests {
         cfg.browser.docker.mount_work_dir = false;
         let profiles = collect_profiles(&rt, &cfg, &ws());
         assert!(
-            !profiles[0]
-                .extra_env
-                .contains_key("BAYBO_BROWSER_DOCKER_WORK_DIR"),
+            !profiles[0].extra_env.contains_key("BAYBO_BROWSER_WORK_DIR"),
             "opting out must omit the var, not pass an empty path the wrapper would try to bind",
         );
     }

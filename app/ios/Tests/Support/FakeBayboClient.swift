@@ -902,6 +902,12 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
         return data
     }
 
+    var videoPosters: [String: Data] = [:]
+    func blobVideoPoster(blobId: String) async throws -> Data {
+        guard let jpeg = videoPosters[blobId] else { throw Self.unsupported }
+        return jpeg
+    }
+
     func blobIsCached(blobId: String) async -> Bool { cachedBlobs[blobId] != nil }
 
     /// Seeded cache for tests (`deck.shareBlob` / display fast path).

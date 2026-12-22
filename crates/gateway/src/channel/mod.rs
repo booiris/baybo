@@ -41,6 +41,7 @@ pub mod session_title;
 pub(crate) mod slash;
 pub mod state;
 pub(crate) mod tunnel_http;
+mod video_poster;
 pub(crate) mod work_steps;
 
 pub use bot_reconciler::ChannelBotReconciler;
@@ -49,6 +50,7 @@ pub use history::TuiHistoryStore;
 pub use route::routes;
 pub use session_resolver::ChannelSessionResolver;
 pub use state::WsChannelState;
+pub use video_poster::VideoPosters;
 
 /// Deterministic short hash of an identifier for log attribution.
 /// Four hex chars distinguish concurrent pendings in a tracing log

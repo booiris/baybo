@@ -723,6 +723,9 @@ async fn start(config: Arc<BayboConfig>) -> anyhow::Result<()> {
 
     // Build the axum server from the assembled graph.
     let deps = GatewayDeps {
+        video_posters: Arc::new(baybo_gateway::channel::VideoPosters::new(Arc::clone(
+            &graph.process_manager,
+        ))),
         config: Arc::clone(&graph.config),
         config_path: reload_config_path,
         runtime_config: runtime_cfg.clone(),

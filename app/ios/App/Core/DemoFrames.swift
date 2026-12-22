@@ -331,7 +331,7 @@
         /// screenshot-verifiable with no gateway and no blob leg. Drives the
         /// first FILE card and the VIDEO tile together — the tile's centered
         /// determinate ring and corner byte counter walk the same reducer.
-        /// The video's `ready` makes its card request a poster, which
+        /// The visible video card independently requests a poster, which
         /// `serveDemoVideoPosterIfRequested` answers locally.
         private func driveDemoDownloadIfRequested() async {
             guard ProcessInfo.processInfo.arguments.contains(Self.demoDownloadArg) else { return }

@@ -36,9 +36,8 @@ describe('AttachmentList', () => {
       />,
     );
 
-    const chip = screen.getByRole('button', { name: /report\.pdf/ });
-    expect(chip).toHaveAttribute('title', expect.stringContaining('click to download'));
-    await user.click(chip);
+    expect(screen.getByRole('button', { name: 'report.pdf' })).toHaveAttribute('aria-haspopup', 'dialog');
+    await user.click(screen.getByRole('button', { name: 'Download report.pdf' }));
 
     expect(downloadBlob).toHaveBeenCalledWith(
       'http://gw:8888',

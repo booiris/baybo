@@ -20,23 +20,17 @@ pub struct BrowserConfig {
     /// **Default: `false`** (off). When false, the sidecar is never
     /// spawned, the `browser/*` tools are not registered with the
     /// agent loop, and the bundle stays inert in the binary. Flip to
-    /// `true` to opt the agent into web browsing — the sidecar will
-    /// auto-download Google Chrome for Testing into
-    /// `$XDG_CACHE_HOME/baybo/browser/chrome/` on first boot if it
-    /// can't find a Chrome there.
+    /// `true` to opt the agent into web browsing. The sidecar starts
+    /// the browser on first use.
     pub enable: bool,
 
     /// Path to the Chrome binary the sidecar drives.
     ///
-    /// Default: unset, in which case the sidecar auto-downloads Google
-    /// Chrome for Testing 'stable' into
-    /// `$XDG_CACHE_HOME/baybo/browser/chrome/<platform>/chrome-<buildId>/`
-    /// on first boot and uses that path. Set this only to pin to a
-    /// specific Chrome (e.g. a system binary, a custom build, an
-    /// air-gapped vendor distribution). Chrome for Testing is the
-    /// same Blink/V8/codecs/Widevine stack as consumer Chrome, just
-    /// repackaged for automation; not Chromium (the open-source
-    /// upstream).
+    /// Host mode defaults to Chrome for Testing Stable under
+    /// `$XDG_CACHE_HOME/baybo/browser/chrome/`. The sidecar checks for
+    /// updates daily and adopts them on its next start. Set this path
+    /// to pin an executable and skip automatic downloads. A missing
+    /// executable causes startup to fail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chrome_path: Option<PathBuf>,
 
@@ -167,17 +161,10 @@ pub struct BrowserDockerConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_vnc_port: Option<u16>,
 
-    /// Override the Docker image tag the sidecar runs. **Default: unset**,
-    /// in which case the sidecar computes a deterministic tag of the form
-    /// `baybo-browser:<sha256(Dockerfile + entrypoint.sh + chrome_version)[..12]>`
-    /// and builds the image on first boot if it isn't already present
-    /// locally. Subsequent boots find the cached image (no rebuild) and
-    /// new Baybo versions land on a new tag (auto-rebuilds).
-    ///
-    /// Set this only to point at a hand-rolled image (e.g. an air-gapped
-    /// registry mirror, a custom Chrome build). When set, the sidecar
-    /// trusts the tag exists and skips the build entirely — `docker run`
-    /// alone.
+    /// Pin a Docker image and skip automatic builds and update checks.
+    /// By default the sidecar tags images with the recipe hash and the
+    /// exact Chrome Stable package version. It builds missing images on
+    /// first use and stages updates for the next sidecar start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_tag: Option<String>,
 

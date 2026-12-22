@@ -64,6 +64,10 @@ describe("the retarget veil", () => {
     );
     expect(scroller.scrollTop).toBe(800);
     frame();
+    scroller.scrollTop = 300;
+    act(() => window.dispatchEvent(new Event("scroll")));
+    frame();
+    expect(scroller.scrollTop).toBe(800);
     scroller.scrollTop = 1200;
     frame();
     expect(scroller.scrollTop).toBe(800);
@@ -159,7 +163,7 @@ describe("first layout", () => {
     const log = container.querySelector(".chat-log");
     const space = container.querySelector(".composer-space")!;
     expect(space.previousElementSibling).toBe(log);
-    const resize = observers.get(space)!;
+    const resize = observers.get(document.body)!;
     const notify = () => resize([], {} as ResizeObserver);
     for (const inset of [380, 396, 96, 380, 96]) {
       act(() => {
@@ -177,8 +181,24 @@ describe("first layout", () => {
       expect(write).not.toHaveBeenCalled();
     }
     expect(shown()).toHaveLength(1);
+    // A late safe-area inset changes only the log's padding. WebKit can
+    // replay the previous offset before the page resize reaches the observer.
+    const previousBottom = top;
+    act(() => {
+      scroller.scrollHeight += 62;
+      top = 0;
+      window.dispatchEvent(new Event("scroll"));
+      notify();
+    });
+    expect(top).toBe(scroller.scrollHeight - scroller.clientHeight);
+    frame();
+    top = previousBottom;
+    act(() => window.dispatchEvent(new Event("scroll")));
+    expect(top).toBe(previousBottom);
+    frame();
+    expect(top).toBe(scroller.scrollHeight - scroller.clientHeight);
     // A tap in the transcript resigns the native field. The next focus can
-    // deliver an off-edge scroll before the spacer observer gets its turn.
+    // deliver an off-edge scroll before the page observer gets its turn.
     act(() => {
       window.dispatchEvent(new TouchEvent("touchstart"));
       window.dispatchEvent(new Event("touchend"));
@@ -209,7 +229,7 @@ describe("first layout", () => {
     });
     expect(write).not.toHaveBeenCalled();
     unmount();
-    expect(observers.has(space)).toBe(false);
+    expect(observers.has(document.body)).toBe(false);
   });
 
   it("consumes geometry buffered before the incoming tree subscribes", () => {

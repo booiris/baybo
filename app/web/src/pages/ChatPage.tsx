@@ -54,6 +54,7 @@ import { SessionUsage } from './chat/SessionUsage';
 import { CopyTextButton, MarkdownCodeBlock, MarkdownStreamingContext } from '../components/MarkdownCodeBlock';
 import { networkMessage, responseErrorMessage } from '../api/useAdminQuery';
 import { useAdminClient, useAuth } from '../api/auth';
+import { fetchBlob, uploadBlob } from '../api/blobs';
 import {
   ChatWs,
   type ConnectionStatus,
@@ -72,6 +73,8 @@ import type { components } from '../api/schema';
 import { historyReader, HISTORY_PAGE_LIMIT, type HistoryPage } from './chat/historyPages';
 import { MessageHistory } from './chat/MessageHistory';
 import { formatTimestampShort, formatTimestampTooltip } from './chat/messageTime';
+import { AttachmentFile } from './chat/AttachmentFile';
+import { documentFormat } from './chat/attachmentFormat';
 import { ATTACHMENT_PLACEHOLDER, AttachmentList } from './chat/AttachmentList';
 import { ModelPicker } from './chat/ModelPicker';
 import { sessionModelPin, type SessionModelPin } from './chat/modelPin';
@@ -2749,21 +2752,8 @@ export function ChatPage() {
         previewUrl,
       });
       try {
-        // The web operator's admin bearer authorises `/v1/blobs` and
-        // resolves to `AuthedClient::Web`, which bypasses pairing; the
-        // returned content-addressed blob id is what the message references.
-        const base = (baseUrl || '').replace(/\/+$/, '');
-        const res = await fetch(`${base}/v1/blobs`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${adminToken ?? ''}`,
-            'content-type': mime,
-          },
-          body: file,
-        });
-        if (!res.ok) throw new Error(`upload failed: ${res.status}`);
-        const data = (await res.json()) as { blob_id: string };
-        draftApi.settle(key, localId, { status: 'ready', blobId: data.blob_id });
+        const { blobId } = await uploadBlob(baseUrl, adminToken, file);
+        draftApi.settle(key, localId, { status: 'ready', blobId });
       } catch {
         draftApi.settle(key, localId, { status: 'error' });
       }
@@ -2816,12 +2806,8 @@ export function ChatPage() {
       rehydratingRef.current.add(localId);
       void (async () => {
         try {
-          const base = (baseUrl || '').replace(/\/+$/, '');
-          const res = await fetch(`${base}/v1/blobs/${encodeURIComponent(blobId)}`, {
-            headers: { Authorization: `Bearer ${adminToken}` },
-          });
-          if (!res.ok) throw new Error(`blob ${res.status}`);
-          draftApi.restorePreview(draftKey, localId, URL.createObjectURL(await res.blob()));
+          const blob = await fetchBlob(baseUrl, blobId, adminToken);
+          draftApi.restorePreview(draftKey, localId, URL.createObjectURL(blob));
         } catch {
           // No thumbnail, so the chip renders under its filename — the pick is
           // still a blob ref and still sends. Left in the in-flight set so a
@@ -3587,16 +3573,21 @@ export function ChatPage() {
                           a.status === 'error' ? 'bg-err/10 text-err' : 'bg-canvas text-ink'
                         }`}
                       >
-                        {a.status === 'uploading' ? (
-                          <RiLoader4Line className="text-xs animate-spin shrink-0" />
-                        ) : a.status === 'error' ? (
-                          <RiCloseLine className="text-xs shrink-0" />
+                        {a.status === 'ready' && documentFormat(a.filename, a.mime) !== null ? (
+                          <AttachmentFile blobId={a.blobId} name={a.filename} mimeType={a.mime}
+                            baseUrl={baseUrl} adminToken={adminToken} />
                         ) : (
-                          <RiAttachmentLine className="text-xs shrink-0" />
+                          <>
+                            {a.status === 'uploading' ? (
+                              <RiLoader4Line className="text-xs animate-spin shrink-0" />
+                            ) : a.status === 'error' ? (
+                              <RiCloseLine className="text-xs shrink-0" />
+                            ) : (
+                              <RiAttachmentLine className="text-xs shrink-0" />
+                            )}
+                            <span className="truncate" title={a.filename}>{a.filename}</span>
+                          </>
                         )}
-                        <span className="truncate" title={a.filename}>
-                          {a.filename}
-                        </span>
                         <button
                           type="button"
                           onClick={() => removeAttachment(a.localId)}

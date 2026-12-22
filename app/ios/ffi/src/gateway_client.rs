@@ -79,6 +79,10 @@ impl GatewayJsonClient for ActiveGatewayClient {
 }
 
 impl GatewayBlobClient for ActiveGatewayClient {
+    async fn get_poster(&self, path: String) -> Result<Vec<u8>, String> {
+        forward!(self, c => c.get_poster(path))
+    }
+
     async fn upload_blob(
         &self,
         bytes: Vec<u8>,

@@ -43,6 +43,7 @@ describe('AttachmentImage', () => {
     expect(img).toHaveAttribute('src', OBJECT_URL);
     expect(fetchMock).toHaveBeenCalledWith('http://gw:8888/v1/blobs/sha256%3Aabc.def', {
       headers: { Authorization: 'Bearer tok' },
+      signal: expect.any(AbortSignal),
     });
   });
 

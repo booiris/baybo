@@ -19,6 +19,27 @@ struct BlobIdResp {
 
 #[allow(clippy::manual_async_fn)]
 impl GatewayBlobClient for super::DirectHttp {
+    async fn get_poster(&self, path: String) -> Result<Vec<u8>, String> {
+        let response = self
+            .client()
+            .get(self.url(&path))
+            .send()
+            .await
+            .map_err(|e| format!("poster request: {}", e.without_url()))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(INVALID_TOKEN_CODE.into());
+        }
+        crate::gateway_api::check_poster_response(
+            response.status().as_u16(),
+            response.content_length(),
+        )?;
+        response
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|e| format!("read poster: {}", e.without_url()))
+    }
+
     fn upload_blob(
         &self,
         bytes: Vec<u8>,
@@ -298,7 +319,7 @@ mod tests {
 
     /// Serve `body` once over HTTP/1.1, honouring a `Range: bytes=N-` header
     /// with a 206 so the resume path is exercised for real. Returns the base URL.
-    async fn serve_once(body: Vec<u8>) -> String {
+    async fn serve_once(body: Vec<u8>, path: String) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
@@ -306,6 +327,7 @@ mod tests {
             let mut req = vec![0u8; 2048];
             let n = sock.read(&mut req).await.expect("read request");
             let text = String::from_utf8_lossy(&req[..n]).to_lowercase();
+            assert!(text.starts_with(&format!("get {path} http/1.1\r\n")));
             let from = text
                 .split("range: bytes=")
                 .nth(1)
@@ -341,6 +363,20 @@ mod tests {
             client: reqwest::Client::new(),
             headers: reqwest::header::HeaderMap::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn poster_accepts_a_jpeg_and_rejects_an_html_fallback() {
+        let id = format!("sha256:{}.ab", blob_helper::bytes_sha256_hex(b"video"));
+        let jpeg = vec![0xff, 0xd8, 0xff, 0xd9];
+        let path = format!("/v1/blobs/{id}/poster");
+        let http = http_for(serve_once(jpeg.clone(), path.clone()).await);
+        assert_eq!(
+            crate::gateway_api::video_poster(&http, &id).await.unwrap(),
+            jpeg
+        );
+        let http = http_for(serve_once(b"<html>".to_vec(), path).await);
+        assert!(crate::gateway_api::video_poster(&http, &id).await.is_err());
     }
 
     /// A blob id whose digest matches `body`, so `finalize_download`'s hash
@@ -445,12 +481,13 @@ mod tests {
     async fn a_real_download_reports_its_first_and_last_byte() {
         let body = fresh_body("plain").await;
         let total = body.len() as u64;
-        let http = http_for(serve_once(body.clone()).await);
+        let blob_id = blob_id_for(&body);
+        let http = http_for(serve_once(body.clone(), format!("{PATH_BLOBS}/{blob_id}")).await);
         let sink = Arc::new(RecordingProgress::default());
 
         let got = download_blob_with_client(
             &http,
-            blob_id_for(&body),
+            blob_id,
             Some(sink.clone() as Arc<dyn crate::api::BlobProgress>),
         )
         .await
@@ -485,7 +522,7 @@ mod tests {
             .await
             .expect("seed part");
 
-        let http = http_for(serve_once(body.clone()).await);
+        let http = http_for(serve_once(body.clone(), format!("{PATH_BLOBS}/{blob_id}")).await);
         let sink = Arc::new(RecordingProgress::default());
         let got = download_blob_with_client(
             &http,

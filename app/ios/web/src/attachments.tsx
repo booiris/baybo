@@ -65,7 +65,10 @@ export function restoreImageDims(
   return out;
 }
 
-function useNearViewport(ref: RefObject<Element | null>): boolean {
+function useNearViewport(
+  ref: RefObject<Element | null>,
+  rootMargin = LAZY_ATTACHMENT_ROOT_MARGIN,
+): boolean {
   // Restored transcripts mount every row; defer bridge traffic and decode work
   // until a row approaches the viewport. Test/legacy runtimes fall back open.
   const [near, setNear] = useState(false);
@@ -84,11 +87,11 @@ function useNearViewport(ref: RefObject<Element | null>): boolean {
           io.disconnect();
         }
       },
-      { rootMargin: LAZY_ATTACHMENT_ROOT_MARGIN },
+      { rootMargin },
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [near, ref]);
+  }, [near, ref, rootMargin]);
   return near;
 }
 
@@ -289,7 +292,7 @@ export function AttachmentBubble({
           onIntrinsicSize={takeIntrinsicSize}
         />
       ) : isVideo ? (
-        <AttachmentVideo attachment={attachment} />
+        <AttachmentVideo key={attachment.blob_id} attachment={attachment} />
       ) : isAudio ? (
         <AttachmentAudio attachment={attachment} />
       ) : (
@@ -303,7 +306,7 @@ export function AttachmentBubble({
 /// Video has no wire kind of its own — it rides `file` (the gateway buckets
 /// only image/audio specially) — so the tile is elected by mime here.
 export function isVideoAttachment(attachment: WireAttachment): boolean {
-  return attachment.kind === "file" && attachment.mime_type.startsWith("video/");
+  return attachment.kind === "file" && attachment.mime_type.toLowerCase().startsWith("video/");
 }
 
 export function isVectorImage(attachment: WireAttachment): boolean {
@@ -703,18 +706,18 @@ function VideoProgressRing({ fraction }: { fraction: number }) {
 function AttachmentVideo({ attachment }: { attachment: WireAttachment }) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLButtonElement | null>(null);
-  const { state, loaded } = useFileState(attachment.blob_id, useNearViewport(rootRef));
+  const visible = useNearViewport(rootRef, "0px");
+  const { state, loaded } = useFileState(attachment.blob_id, visible);
   const imageDims = useContext(ImageDimsContext);
   const digest = blobContentDigest(attachment.blob_id);
   const [dims, setDims] = useState(() => imageDims?.get(digest));
   const [poster, setPoster] = useState<string | null>(null);
-  // Seeded from the WIRE (probed at attach time) so the length shows before a
-  // byte is downloaded; the poster reply overwrites it with the local probe.
-  const [durationMs, setDurationMs] = useState<number | null>(attachment.duration_ms ?? null);
+  const [measuredMs, setMeasuredMs] = useState<number | null>(null);
+  const durationMs = measuredMs ?? attachment.duration_ms ?? null;
   const name = attachment.filename ?? typeLabel(attachment);
 
   useEffect(() => {
-    if (state !== "ready") return;
+    if (!visible) return;
     let owned: string | null = null;
     let cancelled = false;
     requestVideoPoster(attachment.blob_id, name, attachment.mime_type)
@@ -725,7 +728,7 @@ function AttachmentVideo({ attachment }: { attachment: WireAttachment }) {
         }
         owned = p.url;
         setPoster(p.url);
-        setDurationMs(p.durationMs);
+        if (p.durationMs > 0) setMeasuredMs(p.durationMs);
         if (p.width > 0 && p.height > 0) {
           imageDims?.record(digest, p.width, p.height);
           setDims([p.width, p.height]);
@@ -740,18 +743,13 @@ function AttachmentVideo({ attachment }: { attachment: WireAttachment }) {
         // Never leave a revoked object URL rendered in a pooled webview.
         URL.revokeObjectURL(owned);
         setPoster(null);
-        setDurationMs(attachment.duration_ms ?? null);
+        setMeasuredMs(null);
       }
     };
-    // name/digest derive from the attachment; `state` flipping to ready is the
-    // real clock here.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state, attachment.blob_id, attachment.mime_type]);
+  }, [visible, attachment.blob_id, attachment.mime_type, name, digest, imageDims]);
 
   const ratio = clampVideoRatio(dims ? dims[0] / dims[1] : VIDEO_RATIO_DEFAULT);
   const fraction = attachment.size > 0 ? loaded / attachment.size : 0;
-  // Pre-download the chip pairs length with cost (`1:23 · 24 MB` — the size is
-  // what a tap commits to); once the bytes are local only the length matters.
   const chip =
     state === "loading"
       ? `${formatBytes(loaded)} / ${formatBytes(attachment.size)}`

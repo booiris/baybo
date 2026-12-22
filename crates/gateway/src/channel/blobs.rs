@@ -187,6 +187,7 @@ pub(crate) fn routes() -> Router<WsChannelState> {
             post(upload).layer(DefaultBodyLimit::max(MAX_BLOB_BYTES)),
         )
         .route("/blobs/{blob_id}", get(download))
+        .route("/blobs/{blob_id}/poster", get(super::video_poster::get))
 }
 
 async fn upload(

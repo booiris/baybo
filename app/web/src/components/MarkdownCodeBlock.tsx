@@ -117,7 +117,7 @@ export async function copyText(text: string): Promise<boolean> {
     textarea.setAttribute('readonly', '');
     textarea.style.position = 'fixed';
     textarea.style.opacity = '0';
-    document.body.append(textarea);
+    (document.activeElement?.closest('dialog') ?? document.body).append(textarea);
     const previous = document.activeElement;
     try {
       textarea.select();

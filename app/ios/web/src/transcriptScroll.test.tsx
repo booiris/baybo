@@ -261,10 +261,7 @@ async function pushFrame(frame: Record<string, unknown>): Promise<void> {
   await settle();
 }
 
-/// Model a USER scroll: real readers move the viewport with a finger, and
-/// onScroll now tells fingers from drift (an off-edge reading with no recent
-/// touch re-pins — see the drift branch). A bare scrollTop write with no touch
-/// would read as drift and get pinned right back.
+/// Model a drag whose first scroll reaches the page before the finger lifts.
 async function scrollTo(top: number): Promise<void> {
   await act(async () => {
     window.dispatchEvent(new TouchEvent("touchstart"));
@@ -341,6 +338,93 @@ describe("scroll-up paging holds the viewport", () => {
     expect(posts().some((p) => p.type === "jumpVisible" && p.visible === true)).toBe(false);
   });
 
+  it("lets native scrolling leave the bottom even when WebKit cancels touch delivery", async () => {
+    await open(60, 999);
+    const bottom = maxScroll();
+    const write = vi.spyOn(document.documentElement, "scrollTop", "set");
+    act(() => {
+      window.dispatchEvent(new TouchEvent("touchstart"));
+      window.dispatchEvent(new Event("touchcancel"));
+      // The UI process can report the edge again before the first off-edge sample.
+      for (const gap of [0, 3, 7, 18, 130]) {
+        scrollTop = bottom - gap;
+        window.dispatchEvent(new Event("scroll"));
+      }
+    });
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 1000, content: "More" });
+    expect(write).not.toHaveBeenCalled();
+    expect(scrollTop).toBe(bottom - 130);
+    expect(posts()).toContainEqual(expect.objectContaining({ type: "jumpVisible", visible: true }));
+  });
+
+  it.each(["touchcancel", "touchend"])("does not catch up on %s before a drag's first scroll", async (end) => {
+    await open(60, 999);
+    const bottom = maxScroll();
+    act(() => {
+      window.dispatchEvent(new TouchEvent("touchstart", { touches: [{ clientY: 200 } as Touch] }));
+      if (end === "touchend") {
+        window.dispatchEvent(new TouchEvent("touchmove", { touches: [{ clientY: 245 } as Touch] }));
+      }
+    });
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 1000, content: "More" });
+    expect(maxScroll()).toBeGreaterThan(bottom);
+    act(() => {
+      window.dispatchEvent(new Event(end));
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(scrollTop).toBe(bottom);
+    act(() => { document.documentElement.scrollTop = bottom - 30; });
+    expect(scrollTop).toBe(bottom - 30);
+  });
+
+  it("catches up to a reply that grew during a stationary hold", async () => {
+    await open(60, 999);
+    const bottom = maxScroll();
+    act(() => window.dispatchEvent(new TouchEvent("touchstart")));
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 1000, content: "More" });
+    expect(scrollTop).toBe(bottom);
+    act(() => window.dispatchEvent(new Event("touchend")));
+    expect(scrollTop).toBeGreaterThan(bottom);
+    expect(scrollTop).toBe(maxScroll());
+  });
+
+  it("does not write back fractional rounding or bottom overscroll on resize", async () => {
+    await open(60, 999);
+    const write = vi.spyOn(document.documentElement, "scrollTop", "set");
+    act(() => {
+      for (const gap of [0.5, -8, -1, 0]) {
+        scrollTop = maxScroll() - gap;
+        window.dispatchEvent(new Event("scroll"));
+        window.dispatchEvent(new Event("resize"));
+      }
+    });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("lets a cancelled touch interrupt a jump to latest before the next reply", async () => {
+    await open(60, 999);
+    const bottom = maxScroll();
+    await scrollTo(bottom - VIEW);
+    const glide = vi.fn();
+    Object.defineProperty(document.documentElement, "scrollTo", { configurable: true, value: glide });
+    try {
+      act(() => window.baybo.jumpToLatest());
+      expect(glide).toHaveBeenCalledWith({ top: bottom, behavior: "smooth" });
+      act(() => { document.documentElement.scrollTop = bottom - 200; });
+      const jumps = () => posts().filter((post) => post.type === "jumpVisible").map((post) => post.visible);
+      expect(jumps()).toEqual([false, true, false]);
+      act(() => {
+        window.dispatchEvent(new TouchEvent("touchstart"));
+        window.dispatchEvent(new Event("touchcancel"));
+      });
+      expect(jumps()).toEqual([false, true, false, true]);
+      await pushFrame({ kind: "message", role: "assistant", ordinal: 1000, content: "More" });
+      expect(scrollTop).toBe(bottom - 200);
+    } finally {
+      Reflect.deleteProperty(document.documentElement, "scrollTo");
+    }
+  });
+
   it("reports native jump button transitions without committing a transcript render", async () => {
     const commits = vi.fn();
     render(
@@ -384,20 +468,16 @@ describe("scroll-up paging holds the viewport", () => {
     expect(scrollTop).toBe(maxScroll());
   });
 
-  // The real-WebKit cold-open race: the drained head's markdown keeps
-  // reflowing after the drain's pin wrote, so the pin's own scroll event reads
-  // an off-edge gap. Un-glided, onScroll took that reading at face value —
-  // follow disarmed, jump button up, and every later growth left the reader
-  // further off the bottom (the "cold open no longer lands at the bottom"
-  // regression). The drain pin now arms the glide window, so the transient
-  // reading is held and the ResizeObserver pin chases the edge as it settles.
-  it("holds the newest edge when layout drifts out from under the drain's pin", async () => {
+  it("keeps following when late reflow moves the bottom before the resize observer runs", async () => {
     await open(60, 999);
-    expect(scrollTop).toBe(maxScroll());
-    await act(async () => {
-      // Bypass the setter: this models the EDGE moving, not the reader.
-      scrollTop = maxScroll() - 300;
+    const previous = maxScroll();
+    expect(scrollTop).toBe(previous);
+    act(() => {
+      // The markdown gets taller while the offset stays at the previous edge.
+      rowH += 10;
+      expect(maxScroll()).toBeGreaterThan(previous + 300);
       window.dispatchEvent(new Event("scroll"));
+      expect(scrollTop).toBe(previous);
       roCallbacks.forEach((cb) => cb());
     });
     await settle();

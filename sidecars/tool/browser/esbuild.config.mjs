@@ -1,44 +1,14 @@
-// Bundler for the browser tool sidecar.
-//
-// We delegate the actual MCP surface to chrome-devtools-mcp. That
-// package ships pre-bundled (74 JS files in its `build/` dir, no
-// runtime deps in its package.json — everything is rolled in by
-// rollup at publish time). Re-bundling those 19 MB of pre-rolled
-// output through esbuild is fragile: lighthouse pulls in
-// `chrome-devtools-frontend` with worker scripts, and tiktoken loads
-// a WASM blob via fs paths. Both patterns survive a lazy "ship the
-// whole `build/` tree as aux assets" but break under "smash
-// everything into one .mjs".
-//
-// So our `dist/bundle.mjs` is intentionally tiny: it imports from a
-// sibling `cddm/build/src/index.js` that the gateway materialises
-// alongside the bundle (declared via `baybo.auxAssets` in
-// package.json). At runtime the layout in
-// `$XDG_CACHE_HOME/baybo/sidecars/browser-<hash>/` is:
-//
-//   bundle.mjs            <- this output (esbuilds src/server.ts)
-//   cddm/build/src/...    <- CDDM's published artifact, copied verbatim
-//
-// `src/server.ts` imports `chrome-devtools-mcp` by its package name;
-// esbuild rewrites that to a relative `./cddm/build/src/index.js`
-// path via the `bayboResolveCddm` plugin below.
-
+// CDDM loads workers and issue descriptions relative to its published
+// entry. Copy that tree verbatim and give the wrapper one ESM entrypoint.
 import { build } from "esbuild";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const cddmSrc = resolve(here, "node_modules/chrome-devtools-mcp/build");
+const cddmSrc = dirname(fileURLToPath(import.meta.resolve("chrome-devtools-mcp")));
 const distDir = resolve(here, "dist");
-const cddmDist = resolve(distDir, "cddm/build");
-
-if (!existsSync(cddmSrc)) {
-  console.error(
-    "chrome-devtools-mcp/build/ missing — run `pnpm install --filter @baybo/tool-browser` first",
-  );
-  process.exit(1);
-}
+const cddmDist = resolve(distDir, "cddm/src");
 
 // Inline Mozilla's Readability.js source so `read_page.ts` can inject
 // it into Chrome via `evaluate_script` without a network round-trip.
@@ -59,12 +29,19 @@ mkdirSync(distDir, { recursive: true });
 rmSync(resolve(distDir, "cddm"), { recursive: true, force: true });
 mkdirSync(cddmDist, { recursive: true });
 cpSync(cddmSrc, cddmDist, { recursive: true });
+writeFileSync(resolve(distDir, "cddm/package.json"), '{"type":"module"}\n');
+writeFileSync(resolve(distDir, "cddm/index.js"), `
+import "./src/utils/polyfill.js";
+export { McpServer } from "./src/index.js";
+export { BrowserManager } from "./src/BrowserManager.js";
+export { ServerConfig } from "./src/config/ServerConfig.js";
+`);
 
 const bayboResolveCddm = {
   name: "baybo-resolve-cddm",
   setup(build) {
     build.onResolve({ filter: /^chrome-devtools-mcp$/ }, () => ({
-      path: "./cddm/build/src/index.js",
+      path: "./cddm/index.js",
       external: true,
     }));
   },
@@ -76,7 +53,7 @@ const result = await build({
   bundle: true,
   format: "esm",
   platform: "node",
-  target: "node20",
+  target: "node22",
   outfile: "dist/bundle.mjs",
   minify: true,
   sourcemap: false,
@@ -103,13 +80,8 @@ const result = await build({
   plugins: [bayboResolveCddm],
   logLevel: "info",
 });
-// Test-only outputs. `dist/bundle.mjs` is an entrypoint, not a library — it
-// has no exports a unit test can reach — and `node --test` can't import the
-// `.ts` sources on the Node 20 floor this package supports. So each module
-// with unit-testable logic is emitted once more, unminified and importable,
-// under `dist/test/`. The gateway's build.rs only ever picks up
-// `dist/bundle.mjs` plus the `baybo.auxAssets` paths, so these never ship.
-const TEST_MODULES = ["watchdog", "page_budget", "net_hints", "tool_notes"];
+// Emit importable test modules outside the bundle and its auxiliary assets.
+const TEST_MODULES = ["watchdog", "page_budget", "net_hints", "tool_notes", "chrome", "updates", "docker"];
 const testResults = await Promise.all(
   TEST_MODULES.map((name) =>
     build({
@@ -117,7 +89,8 @@ const testResults = await Promise.all(
       bundle: true,
       format: "esm",
       platform: "node",
-      target: "node20",
+      target: "node22",
+      packages: "external",
       outfile: `dist/test/${name}.mjs`,
       minify: false,
       sourcemap: false,

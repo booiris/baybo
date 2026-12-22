@@ -36,7 +36,11 @@ static CACHE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>
 #[cfg(not(test))]
 static BLOB_CACHE_DIR: OnceLock<RwLock<PathBuf>> = OnceLock::new();
 #[cfg(test)]
-static BLOB_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+thread_local! {
+    // A current-thread Tokio test that changes directories must not move
+    // another cargo test's cache between opening a part and reading the result.
+    static BLOB_CACHE_DIR: std::cell::OnceCell<PathBuf> = const { std::cell::OnceCell::new() };
+}
 
 /// Where downloaded blobs live. Seeded at client construction and retargeted
 /// whenever the app changes its active gateway namespace.
@@ -61,12 +65,14 @@ fn blob_cache_dir() -> PathBuf {
 
 #[cfg(test)]
 pub(crate) fn set_blob_cache_dir(dir: PathBuf) {
-    let _ = BLOB_CACHE_DIR.set(dir);
+    BLOB_CACHE_DIR.with(|cache| {
+        let _ = cache.set(dir);
+    });
 }
 
 #[cfg(test)]
 fn blob_cache_dir() -> PathBuf {
-    BLOB_CACHE_DIR.get().cloned().unwrap_or_else(fallback_dir)
+    BLOB_CACHE_DIR.with(|cache| cache.get().cloned().unwrap_or_else(fallback_dir))
 }
 
 #[cfg(not(test))]
@@ -439,6 +445,29 @@ impl UploadReader {
         }
         self.closed = true;
     }
+}
+
+pub(crate) async fn cached_video_poster<F, Fut>(blob_id: &str, fetch: F) -> Result<Vec<u8>, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, String>>,
+{
+    if !is_valid_blob_id_shape(blob_id) {
+        return Err("invalid blob id".into());
+    }
+    let entry = cache_entry(blob_id).await?;
+    let path = entry.path().with_extension("poster.jpg");
+    if let Ok(jpeg) = tokio::fs::read(&path).await {
+        return Ok(jpeg);
+    }
+    let jpeg = fetch().await?;
+    let part = upload_part_path(&entry);
+    if tokio::fs::write(&part, &jpeg).await.is_err()
+        || tokio::fs::rename(&part, path).await.is_err()
+    {
+        let _ = tokio::fs::remove_file(part).await;
+    }
+    Ok(jpeg)
 }
 
 pub(crate) async fn read_or_download_blob_bytes<D, Fut>(
@@ -832,8 +861,7 @@ mod tests {
     }
 
     /// The whole point of the config knob: blobs must land where the embedder
-    /// said, not in the OS temp dir iOS purges. Sets the process-wide `OnceLock`,
-    /// so it is the only test allowed to.
+    /// said, outside the OS temp directory iOS purges.
     #[tokio::test]
     async fn the_configured_cache_dir_is_where_blobs_land() {
         let nonce = UPLOAD_PART_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1132,6 +1160,23 @@ mod tests {
 
         assert_eq!(cache_files_for(&digest.hex).await, Vec::<String>::new());
         let _ = tokio::fs::remove_file(&source).await;
+    }
+
+    #[tokio::test]
+    async fn poster_cache_is_independent_of_the_original_video() {
+        let hex = bytes_sha256_hex(&unique_bytes("video-poster"));
+        let id = format!("sha256:{hex}.ab");
+        let jpeg = vec![0xff, 0xd8, 0xff, 0xd9];
+        let entry = cache_entry(&id).await.unwrap();
+        let first = cached_video_poster(&id, || async { Ok(jpeg.clone()) }).await;
+        assert_eq!(first.unwrap(), jpeg);
+        let cached = cached_video_poster(&id, || async { Err("offline".into()) }).await;
+        assert_eq!(cached.unwrap(), jpeg);
+        assert!(!is_cached(&id).await);
+        assert!(!tokio::fs::try_exists(entry.part_path()).await.unwrap());
+        tokio::fs::remove_file(entry.path().with_extension("poster.jpg"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

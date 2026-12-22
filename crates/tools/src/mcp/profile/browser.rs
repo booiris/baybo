@@ -23,6 +23,8 @@ use std::path::Path;
 use super::EmbeddedMcpProfile;
 use crate::ToolTriggerScope;
 
+const XDG_CACHE_HOME: &str = "XDG_CACHE_HOME";
+
 /// Policy inputs for [`browser_mcp_profile`].
 ///
 /// Deliberately primitives + `Path`s rather than `baybo_config` types, so
@@ -47,10 +49,9 @@ pub struct BrowserProfileParams<'a> {
     pub docker_cdp_url: Option<&'a str>,
     pub docker_web_vnc_port: Option<u16>,
     pub docker_image_tag: Option<&'a str>,
-    /// Host directory bind-mounted read-only in the container so `file://`
-    /// URLs for agent-written artefacts resolve. `None` leaves the
-    /// container with no view of the workspace.
-    pub docker_work_dir: Option<&'a Path>,
+    /// Host root for browser file tools and the optional read-only container mount.
+    pub work_dir: &'a Path,
+    pub docker_mount_work_dir: bool,
     /// Container memory ceiling in MiB. `None` leaves it uncapped.
     pub docker_memory_limit_mb: Option<u32>,
 }
@@ -63,10 +64,8 @@ pub struct BrowserProfileParams<'a> {
 /// - `enable`: master switch — `false` returns `None`.
 /// - `chrome_path`: optional override for the Chrome binary, plumbed
 ///   via the internal `BAYBO_BROWSER_CHROME_PATH` env var. When unset,
-///   the sidecar auto-downloads Google Chrome for Testing 'stable'
-///   into `$XDG_CACHE_HOME/baybo/browser/chrome/` on first boot and
-///   uses that path; subsequent boots find the cached binary
-///   synchronously.
+///   host mode caches Chrome for Testing Stable on first use and
+///   periodically checks for updates.
 /// - `profile_dir`: optional override for the Chrome user-data dir,
 ///   plumbed via `BAYBO_BROWSER_PROFILE_DIR`.
 /// - `sandbox`: when `false`, sets `BAYBO_BROWSER_NO_SANDBOX=1` so the
@@ -105,10 +104,8 @@ pub struct BrowserProfileParams<'a> {
 /// - `docker_image_tag`: when set, skip the deterministic-tag computation
 ///   + image build and trust this tag exists. Plumbed as
 ///     `BAYBO_BROWSER_DOCKER_IMAGE_TAG`.
-/// - `docker_work_dir`: host directory bind-mounted read-only inside the
-///   container, plumbed as `BAYBO_BROWSER_DOCKER_WORK_DIR`. Without it a
-///   `file://` URL naming a host path fails with `ERR_FILE_NOT_FOUND`,
-///   which the model reads as "the file isn't there".
+/// - `work_dir` supplies CDDM's filesystem root via `BAYBO_BROWSER_WORK_DIR`.
+///   Docker mode omits it when `docker_mount_work_dir` is disabled.
 /// - `docker_memory_limit_mb`: container memory ceiling, plumbed as
 ///   `BAYBO_BROWSER_DOCKER_MEMORY_LIMIT` in docker's own `<N>m` syntax.
 ///   Ignored outside docker mode.
@@ -138,13 +135,19 @@ pub fn browser_mcp_profile(params: BrowserProfileParams<'_>) -> Option<EmbeddedM
         docker_cdp_url,
         docker_web_vnc_port,
         docker_image_tag,
-        docker_work_dir,
+        work_dir,
+        docker_mount_work_dir,
         docker_memory_limit_mb,
     } = params;
     if !enable {
         return None;
     }
     let mut extra_env: HashMap<String, String> = HashMap::new();
+    // The MCP transport clears the environment. Keep the sidecar and
+    // install-chrome on the same cache even with a custom XDG location.
+    if let Ok(dir) = std::env::var(XDG_CACHE_HOME) {
+        extra_env.insert(XDG_CACHE_HOME.into(), dir);
+    }
     if let Some(p) = profile_dir {
         extra_env.insert("BAYBO_BROWSER_PROFILE_DIR".into(), p.display().to_string());
     }
@@ -210,19 +213,13 @@ pub fn browser_mcp_profile(params: BrowserProfileParams<'_>) -> Option<EmbeddedM
     if let Some(tag) = docker_image_tag {
         extra_env.insert("BAYBO_BROWSER_DOCKER_IMAGE_TAG".into(), tag.into());
     }
-    // Unlike `cdp_url` — which the wrapper honours whether or not docker
-    // mode is on — these two describe a container that only exists when
-    // `docker_enable` is set. Emitting them regardless would put a
-    // container bind-mount path and a `--memory` value in the env of a
-    // host-headless child, where the first thing to read them would take
-    // a docker-only code path in a mode that has no container.
+    if !docker_enable || docker_mount_work_dir {
+        extra_env.insert(
+            "BAYBO_BROWSER_WORK_DIR".into(),
+            work_dir.display().to_string(),
+        );
+    }
     if docker_enable {
-        if let Some(dir) = docker_work_dir {
-            extra_env.insert(
-                "BAYBO_BROWSER_DOCKER_WORK_DIR".into(),
-                dir.display().to_string(),
-            );
-        }
         // Docker's own size suffix — the wrapper forwards the string to
         // `--memory` verbatim rather than re-deriving a unit.
         if let Some(mb) = docker_memory_limit_mb {
@@ -280,12 +277,8 @@ mod tests {
             docker_cdp_url: None,
             docker_web_vnc_port: None,
             docker_image_tag: None,
-            // Deliberately `Some` even though the fixture is docker-off:
-            // these two default to a real value in `baybo.json`, so a
-            // fixture that left them `None` would make
-            // `docker_disabled_omits_all_docker_env` pass no matter what
-            // the builder did.
-            docker_work_dir: Some(Path::new("/ws/work")),
+            work_dir: Path::new("/ws/work"),
+            docker_mount_work_dir: true,
             docker_memory_limit_mb: Some(4096),
         }
     }
@@ -305,6 +298,10 @@ mod tests {
         assert_eq!(p.server_name, "browser");
         assert_eq!(p.command, "node");
         assert_eq!(p.args, vec!["/x.mjs".to_string()]);
+        assert_eq!(
+            p.extra_env.get(XDG_CACHE_HOME),
+            std::env::var(XDG_CACHE_HOME).ok().as_ref(),
+        );
         assert!(
             p.capabilities.is_empty(),
             "capabilities=[] so the agent loop's approval gate is bypassed for browser/*",
@@ -448,7 +445,6 @@ mod tests {
             "BAYBO_BROWSER_DOCKER_CDP_URL",
             "BAYBO_BROWSER_DOCKER_WEB_VNC_PORT",
             "BAYBO_BROWSER_DOCKER_IMAGE_TAG",
-            "BAYBO_BROWSER_DOCKER_WORK_DIR",
             "BAYBO_BROWSER_DOCKER_MEMORY_LIMIT",
         ] {
             assert!(
@@ -518,16 +514,34 @@ mod tests {
     }
 
     #[test]
+    fn work_dir_is_available_to_host_file_tools_and_respects_docker_opt_out() {
+        for docker_enable in [false, true] {
+            let p = browser_mcp_profile(BrowserProfileParams {
+                docker_enable,
+                docker_mount_work_dir: false,
+                ..params(true)
+            })
+            .expect("profile when enabled");
+            assert_eq!(
+                p.extra_env
+                    .get("BAYBO_BROWSER_WORK_DIR")
+                    .map(String::as_str),
+                (!docker_enable).then_some("/ws/work"),
+            );
+        }
+    }
+
+    #[test]
     fn docker_work_dir_lands_in_env() {
         let work = PathBuf::from("/var/baybo/work");
         let p = browser_mcp_profile(BrowserProfileParams {
             docker_enable: true,
-            docker_work_dir: Some(&work),
+            work_dir: &work,
             ..params(true)
         })
         .expect("profile when enabled");
         assert_eq!(
-            p.extra_env.get("BAYBO_BROWSER_DOCKER_WORK_DIR").unwrap(),
+            p.extra_env.get("BAYBO_BROWSER_WORK_DIR").unwrap(),
             "/var/baybo/work",
         );
     }

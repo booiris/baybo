@@ -423,7 +423,7 @@ A failure or terminal reply also clears it. A sync page or subscription
 snapshot can race the send, so neither clears the reservation on its own.
 
 Other paths also pin the transcript to `maxScrollTop(el)`. The
-ResizeObserver on `.chat-log` re-pins any height change the layout effect misses, so a fix
+ResizeObserver on `document.body` re-pins any height change the layout effect misses, so a fix
 that only guards one of them does nothing. `transcriptScroll.test.tsx` pins the no-move.
 
 ### Sync and persistence
@@ -447,7 +447,10 @@ clearance above the keyboard from the available screen bounds. This keeps a tap
 that clears focus from moving the dock before the keyboard starts to descend.
 The spacer after `.chat-log` takes its final height immediately, with 36 px of
 clearance above the composer in both regular chat and inline questions. A
-ResizeObserver pins a following reader to the new reachable bottom.
+ResizeObserver watches the page height and pins a following reader to the
+new reachable bottom. This covers both the composer spacer and changes to
+the log's top padding when WebKit resolves the safe area after first paint.
+Observing the two content boxes separately misses padding changes.
 Earlier builds animated the message list's bottom padding for 250 ms and
 scheduled JavaScript scroll corrections for 350 ms after an inset update.
 The spacer removes both sources of repeated layout and scroll work.
@@ -474,9 +477,20 @@ During navigation SwiftUI can measure the incoming composer near the middle of
 the screen before docking it at the bottom. Keyboard motion requires two
 positions from the same attached composer and a visible transcript.
 
-A tap in the transcript can dismiss the keyboard. Only a drag arms the
-momentum grace period, so focusing the field again after a tap still follows
-the newest message.
+The scroll listener tracks whether the reader is following. It never writes
+the bottom offset back in response to a scroll. WebKit can deliver native
+motion after cancelling touch events, even after reporting the bottom again.
+Writing back on each such event can pull the page down on every frame of a
+drag. The listener compares the offset with the last bottom the page followed.
+If the document grows under a stationary reader, the layout effect or resize
+observer moves them to the new bottom. WebKit can replay an old offset a
+frame later, so a resize schedules one check two frames out. A touch cancels
+it immediately. Once layout settles, movement back into history suspends
+following even when the page received no touch events.
+
+While a finger is down, automatic positioning pauses. Only a stationary hold
+can catch up on lift when content grew. A cancelled touch yields to native
+scrolling. A tap that dismisses the keyboard keeps following through refocus.
 
 Manual drags and momentum settle at their natural offset. Incoming replies
 and keyboard changes preserve that position while it remains reachable. During
@@ -531,9 +545,9 @@ and right safe areas. Every row rewraps, and WebKit has no scroll anchoring, so
 **The reader's place is held by a row, not a pixel.** `resizeAnchor.ts` is the one
 scheme, shared with the card page so the two cannot drift: capture the first row
 still on screen and its offset, then write `scrollTop` so it sits there again. The
-REPLACE anchor uses the same two functions. On a width change `.chat-log`'s
-ResizeObserver re-pins a following reader, and puts a parked one back on their
-row.
+REPLACE anchor uses the same two functions. On a width change the page
+observer follows the new bottom and the log's width observer restores a
+parked reader's row.
 
 **A long row is held by its block, not its top.** One agent reply can run several
 screens, and a fold rewraps every line of it. With only the row's top kept at its
@@ -1075,14 +1089,10 @@ earlier" row that runs the transcript's own backward paging.
 
 ### The jump
 
-The jump is web-side:
-
-- clear `followRef` SYNCHRONOUSLY before the scroll write (five writers slam `scrollTop`
-  to the bottom while it is set);
-- never SET `glidingRef` (its only self-clear is entering the bottom follow band, which an
-  upward jump never reaches — clearing a stale one is fine, and the jump does);
-- and let `onScroll` own `showJump` — which is also how "back to the newest edge" comes
-  free, as the existing jump-to-latest circle.
+The page cancels any jump-to-latest glide and clears `followRef` synchronously
+before jumping to a message. This keeps layout changes from pulling the
+reader back to the bottom. The resulting scroll event updates the native
+jump button just as it does for a manual scroll.
 
 Landing clearance is `scroll-margin-top` on `.msg-group.user` AND
 `.msg-group.assistant`, not arithmetic at the call site. The arrival ring mounts inside
