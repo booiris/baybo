@@ -73,7 +73,10 @@ both legs (same web bundle, same `GatewayJsonClient` API surface):
 
 ```
 on open / reconnect / gap / buffer-overflow re-attach / safety tick:
-  page = sync(since = syncSince(cursor, rows))   # null → newest-page baseline
+  since = syncSince(cursor, rows)
+  if placing pending sends or recovering question history on reconnect:
+      since = null
+  page = sync(since = since)   # null → newest-page baseline
   if REPAIR (since == null because a rendered row outran a non-null cursor):
       REPLACE the whole thread with page.rows    # order in doubt; newest edge
   elif page.rebased or since == null:
@@ -100,8 +103,9 @@ one of them actually puts the rendered rows in doubt.
   `limit` or its scan bound and here is the newest page instead
   (`docs/sync-protocol.md` "Gap > limit → rebase"). It does **not** mean ordinals
   were rewritten.
-- **Cursor-less baseline** — a fresh install (no older rows to keep anyway), or
-  `refreshRestoredWork` asking the gateway to refresh timing or tool metadata.
+- **Newest-page baseline** — a fresh install, a refresh of timing, tool metadata
+  or cached work position, placement of pending sends or recovery of question
+  history. Existing rows outside the page keep their order.
 
 When the newest window of an older mirror has a closed tool step with a
 call ID but no input or declaring ordinal, the first open asks for a baseline.
@@ -143,7 +147,7 @@ persists hundreds of invisible tool rows — a handful of turns since the cursor
 enough. `refreshRestoredWork` fires whenever the mirror holds a closed work block
 with no duration — or a multi-run ladder missing its per-run bounds (`startedAt`
 or a remark's `at`) — which backing out of a chat mid-turn mints on its own
-(`keepAnchor` strips the anchor on restore, then `closeWork` has nothing to
+(`keepAnchor` strips the anchor on restore, then `closedWork` has nothing to
 compute from; if an active restored block closes untimed during that visit's
 difference sync, one post-close baseline pull re-times it immediately). Before
 this rule, either one landed as: open a long chat, scroll up, watch the pages
@@ -303,7 +307,37 @@ narrower window welds them below the newest answer — the same corruption, one
 door along. `applySyncPage` also retires on a page carrying the
 `platform_msg_id`, which is belt to the bridge call's braces.
 
+### Resuming a conversation across questions
+
+An `AskUser` question can outlive the execution that raised it. Answering it
+can start a Resume execution with a fresh channel buffer. Several executions
+may contribute to the same transcript work row before the final reply.
+The subscription's `work_steps` then cover only the latest part of that row.
+Merge them with the held steps, retaining earlier narration and answers.
+The current pending approval set still replaces the old badges.
+
+On open or reconnect, `needsQuestionHistory` requests a newest-page baseline
+if the cursor already covers an unanswered question. A difference would skip
+the original call, leaving the gateway unable to pair its result with the
+question. A baseline also repairs an older mirror whose work row starts
+before its first surviving tool call. The safety tick keeps using the normal
+cursor. See [resuming an ask](../../../docs/modules/human-ask.md#restart-survival).
+
 ### Only the server says two work blocks are one turn
+
+On reconnect, a subscription can deliver partial reasoning before a baseline
+delivers the finished reply. The two copies may share no steps. When the page
+ends with the reply, `applySyncReplace` checks the originating user message,
+the work and tool ordinals, and the server's turn start against the reply's
+server timestamp. Work belonging to that reply goes above it, even when there
+is no reconstructed card to merge into. Pending sends stay below the reply.
+A tool or turn that started after the snapshot keeps its own live card.
+
+An old mirror can contain the misplaced card under a local id. Tool call
+and result ordinals allow `sanitizeRestoredRows` to restore its position.
+For an unnumbered card that appears to have started before the preceding
+reply, the device clock only triggers a fresh baseline. The gateway supplies
+the order.
 
 Two adjacent `work` rows used to be folded into one card on ADJACENCY alone
 ("a healthy turn has a message row between its block and the next"). The
