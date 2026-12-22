@@ -104,7 +104,6 @@ const TIMED_OUT = Symbol("watchdog-repair-timeout");
 function withDeadline<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => resolve(TIMED_OUT), ms);
-        timer.unref();
         work.then(
             (v) => {
                 clearTimeout(timer);
@@ -121,9 +120,7 @@ function withDeadline<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMED
 /**
  * Tracks whether the browser is being used, so the watchdog can stay out of
  * the way. Live traffic is better evidence of liveness than any synthetic
- * probe, and chrome-devtools-mcp serialises every tool call behind a single
- * mutex — a probe fired mid-call would queue behind it and time out against
- * a perfectly healthy browser.
+ * probe. A busy browser can time out on a probe while serving a real call.
  */
 export class BrowserActivity {
     #inFlight = 0;
@@ -285,7 +282,7 @@ export class BrowserWatchdog {
     async runOnce(): Promise<TickOutcome> {
         const { healer, activity, phase, log } = this.#deps;
 
-        // Boot phases (installing, docker-*) and a terminal install failure
+        // Boot phases (installing, docker-*) and failed starts
         // belong to main(); the watchdog only owns the post-ready lifecycle.
         // Once it has declared `recovering` itself, though, it must keep
         // working — that phase is its own.
@@ -293,7 +290,7 @@ export class BrowserWatchdog {
         if (!healer.armed()) return "skipped";
 
         // Live traffic already proves the browser answers, and a probe would
-        // only queue behind it on chrome-devtools-mcp's tool mutex. Bounded,
+        // only queue behind it on the browser task queue. Bounded,
         // though: see MAX_CONSECUTIVE_DEFERRALS.
         const forced = this.#deferrals >= MAX_CONSECUTIVE_DEFERRALS;
         if (!forced && this.#inUse()) {
@@ -499,7 +496,6 @@ export class BrowserWatchdog {
         const timer = setTimeout(() => {
             controller.abort();
         }, this.#probeTimeoutMs);
-        timer.unref();
         try {
             await this.#deps.healer.check(controller.signal);
             return undefined;

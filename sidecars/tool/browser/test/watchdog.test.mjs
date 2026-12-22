@@ -268,8 +268,6 @@ test("an operator-managed browser that comes back is picked up", async () => {
 });
 
 test("stands down while a tool call is in flight", async () => {
-    // CDDM serialises tool calls behind one mutex, so a probe fired mid-call
-    // would queue behind it and then time out against a healthy browser.
     const activity = idleActivity();
     activity.begin();
     const healer = fakeHealer({ checks: [new Error("would have failed")] });
