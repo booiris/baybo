@@ -1,0 +1,87 @@
+name: Browser dependency updates
+
+on:
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: browser-dependency-updates
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/master'
+    outputs:
+      changed: ${{ steps.update.outputs.changed }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check pinned browser dependencies
+        id: update
+        run: |
+          pnpm --filter @baybo/tool-browser add --save-exact --lockfile-only --ignore-scripts \
+            chrome-devtools-mcp@latest @puppeteer/browsers@latest
+          if git diff --quiet -- sidecars/tool/browser/package.json; then
+            echo 'Browser dependencies are current.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git diff -- sidecars/tool/browser/package.json pnpm-lock.yaml > browser-update.patch
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.update.outputs.changed == 'true'
+        with:
+          name: browser-update
+          path: browser-update.patch
+          if-no-files-found: error
+      - name: Test with Chrome Stable
+        run: |
+          pnpm --filter @baybo/tool-browser install --frozen-lockfile --ignore-scripts
+          pnpm --filter @baybo/tool-browser run check
+          chrome="$(command -v google-chrome || command -v google-chrome-stable)"
+          BAYBO_TEST_CHROME_PATH="$chrome" pnpm --filter @baybo/tool-browser run test
+
+  draft:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: browser-update
+          path: ${{ runner.temp }}
+      - name: Open one draft for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          existing="$(gh pr list --base master --state open --limit 100 --json isCrossRepository,headRefName,url \
+            --jq '.[] | select(.isCrossRepository == false and (.headRefName | startswith("deps/browser-weekly-"))) | .url')"
+          if [[ -n "$existing" ]]; then
+            echo "Already under review at $existing" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="deps/browser-weekly-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git switch -c "$branch"
+          git apply --index --include=sidecars/tool/browser/package.json --include=pnpm-lock.yaml \
+            "$RUNNER_TEMP/browser-update.patch"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          title="chore(deps): update browser sidecar dependencies"
+          git commit -m "$title"
+          git push --set-upstream origin HEAD
+          gh pr create --draft --base master --head "$branch" \
+            --title "$title" \
+            --body "Updates the browser dependency pins and pnpm lockfile. [Typecheck and Chrome Stable tests]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) passed. Full CI starts when the owner marks this draft ready."

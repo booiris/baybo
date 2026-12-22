@@ -7,7 +7,7 @@
 //   2. sweepStaleContainers() — list `baybo.role=browser-sidecar` labelled
 //      containers, drop any whose `baybo.pid` label points at a dead
 //      process. Cheap belt-and-braces against gateway crashes mid-run
-//      (the `--rm` flag handles the graceful path).
+//      (stop() handles the graceful path).
 //   3. spawnContainer() — compute the deterministic image tag (or take
 //      the operator override), build the image if not present locally,
 //      docker-run with labels + UID propagation + ephemeral CDP port +
@@ -24,7 +24,7 @@
 // host-headless and docker modes. Without this, switching modes leaves
 // the operator unable to read their own profile.
 //
-// Why `-p 127.0.0.1::9222`: ephemeral host-side port chosen by docker
+// Why `-p 127.0.0.1::9223`: ephemeral host-side port chosen by docker
 // (read back via `docker port`), bound to loopback only. Multiple Baybo
 // instances on one host don't collide; CDP isn't reachable from off-box.
 
@@ -35,7 +35,8 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { createLogger } from "./log.js";
+import { createLogger, errText } from "./log.js";
+import { browserCacheDir, compareVersions, fetchMetadata, isPidAlive, recordCheck, scheduleUpdates } from "./updates.js";
 
 const exec = promisify(execFile);
 
@@ -48,6 +49,7 @@ export type DockerPhase =
 
 export interface DockerSpawnOptions {
     dockerDir: string;
+    signal: AbortSignal;
     imageTag?: string;
     profileDir: string;
     fontDir?: string;
@@ -69,11 +71,6 @@ export interface DockerSpawnOptions {
     diskCacheBytes: number;
     viewport: { width: number; height: number };
     onPhase: (p: DockerPhase) => void;
-    /**
-     * Refuse to build the image, failing fast instead. Set on the watchdog's
-     * repair path — see the `neverBuild` branch in `resolveImageTag`.
-     */
-    neverBuild?: boolean;
 }
 
 /** Where {@link DockerSpawnOptions.profileDir} lands inside the container. */
@@ -110,11 +107,6 @@ const logDebug = logger.debug;
 // re-dumping the whole (multi-thousand-line) transcript.
 const BUILD_STDERR_TAIL_LINES = 30;
 
-/**
- * Ceiling on `docker build`. The log line above advertises 1-3 minutes; this is
- * generous against that while still being finite, which is the whole point —
- * an unbounded build on the watchdog's repair path takes the watchdog with it.
- */
 const BUILD_TIMEOUT_MS = 15 * 60_000;
 
 /**
@@ -197,41 +189,11 @@ export async function sweepStaleContainers(): Promise<void> {
     }
 }
 
-/**
- * Drop `baybo-browser:*` images that nothing references and that are past
- * {@link STALE_IMAGE_MAX_AGE_DAYS}.
- *
- * The image tag is a content hash of `Dockerfile` + `entrypoint.sh`, so
- * every edit to either mints a fresh ~1.3 GB image and the old one is
- * never looked at again. Nothing upstream reclaims them; a handful of
- * Dockerfile revisions is several gigabytes of dead layers.
- *
- * `keepTag` is the image this process is about to run — it may be newly
- * built and is therefore young, but pinning it explicitly means a clock
- * skew can't make us delete the image we depend on. `docker rmi` refuses
- * to remove an image a container still references, including exited
- * ones, so that case needs no special handling here.
- */
-export async function sweepStaleImages(keepTag?: string): Promise<void> {
-    let stdout: string;
-    try {
-        const r = await exec(
-            "docker",
-            ["images", "baybo-browser", "--format", "{{.Repository}}:{{.Tag}}\t{{.CreatedAt}}"],
-            { timeout: 5000 },
-        );
-        stdout = r.stdout;
-    } catch (e) {
-        log(`image sweep: docker images failed (${(e as Error).message}); skipping`);
-        return;
-    }
-    for (const line of stdout.split("\n").map((l) => l.trim()).filter((l) => l.length > 0)) {
-        const [tag, createdAt] = line.split("\t");
-        if (tag === undefined || tag.startsWith("baybo-browser:<none>")) continue;
-        if (tag === keepTag) continue;
-        if (createdAt === undefined || createdAt.length === 0) continue;
-        const ageDays = parseDockerCreatedAtAgeDays(createdAt);
-        if (ageDays === undefined || ageDays <= STALE_IMAGE_MAX_AGE_DAYS) continue;
+async function sweepStaleImages(keepTag: string, prefix: string): Promise<void> {
+    const images = await cachedImages();
+    const keep = new Set([keepTag, ...recipeImages(images, prefix).slice(0, 2).map((i) => i.tag)]);
+    for (const { tag, ageDays } of images) {
+        if (keep.has(tag) || ageDays <= STALE_IMAGE_MAX_AGE_DAYS) continue;
         try {
             await exec("docker", ["rmi", tag], { timeout: 30_000 });
             log(`image sweep: removed ${tag} (${ageDays.toFixed(1)} days old, unreferenced)`);
@@ -243,63 +205,31 @@ export async function sweepStaleImages(keepTag?: string): Promise<void> {
     }
 }
 
-export function isPidAlive(pid: number): boolean {
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (e) {
-        // EPERM means the process EXISTS but belongs to another uid — we
-        // are not allowed to signal it. Reading that as "dead" inverts the
-        // check: the sweep would force-remove the container of a *running*
-        // sidecar owned by a different user on the same host.
-        return (e as NodeJS.ErrnoException).code === "EPERM";
-    }
-}
-
-async function computeImageTag(dockerDir: string): Promise<string> {
-    // Hashes Dockerfile + entrypoint only. Chrome's version isn't pinned
-    // — `apt install google-chrome-stable_current_amd64.deb` picks up
-    // whatever's stable at build time, and operators force a refresh by
-    // `docker rmi`-ing the tag. Including a Chrome version here would
-    // require a host-side resolver that doesn't exist for consumer
-    // Chrome (Google publishes no equivalent of @puppeteer/browsers'
-    // Chrome-for-Testing endpoint).
+async function imagePrefix(dockerDir: string): Promise<string> {
     const hash = createHash("sha256");
     hash.update(await readFile(join(dockerDir, "Dockerfile")));
     hash.update(await readFile(join(dockerDir, "entrypoint.sh")));
     return `baybo-browser:${hash.digest("hex").slice(0, 12)}`;
 }
 
-async function imageExists(tag: string): Promise<boolean> {
-    try {
-        await exec("docker", ["image", "inspect", tag], { timeout: 5000 });
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-async function buildImage(dockerDir: string, tag: string): Promise<void> {
-    log(`building image ${tag} (consumer google-chrome-stable); this takes 1-3 minutes on first boot`);
-    const args = ["build", "-t", tag, dockerDir];
+async function buildImage(opts: DockerSpawnOptions, tag: string, pkg: ChromePackage): Promise<void> {
+    log(`building image ${tag} (google-chrome-stable ${pkg.version})`);
+    const args = [
+        "build", "-t", tag,
+        "--build-arg", `CHROME_VERSION=${pkg.version}`,
+        "--build-arg", `CHROME_SHA256=${pkg.sha256}`,
+        opts.dockerDir,
+    ];
     // Capture (not inherit) the build's stderr. Inheriting piped the
     // whole apt/layer transcript — hundreds-to-thousands of lines — into
     // the gateway's own stderr and thence baybo.log at INFO. We keep only
     // a trailing window and surface it if the build fails, so a broken
     // build stays diagnosable without the success-path flood.
-    // Every other docker call in this file goes through `exec(..., {timeout})`;
-    // this one is the longest-running of the set and was the only one unbounded.
-    // `spawn` ignores child_process's `timeout`, so the deadline has to ride an
-    // AbortSignal. A CLI blocked on a wedged daemon socket, or a BuildKit step
-    // waiting on a stalled registry, otherwise never returns at all.
-    const abort = new AbortController();
-    const deadline = setTimeout(() => abort.abort(), BUILD_TIMEOUT_MS);
-    deadline.unref();
-    try {
+    const deadline = AbortSignal.timeout(BUILD_TIMEOUT_MS);
     await new Promise<void>((resolve, reject) => {
         const child = spawn("docker", args, {
             stdio: ["ignore", "ignore", "pipe"],
-            signal: abort.signal,
+            signal: AbortSignal.any([deadline, opts.signal]),
             killSignal: "SIGKILL",
         });
         const tail: string[] = [];
@@ -315,7 +245,7 @@ async function buildImage(dockerDir: string, tag: string): Promise<void> {
         });
         child.on("error", (e) => {
             reject(
-                abort.signal.aborted
+                deadline.aborted
                     ? new Error(`docker build exceeded ${BUILD_TIMEOUT_MS}ms and was killed`)
                     : e,
             );
@@ -333,63 +263,67 @@ async function buildImage(dockerDir: string, tag: string): Promise<void> {
             reject(new Error(`docker build exited ${code}${captured}`));
         });
     });
-    } finally {
-        clearTimeout(deadline);
-    }
     log(`image ${tag} built`);
 }
 
-// Hard ceiling on how stale a cached baybo-browser:* image we'll silently
-// fall back to. Past this, the Chrome inside is likely missing a quarter
-// of security fixes; refusing the fallback forces the operator to either
-// fix the build (network/disk/apt) or explicitly opt into the old image
-// via browser.docker.image_tag.
 const STALE_IMAGE_MAX_AGE_DAYS = 30;
+const STABLE_PACKAGES = "https://dl.google.com/linux/chrome/deb/dists/stable/main/binary-amd64/Packages";
+const PACKAGE_VERSION = /^\d+\.\d+\.\d+\.\d+-\d+$/;
 
-/**
- * Find the most recently created `baybo-browser:*` image present locally.
- * Used as a fallback when the deterministic-tag image isn't built and the
- * Chrome stable resolver couldn't reach the network — better to run a
- * slightly-stale cached image than to fall back to host-headless.
- *
- * Returns the tag along with its age in days so the caller can refuse
- * silently-old images and surface a loud warning when an image is on
- * the older end of the acceptable window.
- */
-async function findCachedBayboBrowserImage(): Promise<
-    { tag: string; ageDays: number } | undefined
-> {
-    let stdout: string;
-    try {
-        const r = await exec(
-            "docker",
-            [
-                "images",
-                "baybo-browser",
-                "--format",
-                "{{.Repository}}:{{.Tag}}\t{{.CreatedAt}}",
-            ],
-            { timeout: 5000 },
-        );
-        stdout = r.stdout;
-    } catch {
-        return undefined;
+interface ChromePackage {
+    version: string;
+    sha256: string;
+}
+
+export function stablePackage(index: string): ChromePackage {
+    const stable = index.split(/\r?\n\r?\n/).find((entry) =>
+        /^Package: google-chrome-stable$/m.test(entry) && /^Architecture: amd64$/m.test(entry),
+    );
+    const version = stable?.match(/^Version: (\S+)$/m)?.[1];
+    const sha256 = stable?.match(/^SHA256: ([0-9a-f]{64})$/m)?.[1];
+    if (!version || !PACKAGE_VERSION.test(version) || !sha256) {
+        throw new Error("Invalid google-chrome-stable amd64 package metadata");
     }
-    const lines = stdout
-        .split("\n")
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0 && !l.startsWith("baybo-browser:<none>"));
-    // `docker images` already returns rows ordered most-recent first.
-    const first = lines[0];
-    if (first === undefined) return undefined;
-    const [tag, createdAt] = first.split("\t");
-    if (tag === undefined || createdAt === undefined || createdAt.length === 0) return undefined;
-    const ageDays = parseDockerCreatedAtAgeDays(createdAt);
-    if (ageDays === undefined) {
-        log(`cached image ${tag} CreatedAt='${createdAt}' unparseable; assuming stale`);
-        return undefined;
+    return { version, sha256 };
+}
+
+interface CachedImage {
+    tag: string;
+    version: string;
+    ageDays: number;
+}
+
+async function cachedImages(): Promise<CachedImage[]> {
+    const { stdout } = await exec(
+        "docker",
+        ["images", "baybo-browser", "--format", "{{.Repository}}:{{.Tag}}\t{{.CreatedAt}}"],
+        { timeout: 5000 },
+    );
+    const images: CachedImage[] = [];
+    for (const line of stdout.trim().split("\n")) {
+        const [tag, createdAt] = line.split("\t");
+        if (!tag || !createdAt) continue;
+        const match = /^baybo-browser:[0-9a-f]{12}(?:-(.+))?$/.exec(tag);
+        if (!match || (match[1] && !PACKAGE_VERSION.test(match[1]))) continue;
+        const ageDays = parseDockerCreatedAtAgeDays(createdAt);
+        if (ageDays !== undefined) images.push({ tag, version: match[1] ?? "", ageDays });
     }
-    return { tag, ageDays };
+    return images;
+}
+
+function recipeImages(images: CachedImage[], prefix: string): CachedImage[] {
+    return images.filter((i) => i.tag.startsWith(prefix + "-"))
+        .sort((a, b) => compareVersions(b.version, a.version));
+}
+
+async function refreshImage(opts: DockerSpawnOptions, prefix: string): Promise<string> {
+    const pkg = stablePackage(await fetchMetadata(STABLE_PACKAGES, opts.signal));
+    const cached = recipeImages(await cachedImages(), prefix)[0];
+    if (cached?.version && compareVersions(cached.version, pkg.version) >= 0) return cached.tag;
+
+    const tag = `${prefix}-${pkg.version}`;
+    await buildImage(opts, tag, pkg);
+    return tag;
 }
 
 /**
@@ -398,7 +332,7 @@ async function findCachedBayboBrowserImage(): Promise<
  * timezone abbreviation, so strip it before parsing.
  */
 function parseDockerCreatedAtAgeDays(createdAt: string): number | undefined {
-    const trimmed = createdAt.replace(/\s+[A-Z]{2,5}$/, "").trim();
+    const trimmed = createdAt.replace(/([+-]\d{4})\s+\S+$/, "$1").trim();
     const ts = Date.parse(trimmed);
     if (Number.isNaN(ts)) return undefined;
     const ageMs = Date.now() - ts;
@@ -406,64 +340,52 @@ function parseDockerCreatedAtAgeDays(createdAt: string): number | undefined {
     return ageMs / (1000 * 60 * 60 * 24);
 }
 
-async function resolveImageTag(opts: DockerSpawnOptions): Promise<string> {
-    if (opts.imageTag !== undefined) {
-        log(`using operator-supplied image tag ${opts.imageTag}; skipping build`);
-        return opts.imageTag;
-    }
+export async function spawnContainer(opts: DockerSpawnOptions): Promise<DockerHandle> {
+    // Explicit tags also pin watchdog recovery to the image that actually ran.
+    if (opts.imageTag !== undefined) return runContainer(opts, opts.imageTag);
 
-    const tag = await computeImageTag(opts.dockerDir);
-    opts.onPhase("docker-building-image");
-    if (await imageExists(tag)) {
-        logDebug(`image ${tag} already cached`);
-        return tag;
+    const prefix = await imagePrefix(opts.dockerDir);
+    const stamp = join(browserCacheDir(), `.${prefix.replace(":", "-")}`);
+    const images = await cachedImages();
+    const matching = recipeImages(images, prefix);
+    let tag = matching[0]?.tag;
+    let buildFailed = false;
+    if (!tag) {
+        opts.onPhase("docker-building-image");
+        try {
+            tag = await refreshImage(opts, prefix);
+            await recordCheck(stamp);
+        } catch (e) {
+            opts.signal.throwIfAborted();
+            const fallback = images.find((i) => i.ageDays <= STALE_IMAGE_MAX_AGE_DAYS);
+            if (!fallback) throw e;
+            logger.warn(`build failed (${errText(e)}), using cached image ${fallback.tag}`);
+            tag = fallback.tag;
+            buildFailed = true;
+        }
     }
-    if (opts.neverBuild === true) {
-        // The watchdog's repair path. A build here is minutes of work on the
-        // one code path that must stay responsive, and it is the wrong place
-        // for it: a first build belongs to boot. Failing fast hands the
-        // problem to the escalation ladder, which re-boots the sidecar — where
-        // building is legitimate and the transport is not yet anyone's
-        // dependency.
-        throw new Error(
-            `image ${tag} is not present and this is a recovery spawn, which does not build. ` +
-                `Restarting the sidecar will rebuild it.`,
-        );
-    }
+    opts.signal.throwIfAborted();
+    let handle: DockerHandle;
     try {
-        await buildImage(opts.dockerDir, tag);
-        return tag;
+        handle = await runContainer(opts, tag);
     } catch (e) {
-        const reason = e instanceof Error ? e.message : String(e);
-        log(`build of ${tag} failed (${reason}); looking for a cached baybo-browser image`);
-        const cached = await findCachedBayboBrowserImage();
-        if (cached && cached.ageDays <= STALE_IMAGE_MAX_AGE_DAYS) {
-            const ageStr = cached.ageDays.toFixed(1);
-            log(
-                `WARNING: build failed; falling back to cached image ${cached.tag} ` +
-                    `(${ageStr} days old, contains a Chrome that may be missing recent ` +
-                    `security fixes). Fix the build (network/apt/disk) or pin a known image ` +
-                    `via baybo.json:browser.docker.image_tag.`,
-            );
-            return cached.tag;
-        }
-        if (cached) {
-            const ageStr = cached.ageDays.toFixed(1);
-            throw new Error(
-                `image build failed and the only cached baybo-browser:* image (${cached.tag}) is ` +
-                    `${ageStr} days old (cap is ${STALE_IMAGE_MAX_AGE_DAYS}d). Refusing the silent ` +
-                    `fallback to a likely-vulnerable Chrome — fix the build, or set ` +
-                    `baybo.json:browser.docker.image_tag to opt into the old image explicitly. ` +
-                    `Build error: ${reason}`,
-            );
-        }
-        throw new Error(
-            `image build failed and no cached baybo-browser:* image found locally: ${reason}`,
-        );
+        const previous = matching[1];
+        if (!previous || previous.ageDays > STALE_IMAGE_MAX_AGE_DAYS) throw e;
+        opts.signal.throwIfAborted();
+        logger.warn(`starting ${tag} failed (${errText(e)}), trying ${previous.tag}`);
+        handle = await runContainer(opts, previous.tag);
     }
+    const sweep = () => sweepStaleImages(handle.imageTag, prefix)
+        .catch((e) => logDebug(`image sweep failed: ${errText(e)}`));
+    void sweep();
+    void scheduleUpdates(stamp, async () => {
+        const available = await refreshImage(opts, prefix);
+        if (available !== handle.imageTag) await sweep();
+    }, opts.signal, buildFailed);
+    return handle;
 }
 
-export async function spawnContainer(opts: DockerSpawnOptions): Promise<DockerHandle> {
+async function runContainer(opts: DockerSpawnOptions, tag: string): Promise<DockerHandle> {
     // `:` is the field separator in `docker -v src:dst[:opts]`; a path
     // containing it would either silently re-interpret the suffix as a
     // mount option or break parsing entirely. Validate before we get
@@ -476,8 +398,6 @@ export async function spawnContainer(opts: DockerSpawnOptions): Promise<DockerHa
     if (opts.workDir !== undefined) {
         rejectColonInBindPath(opts.workDir, "<workspace>/work (work bind-mount source)");
     }
-
-    const tag = await resolveImageTag(opts);
 
     opts.onPhase("docker-starting-container");
     // mkdirSync({recursive:true}) is idempotent — pre-checking existence
@@ -662,7 +582,7 @@ async function readPublishedCdpUrl(containerName: string): Promise<string> {
  *
  * `/json/version` is the cheapest thing Chrome's DevTools HTTP interface
  * serves and needs no CDP session, so it can run on an idle timer without
- * touching chrome-devtools-mcp's tool mutex — which is what makes it usable
+ * opening a CDP session through chrome-devtools-mcp — which is what makes it usable
  * as the watchdog's steady-state health check, not just a boot gate.
  *
  * Resolves when Chrome answers; throws with a short reason otherwise.
