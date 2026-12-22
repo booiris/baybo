@@ -143,7 +143,7 @@ stays), then **reload the page IF the webview is standing on that session**
 could only clear the state we thought to enumerate, and state that was *not*
 cleared when it should have been is the bug being escaped — so the document dies
 instead, taking the rows, the cursor and every live latch (open work block,
-`turnActive`, the streaming buffer) with it. The rebuilt page then does its own
+`waitingForFinal`, the streaming buffer) with it. The rebuilt page then does its own
 baseline pull (`sync` with `sinceOrdinal: null`).
 
 The condition is what the list entry point adds, and it is not an optimisation.
@@ -405,22 +405,24 @@ deferred batch first could collapse a long thread's scroll range for a frame.
 
 ### The turn indicator claims its box at send
 
-`awaitingReply` also PAINTS. The pre-first-frame indicator (`.work-pending`, "✻ Working")
-is mounted by `awaitingReply || turnActive` and only FILLED at `turnActive` — the same box,
-held `visibility: hidden` until the turn is real.
+`handleUserSent` sets `awaitingReply` in the same commit as the optimistic
+bubble. This reserves a hidden `.work-pending` row so the turn start one
+round trip later does not shift the conversation by 43px. The row and the
+first live work header both measure 19px. The hidden reservation expires after
+`AWAITING_MAX_MS` if no turn starts.
 
-Keying the MOUNT on `turnActive` is what the reader feels as a lurch: that flag is
-server-driven, one gateway round trip behind the send, so the indicator inserted 43px
-(24px `--chat-row-gap` + a 19px line) into the log a beat AFTER the user's own bubble had
-settled — and the follow pin at the newest edge teleports the whole thread up by exactly
-the growth. Send, beat, jump. `handleUserSent` sets `awaitingReply` in the same batch as
-the optimistic row (one bridge message, one commit), so the box now rides the send's own
-motion instead. The handoff was already free: `.work-pending` and a step-less
-`.work.active` head both measure 19px, so pending → live costs 0px.
+Once the turn starts, `waitingForFinal` keeps “Working” visible without a
+timeout. An open work card takes over the indicator when steps arrive.
+Streamed text, an inactive `turn_state` and an idle `subscribe_state` can
+all precede the final message. Only the final assistant message, a stop or
+a terminal failure clears the indicator. A blank reply is reported as a
+terminal warning. A tool failure marked `mid_turn` leaves the turn running.
 
-The reserved slot expires after `AWAITING_MAX_MS` if no turn starts.
-A failure or terminal reply also clears it. A sync page or subscription
-snapshot can race the send, so neither clears the reservation on its own.
+A sync page can supply the missing outcome. A replay of an earlier reply
+cannot finish a later turn. On reopen, ordinary chats resume the newest
+uncancelled work block if the server marked it incomplete. Older pages can
+have the same flag at a page boundary, so only the newest edge qualifies.
+The native send queue tracks gateway activity separately.
 
 Other paths also pin the transcript to `maxScrollTop(el)`. The
 ResizeObserver on `document.body` re-pins any height change the layout effect misses, so a fix
@@ -688,8 +690,8 @@ en copy's Working/Worked. Don't "fix" it back.
 The two REST-only readers (a subagent child and an issue run) set
 `TranscriptTarget.expandsUnansweredTail`. REST reconstructs every work row as closed, so when no
 final assistant message follows the tail, reducing it to `Worked` falsely reads as a normal sign-off.
-Those readers default every machinery run in the trailing work sequence open; ordinary chats keep
-the closed default. The sequence, not only the literal last row, matters: a compaction watermark can
+Those readers default every machinery run in the trailing work sequence open.
+Ordinary chats show live progress only for the current turn. A compaction watermark can
 split the unanswered tail into two adjacent work rows, and both stay open with the `Compacted`
 divider at the server-declared seam. A real assistant output after them restores the ordinary
 collapsed default. This is initial state only—an arriving answer never snaps shut work already under
@@ -710,7 +712,7 @@ The REST plane needs the same hoist the `subscribe_state` bundle gets. `build_hi
 the live channel's in-flight buffer into the trailing work block, and an `AnswerDelta` lands there
 as a `prose` step — so a BASELINE sync taken mid-answer returns a page whose trailing block ends
 with the text `streamingText` is already painting below it. `dropInFlightAnswerStep` strips it in
-`applySyncPage`'s REPLACE branch (gated on `turnActiveRef.current`); without it the paragraph
+`applySyncPage`'s REPLACE branch while the server is active or the stream still holds text. Otherwise the paragraph
 renders twice, and because the collapse no longer hides prose the duplicate survives turn end and
 is written into the mirror. Safe because a persisted prose step is never a block's last — an
 intermediate row's Text and its ToolUse are one persisted row.

@@ -3,8 +3,8 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { I18nextProvider } from "react-i18next";
 
 import i18n from "./i18n";
-import { Transcript } from "./Transcript";
-import type { PersistedState, Row } from "./types";
+import { restStepToWork, Transcript } from "./Transcript";
+import type { PersistedState, RestWorkStep, Row } from "./types";
 
 /// The thread's TAIL, driven through the mounted component — because every bug
 /// this pins lives in the difference between two tails that a pure reducer suite
@@ -12,8 +12,7 @@ import type { PersistedState, Row } from "./types";
 ///
 /// A live frame asks "what is the last row that isn't a trailing notice", and
 /// must STOP at an answer: past it lies a settled turn's card, and a bundle that
-/// reaches it can relight a finished card (`closeWork` only ever freezes the
-/// literal tail). A durable PLACEMENT asks the wider question — where the
+/// reaches it can relight a finished card. A durable PLACEMENT asks the wider question — where the
 /// trailing answer/notice run begins — because a re-delivered block has to be
 /// weighed against its own turn's answer.
 ///
@@ -182,13 +181,34 @@ describe("a send racing the last tool boundary", () => {
     expect(order()).toEqual(["m11", "m17", "late"]);
   });
 
-  it("ends provisional placement after a cancelled turn without an answer", async () => {
+  it.each([null, 11])("places a send after a final answer recovered by sync (cursor %s)", async (since) => {
     mount(null);
     await pushFrame(page([initial]));
     await pushFrame({ kind: "turn_state", active: true });
+    await pushFrame({ kind: "reasoning", text: "working on this" });
     await send("late");
     await pushFrame({ kind: "turn_state", active: false });
+    expect(liveCards()).toHaveLength(1);
+    await pushFrame({ ...page(since === null ? [initial, answer] : [answer]), since_ordinal: since });
+    expect(liveCards()).toHaveLength(0);
+    expect(order()).toEqual(["m11", "m17", "late"]);
     await pushFrame({ kind: "turn_state", active: true });
+    await pushFrame({ kind: "reasoning", text: "second" });
+    expect(liveCards()).toHaveLength(1);
+    expect(document.querySelector(".chat-log > [data-row-id]:last-child")?.textContent).toContain("second");
+  });
+
+  it("ends provisional placement after a new turn starts without the preceding answer", async () => {
+    mount(null);
+    await pushFrame(page([initial]));
+    await pushFrame({ kind: "turn_state", active: true });
+    await pushFrame({ kind: "reasoning", text: "checking" });
+    await send("late");
+    await pushFrame({ kind: "turn_state", active: false });
+    expect(liveCards()).toHaveLength(1);
+    await pushFrame({ kind: "turn_state", active: true });
+    expect(liveCards()).toHaveLength(0);
+    expect(pendingBox()).toBeVisible();
     await pushFrame({ kind: "message", role: "assistant", ordinal: 17, content: "next" });
     expect(order()).toEqual(["m11", "late", "m17"]);
   });
@@ -271,6 +291,7 @@ describe("a subscribe_state bundle and the settled turn above it", () => {
     // the collapsed summary is where both show.
     expect(cards()).toHaveLength(1);
     expect(liveCards()).toHaveLength(0);
+    expect(pendingBox()).toBeNull();
     expect(cards()[0].textContent).toContain("12s");
     expect(cards()[0].textContent).not.toContain("Grep zzz");
   });
@@ -278,12 +299,13 @@ describe("a subscribe_state bundle and the settled turn above it", () => {
   // …but a trailing NOTICE is not an answer. It keeps its own row beside the
   // block it interrupted (`severTerminalNoticeIn`), and a tail read that stops at
   // it opens a second card below the notice instead of extending the live one.
-  it("still rebuilds the live block sitting behind a terminal notice", async () => {
+  it("still rebuilds the live block sitting behind an informational notice", async () => {
     mount(null);
     await pushFrame({ kind: "turn_state", active: true, started_at: TURN_START });
     await pushFrame({ kind: "reasoning", text: "weighing the options" });
-    await pushFrame({ kind: "notice", text: "a tool failed", level: "error", mid_turn: false });
+    await pushFrame({ kind: "notice", text: "context updated", level: "info", mid_turn: false, durable_id: "n7" });
     expect(cards()).toHaveLength(1);
+    expect(liveCards()).toHaveLength(1);
 
     await pushFrame({
       kind: "subscribe_state",
@@ -297,18 +319,268 @@ describe("a subscribe_state bundle and the settled turn above it", () => {
 
     expect(cards()).toHaveLength(1);
     expect(cards()[0].textContent).toContain("Grep zzz");
-    // The block is live again behind the notice — so the pending box, which
-    // exists only to cover the gap BEFORE a turn's first frame, must not paint a
-    // second "Working" line under it.
+    expect(screen.getByText("context updated")).toBeVisible();
+    expect(pendingBox()).toBeNull();
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 12, content: "done" });
+    expect(liveCards()).toHaveLength(0);
     expect(pendingBox()).toBeNull();
   });
 });
 
+describe("a conversation resumed after waiting for answers", () => {
+  const ask = (ordinal: number, answered = true): RestWorkStep[] => [
+    { kind: "prose", text: `Scene ${ordinal}` },
+    {
+      kind: "tool", tool: "AskUser", call_id: `q${ordinal}`, message_ordinal: ordinal,
+      ...(answered && {
+        tool_status: "ok", result_ordinal: ordinal + 1,
+        ask: { declined: false, questions: [{ header: "Path", question: `Choice ${ordinal}?`, selected: ["Left"] }] },
+      }),
+    },
+  ];
+  const scenes = [10, 12, 16, 20, 24, 28, 32, 34, 42];
+  const steps = scenes.flatMap((n) => ask(n, n !== 42));
+  const page = {
+    kind: "sync_page", since_ordinal: null, next_cursor: 42, rebased: false,
+    oldest_ordinal: 9, has_more_older: false,
+    rows: [
+      { kind: "message", id: "m9", ordinal: 9, role: "user", text: "start" },
+      { kind: "work", id: "w10", ordinal: 10, turn_complete: false, steps },
+    ],
+  };
+  const resume = {
+    kind: "subscribe_state", turn: { active: true, started_at: TURN_START },
+    work_steps: steps.slice(-4).map((s) => ({ ...s, status: s.tool_status })),
+  };
+  const pending = {
+    kind: "chat_questions", tool_call_id: "q42",
+    prompt: {
+      ask_id: "last", active: 0, tabs: [{ title: "Path", answered: false }],
+      question: { header: "Path", question: "Choice 42?", options: [{ label: "Left" }, { label: "Right" }] },
+      answer: { selected: [] }, connected: true,
+    },
+  };
+  function expectHistory() {
+    expect([...document.querySelectorAll(".work-said")].map((e) => e.textContent))
+      .toEqual(scenes.map((n) => `Scene ${n}`));
+    expect(document.querySelectorAll(".ask-result")).toHaveLength(8);
+    expect(screen.getAllByText("Choice 42?")).toHaveLength(1);
+    expect(cards()).toHaveLength(1);
+  }
+
+  it.each(["history first", "snapshot first"])("keeps the conversation across a shorter subscription replay (%s)", async (order) => {
+    mount(null);
+    await pushFrame(pending);
+    for (const frame of order === "history first" ? [page, resume] : [resume, page]) await pushFrame(frame);
+    expectHistory();
+    await pushFrame(resume);
+    await pushFrame({ ...page, since_ordinal: 42, rows: [] });
+    expectHistory();
+  });
+
+  it("repairs a cached suffix even when its cursor is already at the latest question", async () => {
+    const calls = trackSyncs();
+    mount({
+      ...mirror([
+        { id: "m9", role: "user", content: "start", ordinal: 9 },
+        { id: "w10", role: "work", steps: steps.slice(-4).map(restStepToWork), active: true, turnComplete: false },
+      ]),
+      lastOrdinal: 42, toolDetailsChecked: true,
+    });
+    await settle();
+    expect(calls.map((call) => call.sinceOrdinal)).toEqual([null]);
+    await pushFrame(page);
+    await pushFrame(pending);
+    expectHistory();
+  });
+
+  it.each([false, true])("checks for an overwritten beginning after the reply (truncated %s)", async (truncated) => {
+    const calls = trackSyncs();
+    const completed = [...steps.slice(0, -2), ...ask(42)];
+    mount({
+      ...mirror([
+        { id: "m9", role: "user", content: "start", ordinal: 9 },
+        {
+          id: "w10", role: "work", active: false, elapsedMs: 1000, turnComplete: true,
+          steps: (truncated ? completed.slice(-4) : completed).map(restStepToWork),
+        },
+        { id: "m44", role: "assistant", content: "finished", ordinal: 44 },
+      ]),
+      lastOrdinal: 44, toolDetailsChecked: true,
+    });
+    await settle();
+    expect(calls.map((call) => call.sinceOrdinal)).toEqual([truncated ? null : 44]);
+  });
+
+  it("requests both sides of a parked question on reconnect, even when the cursor covers its call", async () => {
+    const calls = trackSyncs();
+    mount(null);
+    await pushFrame(page);
+    await act(async () => { window.baybo.setConnEpoch(2); });
+    expect(calls.map((call) => call.sinceOrdinal)).toEqual([null, null]);
+    await pushFrame({ ...page, next_cursor: 43, rows: [page.rows[0], {
+      ...page.rows[1], steps: [...steps.slice(0, -2), ...ask(42)],
+    }] });
+    expect(document.querySelectorAll(".ask-result")).toHaveLength(9);
+    await act(async () => { window.baybo.setConnEpoch(3); });
+    expect(calls.map((call) => call.sinceOrdinal)).toEqual([null, null, 43]);
+  });
+
+  it("recovers a missed answer and preserves the earlier scenes when a new question follows", async () => {
+    mount(null);
+    await pushFrame({ ...page, next_cursor: 34, rows: [page.rows[0], {
+      ...page.rows[1], steps: [...steps.slice(0, -4), ...ask(34, false)],
+    }] });
+    await pushFrame(resume);
+    await pushFrame(pending);
+    expectHistory();
+    expect(screen.getByText("Choice 34?")).toBeInTheDocument();
+  });
+
+  it("does not duplicate a growing reasoning step when the snapshot catches up", async () => {
+    mount(null);
+    await pushFrame({ kind: "reasoning", text: "checking" });
+    await pushFrame({ ...resume, work_steps: [{ kind: "reasoning", text: "checking again" }] });
+    expect(document.querySelectorAll(".step.reasoning")).toHaveLength(1);
+  });
+});
+
 describe("the working box retires with the turn", () => {
-  // `turnActive` is the one run-state signal with no self-healing cap: the frame
-  // that clears it is exactly the frame an offscreen buffer overflow drops, and
-  // no `sync_page` carries turn state to rebuild it. Left to the server alone it
-  // paints a spinner under the settled reply for the rest of the session.
+  const idle = { kind: "turn_state", active: false };
+  const snapshot = { kind: "subscribe_state", turn: { active: false }, work_steps: [] };
+  const finished = { kind: "message", role: "assistant", ordinal: 12, content: "done" };
+  const stop = "Stopped.\n- Cancelled the in-progress reply.";
+  const answer = {
+    kind: "message", id: "m12", ordinal: 12, role: "assistant", text: "done",
+    created_at: "2026-08-16T12:00:12.000Z",
+  };
+  const sync = (rows: Record<string, unknown>[], since: number | null = null) => ({
+    kind: "sync_page", since_ordinal: since, next_cursor: 12, rebased: false,
+    oldest_ordinal: 10, has_more_older: false, rows,
+  });
+  const start = { kind: "turn_state", active: true, started_at: TURN_START };
+
+  it("keeps a single working indicator through idle, reconnect and streamed text until the final message", async () => {
+    mount(null);
+    await pushFrame(start);
+    await pushFrame(idle);
+    await pushFrame(snapshot);
+    expect(screen.getByText("Working")).toBeVisible();
+    await pushFrame({ kind: "answer_delta", text: "partial" });
+    expect(screen.getByText("Working")).toBeVisible();
+    await pushFrame(finished);
+    expect(screen.queryByText("Working")).toBeNull();
+    expect(screen.queryByText("partial")).toBeNull();
+    expect(screen.getByText("done")).toBeVisible();
+  });
+
+  it("does not close work on an inactive edge, idle snapshot, or a recoverable tool failure", async () => {
+    mount(null);
+    await pushFrame(start);
+    await pushFrame({ kind: "tool_started", call_id: "c1", tool: "Read" });
+    await pushFrame(idle);
+    expect(liveCards()).toHaveLength(1);
+    await pushFrame({ kind: "tool_completed", call_id: "c1", status: "error" });
+    await pushFrame({ kind: "notice", level: "error", mid_turn: true, text: "retrying" });
+    await pushFrame(snapshot);
+    expect(liveCards()).toHaveLength(1);
+    expect(screen.queryByText(/Worked/)).toBeNull();
+    await pushFrame(finished);
+    expect(liveCards()).toHaveLength(0);
+    expect(cards()).toHaveLength(1);
+    expect(pendingBox()).toBeNull();
+  });
+
+  it.each([null, 10])("a final reply received by sync ends working (cursor %s)", async (since) => {
+    mount(null);
+    await pushFrame(start);
+    await pushFrame({ kind: "reasoning", text: "checking" });
+    await pushFrame(idle);
+    await pushFrame(sync([answer], since));
+    expect(liveCards()).toHaveLength(0);
+    expect(pendingBox()).toBeNull();
+    expect(document.querySelector(".chat-log > [data-row-id]:last-child")?.textContent).toContain("done");
+    await pushFrame(finished);
+    expect(screen.getAllByText("done")).toHaveLength(1);
+  });
+
+  it("does not credit the previous reply to a new turn when the same baseline is replayed", async () => {
+    mount(null);
+    await pushFrame(sync([answer]));
+    await pushFrame({ kind: "turn_state", active: true });
+    await pushFrame({ kind: "reasoning", text: "later" });
+    await pushFrame(idle);
+    await pushFrame(sync([answer]));
+    expect(liveCards()).toHaveLength(1);
+    expect(liveCards()[0]).toHaveTextContent("later");
+    await pushFrame({ ...finished, ordinal: 13, content: "second" });
+    expect(liveCards()).toHaveLength(0);
+    expect(pendingBox()).toBeNull();
+  });
+
+  it("waits for a synced answer when no tool or start frame was delivered", async () => {
+    mount(null);
+    await pushFrame({ kind: "answer_delta", text: "partial" });
+    await pushFrame(snapshot);
+    expect(screen.getByText("Working")).toBeVisible();
+    await pushFrame(sync([answer]));
+    expect(screen.queryByText("partial")).toBeNull();
+    expect(pendingBox()).toBeNull();
+  });
+
+  it("keeps trailing work above an un-timestamped final reply on reconnect", async () => {
+    mount(null);
+    await pushFrame({ kind: "turn_state", active: true });
+    await pushFrame({ kind: "reasoning", text: "checking" });
+    await pushFrame(idle);
+    await pushFrame(sync([{ ...answer, created_at: undefined }]));
+    expect(liveCards()).toHaveLength(0);
+    expect(pendingBox()).toBeNull();
+    expect(document.querySelector(".chat-log > [data-row-id]:last-child")?.textContent).toContain("done");
+  });
+
+  it.each([
+    { level: "info", text: stop },
+    { level: "error", text: "turn failed" },
+    { level: "warn", text: "The assistant did not produce a response to your message. Please try again or rephrase." },
+  ])("ends immediately on a terminal $level notice, even before idle", async ({ level, text }) => {
+    mount(null);
+    await pushFrame(start);
+    await pushFrame({ kind: "reasoning", text: "checking" });
+    await pushFrame({ kind: "notice", level, text, mid_turn: false });
+    expect(liveCards()).toHaveLength(0);
+    expect(pendingBox()).toBeNull();
+    await pushFrame({ kind: "subscribe_state", turn: start, work_steps: [{ kind: "reasoning", text: "stale" }] });
+    await pushFrame(start);
+    expect(screen.queryByText("Working")).toBeNull();
+  });
+
+  it.each([null, 10])("a missed terminal error is recovered by sync (cursor %s)", async (since) => {
+    mount(null);
+    await pushFrame(start);
+    await pushFrame({ kind: "reasoning", text: "checking" });
+    await pushFrame(snapshot);
+    await pushFrame(sync([{ kind: "notice", id: "n1", notice_level: "error", text: "turn failed" }], since));
+    expect(liveCards()).toHaveLength(0);
+    expect(pendingBox()).toBeNull();
+    expect(screen.getByText("turn failed")).toBeVisible();
+  });
+
+  it("keeps an unanswered sync tail working until a cancelled reconstruction arrives", async () => {
+    mount(null);
+    const work = {
+      id: "w11", ordinal: 11, kind: "work", turn_complete: false,
+      steps: [{ kind: "tool", call_id: "c1", tool: "Read", message_ordinal: 11 }],
+    };
+    await pushFrame(sync([work]));
+    await pushFrame(snapshot);
+    expect(liveCards()).toHaveLength(1);
+    await pushFrame(sync([{ ...work, cancelled: true, turn_complete: true }]));
+    expect(screen.queryByText("Working")).toBeNull();
+    expect(cards()).toHaveLength(1);
+    expect(screen.getByText(/Cancelled/)).toBeVisible();
+  });
+
   it("clears on the turn's own answer, without waiting for turn_state", async () => {
     mount(null);
     await pushFrame({ kind: "turn_state", active: true, started_at: TURN_START });
@@ -318,6 +590,98 @@ describe("the working box retires with the turn", () => {
     await pushFrame({ kind: "message", role: "assistant", ordinal: 12, content: "done" });
 
     expect(pendingBox()).toBeNull();
+  });
+});
+
+describe("a finished answer overtakes the live work during reconnect", () => {
+  const question = {
+    kind: "message", id: "m10", ordinal: 10, role: "user",
+    platform_msg_id: "pm-1", text: "start", created_at: TURN_START,
+  };
+  const ended = "2026-08-16T12:05:50.000Z";
+  const answer = { kind: "message", id: "m70", ordinal: 70, role: "assistant", text: "done", created_at: ended };
+  const order = () => Array.from(document.querySelectorAll(".chat-log > [data-row-id]"), (e) => e.getAttribute("data-row-id"));
+
+  it.each(["cold", "restored"])("keeps partial progress above the reply through the next send (%s)", async (mode) => {
+    const cold = mode === "cold";
+    mount(cold ? null : mirror([{ id: "pm-1", role: "user", content: "start" }]));
+    await pushFrame({
+      kind: "subscribe_state", turn: { active: true, started_at: cold ? TURN_START : undefined },
+      work_steps: [{ kind: "reasoning", text: "checking" }],
+    });
+    const page = {
+      kind: "sync_page", since_ordinal: null, next_cursor: 70, rebased: false,
+      oldest_ordinal: 10, has_more_older: false,
+      rows: [question, {
+        kind: "work", id: "w11", ordinal: 11, turn_complete: true,
+        work_started_at: TURN_START, work_ended_at: ended,
+        steps: [{ kind: "tool", call_id: "c1", tool: "Read", message_ordinal: 11 }],
+      }, answer],
+    };
+    await pushFrame(page);
+    await pushFrame({ kind: "turn_state", active: false });
+    expect(order()).toEqual(["pm-1", "w11", "m70"]);
+    fireEvent.click(screen.getByText("Worked 5m 50s"));
+    expect(screen.getByText("checking")).toBeInTheDocument();
+    expect(screen.getByText("Read")).toBeInTheDocument();
+    await act(async () => {
+      window.baybo.userSent({ msgId: "pm-2", text: "next", attachments: [] });
+      window.baybo.setConnEpoch(2);
+    });
+    await pushFrame({ ...page, since_ordinal: 70, rebased: true });
+    expect(order()).toEqual(["pm-1", "w11", "m70", "pm-2"]);
+    await pushFrame({ kind: "turn_state", active: true });
+    await pushFrame({ kind: "reasoning", text: "next task" });
+    expect(liveCards()).toHaveLength(1);
+    expect(liveCards()[0]).toHaveTextContent("next task");
+    expect(screen.getByText("Worked 5m 50s")).toBeInTheDocument();
+  });
+
+  it("keeps a background turn that started after the synced answer live", async () => {
+    mount(null);
+    await pushFrame({
+      kind: "subscribe_state", turn: { active: true, started_at: "2026-08-16T12:06:00.000Z" },
+      work_steps: [{ kind: "reasoning", text: "later" }],
+    });
+    await pushFrame({
+      kind: "sync_page", since_ordinal: null, next_cursor: 70, rebased: false,
+      oldest_ordinal: 10, has_more_older: false, rows: [question, answer],
+    });
+    expect(order().slice(0, 2)).toEqual(["pm-1", "m70"]);
+    expect(liveCards()).toHaveLength(1);
+    expect(liveCards()[0]).toHaveTextContent("later");
+  });
+
+  it("restores a live-keyed work block whose tool belongs before the cached answer", () => {
+    mount(mirror([
+      { id: "pm-1", role: "user", content: "start", ordinal: 10 },
+      { id: "m70", role: "assistant", content: "done", ordinal: 70, createdAt: ended },
+      {
+        id: "u-live", role: "work", active: false, startedAt: Date.parse(TURN_START), elapsedMs: 350_000,
+        steps: [{ kind: "tool", callId: "c1", label: "Read", messageOrdinal: 11, status: "ok" }],
+      },
+    ]));
+    expect(order()).toEqual(["pm-1", "u-live", "m70"]);
+    expect(screen.getByText("Worked 5m 50s")).toBeInTheDocument();
+  });
+
+  it.each([
+    { start: TURN_START, since: null },
+    { start: "2026-08-16T12:06:00.000Z", since: 70 },
+  ])("checks the server order only for an unnumbered block that started before the answer ($start)", async ({ start, since }) => {
+    const calls = trackSyncs();
+    mount({
+      ...mirror([
+        { id: "m70", role: "assistant", content: "done", ordinal: 70, createdAt: ended },
+        {
+          id: "u-live", role: "work", active: false, startedAt: Date.parse(start), elapsedMs: 350_000,
+          steps: [{ kind: "reasoning", text: "checking" }],
+        },
+      ]),
+      lastOrdinal: 70,
+    });
+    await settle();
+    expect(calls.map((c) => c.sinceOrdinal)).toEqual([since]);
   });
 });
 
@@ -455,6 +819,7 @@ describe("a mid-turn mirror re-opened after the turn finished past the cursor's 
       work_steps: [],
       pending_approvals: [],
     });
+    expect(liveCards()).toHaveLength(1);
 
     // Difference after ordinal 103 carries only the final reply (ordinal 104
     // was Role::Tool, which emits no work row without its preceding ToolUse).

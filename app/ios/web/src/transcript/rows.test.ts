@@ -75,6 +75,15 @@ describe("tool events across interjections", () => {
     expect(completeToolIn(rows, reply)).toHaveLength(2);
     expect(completeToolIn(rows, { ...reply, call_id: "unknown" })).toHaveLength(3);
   });
+
+  it("files a late tool result with a missed start above its answer without restarting work", () => {
+    const answer: Row = { id: "m12", ordinal: 12, role: "assistant", content: "done" };
+    const rows = completeToolIn([answer], { ...reply, result_ordinal: 11 });
+    expect(rows).toMatchObject([{ role: "work", active: false }, answer]);
+    expect(completeToolIn([answer], { ...reply, result_ordinal: 13 })).toMatchObject([
+      answer, { role: "work", active: true },
+    ]);
+  });
 });
 
 afterEach(() => {
@@ -200,10 +209,7 @@ describe("sanitizeRestoredRows — the four restore heals", () => {
     ]);
   });
 
-  // Mirror of the adjacency fold's `active: prev.active || r.active`: a stranded
-  // block that was still LIVE at persist must not be folded into a frozen target
-  // and read as "worked" — the turn is still running.
-  it("re-homes the STILL-LIVE bit with the stranded block, not just its steps", () => {
+  it("keeps the steps but retires a stale live flag when the mirror already holds the answer", () => {
     const rows: Row[] = [
       work({ id: "w9", steps: [{ kind: "reasoning", text: "think" }], active: false }),
       { id: "m12", role: "assistant", content: "done" },
@@ -211,7 +217,8 @@ describe("sanitizeRestoredRows — the four restore heals", () => {
     ];
     const out = sanitizeRestoredRows(rows);
     expect(out).toHaveLength(2);
-    expect(out[0]).toMatchObject({ id: "w9", active: true });
+    expect(out[0]).toMatchObject({ id: "w9", active: false });
+    expect((out[0] as WorkRow).steps).toHaveLength(2);
   });
 
   it("does NOT re-home into a genuinely earlier turn (the trailing answer is older than the block)", () => {
@@ -221,6 +228,31 @@ describe("sanitizeRestoredRows — the four restore heals", () => {
       work({ id: "w10", steps: [{ kind: "status", text: "later turn" }] }),
     ];
     expect(sanitizeRestoredRows(rows)).toHaveLength(3);
+  });
+
+  it("uses tool ordinals to reunite a live duplicate with the settled card, preserving its timing", () => {
+    const rows: Row[] = [
+      work({ id: "w9", steps: [tool({ messageOrdinal: 9, status: "ok" })], elapsedMs: 350_000 }),
+      { id: "m12", role: "assistant", content: "done" },
+      { id: "n1", role: "notice", content: "note" },
+      work({ id: "u-live", steps: [tool({ resultOrdinal: 10 }), { kind: "status", text: "checking" }] }),
+    ];
+    const restored = sanitizeRestoredRows(rows);
+    expect(restored.map((r) => r.id)).toEqual(["w9", "m12", "n1"]);
+    expect(restored[0]).toMatchObject({
+      elapsedMs: 350_000,
+      steps: [{ status: "ok", messageOrdinal: 9, resultOrdinal: 10 }, { text: "checking" }],
+    });
+    expect(sanitizeRestoredRows(restored)).toEqual(restored);
+  });
+
+  it("keeps work with a later tool below the answer even if the row borrowed an earlier ordinal", () => {
+    const rows: Row[] = [
+      work({ id: "w9", steps: [tool({ messageOrdinal: 9 })] }),
+      { id: "m12", role: "assistant", content: "done" },
+      work({ id: "w12", steps: [tool({ messageOrdinal: 13 })] }),
+    ];
+    expect(sanitizeRestoredRows(rows)).toEqual(rows);
   });
 
   it("drops an empty work block — it has nothing to show", () => {
@@ -1637,6 +1669,32 @@ describe("applySyncReplace — the overlay keeps what the page cannot carry", ()
   const owed = (...ids: string[]) => new Set(ids);
   const echoed = (): Row[] => [{ id: "pm-1", role: "user", content: "hi", sendState: undefined }];
 
+  it("keeps unmatched work with its prompt when the sync only carries the final answer and a send is pending", () => {
+    const prev: Row[] = [
+      ...echoed(),
+      work({ id: "u-live", active: true, steps: [{ kind: "status", text: "checking" }] }),
+      { id: "pm-2", role: "user", content: "next", pendingPlacement: true },
+    ];
+    const page: Row[] = [
+      ...echoed(),
+      { id: "m11", role: "assistant", content: "done" },
+    ];
+    const out = applySyncReplace(prev, page, owed("pm-2"));
+    expect(out.map((r) => r.id)).toEqual(["pm-1", "u-live", "m11", "pm-2"]);
+    expect(out[1]).toMatchObject({ active: false });
+  });
+
+  it("does not mistake a reused call id from a later turn for overlap with a settled turn", () => {
+    const prev = [work({ id: "u-live", active: true, steps: [tool({ messageOrdinal: 13 })] })];
+    const page: Row[] = [
+      work({ id: "w9", steps: [tool({ messageOrdinal: 9 })], turnComplete: true }),
+      { id: "m12", role: "assistant", content: "done" },
+    ];
+    const out = applySyncReplace(prev, page, owed());
+    expect(out.map((r) => r.id)).toEqual(["w9", "m12", "u-live"]);
+    expect(out[2]).toMatchObject({ active: true });
+  });
+
   it("keeps an echoed-but-unpersisted send — the echo clears the spinner, not the row", () => {
     expect(applySyncReplace(echoed(), [], owed("pm-1")).map((r) => r.id)).toEqual(["pm-1"]);
   });
@@ -1728,16 +1786,12 @@ describe("applySyncReplace — the overlay keeps what the page cannot carry", ()
       work({ id: "u-new", steps: [tool({ callId: "c2" })], active: true }),
     ];
     const out = applySyncReplace(prev, [{ id: "m10", role: "assistant", content: "a" }], owed());
-    expect(out.map((r) => r.id)).toEqual(["m10", "u-new"]);
-    // A page that ends on an ANSWER says the turn is over. With no block on the
-    // page to fold into we keep what we hold rather than delete it — but it
-    // stops being a live card, or it spins "Working" behind a settled reply for
-    // as long as the session lasts.
-    expect(out[1]).toMatchObject({ active: false });
+    expect(out.map((r) => r.id)).toEqual(["u-new", "m10"]);
+    expect(out[0]).toMatchObject({ active: false });
   });
 
   // The `[work][reply][work]` duplicate, REPLACE edition: the offscreen buffer
-  // overflowed and ate the turn's `turn_state{inactive}`, so the block is still
+  // overflowed and ate the turn's final message, so the block is still
   // open here while the rebase page — which ends on that turn's answer — already
   // carries the whole turn. Appending is what put a second card under the reply.
   it("folds a stranded open block into the page's own block for that turn", () => {
@@ -1771,9 +1825,9 @@ describe("applySyncReplace — the overlay keeps what the page cannot carry", ()
       { id: "m11", role: "assistant", ordinal: 11, content: "done" },
     ];
     const out = applySyncReplace(prev, page, owed());
-    expect(out.map((r) => r.id)).toEqual(["w10", "m11", "u-live"]);
+    expect(out.map((r) => r.id)).toEqual(["w10", "u-live", "m11"]);
     expect((out[0] as WorkRow).steps).toHaveLength(1);
-    expect(out[2]).toMatchObject({ active: false });
+    expect(out[1]).toMatchObject({ active: false });
   });
 
   // …but an owed send below the page proves a LATER turn, and that turn's block
