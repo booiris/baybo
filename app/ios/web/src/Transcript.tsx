@@ -395,6 +395,26 @@ export function holdsUserSend(rows: Row[], msgId: string): boolean {
   return rows.some((r) => r.role === "user" && r.id === msgId);
 }
 
+// A point lookup can stamp a replayed bubble long after it moved below
+// newer replies. Only a later durable ordinal proves it needs to move.
+function repairSendOrder(rows: Row[]): Row[] {
+  let newest = -Infinity;
+  let result = rows;
+  for (let i = 0; i < result.length; i++) {
+    const row = result[i];
+    const ordinal = rowCoverageOrdinal(row);
+    if (ordinal === null) continue;
+    if (row.role === "user" && ordinal < newest) {
+      const at = result.findIndex((other) => (rowCoverageOrdinal(other) ?? -Infinity) > ordinal);
+      if (result === rows) result = rows.slice();
+      result.splice(i, 1);
+      result.splice(at, 0, { ...row, pendingPlacement: undefined });
+    }
+    newest = Math.max(newest, ordinal);
+  }
+  return result;
+}
+
 /// The `since_ordinal` the next sync may present: the cursor, unless the thread
 /// is not a PREFIX of it. A difference answers rows strictly `> since` and the
 /// merge appends what it doesn't already hold, so a page that OVERLAPS rendered
@@ -421,24 +441,32 @@ export function syncSince(cursor: number | null, rows: Row[]): number | null {
   return cursor;
 }
 
-/// The rows a rebased page does not reach: everything before the FIRST row whose
-/// ordinal the page's window covers. `taken` drops any the rebuild already
-/// carries, so an id can never render twice.
-///
-/// Cut by POSITION, not filtered by ordinal: a notice / `/stop` mark carries no
-/// ordinal to compare, and filtering would delete every one of them out of the
-/// half that survives. The cut keeps each interleaved row with the neighbours it
-/// was written between.
-export function rowsAboveFloor(rows: Row[], floor: number, taken: ReadonlySet<string>): Row[] {
-  let cut = rows.length;
+// A notice or a /stop mark has no ordinal. Cut by position to preserve it
+// with its neighbours.
+function firstCoveredIndex(rows: Row[], floor: number): number {
   for (let i = 0; i < rows.length; i++) {
     const ordinal = rowCoverageOrdinal(rows[i]);
-    if (ordinal !== null && ordinal >= floor) {
-      cut = i;
-      break;
-    }
+    if (ordinal !== null && ordinal >= floor) return i;
   }
-  return rows.slice(0, cut).filter((r) => !taken.has(r.id));
+  return rows.length;
+}
+
+export function rowsAboveFloor(rows: Row[], floor: number, taken: ReadonlySet<string>): Row[] {
+  return rows.slice(0, firstCoveredIndex(rows, floor)).filter((r) => !taken.has(r.id));
+}
+
+function sendsInWindow(rows: Row[], floor: number | null, owed: ReadonlySet<string>): ReadonlySet<string> {
+  if (floor === null || owed.size === 0) return owed;
+  let cut = firstCoveredIndex(rows, floor);
+  if (cut === rows.length) {
+    // With no overlap, the new page may still predate the live tail.
+    while (cut > 0 && rowCoverageOrdinal(rows[cut - 1]) === null) cut--;
+  }
+  const ids = new Set(owed);
+  for (let i = 0; i < cut; i++) {
+    if (rows[i].role === "user") ids.delete(rows[i].id);
+  }
+  return ids;
 }
 
 /// Ids of the rows that get a `CompactionDivider` rendered *before* them: the
@@ -1560,7 +1588,31 @@ export function mergeSyncPage(
   // continues. Fold once at the end, as app/web's `applySyncMerge` does. A
   // healthy page has no adjacency and `foldAdjacentWork` is idempotent, so the
   // other two branches pass through unchanged.
-  return foldAdjacentWork(next, compactionPoints);
+  return foldAdjacentWork(repairSendOrder(next), compactionPoints);
+}
+
+// An unanswered outbox entry may be hours older than the live turn. If a
+// following row survives the refresh, keep the send above that same row.
+function anchorEarlierSends(prev: Row[], page: Row[], owed: ReadonlySet<string>): Row[] {
+  if (owed.size === 0) return page;
+  const ids = new Set(page.map((r) => r.id));
+  const before = new Map<string, Row[]>();
+  let anchor: string | undefined;
+  for (let i = prev.length - 1; i >= 0; i--) {
+    const row = prev[i];
+    if (ids.has(row.id)) {
+      anchor = row.id;
+    } else if (anchor !== undefined && row.role === "user" && owed.has(row.id) && row.pendingPlacement !== true) {
+      const group = before.get(anchor) ?? [];
+      group.push(row);
+      before.set(anchor, group);
+    }
+  }
+  if (before.size === 0) return page;
+  return page.flatMap((row) => {
+    const sends = before.get(row.id);
+    return sends ? [...sends.reverse(), row] : [row];
+  });
 }
 
 /// Apply a REPLACE page (a baseline, or a rebase) over the rendered thread: the
@@ -1591,11 +1643,7 @@ export function mergeSyncPage(
 /// REPLACE whose window is narrower than the thread tears months of settled
 /// questions out of place and welds them below the newest answer.
 ///
-/// A bounded set is the only honest answer, and it is what app/web's
-/// `applySyncReplace` has always used (`unconfirmedSendIds`). Ids leave it on
-/// the one signal that actually proves durability — a sync page carrying the
-/// `platform_msg_id` — which is the same proof native's `reconcileOutboxAfterSync`
-/// releases its own outbox entry on, off the very same frame.
+/// Sync, backfill and native point lookups retire ids on proof of persistence.
 ///
 /// Carry only the SINGLE newest active in-flight block across the rebuild; any
 /// earlier still-active block is a stale fork — drop it so it can't re-appear
@@ -1625,6 +1673,7 @@ export function applySyncReplace(
   // kept-set membership is deleted outright). The empty page carries nothing a
   // rebuild could need; the thread it failed to describe is what's on screen.
   if (page.length === 0 && prev.length > 0) return prev;
+  page = anchorEarlierSends(prev, page, unconfirmedSends);
   const pageIds = new Set(page.map((r) => r.id));
   const live = prev.filter((r): r is WorkRow => r.role === "work" && r.active).pop();
   // Rows the page PREDATES. Its newest ordinal is the instant the server
@@ -1836,6 +1885,7 @@ function keepAnchor(startedAt: number | undefined, active: boolean): number | un
 
 export function sanitizeRestoredRows(rows: Row[] | undefined): Row[] {
   const out: Row[] = [];
+  const userRows = new Map<string, number>();
   for (let r of rows ?? []) {
     if (r.role === "work") {
       if (!Array.isArray(r.steps) || r.steps.length === 0) continue;
@@ -1889,13 +1939,27 @@ export function sanitizeRestoredRows(rows: Row[] | undefined): Row[] {
         });
       }
     } else if (r.role === "user" || r.role === "assistant" || r.role === "notice") {
+      if (r.role === "user") {
+        // Earlier builds persisted a second copy at the tail when the original
+        // was outside the first paint. Keep its position and any later proof.
+        const at = userRows.get(r.id);
+        if (at !== undefined) {
+          const original = out[at];
+          if (original.role === "user" && original.ordinal === undefined) {
+            if (r.ordinal !== undefined) out[at] = r;
+            else if (r.sendState === "failed") out[at] = { ...original, sendState: "failed" };
+          }
+          continue;
+        }
+        userRows.set(r.id, out.length);
+      }
       // A send still "sending" when we persisted can't be in flight after a
       // relaunch (the leg is gone) — drop the stale spinner. A "failed" state is
       // a real outcome and survives, so its retry dot is there on the next open.
       out.push(r.role === "user" && r.sendState === "sending" ? { ...r, sendState: undefined } : r);
     }
   }
-  return healAnchorlessClosedWork(out);
+  return healAnchorlessClosedWork(repairSendOrder(out));
 }
 
 /// Re-anchor a closed multi-run work block whose `startedAt` was stripped by a
@@ -1934,21 +1998,7 @@ function healAnchorlessClosedWork(rows: Row[]): Row[] {
   return healed.every((r, idx) => r === rows[idx]) ? rows : healed;
 }
 
-/// How many of a restored mirror's rows the FIRST commit paints. Everything
-/// older is held back and folded in on the next frame.
-///
-/// The mirror is the whole cold-open story (see docs/sync-and-outbox.md) and it
-/// only grows: every turn and every scroll-up page a session ever rendered here
-/// is in it. Seeding `messages` with all of it means the first paint waits on
-/// the markdown parse, the DOM build and the WebKit layout of the ENTIRE
-/// conversation, of which the reader can see one screen — which is exactly why a
-/// long chat opens to a longer white screen than a short one, on the same
-/// device, off the same disk.
-///
-/// The number is a screenful with room to spare, not a tuned constant: it only
-/// has to be enough that the deferred head lands (one frame later, through
-/// `prependOlder`, viewport-anchored) before anyone can scroll to where it
-/// isn't.
+/// Bound WebKit layout and memory on open. Scroll-up mounts older rows a page at a time.
 export const FIRST_PAINT_ROWS = 40;
 
 
@@ -1970,7 +2020,7 @@ export function splitForFirstPaint(rows: Row[]): { head: Row[]; tail: Row[] } {
 /// rendering only part of its mirror. `null` when nothing in it is ordinal-bearing.
 export function oldestRowOrdinal(rows: Row[]): number | null {
   for (const r of rows) {
-    const ordinal = rowOrdinal(r.id);
+    const ordinal = rowCoverageOrdinal(r);
     if (ordinal !== null) return ordinal;
   }
   return null;
@@ -2250,11 +2300,7 @@ export function Transcript({
       hasMoreOlder: head.length > 0 || (restored?.hasMoreOlder ?? false),
     };
   });
-  // The deferred older rows, oldest-first. Drained ONCE, on the frame after the
-  // first paint, through the same `prependOlder` seam scroll-up paging uses — so
-  // the viewport is anchored and the fold/dedup rules at the seam still run.
-  // Emptied without being rendered if a REPLACE lands first: those rows describe
-  // a thread the server has just rebased away.
+  // Still part of the transcript for outbox replay, even before scroll-up.
   const deferredHead = useRef<Row[]>(restoredSplit.head);
   const [messages, setMessages] = useState<Row[]>(restoredSplit.tail);
   // The rendered thread, readable from `runSync` — which must NOT re-create on
@@ -2904,24 +2950,25 @@ export function Transcript({
     }
   }, [promptId, activeQuestion, handleWorkToggle]);
 
-  // The server acknowledged our own send (its echo arrived by platform_msg_id) —
-  // clear the send-state chrome (spinner / retry dot) on that optimistic bubble
-  // and stamp the ordinal the echo brought. The row stays keyed by its
-  // `platform_msg_id`, so this stamp is the only thing that ever makes a send of
-  // ours count as sync coverage (`rowCoverageOrdinal`).
   const markSent = useCallback((msgId: string, ordinal: number | null) => {
-    setMessages((rows) => {
-      // Return the ORIGINAL array when nothing changed so React bails out of
-      // the re-render — `sendConfirmed` now calls this once per user row of
-      // every sync page, and the common case is a row already settled.
-      const next = rows.map((r) => {
-        if (r.role !== "user" || r.id !== msgId) return r;
-        const stamped = ordinal ?? r.ordinal;
-        if (r.sendState === undefined && stamped === r.ordinal) return r;
-        return { ...r, sendState: undefined, ordinal: stamped };
-      });
-      return next.every((r, i) => r === rows[i]) ? rows : next;
-    });
+    const confirm = (rows: Row[]) => {
+      const at = rows.findIndex((r) => r.role === "user" && r.id === msgId);
+      if (at < 0) return rows;
+      const row = rows[at];
+      if (row.role !== "user") return rows;
+      const stamped = ordinal ?? row.ordinal;
+      if (row.sendState === undefined && stamped === row.ordinal) return rows;
+      const next = rows.slice();
+      next[at] = { ...row, sendState: undefined, ordinal: stamped };
+      return ordinal === null ? next : repairSendOrder(next);
+    };
+    const head = confirm(deferredHead.current);
+    if (head !== deferredHead.current) {
+      deferredHead.current = head;
+      persistLatest.current();
+    } else {
+      setMessages(confirm);
+    }
   }, []);
 
   // Native's send Task errored — flip the still-sending bubble to the failed
@@ -3178,12 +3225,28 @@ export function Transcript({
     }
   }, []);
 
-  // Prepend an older page above the current top (scroll-up paging), preserving
-  // the viewport via `prependAnchor` (read by the layout effect after the DOM
-  // updates). Paged rows are strictly older than the current oldest, so they
-  // can't overlap — the id-set filter is just a safety net. Re-seeds `sentIds`
-  // so a later live echo of an own message doesn't double-render.
-  const prependOlder = useCallback((older: Row[], newOldest: number | null, more: boolean) => {
+  const recordPage = useCallback((items: TranscriptRowItem[]) => {
+    const confirmed = new Set<string>();
+    for (const item of items) {
+      if (item.kind !== "message") continue;
+      if (typeof item.ordinal === "number") renderedOrdinals.current.add(item.ordinal);
+      if (item.platform_msg_id) {
+        sentIds.current.add(item.platform_msg_id);
+        unconfirmedSends.current.delete(item.platform_msg_id);
+        confirmed.add(item.platform_msg_id);
+      }
+    }
+    // A delayed send can land on a new page after its optimistic row
+    // has scrolled out of the first paint. Only the page owns it now.
+    if (confirmed.size > 0 && deferredHead.current.length > 0) {
+      deferredHead.current = deferredHead.current.filter((r) => r.role !== "user" || !confirmed.has(r.id));
+    }
+    return confirmed;
+  }, []);
+
+  const prependOlder = useCallback((
+    older: Row[], newOldest: number | null, more: boolean, confirmed?: ReadonlySet<string>,
+  ) => {
     flushRowOps();
     const anchorEl = scrollEl();
     // An empty FINAL page still moves the rows: it retires the paging slot
@@ -3194,12 +3257,9 @@ export function Transcript({
         prevScrollTop: anchorEl.scrollTop,
       };
     }
-    for (const m of older) {
-      if (m.role === "user") sentIds.current.add(m.id);
-      const ordinal = ordinalFromMessageId(m.id);
-      if (ordinal !== null) renderedOrdinals.current.add(ordinal);
-    }
-    setMessages((m) => {
+    setMessages((rows) => {
+      // History knows the position of a send that was replayed at the tail.
+      const m = confirmed ? rows.filter((r) => r.role !== "user" || !confirmed.has(r.id)) : rows;
       const seen = new Set(m.map((x) => x.id));
       const fresh = older.filter((x) => !seen.has(x.id));
       // Fold at the seam: a turn longer than a page has a work block on BOTH
@@ -3207,7 +3267,7 @@ export function Transcript({
       // message row between — one turn must stay one card. But NOT across a
       // compaction boundary (`compactionPointsRef`): a mid-turn compaction's
       // halves are distinct turns, kept apart so the divider lands between them.
-      return foldAdjacentWork([...fresh, ...m], compactionPointsRef.current);
+      return foldAdjacentWork(repairSendOrder([...fresh, ...m]), compactionPointsRef.current);
     });
     // Only advance the cursor on a non-empty page; an empty page leaves it put.
     if (newOldest !== null) oldestOrdinal.current = newOldest;
@@ -3263,10 +3323,6 @@ export function Transcript({
     // synchronous, so every scroll event in the band until React commits it
     // would otherwise pop another.
     if (pagingRef.current || prependAnchor.current || !hasMoreOlder) return;
-    // Rows we already hold beat a round trip — and this is the safety net for a
-    // reservoir the post-paint frame never drained (rAF is throttled while the
-    // webview is hidden), which would otherwise re-fetch what is on disk and
-    // fail outright offline.
     if (deferredHead.current.length > 0) {
       popDeferredHeadPage();
       return;
@@ -3443,21 +3499,7 @@ export function Transcript({
       }
       const serverTurnStart = activeTurnStart.current;
       const outcome = syncOutcome(frame.rows, serverTurnStart, renderedOrdinals.current, messagesRef.current);
-      // Reseed the redelivery-dedup sets from the page (idempotent Set adds),
-      // and release every send the page proves durable — the ONLY thing that
-      // ever retires an id from the REPLACE-overlay's kept set, and the same
-      // proof native takes off this frame to release its outbox entry
-      // (`reconcileOutboxAfterSync`). Both branches: a difference confirms a
-      // send just as well as a baseline does.
-      for (const item of frame.rows) {
-        if (item.kind === "message") {
-          if (typeof item.ordinal === "number") renderedOrdinals.current.add(item.ordinal);
-          if (item.platform_msg_id) {
-            sentIds.current.add(item.platform_msg_id);
-            unconfirmedSends.current.delete(item.platform_msg_id);
-          }
-        }
-      }
+      recordPage(frame.rows);
       const interrupted = outcome === "cancelled" || outcome === "failed";
       if (outcome !== undefined) {
         finishReply();
@@ -3508,8 +3550,24 @@ export function Transcript({
         // still on screen and the anchor effect puts it back under the same
         // pixel — and only if the rebuild dropped it do they land at the bottom.
         if (!followRef.current) replaceAnchor.current = captureRowAnchor(logRef.current);
+        let replacedHistory: Row[] = [];
+        if (keepFloor === null) {
+          const withheld = deferredHead.current;
+          const cut = repair || pageFloor === null ? 0 : firstCoveredIndex(withheld, pageFloor);
+          const pageIds = new Set(folded.map((r) => r.id));
+          deferredHead.current = withheld.slice(0, cut).filter((r) => !pageIds.has(r.id));
+          replacedHistory = withheld.slice(cut);
+          oldestOrdinal.current = pageFloor;
+          const more = deferredHead.current.length > 0 || frame.has_more_older;
+          setHasMoreOlder(more);
+          hasMoreOlderRef.current = more;
+        }
         setMessages((prev) => {
-          const rebuilt = applySyncReplace(prev, folded, unconfirmedSends.current, serverTurnStart);
+          // Only overlay sends from the replaced window. Older sends already
+          // have a place in the retained history, including the unmounted part.
+          const owed = sendsInWindow(prev, keepFloor, unconfirmedSends.current);
+          const previousWindow = replacedHistory.length > 0 ? [...replacedHistory, ...prev] : prev;
+          const rebuilt = applySyncReplace(previousWindow, folded, owed, serverTurnStart);
           if (keepFloor === null) return rebuilt;
           const head = rowsAboveFloor(prev, keepFloor, new Set(rebuilt.map((r) => r.id)));
           if (head.length === 0) return rebuilt;
@@ -3538,16 +3596,6 @@ export function Transcript({
               : head;
           return foldAdjacentWork([...seam, ...rebuilt], frame.compaction_points ?? []);
         });
-        if (keepFloor === null) {
-          // The page IS the thread now, and it brings its own paging window. Rows
-          // still withheld from the first paint describe the thread this REPLACE
-          // just rebased away — prepending them a frame later would weld a stale
-          // head onto it, under a floor that no longer refers to them.
-          deferredHead.current = [];
-          oldestOrdinal.current = frame.oldest_ordinal;
-          setHasMoreOlder(frame.has_more_older);
-          hasMoreOlderRef.current = frame.has_more_older;
-        }
       } else {
         setMessages((prev) => mergeSyncPage(prev, pageRows, frame.compaction_points ?? []));
       }
@@ -3560,7 +3608,7 @@ export function Transcript({
       markReadIfAdvanced();
       return outcome;
     },
-    [advanceCursorFromSync, captureRowAnchor, expandUnansweredTail, finishReply, markReadIfAdvanced, setSyncInFlight, runSync, flushRowOps],
+    [advanceCursorFromSync, captureRowAnchor, expandUnansweredTail, finishReply, markReadIfAdvanced, recordPage, setSyncInFlight, runSync, flushRowOps],
   );
 
   useEffect(() => {
@@ -3822,7 +3870,7 @@ export function Transcript({
         relayHistory.current = null;
         if (pending === null || pending.epoch !== connEpochRef.current) break;
         const rows = frame.rows.map(transcriptItemToRow).filter((r): r is Row => r !== null);
-        prependOlder(rows, frame.oldest_ordinal ?? null, frame.has_more);
+        prependOlder(rows, frame.oldest_ordinal ?? null, frame.has_more, recordPage(frame.rows));
         pagingFailedRef.current = false;
         pagingRef.current = false;
         setLoadingOlder(false);
@@ -3888,7 +3936,7 @@ export function Transcript({
     // deferred batch up front can collapse the whole scroll range between sends.
     setDeferred((rows) => rows.length > 0 ? rows.filter((row) => row.id !== payload.msgId) : rows);
     unconfirmedSends.current.add(payload.msgId);
-    if (holdsUserSend(messagesRef.current, payload.msgId)) return;
+    if (holdsUserSend(messagesRef.current, payload.msgId) || holdsUserSend(deferredHead.current, payload.msgId)) return;
     sentIds.current.add(payload.msgId);
     if (payload.automatic !== true) followRef.current = true;
     setAwaitingReply(true);

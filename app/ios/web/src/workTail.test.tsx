@@ -124,6 +124,23 @@ describe("a send racing the last tool boundary", () => {
     });
   }
 
+  it("keeps a send after Stop above later turns when a refresh omits its durable row", async () => {
+    mount(null);
+    await pushFrame(page([initial]));
+    await pushFrame({ kind: "turn_state", active: true });
+    await pushFrame({ kind: "notice", text: "Stopped.", level: "info", mid_turn: false });
+    await send("after-stop");
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 17, content: "done" });
+    await send("next");
+    await pushFrame({ kind: "message", role: "assistant", ordinal: 21, content: "later" });
+    const later = { ...answer, id: "m21", ordinal: 21, text: "later" };
+    const next = { ...initial, id: "m18", ordinal: 18, platform_msg_id: "next" };
+    const expected = ["m11", "after-stop", "m17", "next", "m21"];
+    expect(order()).toEqual(expected);
+    await pushFrame({ ...page([answer, next, later]), oldest_ordinal: 17, has_more_older: true });
+    expect(order()).toEqual(expected);
+  });
+
   it("keeps five late sends together below the reply through streaming, completion and resync", async () => {
     const calls = trackSyncs();
     mount(null);

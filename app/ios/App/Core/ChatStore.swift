@@ -845,6 +845,11 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         {
             observed = frame
             outboxObserveFrame(frame)
+            if chatOpen, frame["kind"] as? String == "sync_page",
+                let ordinal = frame["next_cursor"] as? NSNumber
+            {
+                markRead(ordinal: ordinal.int64Value)
+            }
             noteChatListPreview(frame)
             approvalObserveFrame(frame)
             questionObserveFrame(frame)
@@ -1488,11 +1493,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
             do {
                 let frame = try await client.chatFetchSync(
                     sessionId: sessionId, sinceOrdinal: sinceOrdinal, limit: limit)
-                let readOrdinal = reconcileOutboxAfterSync(frameJson: frame)
                 pushFrame(frame)
-                if chatOpen, let readOrdinal {
-                    markRead(ordinal: readOrdinal)
-                }
                 retractResyncNotice()
             } catch {
                 NSLog("baybo: sync: %@", bayboErrorText(error))
@@ -1615,13 +1616,15 @@ final class ChatStore: ObservableObject, TranscriptTarget {
 
     // MARK: - Outbox (persisted send reconciliation)
 
-    /// A frame flowing to the webview: a user Echo (role `user`, a
-    /// `platform_msg_id`, no `ordinal`) proves transport, flipping its outbox
-    /// entry to `sent`. Durability release happens on a sync/backfill row
-    /// instead (`reconcileOutboxAfterSync`). `frame` is the caller's one-time
-    /// parse of the JSON, shared with `noteChatListPreview`.
+    /// An echo proves transport. Both forward sync and backward paging can
+    /// supply the durable row, even while the transcript is detached.
     private func outboxObserveFrame(_ frame: [String: Any]) {
-        guard (frame["kind"] as? String) == "message",
+        let kind = frame["kind"] as? String
+        if kind == "sync_page" || kind == "history_page" {
+            reconcileOutboxAfterPage(frame)
+            return
+        }
+        guard kind == "message",
             (frame["role"] as? String) == "user",
             let pmid = frame["platform_msg_id"] as? String, !pmid.isEmpty,
             frame["ordinal"] == nil || frame["ordinal"] is NSNull
@@ -1759,19 +1762,12 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         index.recordAgentReply(sessionId: sessionId, text: content)
     }
 
-    /// Native holds the `sync_page` it fetched, so it reconciles the outbox and
-    /// captures the page's read cursor before the webview applies it. An
-    /// ordinal-stamped row with a matching `platform_msg_id` proves DURABILITY
-    /// and releases the entry. A rebased page hides the floor, so each
-    /// still-unconfirmed entry resolves via the per-key point lookup (no retry
-    /// transmission consumed).
-    private func reconcileOutboxAfterSync(frameJson: String) -> Int64? {
-        guard let data = frameJson.data(using: .utf8),
-            let frame = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
+    private func reconcileOutboxAfterPage(_ frame: [String: Any]) {
         let rows = (frame["rows"] as? [[String: Any]]) ?? []
         for row in rows {
-            if let pmid = row["platform_msg_id"] as? String, !pmid.isEmpty {
+            if let pmid = row["platform_msg_id"] as? String, !pmid.isEmpty,
+                outbox.entry(pmid) != nil
+            {
                 releaseDurable(
                     platformMsgId: pmid, ordinal: (row["ordinal"] as? NSNumber)?.int64Value)
             }
@@ -1781,7 +1777,6 @@ final class ChatStore: ObservableObject, TranscriptTarget {
                 beginLookup(platformMsgId: entry.platformMsgId)
             }
         }
-        return (frame["next_cursor"] as? NSNumber)?.int64Value
     }
 
     /// Release a send the gateway has provably written: drop the outbox entry
