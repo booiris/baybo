@@ -294,6 +294,97 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("reopening a conversation with an old outbox entry", () => {
+  const send = { msgId: "old-send", text: "after stop", attachments: [] };
+  const bubble: Row = { id: send.msgId, role: "user", content: send.text };
+
+  async function reopen(state: PersistedState) {
+    render(
+      <I18nextProvider i18n={i18n}>
+        <Transcript restored={state} initialConnEpoch={0} />
+      </I18nextProvider>,
+    );
+    await settle();
+    act(() => window.baybo.userSent(send));
+    await settle();
+  }
+
+  it("recognizes a send in the unmounted history and keeps it there across repeated attaches", async () => {
+    const state = mirror(60, 999);
+    state.messages.splice(2, 0, bubble);
+    await reopen(state);
+    act(() => window.baybo.userSent(send));
+    expect(rowIds()).not.toContain(send.msgId);
+    expect(document.querySelector(".work-pending")).toBeNull();
+    await scrollTo(0);
+    expect(rowIds()).toEqual(state.messages.map((r) => r.id));
+  });
+
+  it("repairs a duplicate already saved below the reply, even across the first paint split", async () => {
+    const state = mirror(60, 999);
+    state.messages.splice(2, 0, bubble);
+    state.messages.push({ ...bubble, sendState: "sending" });
+    await reopen(state);
+    expect(rowIds().slice(-1)).toEqual(["m999"]);
+    await scrollTo(0);
+    expect(rowIds()).toEqual(state.messages.slice(0, -1).map((r) => r.id));
+  });
+
+  it("repairs a lone misplaced bubble when a point lookup supplies its ordinal", async () => {
+    const state = mirror(12, 999);
+    state.messages.splice(2, 1);
+    state.messages.push(bubble);
+    await reopen(state);
+    act(() => window.baybo.sendConfirmed(send.msgId, 990));
+    expect(rowIds()).toEqual(["m988", "m989", send.msgId, ...items(991, 999).map((r) => r.id)]);
+  });
+
+  it("keeps a failed send in the deferred history when a baseline overlaps the first paint", async () => {
+    const state = mirror(60, 999, null);
+    state.messages.splice(2, 0, { ...bubble, sendState: "failed" });
+    await reopen(state);
+    await pushFrame({
+      kind: "sync_page", since_ordinal: null, rebased: false, rows: items(950, 999),
+      oldest_ordinal: 950, next_cursor: 999, has_more_older: true,
+    });
+    expect(rowIds()).not.toContain(send.msgId);
+    await scrollTo(0);
+    expect(rowIds()).toEqual(state.messages.map((r) => r.id));
+    expect(document.querySelector('[data-row-id="old-send"] .send-failed')).not.toBeNull();
+  });
+
+  it("uses the server position for a delayed send and keeps a new send with identical text", async () => {
+    const state = mirror(60, 999);
+    state.messages.splice(2, 0, bubble);
+    await reopen(state);
+    act(() => window.baybo.userSent({ ...send, msgId: "new-send" }));
+    await pushFrame({
+      kind: "sync_page", since_ordinal: 999, rebased: false,
+      rows: [{ ...item(1000), platform_msg_id: send.msgId, text: send.text }],
+      oldest_ordinal: 1000, next_cursor: 1000, has_more_older: true,
+    });
+    // Only the first send has a server position so far.
+    expect(rowIds().slice(-2).sort()).toEqual(["new-send", send.msgId]);
+    act(() => window.baybo.sendConfirmed("new-send", 1001));
+    await scrollTo(0);
+    expect(rowIds()).toEqual([...items(940, 999).map((r) => r.id), send.msgId, "new-send"]);
+  });
+
+  it("places a stale tail bubble at its server position when an older page proves delivery", async () => {
+    const state = mirror(12, 999);
+    state.messages.push(bubble);
+    await reopen(state);
+    await scrollTo(0);
+    await pushFrame({
+      kind: "history_page",
+      rows: [item(985), { ...item(986), platform_msg_id: send.msgId }, item(987)],
+      oldest_ordinal: 985,
+      has_more: true,
+    });
+    expect(rowIds()).toEqual(["m985", send.msgId, "m987", ...items(988, 999).map((r) => r.id)]);
+  });
+});
+
 describe("scroll-up paging holds the viewport", () => {
   it("preserves a reader's position across an automatic send and a shrinking queue", async () => {
     await open(60, 999);
