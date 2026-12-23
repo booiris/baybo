@@ -570,6 +570,46 @@ describe("per-blob fan-out", () => {
 });
 
 describe("blob requests", () => {
+  it("replays a missed image reply once and ignores requests from another session", async () => {
+    const bridge = await loadBridge();
+    window.baybo.init(initPayload(SESSION_A));
+    const pending = bridge.blobObjectUrl("photo", "image/png");
+    const original = posted[0].id as number;
+    window.baybo.retryBlob(original);
+    window.baybo.retryBlob(original);
+    expect(posted).toHaveLength(2);
+    const retry = posted[1].id as number;
+    expect(retry).not.toBe(original);
+    expect(posted[1]).toMatchObject({ type: "requestBlob", blobId: "photo" });
+    window.baybo.blobResult({ id: retry, dataBase64: btoa("photo"), mimeType: "", error: null });
+    await expect(pending).resolves.toBe("blob:stub");
+
+    void bridge.blobObjectUrl("old", "image/png");
+    const old = posted[2].id as number;
+    window.baybo.init(initPayload(SESSION_B));
+    window.baybo.retryBlob(old);
+    expect(posted).toHaveLength(3);
+  });
+
+  it("keeps mounted image and poster promises alive when the same session gets a new store", async () => {
+    const bridge = await loadBridge();
+    window.baybo.init(initPayload(SESSION_A));
+    const image = bridge.blobObjectUrl("picture", "image/jpeg");
+    const poster = bridge.requestVideoPoster("clip", "clip.mp4", "video/mp4");
+    window.baybo.init(initPayload(SESSION_A));
+    expect(posted).toHaveLength(4);
+    const [first, , next, video] = posted;
+    expect(next).toMatchObject({ type: "requestBlob", blobId: "picture" });
+    expect(video).toMatchObject({ type: "requestVideoPoster", blobId: "clip", filename: "clip.mp4" });
+    window.baybo.blobResult({ id: first.id as number, dataBase64: null, mimeType: "", error: "stale" });
+    window.baybo.blobResult({ id: next.id as number, dataBase64: btoa("picture"), mimeType: "", error: null });
+    window.baybo.videoPoster({
+      id: video.id as number, dataBase64: btoa("frame"), width: 640, height: 480, durationMs: 600, error: null,
+    });
+    await expect(image).resolves.toBe("blob:stub");
+    await expect(poster).resolves.toMatchObject({ url: "blob:stub", width: 640 });
+  });
+
   it("settles the pending request the blobResult names by id", async () => {
     const bridge = await loadBridge();
     const pending = bridge.blobObjectUrl("sha256:ab.tok", "image/png");

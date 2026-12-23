@@ -552,8 +552,8 @@ pub struct DeckCardInfo {
     pub last_seq: i64,
     pub created_at_ms: i64,
     /// Ops whose mandatory `x-baybo-retryable` declaration is `true`. The
-    /// caller passes the per-op verdict into [`deck_call`]'s `retryable` so
-    /// the relay leg knows whether a silent-death call may be replayed.
+    /// caller passes this verdict to [`crate::BayboClient::deck_call`] so
+    /// the relay leg knows whether it can replay a call after silence.
     pub retryable_ops: Vec<String>,
 }
 
@@ -688,7 +688,7 @@ impl From<AttachmentRef> for crate::core::WireAttachment {
     }
 }
 
-/// Byte progress for one `blob_download_bytes` call. Calls arrive on the core's
+/// Byte progress for one blob transfer. Calls arrive on the core's
 /// tokio workers and are rate-limited by the core, not per network chunk — a
 /// 100 MiB download would otherwise cross the FFI thousands of times.
 #[uniffi::export(with_foreign)]
@@ -722,8 +722,8 @@ pub trait FrameSink: Send + Sync {
 /// throttled `Frame::SessionActivity` for ANY session on the binding's leg —
 /// subscribed or not — so the chat list can bump unread + recency without
 /// subscribing every session. One sink per client, registered once via
-/// [`BayboClient::set_session_list_sink`]; both legs share it (only one is live
-/// at a time). Calls arrive on the core's tokio workers, so the Swift impl must
+/// [`crate::BayboClient::set_session_list_sink`]. Both legs share it.
+/// Calls arrive on the core's tokio workers, so the Swift impl must
 /// be thread-safe (hop to the main actor before touching UI).
 #[uniffi::export(with_foreign)]
 pub trait SessionListSink: Send + Sync {

@@ -14,9 +14,11 @@ QuickLook picks its previewer from the file **extension**, and the core's cache 
 
 The spinning ring is **indeterminate on purpose** — the byte counter beside it (`884 KB / 2.3 MB`) is the progress.
 
-Bytes come from the core's `BlobProgress` callback (`blob_download_bytes(blob_id, progress)`), rate-limited to one tick per 100ms **in Rust**: a 100 MiB download hands the chunk loop thousands of buffers, and every tick would otherwise cross the FFI and the webview bridge.
+File, audio and video cards call `blob_download_to_cache(blob_id, progress)` so the completed file stays on disk without a full-size copy across UniFFI. The core rate-limits `BlobProgress` to one tick per 100ms while bytes flow. A 100 MiB download hands the chunk loop thousands of buffers, and every tick would otherwise cross the FFI and the webview bridge.
 
-`downloaded` is bytes ON DISK, so a resumed download (both legs send `Range: bytes=N-`) opens at its floor instead of snapping back to zero. `blob_is_cached` is the mount-time probe.
+The core keeps a `<digest>.part` file beside the final file. After an interruption it flushes pending writes and retries the GET up to four times, waiting 1, 2, 4 and 8 seconds. The 30-second timeout applies to individual network waits. A slow transfer that keeps delivering bytes can run longer. Once retries run out the card offers **Tap to retry**. One tap resumes from disk, even after an app restart.
+
+Both transports send `Range: bytes=N-` with the saved byte count. The counter includes the saved prefix while the tunnel's response body starts at offset zero. A full 200 response replaces the prefix. A rejected range or a digest mismatch on resume permits one clean start. Only a verified file is renamed into place and answers `blob_is_cached`. See [mobile blob transfer](../../../docs/modules/mobile/blob-transfer.md#mobile-client).
 
 ### The blob cache
 
@@ -47,9 +49,9 @@ Images share from inside their viewer; the video player carries the same top-rig
 
 ### Buffered bridge answers
 
-**Bridge ANSWERS buffer across the detach window like frames do**: a `fileState` (or `videoPoster` reply) that lands while no webview is attached is stashed in the store (`pendingFileStates` last-write-wins per blob / `pendingPosterReplies`) and flushed on `attachBridge` — a download whose terminal `ready` fell while the user was parked on the list used to wedge its card at `loading` forever, because a SAME-session re-attach remounts nothing and so re-queries nothing.
+Returning from the conversation list can reuse the mounted cards. They still await the original replies. While the page is detached, `TranscriptMedia` keeps the latest file state per blob and each video poster reply, then delivers them on attachment.
 
-A flushed poster reply whose session switched away settles nothing web-side (`init` cleared `posterPending`) and is ignored.
+For images, it saves only missed request IDs so a full image never sits in the queue. On attachment, `retryBlob` asks the page to reissue any request still pending. A completed download is then a cache hit. If the same session gets a replacement store, the page reissues pending image and poster requests with fresh IDs. Switching sessions clears both maps, so late replies and retry hints are ignored.
 
 ## Images and the image viewer
 
@@ -86,9 +88,9 @@ That share sheet is why the app carries **`NSPhotoLibraryAddUsageDescription`**:
 
 ### Reserved size: `imageDims` + `.attachment-bubble.sized`
 
-**An image the transcript has decoded before shows NO loading state at all.**
+An image with recorded dimensions reserves its final size immediately. The loading ring stays hidden for the first 400 ms.
 
-Every decode records the image's natural `[w,h]` (keyed by the blob's sha256 DIGEST — the read token rotates, the digest doesn't) into `PersistedState.imageDims`, so it rides the per-session mirror to disk. On the next open the bubble is `sized`: `.attachment-bubble.sized` (`app/ios/web/src/styles.css`) solves the same contain-fit the `<img>` will (`min(100%, natural, --attachment-max-h × ratio)` + `aspect-ratio`) and reserves the EXACT final box from the first paint — no 12rem tile, no spinner, no release.
+Every decode records the image's natural `[w,h]` in `PersistedState.imageDims`, keyed by the blob's stable SHA-256 digest because its read token rotates. On the next open, `.attachment-bubble.sized` in `app/ios/web/src/styles.css` uses the same fit as the `<img>` (`min(100%, natural, --attachment-max-h × ratio)` and `aspect-ratio`).
 
 That release was the bug: a re-opened thread grew/shrank every image row as its bytes landed (measured: page height 3332 → 3396 px on ONE image), and WKWebView has no scroll anchoring to absorb it, so the page shook under the reader.
 
@@ -158,7 +160,7 @@ Engaged: drags scrub locally, commit ONE `audioSeek` on lift, and the committed 
 - On first visibility the tile queries the original's cache state and independently calls `requestVideoPoster`. The size and optional wire duration appear in the corner chip.
 - `blobVideoPoster` serves the cached JPEG or fetches it from the gateway over the active direct or relay connection. The gateway skips blank opening frames and allows for fades. A missing poster leaves a neutral tile with the same controls.
 - The Rust core stores the image as `<digest>.poster.jpg` beside the original's cache entry. Viewing a poster never starts or resumes a video download.
-- Tapping an uncached tile downloads the video. The tile keeps its cover under a progress ring and byte counts. A failed transfer waits for a tap to retry. Once local, the clip can play immediately.
+- Tapping an uncached tile downloads the video. The tile keeps its cover under a progress ring and byte counts through automatic retries. Once local, the clip can play immediately.
 
 ### The player
 

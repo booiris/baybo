@@ -7,6 +7,7 @@ protocol WebMediaSink: AnyObject {
     /// A `requestBlob` answer. `id` is the one-shot promise the page is
     /// holding; `dataBase64` nil means the error field is the answer.
     func blobResult(id: Int, dataBase64: String?, mimeType: String, error: String?)
+    func retryBlob(id: Int)
 
     /// One file card's lifecycle step. `loaded`/`total` only ride a `loading`
     /// tick; `error` only a `failed` one.

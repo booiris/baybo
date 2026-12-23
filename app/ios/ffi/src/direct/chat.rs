@@ -3,7 +3,7 @@
 //! is exactly one `wire::encode(&Frame)`).
 //!
 //! The generic frame pump + session lifecycle live in [`crate::transport`]; this
-//! file is just the direct-specific seams: [`DirectSessions::establish`] (dial
+//! file is just the direct-specific seams: [`DirectDialer::establish`] (dial
 //! with the stored gateway Bearer plus device id header, run the device
 //! `Register`/`RegisterAck` handshake) and [`DirectCodec`] (encode/decode). The
 //! admin listener validates the Bearer + device id header on the HTTP upgrade,

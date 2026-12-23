@@ -8,13 +8,14 @@
 use std::path::Path;
 
 use device_proto::noise::StaticKeypair;
+use futures_util::FutureExt;
 use serde::Deserialize;
-use sha2::Digest;
-use tokio::io::AsyncWriteExt;
 
-use super::pairing::load_paired_record;
+use super::pairing::{PairedRecord, load_paired_record};
 use super::tunnel::{BLOB_REQUEST_ID, LegIo, body_frame, body_frames, dial_tunnel_leg};
 use crate::blob_helper;
+use crate::blob_helper::download::{Download, network};
+use crate::blob_helper::error::DownloadError;
 use crate::core::{TunnelHeader, TunnelRequest, TunnelResponse};
 use crate::gateway_api::{GatewayBlobClient, PATH_BLOBS};
 
@@ -23,103 +24,80 @@ const HEADER_CONTENT_LENGTH: &str = "content-length";
 const HEADER_CONTENT_SHA256: &str = "x-baybo-content-sha256";
 const HEADER_RANGE: &str = "range";
 
-async fn open_blob_leg() -> Result<LegIo, String> {
-    let record = load_paired_record()?.ok_or("not paired; pair a gateway first")?;
-    let local = StaticKeypair::from_parts(record.noise_public, record.noise_secret);
-    dial_tunnel_leg(&record, &local, remote_host_protocol::relay::LegClass::Blob).await
+fn paired_record() -> Result<PairedRecord, String> {
+    load_paired_record()?.ok_or_else(|| "not paired; pair a gateway first".into())
 }
 
-async fn download_to_path(
-    blob_id: &str,
-    entry: &blob_helper::BlobCacheEntry,
-    progress: blob_helper::ProgressSink,
-) -> Result<(), String> {
-    let mut leg = open_blob_leg().await?;
+async fn open_blob_leg(record: &PairedRecord) -> Result<LegIo, String> {
+    let local = StaticKeypair::from_parts(record.noise_public, record.noise_secret);
+    dial_tunnel_leg(record, &local, remote_host_protocol::relay::LegClass::Blob).await
+}
 
-    let (mut hasher, resume_from) = blob_helper::hash_existing_part(entry).await?;
-    let mut headers = Vec::new();
-    if resume_from > 0 {
-        headers.push(TunnelHeader::new(
-            HEADER_RANGE,
-            format!("bytes={resume_from}-"),
-        ));
-    }
-    leg.send(&TunnelRequest::Head {
+async fn fetch_download<F: super::tunnel::TunnelFrames>(
+    leg: &mut LegIo<F>,
+    blob_id: &str,
+    part: &mut Download,
+) -> Result<(), DownloadError> {
+    let headers = part
+        .range()
+        .map(|range| TunnelHeader::new(HEADER_RANGE, range))
+        .into_iter()
+        .collect();
+    network(leg.send(&TunnelRequest::Head {
         request_id: BLOB_REQUEST_ID,
         method: "GET".into(),
         path: format!("{PATH_BLOBS}/{blob_id}"),
         headers,
         body_len: None,
         report_progress: false,
-    })
+    }))
     .await?;
 
-    let head = leg.expect_response_head(BLOB_REQUEST_ID).await?;
-    if !(head.status == 200 || head.status == 206) {
-        return Err(format!("download failed: HTTP {}", head.status));
-    }
-    if resume_from > 0 && head.status != 206 {
-        return Err("download resume was not accepted".into());
-    }
-
-    // A 206's `body_len` counts the REMAINING bytes, so the blob's full length
-    // is what a resume already holds plus what this response will carry.
-    let total = head.body_len.map(|len| resume_from + len);
-    let mut ticker = blob_helper::ProgressTicker::new(progress, total, resume_from);
-
-    let mut file = blob_helper::open_part_append(entry).await?;
-
-    let mut expected_body_offset = resume_from;
+    let response = network(leg.next_response()).await?;
+    let head = leg
+        .head_of(response, BLOB_REQUEST_ID)
+        .map_err(String::from)?;
+    let range = head
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-range"))
+        .map(|h| h.value.as_str());
+    part.begin(head.status, head.body_len, range).await?;
     if head.body_len == Some(0) {
-        blob_helper::finalize_download(file, entry, hasher).await?;
-        ticker.finish();
-        leg.close().await;
         return Ok(());
     }
 
-    // Streamed to disk rather than collected: a blob runs to 100 MiB, so this is
-    // the one tunnel response we cannot buffer whole.
+    // A 206 starts a new HTTP response body at offset zero, even when
+    // the first byte of that body belongs far into the file.
+    let mut received = 0;
     loop {
-        match leg.next_response().await? {
+        match network(leg.next_response()).await? {
             TunnelResponse::Body {
                 request_id,
                 offset,
                 data,
                 last,
             } => {
-                if request_id != BLOB_REQUEST_ID {
-                    drop(file);
-                    blob_helper::remove_part(entry).await;
-                    return Err(format!("blob body for request {request_id}"));
-                }
-                if offset != expected_body_offset {
-                    drop(file);
-                    blob_helper::remove_part(entry).await;
-                    return Err(format!(
-                        "body offset {offset} != expected {expected_body_offset}",
+                if request_id != BLOB_REQUEST_ID || offset != received {
+                    return Err(DownloadError::Failed(
+                        "unexpected blob body id or offset".into(),
                     ));
                 }
-                file.write_all(&data)
-                    .await
-                    .map_err(|e| format!("write part: {e}"))?;
-                hasher.update(&data);
-                expected_body_offset += data.len() as u64;
-                ticker.advance(data.len());
+                part.write(&data).await?;
+                received += data.len() as u64;
                 if last {
-                    blob_helper::finalize_download(file, entry, hasher).await?;
-                    ticker.finish();
-                    leg.close().await;
                     return Ok(());
                 }
             }
-            TunnelResponse::Error { status, reason, .. } => {
-                return Err(format!("download failed: HTTP {status}: {reason}"));
+            TunnelResponse::Error { status, .. } => {
+                return Err(DownloadError::Failed(format!(
+                    "download failed: HTTP {status}"
+                )));
             }
-            TunnelResponse::Head { .. } => {}
-            TunnelResponse::Progress { .. } => {
-                drop(file);
-                blob_helper::remove_part(entry).await;
-                return Err("upload progress on a download".into());
+            TunnelResponse::Head { .. } | TunnelResponse::Progress { .. } => {
+                return Err(DownloadError::Failed(
+                    "unexpected frame in blob body".into(),
+                ));
             }
         }
     }
@@ -201,7 +179,7 @@ async fn open_upload_leg(
     deck_card: Option<&str>,
     report_progress: bool,
 ) -> Result<LegIo, String> {
-    let mut leg = open_blob_leg().await?;
+    let mut leg = open_blob_leg(&paired_record()?).await?;
 
     let mut headers = vec![
         TunnelHeader::new(HEADER_CONTENT_TYPE, mime_type),
@@ -255,20 +233,10 @@ async fn finish_upload(
     Ok(parsed.blob_id)
 }
 
-async fn download_blob_bytes(
-    blob_id: String,
-    progress: blob_helper::ProgressSink,
-) -> Result<Vec<u8>, String> {
-    blob_helper::read_or_download_blob_bytes(blob_id, |blob_id, entry| async move {
-        download_to_path(&blob_id, &entry, progress).await
-    })
-    .await
-}
-
 #[allow(clippy::manual_async_fn)]
 impl GatewayBlobClient for super::GatewayApi {
     async fn get_poster(&self, path: String) -> Result<Vec<u8>, String> {
-        let mut leg = open_blob_leg().await?;
+        let mut leg = open_blob_leg(&paired_record()?).await?;
         let body = fetch_poster(&mut leg, path).await;
         leg.close().await;
         body
@@ -293,12 +261,12 @@ impl GatewayBlobClient for super::GatewayApi {
         async move { upload_file(path, mime_type, deck_card, progress).await }
     }
 
-    fn download_blob(
-        &self,
-        blob_id: String,
-        progress: blob_helper::ProgressSink,
-    ) -> impl std::future::Future<Output = Result<Vec<u8>, String>> + Send + '_ {
-        async move { download_blob_bytes(blob_id, progress).await }
+    async fn download_blob(&self, blob_id: &str, part: &mut Download) -> Result<(), DownloadError> {
+        let mut leg = network(open_blob_leg(&paired_record()?)).await?;
+        fetch_download(&mut leg, blob_id, part).await?;
+        // A one-shot leg can be dropped if writing the close frame would block.
+        let _ = leg.close().now_or_never();
+        Ok(())
     }
 }
 
@@ -324,8 +292,125 @@ async fn fetch_poster<F: super::tunnel::TunnelFrames>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::super::tunnel::testing::{ScriptedFrames, body, head};
     use super::*;
+    use crate::blob_helper::download::ensure_cached;
+    use crate::blob_helper::testing::RecordingProgress;
+
+    fn chunk(offset: u64, bytes: &[u8], last: bool) -> TunnelResponse {
+        TunnelResponse::Body {
+            request_id: BLOB_REQUEST_ID,
+            offset,
+            data: bytes.to_vec(),
+            last,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_leg_resumes_at_the_file_offset_with_a_zero_based_body() {
+        let bytes = b"abcdefghij";
+        let blob_id = format!("sha256:{}.ab", blob_helper::bytes_sha256_hex(bytes));
+        let progress = Arc::new(RecordingProgress::default());
+        let mut legs = [
+            ScriptedFrames::new(vec![vec![
+                head(BLOB_REQUEST_ID, 200, 10),
+                chunk(0, b"abcd", false),
+            ]]),
+            ScriptedFrames::new(vec![vec![
+                TunnelResponse::Head {
+                    request_id: BLOB_REQUEST_ID,
+                    status: 206,
+                    headers: vec![TunnelHeader::new("content-range", "bytes 4-9/10")],
+                    body_len: Some(6),
+                    reuse: None,
+                },
+                chunk(0, b"efg", false),
+                chunk(3, b"hij", true),
+            ]]),
+        ]
+        .into_iter();
+        let mut requests = Vec::new();
+        let entry = ensure_cached(&blob_id, Some(progress.clone()), async |part| {
+            let mut leg = LegIo::new(legs.next().expect("unexpected redial"));
+            let result = fetch_download(&mut leg, &blob_id, part).await;
+            let [TunnelRequest::Head { headers, .. }] = leg.sent() else {
+                panic!("expected GET")
+            };
+            requests.push(headers.clone());
+            result
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            requests,
+            [vec![], vec![TunnelHeader::new("range", "bytes=4-")]]
+        );
+        assert_eq!(blob_helper::read_cached(&entry).await.unwrap(), bytes);
+        let ticks = progress.ticks.lock();
+        assert!(ticks.contains(&(4, Some(10))));
+        assert_eq!(ticks.last(), Some(&(10, Some(10))));
+        assert!(ticks.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_leg_times_out_and_a_later_tap_still_resumes() {
+        let bytes = b"preserved";
+        let id = format!("sha256:{}.cd", blob_helper::bytes_sha256_hex(bytes));
+        let entry = blob_helper::cache_entry(&id).await.unwrap();
+        tokio::fs::write(entry.part_path(), &bytes[..3])
+            .await
+            .unwrap();
+        let mut attempts = 0;
+        let failed = ensure_cached(&id, None, async |part| {
+            attempts += 1;
+            let mut leg = LegIo::new(ScriptedFrames::silent());
+            fetch_download(&mut leg, &id, part).await
+        })
+        .await;
+        assert_eq!(failed.err().as_deref(), Some("download timed out"));
+        assert_eq!(attempts, 5);
+        assert!(!blob_helper::is_cached(&id).await);
+        assert_eq!(tokio::fs::read(entry.part_path()).await.unwrap(), b"pre");
+
+        ensure_cached(&id, None, async |part| {
+            assert_eq!(part.range().as_deref(), Some("bytes=3-"));
+            let mut leg = LegIo::new(ScriptedFrames::new(vec![vec![
+                head(BLOB_REQUEST_ID, 206, 6),
+                body(BLOB_REQUEST_ID, b"served"),
+            ]]));
+            fetch_download(&mut leg, &id, part).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(blob_helper::read_cached(&entry).await.unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn a_bad_frame_fails_without_appending_or_losing_the_prefix() {
+        let id = format!("sha256:{}.ef", blob_helper::bytes_sha256_hex(b"prefix"));
+        let entry = blob_helper::cache_entry(&id).await.unwrap();
+        tokio::fs::write(entry.part_path(), b"pre").await.unwrap();
+        for frame in [
+            chunk(3, b"fix", true),
+            body(99, b"fix"),
+            body(BLOB_REQUEST_ID, b"long"),
+        ] {
+            let result = ensure_cached(&id, None, async |part| {
+                let mut leg = LegIo::new(ScriptedFrames::new(vec![vec![
+                    head(BLOB_REQUEST_ID, 206, 3),
+                    frame.clone(),
+                ]]));
+                fetch_download(&mut leg, &id, part).await
+            })
+            .await;
+            assert!(result.is_err());
+            assert!(!blob_helper::is_cached(&id).await);
+            assert_eq!(tokio::fs::read(entry.part_path()).await.unwrap(), b"pre");
+        }
+    }
 
     #[tokio::test]
     async fn poster_body_must_match_a_bounded_successful_response() {

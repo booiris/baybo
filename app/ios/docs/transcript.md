@@ -323,7 +323,7 @@ delivering other traffic is left alone and only this connect fails.
 
 **native→web:**
 `init` / `pushFrame` / `setConnEpoch` / `userSent` / `sendFailed` / `blobResult` /
-`fileState` / `audioState` / `videoPoster` / `setLanguage` / `setBottomInset` /
+`retryBlob` / `fileState` / `audioState` / `videoPoster` / `setLanguage` / `setBottomInset` /
 `jumpToLatest` / `jumpToMessage` / `outlineLoadOlder` / `requestOutlineHere` /
 `requestSync` / `collapseHtmlPreview` / `flushPersist`.
 
@@ -783,6 +783,11 @@ written imperatively and never by React, so a re-render keeps it and a remount
 WKWebView probe, the old CSS made 335 uncommanded shifts over a cold mount plus six 50-row pages,
 up to 2377px each; the new CSS made 0. Memory on the paging path stayed at the
 old level.
+
+WebKit can freeze a rotating attachment ring after skipping an offscreen row.
+A message containing an image, file or audio spinner keeps
+`content-visibility: visible` until the last spinner disappears. The row then
+returns to automatic containment. Images still start fetching only near the viewport.
 
 The rest of paging is built not to move rows either:
 

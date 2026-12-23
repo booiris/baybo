@@ -87,6 +87,7 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
     private var blobUploadWaiters: [CheckedContinuation<Void, Never>] = []
     private var blobUploadOutcome: Result<String, Error> = .success(FakeBayboClient.uploadedBlobId)
     private var blobDownloads: [String] = []
+    private var fileDownloads: [String] = []
     private var blobCachedReads: [String] = []
 
     private var apiLegInvalidations = 0
@@ -156,6 +157,7 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
     /// Composer uploads, in the order they reached the wire.
     var blobUploadCalls: [BlobUploadCall] { lock.withLock { blobUploads } }
     var blobDownloadCalls: [String] { lock.withLock { blobDownloads } }
+    var fileDownloadCalls: [String] { lock.withLock { fileDownloads } }
     var blobCachedReadCalls: [String] { lock.withLock { blobCachedReads } }
     /// Composer uploads currently PARKED, i.e. the ones a one-at-a-time release
     /// can actually finish. The call log records an upload the moment it
@@ -900,6 +902,16 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
             throw Self.unsupported
         }
         return data
+    }
+
+    func blobDownloadToCache(blobId: String, progress: BlobProgress?) async throws {
+        try lock.withLock {
+            fileDownloads.append(blobId)
+            guard let data = cachedBlobs[blobId] ?? downloadableBlobs[blobId] else {
+                throw Self.unsupported
+            }
+            cachedBlobs[blobId] = data
+        }
     }
 
     var videoPosters: [String: Data] = [:]

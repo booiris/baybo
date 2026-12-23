@@ -1,7 +1,8 @@
 //! The connection supervisor: one task per leg registry that owns every
 //! lifecycle decision — dial coalescing, leg install, session subscription
 //! phases, the send gate, the ack-timeout judgment, and the single
-//! [`Supervisor::leg_death`] transition. See the module doc in
+//! [`Supervisor::leg_death`] transition. [`CONNECT_TIMEOUT`] bounds each dial
+//! including the handshake. See the module doc in
 //! [`super`](crate::transport) for the invariants this buys, and
 //! `app/ios/docs/connection.md` for each one's scar.
 
@@ -21,7 +22,7 @@ use super::{
     SharedListSink, SharedProjectSink, TransportError,
 };
 
-/// Upper bound on a whole [`SessionRegistry::connect`] dial + handshake. Without
+/// Upper bound on a whole [`super::SessionRegistry::connect`] dial + handshake. Without
 /// it a server that upgrades then never completes the handshake
 /// would wedge `connect` with the `connecting` flag held, deadlocking every later
 /// reconnect.
@@ -1221,7 +1222,7 @@ fn enqueue_open(
 }
 
 /// A dial failure is delivered to every adopter, but [`TransportError`] is not
-/// `Clone` (it carries a [`MobileError`]); reconstruct an equivalent per
+/// `Clone` (it carries a [`crate::core::MobileError`]); reconstruct an equivalent per
 /// waiter, stringifying the one non-trivial variant.
 fn clone_for_waiter(e: &TransportError) -> TransportError {
     match e {
