@@ -1,8 +1,7 @@
 //! The shared chat-transport core: one WebSocket frame pump + a per-leg
-//! connection SUPERVISOR that both legs run — the relay (Noise E2E) leg in
-//! [`crate::relay::chat`] and the direct (raw-MessagePack) leg in
-//! [`crate::direct::chat`]. The two legs are near-identical; they diverge in
-//! only two seams, captured by the traits here:
+//! connection SUPERVISOR that both legs run — the Noise leg in
+//! [`crate::relay::RelaySessions`] and the raw MessagePack leg in
+//! [`crate::direct::DirectSessions`]. Two traits capture their differences.
 //!
 //! * [`FrameCodec`] — how a `Frame` crosses the socket. Relay seals/chunks it in
 //!   Noise (1..N binary messages; a decrypt desync is fatal); direct encodes it
@@ -20,14 +19,14 @@
 //! Connection lifecycle — dialing (coalesced), installing a leg, subscribing
 //! sessions, proving subscriptions against the gateway's `SubscribeState` ack,
 //! admitting sends, and reporting leg death — lives in ONE supervisor task per
-//! registry ([`Supervisor::run`]). Everything reaches it as a [`Msg`] on one
+//! registry ([`supervisor::spawn`]). Everything reaches it as a [`Msg`] on one
 //! unbounded queue: FFI calls (with reply oneshots), the pump's events
 //! (`PumpEnded`, `SubscribeAcked`), dial results, and ack timers. Because the
 //! loop is the single owner, the invariants that used to be maintained by
 //! convention across locks are structural here:
 //!
-//! * **Leg death is handled exactly once** ([`Supervisor::leg_death`]): it runs
-//!   only when the reported `leg_id` matches the current leg, so a duplicate
+//! * **Leg death is handled exactly once**. The [`supervisor`] acts only
+//!   when the reported `leg_id` matches the current leg, so a duplicate
 //!   `PumpEnded`, a death racing a deliberate teardown, or a probe and the
 //!   pump's own tail reporting the same corpse all collapse to one transition.
 //!   No fences.
@@ -61,7 +60,7 @@
 //! `last_inbound` proof-of-life cell on EVERY socket yield (keepalives
 //! included — that stamp is what lets the ack-timeout judgment tell a live leg
 //! with one unanswered subscribe from a dead one; see
-//! [`Supervisor::ack_timed_out`]). Those two read-mostly surfaces — the
+//! [`Msg::AckTimedOut`]). Those two read-mostly surfaces — the
 //! routing map (pump reads, supervisor writes) and the per-leg stamp cell
 //! (pump writes, supervisor reads) — are the only state shared outside the
 //! loop, each with a single writer.
@@ -107,10 +106,8 @@ use supervisor::{Msg, Reply};
 pub(crate) type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// How long either leg's `establish` waits for the reply to its handshake — the
-/// relay's Noise message 2, the direct leg's `RegisterAck`. Deliberately far
-/// under [`CONNECT_TIMEOUT`]: a dial that dies here dies for a reason a redial
-/// can fix, so it should cost one retry-ladder step, not the whole budget. Three
-/// tries fit inside what a single unbounded wait used to burn.
+/// relay's Noise message 2, the direct leg's `RegisterAck`. A stalled handshake
+/// can trigger a fresh dial before the [`supervisor`]'s overall dial timeout.
 const HANDSHAKE_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// How long [`SessionRegistry::connect`] waits for the gateway's
@@ -119,7 +116,7 @@ const HANDSHAKE_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
 /// enqueueing a `Subscribe` proves only that a process-local channel accepted
 /// it, so without waiting for a reply "connected" could describe a socket that
 /// is a black hole, and nothing would notice until
-/// [`INBOUND_LIVENESS_TIMEOUT`]. Generous enough for the bundle's several
+/// [`pump::INBOUND_LIVENESS_TIMEOUT`]. Generous enough for the bundle's several
 /// storage reads on a cold gateway.
 const SUBSCRIBE_ACK_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -152,7 +149,7 @@ pub(crate) enum TransportError {
     /// re-subscribes.
     #[error("{}", SESSION_CLOSED_MSG)]
     SessionClosed,
-    /// The whole connect exceeded [`CONNECT_TIMEOUT`].
+    /// The [`supervisor`] timed out waiting for the dial and handshake.
     #[error("connecting to Baybo timed out")]
     Timeout,
     /// A `Frame` seal/open failed (Noise crypto or msgpack).
@@ -410,7 +407,7 @@ impl SessionRegistry {
 
     /// Queue a user message on the live session for the pump to build + seal +
     /// send. Admitted only while the live leg IS the one this session's
-    /// `Subscribe` rode; see [`Supervisor::send_user_message`].
+    /// `Subscribe` rode. See [`Msg::Send`].
     pub(crate) async fn send(
         &self,
         session_id: String,

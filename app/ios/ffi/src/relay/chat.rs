@@ -2,12 +2,12 @@
 //! Noise IK handshake, and exchange `Frame`s over the established E2E channel.
 //!
 //! The generic frame pump + session lifecycle live in [`crate::transport`]; this
-//! file is just the relay-specific seams: [`RelaySessions::establish`] (dial +
+//! file is just the relay-specific seams: [`RelayDialer::establish`] (dial +
 //! Noise) and [`RelayCodec`] (seal/open). The crypto + frame codec themselves live
 //! in the local protocol core ([`ContentHandshake`] / [`ContentSession`]).
 //!
-//! One content leg can subscribe to multiple sessions. Content is relay-only —
-//! the app reaches the (possibly NAT'd) gateway through C's blind content-join leg.
+//! One content leg can subscribe to multiple sessions. The leg starts on
+//! the relay and can move to a direct carrier via [`RelayDialer::rotate`].
 
 use device_proto::noise::StaticKeypair;
 

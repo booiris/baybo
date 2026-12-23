@@ -374,16 +374,18 @@ length and JPEG markers and caches the image as `<digest>.poster.jpg` in
 the active gateway's cache. A poster hit leaves the original file and its
 resume offset untouched. Tapping download starts the ordinary blob transfer.
 
-- **Rust core** (`app/ios/ffi/src/relay/blob.rs`): a blob-leg client that dials
-  `/content/join` with `x-relay-leg-class: blob`, runs the Noise IK initiator and the API
-  tunnel protocol, writes response `Body` chunks to a temp file at `offset`, verifies
-  `sha256` against the requested `blob_id` hex, and resumes by reissuing
-  `GET /v1/blobs/{id}` with `Range: bytes=<temp_file_len>-` after a drop.
-- **Swift UI:** `ComposerView.swift` stages a picked image via `PhotosPicker` and uploads it
-  before send, then embeds the returned `blob_id` in the outgoing `Message`; attachment
-  rendering in `ChatScreen.swift` / `Web/TranscriptBridge.swift` is backed by
-  `blob_download_bytes` and the content-addressed on-device cache (driven from
-  `App/Core/ChatStore.swift`).
+- **Rust core** shares the download lifecycle in `app/ios/ffi/src/blob_helper/download.rs`.
+  Direct HTTP and one-shot tunnel legs both resume with `Range: bytes=N-`, where
+  N is the length of the gateway-scoped `<digest>.part` file. Each retry uses a
+  fresh request. The tunnel's `Body.offset` is relative to **this response**, so
+  even a 206 starts at zero. File progress starts at N and the total includes N
+  plus the response length. The core verifies the entire file against the
+  requested digest before publishing it. [iOS attachments](../../../app/ios/docs/attachments.md#download-progress)
+  covers timeout, retry and fallback behavior.
+- **Swift UI** stages a picked image in `ComposerView.swift` via `PhotosPicker`,
+  uploads it before sending and embeds the returned `blob_id` in the outgoing message.
+  `App/Core/TranscriptMedia.swift` uses `blob_download_to_cache` for file, audio
+  and video cards and `blob_download_bytes` when it needs the contents in memory.
 
 ## B+ vs in-band: when to pick which
 
@@ -421,8 +423,6 @@ shared bucket, so mislabeling blob-as-chat only forfeits the device's own chat p
   granularity — optional, deferred; full timing/volume hiding is a non-goal.
 - **Upload resume across a new session** (fresh `request_id` restarts from 0) — acceptable,
   or add a content-prefix handshake to rebind staging.
-- **iOS sandbox temp path** for partial-download resume across app backgrounding — confirm
-  the path survives suspension and is purgeable.
 - **Per-device blob concurrency** under a shared `remote_api_key` — relay caps the key
   globally today; a gateway-side per-device sub-cap may be useful once real usage data
   exists.

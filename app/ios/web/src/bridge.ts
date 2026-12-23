@@ -102,6 +102,7 @@ type BayboGlobal = {
   sendFailed(msgId: string): void;
   sendConfirmed(msgId: string, ordinal: number | null): void;
   blobResult(payload: BlobResultPayload): void;
+  retryBlob(id: number): void;
   fileState(payload: FileStatePayload): void;
   audioState(payload: AudioStatePayload): void;
   videoPoster(payload: VideoPosterResultPayload): void;
@@ -502,47 +503,58 @@ window.addEventListener("pagehide", flushPersist);
 
 // ---- blob fetch ------------------------------------------------------------
 
-let blobReqId = 0;
-const blobPending = new Map<
-  number,
-  { resolve: (url: string) => void; reject: (err: Error) => void; fallbackMime: string }
->();
+let mediaReqId = 0;
+type PendingMedia<T> = {
+  resolve: (value: T) => void;
+  reject: (err: Error) => void;
+  send: (id: number) => void;
+};
+const blobPending = new Map<number, PendingMedia<BlobResultPayload>>();
+const posterPending = new Map<number, PendingMedia<VideoPosterResultPayload>>();
+
+function requestMedia<T>(pending: Map<number, PendingMedia<T>>, send: (id: number) => void): Promise<T> {
+  if (!native) return Promise.reject(new Error("no native bridge"));
+  return new Promise((resolve, reject) => postMedia(pending, { resolve, reject, send }));
+}
+
+function postMedia<T>(pending: Map<number, PendingMedia<T>>, entry: PendingMedia<T>) {
+  const id = ++mediaReqId;
+  pending.set(id, entry);
+  try {
+    entry.send(id);
+  } catch (e) {
+    pending.delete(id);
+    entry.reject(new Error(String(e)));
+  }
+}
+
+function retryMedia<T>(pending: Map<number, PendingMedia<T>>, id: number) {
+  const entry = pending.get(id);
+  if (!entry) return;
+  pending.delete(id);
+  postMedia(pending, entry);
+}
+
+function settleMedia<T extends { id: number }>(pending: Map<number, PendingMedia<T>>, payload: T) {
+  const entry = pending.get(payload.id);
+  pending.delete(payload.id);
+  entry?.resolve(payload);
+}
+
+function imageObjectUrl(base64: string, type: string): string {
+  const raw = atob(base64);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+  return URL.createObjectURL(new Blob([bytes], { type }));
+}
 
 /// Fetch attachment bytes via native (device-cached blob leg) and wrap them in
 /// an object URL for an <img> src. The caller owns the URL and must
 /// URL.revokeObjectURL it when done.
-export function blobObjectUrl(blobId: string, mimeType: string): Promise<string> {
-  if (!native) return Promise.reject(new Error("no native bridge"));
-  blobReqId += 1;
-  const id = blobReqId;
-  return new Promise((resolve, reject) => {
-    blobPending.set(id, { resolve, reject, fallbackMime: mimeType });
-    try {
-      post({ type: "requestBlob", id, blobId });
-    } catch (e) {
-      blobPending.delete(id);
-      reject(new Error(String(e)));
-    }
-  });
-}
-
-function settleBlob(payload: BlobResultPayload): void {
-  const pending = blobPending.get(payload.id);
-  if (!pending) return;
-  blobPending.delete(payload.id);
-  if (payload.dataBase64 === null) {
-    pending.reject(new Error(payload.error ?? "blob fetch failed"));
-    return;
-  }
-  try {
-    const raw = atob(payload.dataBase64);
-    const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
-    const mime = payload.mimeType || pending.fallbackMime || "application/octet-stream";
-    pending.resolve(URL.createObjectURL(new Blob([bytes], { type: mime })));
-  } catch (e) {
-    pending.reject(new Error(String(e)));
-  }
+export async function blobObjectUrl(blobId: string, mimeType: string): Promise<string> {
+  const payload = await requestMedia(blobPending, (id) => post({ type: "requestBlob", id, blobId }));
+  if (payload.dataBase64 === null) throw new Error(payload.error ?? "blob fetch failed");
+  return imageObjectUrl(payload.dataBase64, payload.mimeType || mimeType || "application/octet-stream");
 }
 
 // ---- file attachments (download / preview) ---------------------------------
@@ -639,54 +651,23 @@ export function playVideo(blobId: string, filename: string, mimeType: string): v
   postSafe({ type: "playVideo", blobId, filename, mimeType });
 }
 
-let posterReqId = 0;
-const posterPending = new Map<
-  number,
-  { resolve: (poster: VideoPoster) => void; reject: (err: Error) => void }
->();
-
 /// Request the gateway JPEG through native's separate poster cache. The caller owns the
 /// object URL and must revoke it.
-export function requestVideoPoster(
+export async function requestVideoPoster(
   blobId: string,
   filename: string,
   mimeType: string,
 ): Promise<VideoPoster> {
-  if (!native) return Promise.reject(new Error("no native bridge"));
-  posterReqId += 1;
-  const id = posterReqId;
-  return new Promise((resolve, reject) => {
-    posterPending.set(id, { resolve, reject });
-    try {
-      post({ type: "requestVideoPoster", id, blobId, filename, mimeType });
-    } catch (e) {
-      posterPending.delete(id);
-      reject(new Error(String(e)));
-    }
-  });
-}
-
-function settleVideoPoster(payload: VideoPosterResultPayload): void {
-  const pending = posterPending.get(payload.id);
-  if (!pending) return;
-  posterPending.delete(payload.id);
-  if (payload.dataBase64 === null) {
-    pending.reject(new Error(payload.error ?? "poster failed"));
-    return;
-  }
-  try {
-    const raw = atob(payload.dataBase64);
-    const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
-    pending.resolve({
-      url: URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" })),
-      width: payload.width,
-      height: payload.height,
-      durationMs: payload.durationMs,
-    });
-  } catch (e) {
-    pending.reject(new Error(String(e)));
-  }
+  const payload = await requestMedia(posterPending, (id) =>
+    post({ type: "requestVideoPoster", id, blobId, filename, mimeType }),
+  );
+  if (payload.dataBase64 === null) throw new Error(payload.error ?? "poster failed");
+  return {
+    url: imageObjectUrl(payload.dataBase64, "image/jpeg"),
+    width: payload.width,
+    height: payload.height,
+    durationMs: payload.durationMs,
+  };
 }
 
 // ---- inbound dispatch ------------------------------------------------------
@@ -836,8 +817,15 @@ window.baybo = {
       // Suppress outgoing DOM paint while React mounts the incoming tree.
       concealForRetarget();
     }
-    blobPending.clear();
-    posterPending.clear();
+    if (initPayload?.sessionId === payload.sessionId) {
+      // A replacement store has no outstanding requests, but the same mounted
+      // cards still await these promises. Fresh IDs fence off late replies.
+      for (const id of [...blobPending.keys()]) retryMedia(blobPending, id);
+      for (const id of [...posterPending.keys()]) retryMedia(posterPending, id);
+    } else {
+      blobPending.clear();
+      posterPending.clear();
+    }
     clearTimeout(persistTimer);
     persistTimer = undefined;
     pendingPersist = null;
@@ -879,7 +867,10 @@ window.baybo = {
     dispatch({ kind: "sendConfirmed", msgId, ordinal: ordinal ?? null });
   },
   blobResult(payload) {
-    settleBlob(payload);
+    settleMedia(blobPending, payload);
+  },
+  retryBlob(id) {
+    retryMedia(blobPending, id);
   },
   fileState(payload) {
     // A tick for a blob no card is showing (the session switched mid-download)
@@ -892,7 +883,7 @@ window.baybo = {
     for (const listener of audioStateListeners.get(payload.blobId) ?? []) listener(payload);
   },
   videoPoster(payload) {
-    settleVideoPoster(payload);
+    settleMedia(posterPending, payload);
   },
   setLanguage(lang) {
     onLanguageCb?.(lang);

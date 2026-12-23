@@ -47,6 +47,7 @@ pub use api::{
     SubIssueProgress, SubagentCursor, TeamMemberInfo, TierOutcome, TierReport, ToolCallSource,
 };
 use binding::{ActiveLeg, active_leg};
+use gateway_api::GatewayBlobClient;
 use gateway_client::ActiveGatewayClient;
 use push::PushState;
 
@@ -106,6 +107,18 @@ impl BayboClient {
             .reply_to_ask(id, answer)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    async fn download(
+        self: Arc<Self>,
+        blob_id: String,
+        progress: blob_helper::ProgressSink,
+    ) -> Result<blob_helper::BlobCacheEntry, String> {
+        let id = blob_id.clone();
+        blob_helper::download::ensure_cached(&blob_id, progress, async move |part| {
+            self.gateway_client()?.download_blob(&id, part).await
+        })
+        .await
     }
 
     /// Resolve the active leg's REST client ONCE — the dispatch seam every
@@ -1599,16 +1612,19 @@ impl BayboClient {
         progress: Option<Arc<dyn BlobProgress>>,
     ) -> Result<Vec<u8>, BayboError> {
         runtime::run(async move {
-            match active_leg()? {
-                ActiveLeg::Direct => {
-                    direct::download_blob_bytes(&self.direct, blob_id, progress).await
-                }
-                ActiveLeg::Relay => {
-                    gateway_api::download_blob_bytes(&relay::GatewayApi, blob_id, progress).await
-                }
-            }
+            let entry = self.download(blob_id, progress).await?;
+            blob_helper::read_cached(&entry).await
         })
         .await
+    }
+
+    /// Fetch and verify a file without copying its contents through Swift.
+    pub async fn blob_download_to_cache(
+        self: Arc<Self>,
+        blob_id: String,
+        progress: Option<Arc<dyn BlobProgress>>,
+    ) -> Result<(), BayboError> {
+        runtime::run(async move { self.download(blob_id, progress).await.map(|_| ()) }).await
     }
 
     /// A JPEG preview never fills the original video's download or resume file.
@@ -1629,11 +1645,8 @@ impl BayboClient {
     /// One-shot iOS display serve (deck imagery or a transcript HTML preview):
     /// validate the id shape, then return cache-first bytes under `max_bytes`.
     /// Collapses the scheme handler's shape check + cache stat + cache read +
-    /// leg-bound download + display-cap decisions into a single call so
-    /// `TranscriptSchemeHandler` stays a thin WebKit adapter. An over-cap CACHED
-    /// blob is refused by its stat (never read); an over-cap DOWNLOADED blob is
-    /// materialized once, then refused. Never throws — every terminal state is a
-    /// [`BlobServeOutcome`] the handler maps to a scheme-task response.
+    /// leg-bound download + display-cap decisions into a single call. Check
+    /// size on disk before reading the verified file, even after a cache miss.
     pub async fn blob_bytes_for_display(
         self: Arc<Self>,
         blob_id: String,
@@ -1643,28 +1656,16 @@ impl BayboClient {
             if !blob_helper::is_valid_blob_id_shape(&blob_id) {
                 return Ok::<_, String>(BlobServeOutcome::BadId);
             }
-            // Cache-first (no network, no binding): the stat refuses an over-cap
-            // cached blob without reading it; otherwise serve the cached bytes.
-            if let Some(size) = blob_helper::cached_size(&blob_id).await {
-                if size > max_bytes {
-                    return Ok(BlobServeOutcome::OverCap);
-                }
-                if let Some(data) = blob_helper::read_cached_bytes(&blob_id).await {
-                    return Ok(BlobServeOutcome::Bytes { data });
-                }
-            }
-            // Miss → leg-bound download; unbound/offline just can't render yet.
-            let downloaded = match active_leg() {
-                Ok(ActiveLeg::Direct) => {
-                    direct::download_blob_bytes(&self.direct, blob_id, None).await
-                }
-                Ok(ActiveLeg::Relay) => {
-                    gateway_api::download_blob_bytes(&relay::GatewayApi, blob_id, None).await
-                }
-                Err(_) => return Ok(BlobServeOutcome::NotFound),
+            let Ok(entry) = self.download(blob_id, None).await else {
+                return Ok(BlobServeOutcome::NotFound);
             };
-            Ok(match downloaded {
-                Ok(data) if data.len() as u64 > max_bytes => BlobServeOutcome::OverCap,
+            let Ok(meta) = tokio::fs::metadata(entry.path()).await else {
+                return Ok(BlobServeOutcome::NotFound);
+            };
+            if meta.len() > max_bytes {
+                return Ok(BlobServeOutcome::OverCap);
+            }
+            Ok(match blob_helper::read_cached(&entry).await {
                 Ok(data) => BlobServeOutcome::Bytes { data },
                 Err(_) => BlobServeOutcome::NotFound,
             })
@@ -1673,9 +1674,7 @@ impl BayboClient {
         .unwrap_or(BlobServeOutcome::NotFound)
     }
 
-    /// Is this blob already in the on-device cache? Never downloads, never
-    /// touches the network. The cache lives under the OS temp dir, which iOS
-    /// purges under storage pressure — re-ask rather than remembering a `true`.
+    /// Probe the current gateway's cache without touching the network.
     pub async fn blob_is_cached(self: Arc<Self>, blob_id: String) -> bool {
         // A probe that cannot fail: if the core task somehow can't run, "not
         // cached" is the safe answer — the caller just downloads it again.

@@ -82,3 +82,21 @@ it("leaves non-video downloads to the user", () => {
   act(() => window.baybo.fileState({ blobId, state: "idle" }));
   expect(downloadFile).not.toHaveBeenCalled();
 });
+
+it.each([
+  { kind: "file", mime_type: "application/pdf" },
+  { kind: "audio", mime_type: "audio/mpeg" },
+  { kind: "file", mime_type: "video/mp4" },
+] as const)("retries a failed $mime_type once and keeps the byte count while reconnecting", async (media) => {
+  render(<AttachmentBubble attachment={{ ...clip, ...media }} connEpoch={1} />);
+  const button = screen.getByRole("button");
+  await act(async () => window.baybo.fileState({ blobId, state: "loading", loaded: 2048 }));
+  act(() => window.baybo.fileState({ blobId, state: "failed" }));
+  expect(screen.getByText("Tap to retry")).toBeInTheDocument();
+  fireEvent.click(button);
+  expect(downloadFile).toHaveBeenCalledExactlyOnceWith(blobId);
+  act(() => window.baybo.fileState({ blobId, state: "loading" }));
+  expect(screen.getByText("2 KB / 4 KB")).toBeInTheDocument();
+  fireEvent.click(button);
+  expect(downloadFile).toHaveBeenCalledTimes(1);
+});
