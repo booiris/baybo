@@ -41,6 +41,7 @@ export type UserSentPayload = {
   text: string;
   attachments: WireAttachment[];
   automatic?: boolean;
+  replay?: boolean;
 };
 
 type BlobResultPayload = {
@@ -491,8 +492,8 @@ function flushPersist(): void {
 /// collapses into one write; native owns the durable copy. localStorage is not
 /// used at all (file:// storage is unreliable, and native restores via init).
 export function persistState(state: PersistedState): void {
-  const sessionId = initPayload?.sessionId;
-  if (sessionId === undefined) return;
+  const sessionId = nativeTargetId ?? initPayload?.sessionId;
+  if (sessionId === undefined || sessionId !== initPayload?.sessionId) return;
   pendingPersist = { sessionId, state };
   clearTimeout(persistTimer);
   persistTimer = setTimeout(flushPersist, PERSIST_DEBOUNCE_MS);

@@ -178,6 +178,19 @@ describe("persistState — the cross-session mirror guard", () => {
     expect(persistPosts()).toEqual([]);
   });
 
+  it("keeps outgoing posts on A while the new tree for B is mounting", async () => {
+    const bridge = await loadBridge();
+    window.baybo.init(initPayload(SESSION_A));
+    const release = bridge.bindNativeTarget(SESSION_A);
+    window.baybo.init(initPayload(SESSION_B));
+    bridge.persistState(mirror("late A"));
+    window.baybo.flushPersist();
+    bridge.postSyncRequest(12, 200);
+    release();
+    expect(persistPosts()).toEqual([]);
+    expect(posted).toContainEqual({ type: "sync", sinceOrdinal: 12, limit: 200, targetId: SESSION_A });
+  });
+
   it("writes B's own rows under B after the retarget", async () => {
     const bridge = await loadBridge();
     window.baybo.init(initPayload(SESSION_A));
