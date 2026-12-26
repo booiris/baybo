@@ -62,7 +62,7 @@ async fn sharing_requests_use_public_responses_and_no_codex_headers() {
 }
 
 #[tokio::test]
-async fn fast_mode_keeps_reasoning_and_cache_affinity_headers() {
+async fn fast_mode_uses_priority_and_keeps_reasoning_and_cache_affinity_headers() {
     let sse = "event: response.completed\ndata: {\"response\":{}}\n\n";
     let (origin, captured) = spawn_capturing_endpoint(sse, "text/event-stream").await;
     let (model, _) = sharing_model(&origin, true).await;
@@ -93,7 +93,7 @@ async fn fast_mode_keeps_reasoning_and_cache_affinity_headers() {
     }
     let request = captured.await.unwrap();
     let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    assert_eq!(body["service_tier"], "fast");
+    assert_eq!(body["service_tier"], "priority");
     assert_eq!(body["reasoning"]["effort"], "high");
     for name in AFFINITY_HEADERS {
         assert!(

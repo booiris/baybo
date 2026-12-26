@@ -30,6 +30,8 @@ const RESPONSES_PATH: &str = "/responses";
 const MODELS_PATH: &str = "/models";
 const VISIBILITY_FIELD: &str = "visibility";
 const VISIBILITY_LIST: &str = "list";
+// The subscription catalog lists Fast with service_tiers[].id = "priority".
+const FAST_SERVICE_TIER: &str = "priority";
 // The endpoint 400s on any field it doesn't know, and it knows neither
 // `prompt_cache_retention` nor `prompt_cache_options`: cache lifetime is
 // not ours to set.
@@ -468,7 +470,7 @@ pub(crate) fn build_responses_body(
         body["tools"] = Value::Array(tools);
     }
     if extras.fast_mode {
-        body["service_tier"] = json!("fast");
+        body["service_tier"] = json!(FAST_SERVICE_TIER);
     }
     if let Some(key) = extras.prompt_cache_key {
         body[PROMPT_CACHE_KEY_FIELD] = Value::String(key.to_string());

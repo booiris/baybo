@@ -137,11 +137,13 @@ instructions and start directly with the conversation.
 
 The chat picker can request [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode)
 per conversation. When enabled, both streaming and collected chat replies send
-`"service_tier": "fast"` on the Responses request. Otherwise Baybo omits
-`service_tier`. Reasoning effort is independent. Title generation, compaction
-and other auxiliary calls keep their normal settings. Only this provider
-advertises `supports_fast_mode` to the clients. The flag describes what Baybo
-can request. The account and model determine availability and actual usage.
+the Fast tier ID from the subscription catalog, `"service_tier": "priority"`.
+The subscription route can reject the `"fast"` alias with HTTP 400.
+When Fast mode is off, Baybo omits `service_tier`. Reasoning effort is independent.
+Title generation, compaction and other auxiliary calls keep their normal settings.
+Only this provider advertises `supports_fast_mode` to the clients. The flag
+describes what Baybo can request. The account and model determine availability
+and actual usage.
 
 Requests send the cache affinity headers (`session-id`, `thread-id`,
 `x-client-request-id`): the body `prompt_cache_key` alone does not pin a
