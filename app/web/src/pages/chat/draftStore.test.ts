@@ -181,11 +181,13 @@ describe('loadDrafts — what survives a reload', () => {
     const draft = { text: '', attachments: [], model: 'work' };
     store('old', draft);
     store('new', { ...draft, modelId: 'fast' });
+    store('fastOnly', { text: '', attachments: [], fastMode: true });
     store('effortOnly', { text: '', attachments: [], effort: 'medium' });
     const loaded = loadDrafts();
-    expect(loaded.effortOnly?.model).toEqual({ llm: null, model: null, reasoning_effort: 'medium' });
-    expect(loaded.old?.model).toEqual({ llm: 'work', model: null, reasoning_effort: null });
-    expect(loaded.new?.model).toEqual({ llm: 'work', model: 'fast', reasoning_effort: null });
+    expect(loaded.fastOnly?.model).toEqual({ llm: null, model: null, reasoning_effort: null, fast_mode: true });
+    expect(loaded.effortOnly?.model).toEqual({ llm: null, model: null, reasoning_effort: 'medium', fast_mode: false });
+    expect(loaded.old?.model).toEqual({ llm: 'work', model: null, reasoning_effort: null, fast_mode: false });
+    expect(loaded.new?.model).toEqual({ llm: 'work', model: 'fast', reasoning_effort: null, fast_mode: false });
   });
 
   it('reads every conversation back, keyed by session id', () => {

@@ -123,6 +123,7 @@ final class ModelCatalog: ObservableObject {
             /// live fetch fills it in. A cold-paint concession, not a source
             /// of truth.
             var availableEfforts: [String]?
+            var supportsFastMode: Bool?
         }
     }
 
@@ -135,7 +136,7 @@ final class ModelCatalog: ObservableObject {
             LlmModelInfo(
                 name: $0.name, provider: $0.provider, model: $0.model,
                 modelCandidates: $0.modelCandidates, reasoningEffort: $0.reasoningEffort,
-                availableEfforts: $0.availableEfforts ?? [])
+                availableEfforts: $0.availableEfforts ?? [], supportsFastMode: $0.supportsFastMode ?? false)
         }
     }
 
@@ -146,7 +147,7 @@ final class ModelCatalog: ObservableObject {
                 Mirror.Entry(
                     name: $0.name, provider: $0.provider, model: $0.model,
                     modelCandidates: $0.modelCandidates, reasoningEffort: $0.reasoningEffort,
-                    availableEfforts: $0.availableEfforts)
+                    availableEfforts: $0.availableEfforts, supportsFastMode: $0.supportsFastMode)
             })
         guard let data = try? JSONEncoder().encode(mirror) else { return }
         try? data.write(to: mirrorURL, options: .atomic)
@@ -168,11 +169,11 @@ final class ModelCatalog: ObservableObject {
                 LlmModelInfo(
                     name: "claude", provider: "anthropic", model: "claude-sonnet-5",
                     modelCandidates: ["claude-opus-4-8"], reasoningEffort: nil,
-                    availableEfforts: ["low", "medium", "high", "xhigh", "max"]),
+                    availableEfforts: ["low", "medium", "high", "xhigh", "max"], supportsFastMode: false),
                 LlmModelInfo(
-                    name: "gpt", provider: "openai", model: "gpt-5.5",
+                    name: "gpt", provider: "openai-subscription", model: "gpt-5.5",
                     modelCandidates: ["gpt-5.5-mini", "o3"], reasoningEffort: "xhigh",
-                    availableEfforts: ["low", "medium", "high", "xhigh", "max"]),
+                    availableEfforts: ["low", "medium", "high", "xhigh", "max"], supportsFastMode: true),
             ]
             return true
         }

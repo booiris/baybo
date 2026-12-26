@@ -768,6 +768,9 @@ pub struct ChatSessionDetail {
     /// `null` for the entry default. Drives the header's thinking-level check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_effort: Option<String>,
+    /// Whether this conversation requests Fast mode.
+    #[serde(default)]
+    pub fast_mode: bool,
     /// Auto-generated conversation title, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -1305,6 +1308,7 @@ pub(crate) async fn session_detail(
         last_llm: session.state.last_llm.as_ref().map(|n| n.to_string()),
         last_model: session.state.last_model.clone(),
         last_effort: session.state.last_effort.clone(),
+        fast_mode: session.state.fast_mode,
         title: session.title.clone(),
         compaction_points,
     }))
@@ -2034,6 +2038,9 @@ pub struct SetSessionModelRequest {
     /// baybo's ladder is a 400.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Opt in on an entry advertising `supports_fast_mode`. Defaults to off.
+    #[serde(default)]
+    pub fast_mode: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -2049,6 +2056,9 @@ pub struct SetSessionModelResponse {
     /// default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_effort: Option<String>,
+    /// Whether this conversation requests Fast mode.
+    #[serde(default)]
+    pub fast_mode: bool,
     /// `true` when a live actor was re-pinned in place (applies on the
     /// session's next turn); `false` when only the persisted state was
     /// updated because no actor is currently running (the next user
@@ -2123,8 +2133,6 @@ async fn set_session_model(
     Json(req): Json<SetSessionModelRequest>,
 ) -> Result<Json<SetSessionModelResponse>> {
     let authed = authed.as_ref().map(|ext| &ext.0);
-    // Loaded for the existence/scope check and the trigger below, not for
-    // its state: persistence goes through the targeted `set_last_llm`.
     let (sid, session) = load_scoped_chat_session(&state, &session_id, authed).await?;
 
     // A card's run session lives on the owner channel like any conversation,
@@ -2137,67 +2145,37 @@ async fn set_session_model(
         ));
     }
 
-    // Entry, model-within-entry and rung are one pick, and the rules that
-    // govern them have one home — `validate_llm_pin`, which the agent-profile
-    // pin comes through too.
-    let baybo_model::LlmPin {
-        entry: pin,
-        model: model_pick,
-        effort: effort_pick,
-    } = super::validate_llm_pin(
+    let llm = super::validate_llm_pin(
         &state,
         req.llm.as_deref(),
         req.model.as_deref(),
         req.reasoning_effort.as_deref(),
     )?;
+    if req.fast_mode && !state.llm_pool.read().supports_fast_mode(&llm) {
+        return Err(GatewayError::BadRequest(
+            "the selected LLM provider does not support Fast mode".to_owned(),
+        ));
+    }
 
-    // Persist the pin durably FIRST, via targeted flat-column writes
-    // (`set_last_llm` / `set_last_model`). Unlike a full-session `save`,
-    // these can't be clobbered by a concurrent `touch` (load + full blob
-    // save fired on every inbound message) — the same flat-column discipline
-    // the `hidden` flag uses. Synchronous, so a storage failure surfaces as
-    // an error here instead of a false 200, and authoritative for any actor
-    // spawned later (the spawner reads `session.state.last_llm` /
-    // `last_model`, which `get` patches from these columns).
+    let pin = baybo_model::SessionModelPin {
+        llm,
+        fast_mode: req.fast_mode,
+    };
     state
         .session_manager
-        .set_last_llm(&sid, pin.as_ref())
+        .set_model_pin(&sid, &pin)
         .await
         .map_err(|e| GatewayError::Internal(format!("persist session model pin: {e}")))?;
-    state
-        .session_manager
-        .set_last_model(&sid, model_pick.as_deref())
-        .await
-        .map_err(|e| GatewayError::Internal(format!("persist session model pick: {e}")))?;
-    state
-        .session_manager
-        .set_last_effort(&sid, effort_pick.as_deref())
-        .await
-        .map_err(|e| GatewayError::Internal(format!("persist session effort pick: {e}")))?;
 
-    // Then re-pin any *live* actor in memory so the switch takes effect
-    // on its next turn without waiting for eviction + rehydration.
-    // Unconditional: a `false` return just means no actor is live right
-    // now, in which case the persisted pin above already covers the next
-    // spawn. (A spawn racing in the µs window between this persist and
-    // the route can still start on the prior pin for its lifetime; the
-    // store stays correct, so it self-heals on the next eviction.)
     let applied_to_live_actor = state
         .supervisor
-        .route(
-            &sid,
-            AgentMessage::SetModel {
-                llm: pin.clone(),
-                model: model_pick.clone(),
-                effort: effort_pick.clone(),
-            },
-        )
+        .route(&sid, AgentMessage::SetModel(pin.clone()))
         .await;
-
     Ok(Json(SetSessionModelResponse {
-        last_llm: pin.map(|n| n.to_string()),
-        last_model: model_pick,
-        last_effort: effort_pick,
+        last_llm: pin.llm.entry.map(|n| n.to_string()),
+        last_model: pin.llm.model,
+        last_effort: pin.llm.effort,
+        fast_mode: pin.fast_mode,
         applied_to_live_actor,
     }))
 }

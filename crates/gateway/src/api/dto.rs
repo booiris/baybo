@@ -280,6 +280,9 @@ pub struct LlmModelEntry {
     /// offered level is its API's answer, and encoding that here would be a
     /// table that silently goes stale.
     pub available_efforts: Vec<String>,
+    /// This provider accepts a per-session Fast mode request.
+    #[serde(default)]
+    pub supports_fast_mode: bool,
     pub is_default: bool,
 
     /// The **default** model's `supports_vision` override. `None` =

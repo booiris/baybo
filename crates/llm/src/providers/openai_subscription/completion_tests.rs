@@ -58,22 +58,43 @@ async fn sharing_requests_use_public_responses_and_no_codex_headers() {
     let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(body["store"], false);
     assert_eq!(body["stream"], true);
+    assert!(body.get("service_tier").is_none());
 }
 
 #[tokio::test]
-async fn sharing_requests_keep_cache_affinity_headers() {
+async fn fast_mode_keeps_reasoning_and_cache_affinity_headers() {
     let sse = "event: response.completed\ndata: {\"response\":{}}\n\n";
     let (origin, captured) = spawn_capturing_endpoint(sse, "text/event-stream").await;
     let (model, _) = sharing_model(&origin, true).await;
-    let extras = crate::ProviderCallExtras {
-        prompt_cache_key: Some("session-7"),
+    let provider = crate::providers::openai_subscription::PROVIDER_NAME;
+    let info = crate::ModelInfo {
+        id: model.model.clone(),
+        provider: provider.into(),
+        context_window: 8192,
+        supports_tools: true,
+        supports_vision: false,
+        pricing: Default::default(),
+    };
+    let wire = crate::providers::effort_wire_for_model(provider, &info.id);
+    let client = crate::LlmClient::new(
+        info,
+        crate::AnyCompletionModel::OpenAiSubscription(model),
+        wire,
+    );
+    let chat = crate::ChatRequest {
+        prompt_cache_key: Some("session-7".into()),
+        fast_mode: true,
+        reasoning_effort: Some("high".into()),
         ..Default::default()
     };
-    let mut stream = model.stream(empty_request(), extras).await.unwrap();
+    let mut stream = client.chat_stream(&chat).await.unwrap();
     while let Some(event) = stream.next().await {
         event.unwrap();
     }
     let request = captured.await.unwrap();
+    let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["service_tier"], "fast");
+    assert_eq!(body["reasoning"]["effort"], "high");
     for name in AFFINITY_HEADERS {
         assert!(
             request.contains(&format!("\r\n{name}: session-7\r\n")),

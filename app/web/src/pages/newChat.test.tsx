@@ -62,7 +62,7 @@ function mount(
     if (url.pathname.endsWith('/models')) {
       return Response.json({
         items: [
-          { name: 'Main', provider: 'test', model: 'main-id', available_efforts: ['low', 'high'] },
+          { name: 'Main', provider: 'openai-subscription', supports_fast_mode: true, model: 'main-id', available_efforts: ['low', 'high'] },
           { name: 'Other', provider: 'test', model: 'regular', available_efforts: ['low', 'high'], model_list: [{ model: 'fast' }] },
         ],
         default_name: 'Main',
@@ -432,7 +432,7 @@ it('waits for the draft’s exact model before sending the first message', async
   fireEvent.keyDown(input, { key: 'Enter' });
   await waitFor(() => expect(setModel).toHaveBeenCalledExactlyOnceWith(
     '/v1/chat/sessions/first/model',
-    { llm: 'Other', model: 'fast', reasoning_effort: null },
+    { llm: 'Other', model: 'fast', reasoning_effort: null, fast_mode: false },
   ));
   expect(sendMessage).not.toHaveBeenCalled();
   await act(async () => confirm(Response.json({ last_llm: 'Other', last_model: 'fast' })));
@@ -449,7 +449,7 @@ it('changes the model within an existing entry and keeps the session effort', as
   fireEvent.click(screen.getByRole('button', { name: 'regular' }));
   await screen.findByRole('button', { name: 'Model regular · Other' });
   expect(setModel).toHaveBeenCalledExactlyOnceWith('/v1/chat/sessions/existing/model', {
-    llm: 'Other', model: 'regular', reasoning_effort: 'high',
+    llm: 'Other', model: 'regular', reasoning_effort: 'high', fast_mode: false,
   });
 });
 
@@ -522,6 +522,19 @@ it('reveals the hidden sidebar and selects the global search with the keyboard',
   expect(screen.getByText('Recent')).toBeVisible();
 });
 
+it('saves Fast mode alone before the first turn on the default model', async () => {
+  const input = mount('/chat?new', vi.fn(async () => Response.json({ session_id: 'first' })));
+  fireEvent.click(await screen.findByTitle('Switch the model for this conversation'));
+  fireEvent.click(screen.getByRole('switch', { name: 'Fast mode' }));
+  setModel.mockResolvedValueOnce(Response.json({ fast_mode: true }));
+  fireEvent.change(input, { target: { value: 'hello' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+  expect(setModel).toHaveBeenCalledExactlyOnceWith('/v1/chat/sessions/first/model', {
+    llm: null, model: null, reasoning_effort: null, fast_mode: true,
+  });
+});
+
 it('saves an effort-only draft before dispatching the first message', async () => {
   const input = mount('/chat', async () => Response.json({ session_id: 'first' }));
   fireEvent.click(await screen.findByTitle('Switch the model for this conversation'));
@@ -532,7 +545,7 @@ it('saves an effort-only draft before dispatching the first message', async () =
   fireEvent.keyDown(input, { key: 'Enter' });
   await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
   expect(setModel).toHaveBeenCalledExactlyOnceWith('/v1/chat/sessions/first/model', {
-    llm: null, model: null, reasoning_effort: 'high',
+    llm: null, model: null, reasoning_effort: 'high', fast_mode: false,
   });
 });
 
@@ -553,7 +566,7 @@ it('holds the selected effort during a delayed save and rolls back only after fa
   expect(trigger).toBeDisabled();
   await waitFor(() => expect(setModel).toHaveBeenCalledExactlyOnceWith(
     '/v1/chat/sessions/existing/model',
-    { llm: 'Other', model: 'fast', reasoning_effort: 'low' },
+    { llm: 'Other', model: 'fast', reasoning_effort: 'low', fast_mode: false },
   ));
   await act(async () => respond(Response.json({
     last_llm: 'Other', last_model: 'fast', last_effort: 'low',

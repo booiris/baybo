@@ -447,12 +447,17 @@ struct ChatHeaderView: View {
     /// session's NEXT turn (gateway contract), so no confirmation step.
     private var modelPill: some View {
         modelControl(in: Capsule()) {
-            Text(verbatim: modelLabel)
-                .font(Theme.mono(15))
-                .foregroundStyle(Theme.ink)
-                .lineLimit(1)
-                .padding(.horizontal, 16)
-                .frame(height: 42)
+            HStack(spacing: 4) {
+                if fastMode {
+                    Image(systemName: "bolt.fill").font(.system(size: 12))
+                }
+                Text(verbatim: modelLabel)
+                    .font(Theme.mono(15))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Theme.ink)
+            .padding(.horizontal, 16)
+            .frame(height: 42)
         }
     }
 
@@ -461,7 +466,7 @@ struct ChatHeaderView: View {
     /// accessibility value.
     private var modelCircle: some View {
         modelControl(in: Circle()) {
-            Image(systemName: "cpu")
+            Image(systemName: fastMode ? "bolt.fill" : "cpu")
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(Theme.ink)
                 .frame(width: 42, height: 42)
@@ -488,7 +493,8 @@ struct ChatHeaderView: View {
         // element's VALUE — the FULL id, not the ellipsized display string:
         // VoiceOver reads "Model, gpt-5.5" and the UI smoke asserts a pick
         // landed through it.
-        .accessibilityValue(Text(verbatim: modelName))
+        .accessibilityValue(
+            Text(verbatim: fastMode ? modelName + ", " + Lang.shared.t("chat.fastMode") : modelName))
     }
 
     /// The one state with a header indicator: the leg has been down for a
@@ -558,6 +564,10 @@ struct ChatHeaderView: View {
                 verbatim: MessageIndexSheet.countLabel(
                     bridge.outline.count, hasMore: bridge.outlineHasMoreOlder))
         )
+    }
+
+    private var fastMode: Bool {
+        store.fastMode && catalog.effectiveEntry(pin: store.modelPin)?.supportsFastMode == true
     }
 
     /// The effective MODEL id the pill names: the pinned model within the

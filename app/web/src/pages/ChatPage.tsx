@@ -3258,7 +3258,7 @@ export function ChatPage() {
   const handleSelectModel = useCallback(
     async (pin: SessionModelPin) => {
       if (sessionId === undefined) {
-        draftApi.setModel(draftKey, pin.llm === null && pin.reasoning_effort === null ? null : pin);
+        draftApi.setModel(draftKey, pin.llm === null && pin.reasoning_effort === null && !pin.fast_mode ? null : pin);
       } else {
         await applyModel(sessionId, pin);
       }

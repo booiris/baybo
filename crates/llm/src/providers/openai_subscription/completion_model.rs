@@ -467,6 +467,9 @@ pub(crate) fn build_responses_body(
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
+    if extras.fast_mode {
+        body["service_tier"] = json!("fast");
+    }
     if let Some(key) = extras.prompt_cache_key {
         body[PROMPT_CACHE_KEY_FIELD] = Value::String(key.to_string());
     }

@@ -168,9 +168,13 @@ struct ModelMenuPanel: View {
                     checked: entryName == effectiveEntryName && model == effectiveModel
                 ) {
                     Haptics.tap()
-                    store.selectModel(entry: entryName, model: model)
+                    store.selectModel(entry: entryName, model: model, catalog: catalog)
                     close()
                 }
+            }
+            if entry.supportsFastMode {
+                hairline
+                fastModeToggle(for: entry)
             }
             if !entry.availableEfforts.isEmpty {
                 hairline
@@ -183,6 +187,28 @@ struct ModelMenuPanel: View {
                 }
             }
         }
+    }
+
+    private func fastModeToggle(for entry: LlmModelInfo) -> some View {
+        Toggle(isOn: Binding(
+            get: { entry.name == effectiveEntryName && store.fastMode },
+            set: { store.selectFastMode($0, for: entry, catalog: catalog) }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: Lang.shared.t("chat.fastMode"))
+                    .font(Theme.mono(14))
+                    .foregroundStyle(Theme.ink)
+                Text(verbatim: Lang.shared.t("chat.fastModeHint"))
+                    .font(Theme.mono(11))
+                    .foregroundStyle(Theme.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .tint(Theme.ink)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .accessibilityLabel(Text(verbatim: Lang.shared.t("chat.fastMode")))
+        .accessibilityHint(Text(verbatim: Lang.shared.t("chat.fastModeHint")))
     }
 
     /// L3: the thinking ladder. A pick sets the session's per-session effort

@@ -96,7 +96,8 @@ export const EMPTY_DRAFT: SessionDraft = Object.freeze({
  *  send gate does the trimming (`hasContent`). */
 function isEmptyDraft(draft: SessionDraft | StoredDraft): boolean {
   return draft.text.length === 0 && draft.attachments.length === 0 && draft.model === undefined
-    && !('effort' in draft && draft.effort !== undefined);
+    && !('effort' in draft && draft.effort !== undefined)
+    && !('fastMode' in draft && draft.fastMode === true);
 }
 
 export function draftAt(drafts: DraftMap, key: string): SessionDraft {
@@ -181,6 +182,7 @@ interface StoredDraft {
   model?: string;
   modelId?: string;
   effort?: string;
+  fastMode?: boolean;
   attachments: { localId: string; filename: string; mime: string; size: number; blobId: string }[];
 }
 
@@ -190,6 +192,7 @@ function toStored(draft: SessionDraft): StoredDraft {
     model: draft.model?.llm ?? undefined,
     modelId: draft.model?.model ?? undefined,
     effort: draft.model?.reasoning_effort ?? undefined,
+    fastMode: draft.model?.fast_mode === true ? true : undefined,
     attachments: draft.attachments.flatMap((a) =>
       a.status === 'ready'
         ? [
@@ -211,6 +214,7 @@ function isStoredDraft(v: unknown): v is StoredDraft {
   const d = v as Record<string, unknown>;
   if (typeof d.text !== 'string' || !Array.isArray(d.attachments)) return false;
   if (d.model !== undefined && typeof d.model !== 'string') return false;
+  if (d.fastMode !== undefined && typeof d.fastMode !== 'boolean') return false;
   if (d.effort !== undefined && typeof d.effort !== 'string') return false;
   if (d.modelId !== undefined && typeof d.modelId !== 'string') return false;
   return d.attachments.every((a: unknown) => {
@@ -229,9 +233,12 @@ function isStoredDraft(v: unknown): v is StoredDraft {
 function fromStored(stored: StoredDraft): SessionDraft {
   return {
     text: stored.text,
-    model: stored.model === undefined && stored.effort === undefined
+    model: stored.model === undefined && stored.effort === undefined && stored.fastMode !== true
       ? undefined
-      : sessionModelPin({ last_llm: stored.model, last_model: stored.modelId, last_effort: stored.effort }),
+      : sessionModelPin({
+        last_llm: stored.model, last_model: stored.modelId, last_effort: stored.effort,
+        fast_mode: stored.fastMode,
+      }),
     attachments: stored.attachments.map((a) => ({ ...a, status: 'ready' })),
   };
 }

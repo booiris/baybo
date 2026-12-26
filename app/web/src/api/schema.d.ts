@@ -1977,6 +1977,8 @@ export interface components {
             compaction_points?: components["schemas"]["CompactionPoint"][];
             /** Format: date-time */
             created_at: string;
+            /** @description Whether this conversation requests Fast mode. */
+            fast_mode?: boolean;
             /**
              * @description `true` when at least one older active row exists below this page — i.e.
              *     the client should keep scroll-up pagination armed. `false` when the slice
@@ -3285,6 +3287,8 @@ export interface components {
             pricing_override?: null | components["schemas"]["LlmPricingOverrideDto"];
             provider: string;
             reasoning_effort?: string | null;
+            /** @description This provider accepts a per-session Fast mode request. */
+            supports_fast_mode?: boolean;
             /**
              * @description The **default** model's `supports_vision` override. `None` =
              *     factory default. Mirrors `model_list[default].supports_vision`;
@@ -3749,6 +3753,8 @@ export interface components {
         };
         /** @description Request body for `PUT /v1/chat/sessions/{session_id}/model`. */
         SetSessionModelRequest: {
+            /** @description Opt in on an entry advertising `supports_fast_mode`. Defaults to off. */
+            fast_mode?: boolean;
             /**
              * @description `baybo.json` LLM entry name to pin this session to, or `null`
              *     (absent) to clear the pin and follow `default-llm`. Must match a
@@ -3780,6 +3786,8 @@ export interface components {
              *     message spawns one that reads the pin).
              */
             applied_to_live_actor: boolean;
+            /** @description Whether this conversation requests Fast mode. */
+            fast_mode?: boolean;
             /**
              * @description The reasoning-effort pick now in effect, or `null` for the entry
              *     default.

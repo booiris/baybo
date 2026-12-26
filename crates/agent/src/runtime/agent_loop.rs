@@ -8,8 +8,8 @@ use baybo_llm::{
 };
 use baybo_memory::{Memory, MemoryContext, MemoryScope};
 use baybo_model::{
-    ChatMessage, ContentBlock, LlmEntryName, MessageSource, TOOL_DENIED_INFIX, TOOL_DENIED_PREFIX,
-    TOOL_RESULT_ERROR_PREFIX, ThinkingContent, TurnId,
+    ChatMessage, ContentBlock, MessageSource, SessionModelPin, TOOL_DENIED_INFIX,
+    TOOL_DENIED_PREFIX, TOOL_RESULT_ERROR_PREFIX, ThinkingContent, TurnId,
 };
 use baybo_turn::{TurnInput, TurnInputKind, TurnLifecycle, TurnOutput, TurnSpec};
 use futures::StreamExt;
@@ -564,18 +564,7 @@ pub struct AgentLoop {
     lite_client: Arc<BillableLlm>,
     /// Hot-swappable pool handle this loop re-resolves against per turn.
     llm_pool: crate::runtime::llm_pool::LlmPoolHandle,
-    /// The pin this loop resolves: `None` ⇒ pool default (user / cron
-    /// actors); `Some` ⇒ a subagent's pinned entry name.
-    initial_llm: Option<LlmEntryName>,
-    /// The model WITHIN `initial_llm`'s entry (a `model_list` id), or
-    /// `None` for the entry's default model. Paired with `initial_llm`
-    /// through every re-resolve so a per-session model pick takes effect.
-    initial_model: Option<String>,
-    /// Per-session reasoning-effort pin, set on every turn's `ChatRequest`
-    /// (`None` ⇒ the entry's construction-time default). Consumed only by
-    /// openai-subscription. This is the chat header's thinking level, kept
-    /// PER-SESSION rather than a global entry edit.
-    initial_effort: Option<String>,
+    model_pin: SessionModelPin,
     tool_registry: Arc<ToolRegistry>,
     tool_executor: Arc<ToolExecutor>,
     context_manager: ContextManager,
@@ -643,12 +632,7 @@ pub struct AgentLoop {
 pub struct AgentLoopConfig {
     /// Process-wide pool of guarded LLM clients keyed by entry name.
     pub llm_pool: crate::runtime::llm_pool::LlmPoolHandle,
-    /// Initial pick for the active LLM. `None` ⇒ pool default.
-    pub initial_llm: Option<LlmEntryName>,
-    /// Model within `initial_llm`'s entry (`None` ⇒ the entry's default).
-    pub initial_model: Option<String>,
-    /// Per-session reasoning effort (`None` ⇒ entry default).
-    pub initial_effort: Option<String>,
+    pub model_pin: SessionModelPin,
     pub tool_registry: Arc<ToolRegistry>,
     pub tool_executor: Arc<ToolExecutor>,
     pub context_manager: ContextManager,
@@ -726,9 +710,7 @@ impl AgentLoop {
     pub fn from_config(config: AgentLoopConfig) -> Self {
         let AgentLoopConfig {
             llm_pool,
-            initial_llm,
-            initial_model,
-            initial_effort,
+            model_pin,
             tool_registry,
             tool_executor,
             context_manager,
@@ -743,9 +725,9 @@ impl AgentLoop {
         let (llm_client, lite_client) = {
             let pool = llm_pool.read();
             let (client, _effective_name) =
-                pool.resolve(initial_llm.as_ref(), initial_model.as_deref());
+                pool.resolve(model_pin.llm.entry.as_ref(), model_pin.llm.model.as_deref());
             let (lite, _lite_name) =
-                pool.resolve_lite(initial_llm.as_ref(), initial_model.as_deref());
+                pool.resolve_lite(model_pin.llm.entry.as_ref(), model_pin.llm.model.as_deref());
             (client, lite)
         };
         let mut context_manager = context_manager;
@@ -756,9 +738,7 @@ impl AgentLoop {
             llm_client,
             lite_client,
             llm_pool,
-            initial_llm,
-            initial_model,
-            initial_effort,
+            model_pin,
             tool_registry,
             tool_executor,
             context_manager,
@@ -883,14 +863,18 @@ impl AgentLoop {
     /// `docs/config-hot-reload.md`.
     fn refresh_active_llm(&mut self) {
         let pool = Arc::clone(&self.llm_pool.read());
-        let (client, _name) =
-            pool.resolve(self.initial_llm.as_ref(), self.initial_model.as_deref());
+        let (client, _name) = pool.resolve(
+            self.model_pin.llm.entry.as_ref(),
+            self.model_pin.llm.model.as_deref(),
+        );
         // Resolved unconditionally: the lite cascade can change without the
         // main client changing (an entry gaining a `lite_model`, or the Lite
         // tier being re-pointed), and the pointer check below would then
         // short-circuit past it.
-        let (lite, _lite_name) =
-            pool.resolve_lite(self.initial_llm.as_ref(), self.initial_model.as_deref());
+        let (lite, _lite_name) = pool.resolve_lite(
+            self.model_pin.llm.entry.as_ref(),
+            self.model_pin.llm.model.as_deref(),
+        );
         self.lite_client = lite;
         // Compare by pointer, not model id: a config reload swaps in a
         // fresh `Arc<BillableLlm>` even when the model id is unchanged
@@ -912,22 +896,8 @@ impl AgentLoop {
         self.context_manager.set_active_model_audio_delivery(audio);
     }
 
-    /// Re-pin which `baybo.json` entry this loop resolves against and
-    /// apply it now (swaps the client + context window via
-    /// [`Self::refresh_active_llm`]) so the next turn runs on the new
-    /// model. `None` reverts to the pool default. Drives the chat
-    /// per-session model switch ([`crate::actor::AgentMessage::SetModel`]);
-    /// the actor also persists the pin to `session.state.last_llm` so it
-    /// survives eviction.
-    pub fn set_initial_llm(
-        &mut self,
-        llm: Option<LlmEntryName>,
-        model: Option<String>,
-        effort: Option<String>,
-    ) {
-        self.initial_llm = llm;
-        self.initial_model = model;
-        self.initial_effort = effort;
+    pub(crate) fn set_model_pin(&mut self, pin: SessionModelPin) {
+        self.model_pin = pin;
         self.refresh_active_llm();
     }
 
@@ -1908,7 +1878,8 @@ impl AgentLoop {
             messages: self.context_manager.messages_for_llm(),
             temperature: None,
             tools: tool_defs,
-            reasoning_effort: self.initial_effort.clone(),
+            reasoning_effort: self.model_pin.llm.effort.clone(),
+            fast_mode: self.model_pin.fast_mode,
             ..Default::default()
         };
 

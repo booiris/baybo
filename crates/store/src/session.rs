@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use baybo_model::{
     AgentProfileId, ChannelType, ChatMessage, ControlEvent, ControlEventKind, FolderId,
-    LineageKind, LlmEntryName, Session, SessionId,
+    LineageKind, Session, SessionId, SessionModelPin,
 };
 use chrono::{DateTime, Utc};
 
@@ -150,24 +150,8 @@ pub trait SessionStore: Send + Sync {
     /// and was updated, `Ok(false)` if no row matched.
     async fn set_hidden(&self, session_id: &SessionId, hidden: bool) -> Result<bool>;
 
-    /// Set (or clear, with `None`) the session's per-session LLM pin —
-    /// the chat model switch (`PUT /v1/chat/sessions/:id/model`). Returns
-    /// `Ok(true)` when the row existed and was updated, `Ok(false)` if no
-    /// row matched.
-    async fn set_last_llm(
-        &self,
-        session_id: &SessionId,
-        llm: Option<&LlmEntryName>,
-    ) -> Result<bool>;
-
-    /// Set (or clear, with `None`) the session's per-session MODEL pick
-    /// within [`Self::set_last_llm`]'s entry — a `model_list` id.
-    /// `None` clears the pick back to the entry's default model.
-    async fn set_last_model(&self, session_id: &SessionId, model: Option<&str>) -> Result<bool>;
-
-    /// Set (or clear, with `None`) the session's per-session reasoning-effort
-    /// pin. `None` clears it to the entry's default effort.
-    async fn set_last_effort(&self, session_id: &SessionId, effort: Option<&str>) -> Result<bool>;
+    /// Replace all chat model settings atomically. Returns false for a missing row.
+    async fn set_model_pin(&self, session_id: &SessionId, pin: &SessionModelPin) -> Result<bool>;
 
     /// Set (or clear, with `false`) the session's chat-list pin flag —
     /// the sidebar "pin to top" affordance (`PUT /v1/chat/sessions/:id/pin`).

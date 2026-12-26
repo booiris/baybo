@@ -14,6 +14,11 @@ struct ChatStoreModelTests {
 
     private let temp = TempSupportDir()
     private let client = FakeBayboClient()
+    private let catalog: ModelCatalog
+
+    init() {
+        catalog = ModelCatalog(client: client, directory: temp.url)
+    }
 
     private func makeStore(listed: Bool) -> ChatStore {
         let index = temp.makeIndex()
@@ -26,11 +31,11 @@ struct ChatStoreModelTests {
             supportDirectory: temp.url)
     }
 
-    private func call(_ llm: String?, _ model: String?, _ effort: String? = nil)
+    private func call(_ llm: String?, _ model: String?, _ effort: String? = nil, fastMode: Bool = false)
         -> FakeBayboClient.SetModelCall
     {
         FakeBayboClient.SetModelCall(
-            sessionId: Self.sessionId, llm: llm, model: model, effort: effort)
+            sessionId: Self.sessionId, llm: llm, model: model, effort: effort, fastMode: fastMode)
     }
 
     @Test func refreshSeedsThePinFromTheSessionMeta() async {
@@ -72,7 +77,7 @@ struct ChatStoreModelTests {
         let store = makeStore(listed: true)
 
         store.refreshModelPin()
-        store.selectModel(entry: "gpt", model: "gpt-5.5")
+        store.selectModel(entry: "gpt", model: "gpt-5.5", catalog: catalog)
 
         try? await Task.sleep(for: .milliseconds(160))
         #expect(store.modelPin == "gpt")
@@ -92,7 +97,7 @@ struct ChatStoreModelTests {
     @Test func selectPutsThePinAndKeepsTheOptimisticValue() async {
         let store = makeStore(listed: true)
 
-        store.selectModel(entry: "gpt", model: "o3")
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
 
         #expect(store.modelPin == "gpt")
         #expect(store.modelPinModel == "o3")
@@ -109,7 +114,7 @@ struct ChatStoreModelTests {
         store.refreshModelPin()
         #expect(await waitUntil { store.modelPinResolved })
 
-        store.selectModel(entry: "gpt", model: "o3")
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
 
         try? await Task.sleep(for: .milliseconds(50))
         #expect(client.setModelCalls.isEmpty)
@@ -119,7 +124,7 @@ struct ChatStoreModelTests {
         client.failSetModel(with: BayboError.Other(message: "boom"))
         let store = makeStore(listed: true)
 
-        store.selectModel(entry: "gpt", model: "o3")
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
         #expect(store.modelPin == "gpt")
 
         #expect(await waitUntil { store.modelPin == nil })
@@ -136,7 +141,7 @@ struct ChatStoreModelTests {
         client.failSetModel(with: BayboError.Other(message: "boom"))
         let store = makeStore(listed: true)
 
-        store.selectModel(entry: "gpt", model: "o3")
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
         #expect(await waitUntil { store.notice != nil })
 
         store.leaveChat()
@@ -155,7 +160,7 @@ struct ChatStoreModelTests {
         client.failSetModel(with: BayboError.Other(message: "boom"))
         let store = makeStore(listed: true)
 
-        store.selectModel(entry: "gpt", model: "o3")
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
         store.leaveChat()
 
         #expect(await waitUntil { self.client.setModelCalls == [self.call("gpt", "o3")] })
@@ -187,7 +192,7 @@ struct ChatStoreModelTests {
         store.attachBridge(bridge)
         #expect(store.chatOpen)
 
-        store.selectModel(entry: "gpt", model: "o3")
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
 
         #expect(await waitUntil { store.notice != nil })
     }
@@ -199,8 +204,8 @@ struct ChatStoreModelTests {
         client.failSetModel(with: BayboError.Other(message: "boom"))
         let store = makeStore(listed: true)
 
-        store.selectModel(entry: "gpt", model: "o3")
-        store.selectModel(entry: "claude", model: "claude-sonnet-5")
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
+        store.selectModel(entry: "claude", model: "claude-sonnet-5", catalog: catalog)
 
         #expect(await waitUntil { client.setModelCalls.count == 2 })
         #expect(await waitUntil { store.modelPin == nil })
@@ -214,7 +219,7 @@ struct ChatStoreModelTests {
     @Test func aDraftPinLandsBetweenCreationAndTheFirstSend() async {
         let store = makeStore(listed: false)
 
-        store.selectModel(entry: "gpt", model: "o3")
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
         #expect(store.modelPin == "gpt")
         try? await Task.sleep(for: .milliseconds(50))
         #expect(client.setModelCalls.isEmpty, "a draft has no remote row to pin yet")
@@ -244,8 +249,8 @@ struct ChatStoreModelTests {
     @Test func aDraftChoiceRevertedToDefaultCreatesNoPin() async {
         let store = makeStore(listed: false)
 
-        store.selectModel(entry: "gpt", model: "o3")
-        store.selectModel(entry: nil, model: nil)
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
+        store.selectModel(entry: nil, model: nil, catalog: catalog)
         store.send(text: "hello", attachments: [])
 
         #expect(
@@ -258,40 +263,113 @@ struct ChatStoreModelTests {
 
     // MARK: - Reasoning effort
 
-    private func makeCatalog() async -> ModelCatalog {
+    private func loadCatalog(defaultName: String = "claude") async {
         client.answerModelCatalog(
             LlmModelCatalog(
-                defaultName: "claude",
+                defaultName: defaultName,
                 items: [
                     LlmModelInfo(
                         name: "claude", provider: "anthropic", model: "claude-sonnet-5",
                         modelCandidates: ["claude-opus-4-8"], reasoningEffort: nil,
-                        availableEfforts: ["low", "medium", "high", "xhigh", "max"]),
+                        availableEfforts: ["low", "medium", "high", "xhigh", "max"], supportsFastMode: false),
                     LlmModelInfo(
-                        name: "gpt", provider: "openai", model: "gpt-5.5",
+                        name: "gpt", provider: "openai-subscription", model: "gpt-5.5",
                         modelCandidates: ["o3"], reasoningEffort: "high",
-                        availableEfforts: ["low", "medium", "high", "xhigh", "max"]),
+                        availableEfforts: ["low", "medium", "high", "xhigh", "max"], supportsFastMode: true),
                 ]))
-        let catalog = ModelCatalog(client: client, directory: temp.url)
         catalog.refreshIfNeeded()
-        _ = await waitUntil { !catalog.models.isEmpty }
-        return catalog
+        #expect(await waitUntil { !catalog.models.isEmpty })
     }
 
     /// The `models.json` mirror: a cold offline start paints the catalog from
     /// disk (pill + panel usable with zero network), including candidates.
     @Test func theCatalogMirrorPaintsAColdOfflineStart() async {
-        _ = await makeCatalog()
+        await loadCatalog()
 
         let offline = ModelCatalog(client: FakeBayboClient(), directory: temp.url)
         #expect(offline.defaultName == "claude")
         #expect(offline.models.count == 2)
         #expect(offline.models.first?.model == "claude-sonnet-5")
         #expect(offline.models.first?.modelCandidates == ["claude-opus-4-8"])
+        #expect(offline.models.first?.supportsFastMode == false)
+        #expect(offline.models.last?.supportsFastMode == true)
+    }
+
+    @Test func fastOnlyDraftKeepsTheDefaultAndAppliesBeforeSending() async throws {
+        await loadCatalog(defaultName: "gpt")
+        let entry = try #require(catalog.effectiveEntry(pin: nil))
+        let store = makeStore(listed: false)
+        store.selectFastMode(true, for: entry, catalog: catalog)
+        #expect(store.fastMode)
+        #expect(store.modelPin == nil)
+        #expect(store.modelPinModel == nil)
+        #expect(client.setModelCalls.isEmpty)
+        store.send(text: "hello", attachments: [])
+        #expect(await waitUntil {
+            client.callTimeline.contains("sendAfterConnect") || client.callTimeline.contains("send")
+        })
+        #expect(client.setModelCalls == [call(nil, nil, fastMode: true)])
+        let timeline = client.callTimeline
+        let set = try #require(timeline.firstIndex(of: "setModel"))
+        let send = try #require(timeline.firstIndex { $0 == "send" || $0 == "sendAfterConnect" })
+        #expect(set < send)
+    }
+
+    @Test func fastModeFollowsTheSessionUntilSwitchingToAnUnsupportedEntry() async throws {
+        await loadCatalog()
+        let store = makeStore(listed: true)
+        client.answerSessionModel(llm: "gpt", model: "o3", effort: "low", fastMode: true)
+        store.refreshModelPin()
+        #expect(await waitUntil { store.fastMode })
+
+        store.selectModel(entry: "gpt", model: "gpt-5.5", catalog: catalog)
+        store.selectEffort(entryName: "gpt", model: "gpt-5.5", effort: "high", catalog: catalog)
+        store.selectModel(entry: "claude", model: nil, catalog: catalog)
+        #expect(!store.fastMode)
+        let unsupported = try #require(catalog.effectiveEntry(pin: "claude"))
+        store.selectFastMode(true, for: unsupported, catalog: catalog)
+        #expect(!store.fastMode)
+        #expect(await waitUntil { client.setModelCalls.count == 3 })
+        #expect(client.setModelCalls == [
+            call("gpt", "gpt-5.5", "low", fastMode: true),
+            call("gpt", "gpt-5.5", "high", fastMode: true),
+            call("claude", nil, "high"),
+        ])
+    }
+
+    @Test func failedSecondPickKeepsTheFirstAcknowledgedFastMode() async throws {
+        await loadCatalog(defaultName: "gpt")
+        let entry = try #require(catalog.effectiveEntry(pin: nil))
+        let store = makeStore(listed: true)
+        client.failSetModel(with: BayboError.Other(message: "offline"), after: 1)
+
+        store.selectFastMode(true, for: entry, catalog: catalog)
+        store.selectFastMode(false, for: entry, catalog: catalog)
+
+        #expect(await waitUntil { store.notice != nil })
+        #expect(client.setModelCalls == [call(nil, nil, fastMode: true), call(nil, nil)])
+        #expect(store.fastMode)
+        #expect(store.modelPin == nil)
+    }
+
+    @Test func failedFastModeWriteRestoresTheConfirmedSelection() async throws {
+        await loadCatalog()
+        let entry = try #require(catalog.effectiveEntry(pin: "gpt"))
+        let store = makeStore(listed: true)
+        client.answerSessionModel(llm: "gpt", model: "o3", effort: "high", fastMode: true)
+        store.refreshModelPin()
+        #expect(await waitUntil { store.fastMode })
+        client.failSetModel(with: BayboError.Other(message: "offline"))
+        store.selectFastMode(false, for: entry, catalog: catalog)
+        #expect(!store.fastMode)
+        #expect(await waitUntil { store.notice != nil && store.fastMode })
+        #expect(client.setModelCalls == [call("gpt", "o3", "high")])
+        #expect(store.modelPinModel == "o3")
+        #expect(store.modelPinEffort == "high")
     }
 
     @Test func resetDropsTheMirrorWithTheCatalog() async {
-        let catalog = await makeCatalog()
+        await loadCatalog()
 
         catalog.reset()
 
@@ -304,7 +382,7 @@ struct ChatStoreModelTests {
     /// effort), NOT a global entry edit — one `setModel` PUT carrying the
     /// effort, and the pill reflects it.
     @Test func selectEffortWritesThePerSessionPin() async {
-        let catalog = await makeCatalog()  // default entry "claude", default model
+        await loadCatalog()  // default entry "claude", default model
         let store = makeStore(listed: true)
 
         store.selectEffort(
@@ -322,7 +400,7 @@ struct ChatStoreModelTests {
     /// Picking a level under a NON-effective entry pins that entry+model and
     /// the effort together, in one PUT.
     @Test func selectEffortOnANonEffectiveEntryPinsEntryModelAndEffort() async {
-        let catalog = await makeCatalog()
+        await loadCatalog()
         let store = makeStore(listed: true)
 
         store.selectEffort(entryName: "gpt", model: "o3", effort: "low", catalog: catalog)
@@ -335,12 +413,12 @@ struct ChatStoreModelTests {
 
     /// Selecting a model KEEPS the current effort (only entry+model change).
     @Test func selectModelPreservesTheEffortPin() async {
-        let catalog = await makeCatalog()
+        await loadCatalog()
         let store = makeStore(listed: true)
         store.selectEffort(entryName: "gpt", model: "o3", effort: "high", catalog: catalog)
         #expect(await waitUntil { !self.client.setModelCalls.isEmpty })
 
-        store.selectModel(entry: "gpt", model: "gpt-5.5")
+        store.selectModel(entry: "gpt", model: "gpt-5.5", catalog: catalog)
 
         #expect(store.modelPinEffort == "high")
         #expect(await waitUntil { self.client.setModelCalls.last == self.call("gpt", "gpt-5.5", "high") })
@@ -352,7 +430,8 @@ struct ChatStoreModelTests {
         store.refreshModelPin()
         #expect(await waitUntil { store.modelPinEffort == "high" })
 
-        store.selectEffort(entryName: "gpt", model: "o3", effort: "high", catalog: await makeCatalog())
+        await loadCatalog()
+        store.selectEffort(entryName: "gpt", model: "o3", effort: "high", catalog: catalog)
 
         try? await Task.sleep(for: .milliseconds(50))
         #expect(client.setModelCalls.isEmpty)
@@ -361,7 +440,7 @@ struct ChatStoreModelTests {
     /// A failed effort PUT reverts the pill and says so.
     @Test func aFailedEffortPutRevertsAndRaisesTheNotice() async {
         client.failSetModel(with: BayboError.Other(message: "boom"))
-        let catalog = await makeCatalog()
+        await loadCatalog()
         let store = makeStore(listed: true)
 
         store.selectEffort(
@@ -387,7 +466,7 @@ struct ChatStoreModelTests {
         client.failSetModel(with: BayboError.Other(message: "boom"))
         let store = makeStore(listed: false)
 
-        store.selectModel(entry: "gpt", model: "o3")
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
         store.send(text: "hello", attachments: [])
 
         #expect(
@@ -407,7 +486,7 @@ struct ChatStoreModelTests {
         client.failSetModel(with: BayboError.Other(message: "boom"))
         let store = makeStore(listed: false)
 
-        store.selectModel(entry: "gpt", model: "o3")
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
         store.send(text: "hello", attachments: [])
         #expect(await waitUntil { store.notice != nil })
 
@@ -425,7 +504,7 @@ struct ChatStoreModelTests {
         client.failSetModel(with: BayboError.Other(message: "boom"))
         let store = makeStore(listed: false)
 
-        store.selectModel(entry: "gpt", model: "o3")
+        store.selectModel(entry: "gpt", model: "o3", catalog: catalog)
         store.send(text: "hello", attachments: [])
         store.leaveChat()
 

@@ -122,6 +122,7 @@ pub(super) fn decode(row: &Row<'_>, on_corrupt: OnCorruptBinding) -> anyhow::Res
             .map(LlmEntryName::from),
         last_model: row.get("last_model")?,
         last_effort: row.get("last_effort")?,
+        fast_mode: row.get("fast_mode")?,
         agent_id: decode_agent_id(&row.get("agent_id")?, &id, on_corrupt)?,
         agent_framework: decode_agent_framework(&row.get("agent_framework")?, &id, on_corrupt)?,
         ..data.state

@@ -2,7 +2,7 @@
 //!
 //! The same operator-defined key threads through config (`default-llm`,
 //! `model_tiers`), the runtime `LlmClientPool` (entry keys, tier map),
-//! and the subagent spawn path (`initial_llm`). Wrapping it stops a
+//! and the subagent spawn path (`LlmPin::entry`). Wrapping it stops a
 //! tier→entry binding from being confused with any other string and
 //! documents intent at every signature. Serialization is transparent,
 //! so on-disk `baybo.json` and the admin API wire shape stay plain

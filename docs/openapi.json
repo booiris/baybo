@@ -8704,6 +8704,10 @@
             "type": "string",
             "format": "date-time"
           },
+          "fast_mode": {
+            "type": "boolean",
+            "description": "Whether this conversation requests Fast mode."
+          },
           "has_more": {
             "type": "boolean",
             "description": "`true` when at least one older active row exists below this page — i.e.\nthe client should keep scroll-up pagination armed. `false` when the slice\nalready includes the session's first message."
@@ -11269,6 +11273,10 @@
               "null"
             ]
           },
+          "supports_fast_mode": {
+            "type": "boolean",
+            "description": "This provider accepts a per-session Fast mode request."
+          },
           "supports_vision_override": {
             "type": [
               "boolean",
@@ -12223,6 +12231,10 @@
         "type": "object",
         "description": "Request body for `PUT /v1/chat/sessions/{session_id}/model`.",
         "properties": {
+          "fast_mode": {
+            "type": "boolean",
+            "description": "Opt in on an entry advertising `supports_fast_mode`. Defaults to off."
+          },
           "llm": {
             "type": [
               "string",
@@ -12255,6 +12267,10 @@
           "applied_to_live_actor": {
             "type": "boolean",
             "description": "`true` when a live actor was re-pinned in place (applies on the\nsession's next turn); `false` when only the persisted state was\nupdated because no actor is currently running (the next user\nmessage spawns one that reads the pin)."
+          },
+          "fast_mode": {
+            "type": "boolean",
+            "description": "Whether this conversation requests Fast mode."
           },
           "last_effort": {
             "type": [

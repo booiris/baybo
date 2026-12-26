@@ -50,7 +50,7 @@ pub use ids::{
     WorkId,
 };
 pub use llm_entry_name::LlmEntryName;
-pub use llm_pin::LlmPin;
+pub use llm_pin::{LlmPin, SessionModelPin};
 pub use message::{
     BlobRef, ChatMessage, ContentBlock, MediaBlock, MediaKind, MessageMetadata, MessageSource,
     Role, SHA256_PREFIX, TOOL_DENIED_INFIX, TOOL_DENIED_PREFIX, TOOL_OUTPUT_CLOSE_PREFIX,

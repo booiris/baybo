@@ -40,6 +40,14 @@ pub struct LlmPin {
     pub effort: Option<String>,
 }
 
+/// The conversation's complete selection. Fast mode is a chat preference
+/// and does not change the underlying agent profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionModelPin {
+    pub llm: LlmPin,
+    pub fast_mode: bool,
+}
+
 impl LlmPin {
     /// Follow the deployment's defaults at every level — what the built-in
     /// agent is held at, and what clearing a pin writes.

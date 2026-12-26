@@ -48,6 +48,26 @@ final class ModelPickerUITests: BayboUITestCase {
             "the pick did not flip the pill (value: \(String(describing: pill.value)))")
     }
 
+    func testFastModeSurvivesModelSelectionAndClearsOnProviderChange() throws {
+        let app = launch(Self.chatArguments)
+        let pill = app.buttons["Model"]
+        XCTAssertTrue(pill.waitForExistence(timeout: 5))
+        pill.tap()
+        app.buttons["gpt"].tap()
+        let toggle = app.switches["Fast mode"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 3))
+        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertTrue(waitUntilValue(pill, equals: "gpt-5.5, Fast mode"))
+        app.buttons["gpt-5.5-mini"].tap()
+        XCTAssertTrue(waitUntilValue(pill, equals: "gpt-5.5-mini, Fast mode"))
+        pill.tap()
+        app.buttons["claude"].tap()
+        XCTAssertTrue(app.buttons["claude-sonnet-5"].waitForExistence(timeout: 3))
+        XCTAssertFalse(toggle.exists)
+        app.buttons["claude-sonnet-5"].tap()
+        XCTAssertTrue(waitUntilValue(pill, equals: "claude-sonnet-5"))
+    }
+
     func testWalkingBackToAnotherEntry() throws {
         let app = launch(Self.chatArguments)
 

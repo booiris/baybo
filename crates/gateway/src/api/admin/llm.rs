@@ -516,6 +516,7 @@ async fn build_model_entry(
         api_key_env: entry.api_key_env.clone(),
         api_key_configured,
         reasoning_effort: entry.reasoning_effort.clone(),
+        supports_fast_mode: baybo_llm::providers::supports_fast_mode(&entry.provider),
         available_efforts: baybo_llm::providers::effort_wire_for_model(
             &entry.provider,
             &entry.model,

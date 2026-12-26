@@ -1916,47 +1916,17 @@ mod tests {
                 None => Ok(false),
             }
         }
-        async fn set_last_llm(
+        async fn set_model_pin(
             &self,
             id: &SessionId,
-            llm: Option<&baybo_model::LlmEntryName>,
+            pin: &baybo_model::SessionModelPin,
         ) -> std::result::Result<bool, baybo_store::StorageError> {
             let mut data = self.sessions.lock();
-            match data.get_mut(id) {
-                Some(s) => {
-                    s.state.last_llm = llm.cloned();
-                    Ok(true)
-                }
-                None => Ok(false),
-            }
-        }
-        async fn set_last_model(
-            &self,
-            id: &SessionId,
-            model: Option<&str>,
-        ) -> std::result::Result<bool, baybo_store::StorageError> {
-            let mut data = self.sessions.lock();
-            match data.get_mut(id) {
-                Some(s) => {
-                    s.state.last_model = model.map(str::to_string);
-                    Ok(true)
-                }
-                None => Ok(false),
-            }
-        }
-        async fn set_last_effort(
-            &self,
-            id: &SessionId,
-            effort: Option<&str>,
-        ) -> std::result::Result<bool, baybo_store::StorageError> {
-            let mut data = self.sessions.lock();
-            match data.get_mut(id) {
-                Some(s) => {
-                    s.state.last_effort = effort.map(str::to_string);
-                    Ok(true)
-                }
-                None => Ok(false),
-            }
+            let Some(session) = data.get_mut(id) else {
+                return Ok(false);
+            };
+            session.state.set_model_pin(pin);
+            Ok(true)
         }
         async fn set_pinned(
             &self,

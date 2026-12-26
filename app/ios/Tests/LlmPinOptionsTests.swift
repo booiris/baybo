@@ -9,7 +9,7 @@ struct LlmPinOptionsTests {
     ) -> LlmModelInfo {
         LlmModelInfo(
             name: name, provider: "p", model: model, modelCandidates: candidates,
-            reasoningEffort: nil, availableEfforts: efforts)
+            reasoningEffort: nil, availableEfforts: efforts, supportsFastMode: false)
     }
 
     private var pool: [LlmModelInfo] {

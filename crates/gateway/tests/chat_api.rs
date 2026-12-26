@@ -2042,6 +2042,68 @@ async fn session_usage_only_counts_calls_for_the_requested_chat() {
     .await;
 }
 
+#[tokio::test]
+async fn fast_mode_is_opt_in_and_validated_against_the_resolved_provider() {
+    let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
+    let state = build_admin_state(&tg);
+    let ordinary = state.llm_pool.read().default_client();
+    let mut info = ordinary.model_info().clone();
+    info.provider = baybo_llm::providers::openai_subscription::PROVIDER_NAME.into();
+    let subscription = baybo_llm::BillableLlm::passthrough(Arc::new(
+        baybo_llm::test_support::StubLlm::new().with_model_info(info),
+    ));
+    let clients = std::collections::HashMap::from([
+        ("chatgpt".into(), subscription),
+        ("api".into(), ordinary),
+    ]);
+    *state.llm_pool.write() =
+        Arc::new(baybo_agent::LlmClientPool::new(clients, "chatgpt".into()).unwrap());
+    let router = build_router(state);
+    let created = post(&router, "/v1/chat/sessions", Body::empty(), StatusCode::OK).await;
+    let detail = format!(
+        "/v1/chat/sessions/{}",
+        created["session_id"].as_str().unwrap()
+    );
+    let uri = format!("{detail}/model");
+    assert_eq!(
+        get(&router, &detail, StatusCode::OK).await["fast_mode"],
+        false
+    );
+    let enabled = put(
+        &router,
+        &uri,
+        Body::from(r#"{"fast_mode":true,"reasoning_effort":"high"}"#),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(enabled["fast_mode"], true);
+    assert!(enabled["last_llm"].is_null());
+    put(
+        &router,
+        &uri,
+        Body::from(r#"{"llm":"api","fast_mode":true}"#),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let stored = get(&router, &detail, StatusCode::OK).await;
+    assert_eq!(stored["fast_mode"], true);
+    assert_eq!(stored["last_effort"], "high");
+    assert!(stored["last_llm"].is_null());
+
+    let cleared = put(
+        &router,
+        &uri,
+        Body::from(r#"{"llm":"api"}"#),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cleared["fast_mode"], false);
+    assert_eq!(
+        get(&router, &detail, StatusCode::OK).await["fast_mode"],
+        false
+    );
+}
+
 // Per-session model switch: `PUT /v1/chat/sessions/{id}/model` rejects
 // an unknown entry name, persists a valid pin (no live actor in this
 // harness, so it takes the persist-directly branch), surfaces it on the

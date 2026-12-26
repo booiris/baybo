@@ -51,6 +51,41 @@ const AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[tokio::test(start_paused = true)]
+async fn fast_mode_is_restored_at_spawn_and_replaced_on_the_next_turn() {
+    let mut session = SessionBuilder::new().build();
+    session.state.fast_mode = true;
+    let mut harness = AgentTestHarness::builder().session(session).build();
+    for fast_mode in [true, false] {
+        if !fast_mode {
+            let pin = baybo_model::SessionModelPin {
+                llm: baybo_model::LlmPin {
+                    effort: Some("high".into()),
+                    ..Default::default()
+                },
+                fast_mode,
+            };
+            assert!(
+                harness
+                    .supervisor
+                    .route(&harness.session.id, AgentMessage::SetModel(pin))
+                    .await
+            );
+        }
+        harness
+            .stub_llm
+            .push_stream(vec![StreamEvent::Text("ok".into())]);
+        harness.send_text("hello").await.unwrap();
+        harness.drain_outputs(DRAIN_TIMEOUT).await;
+    }
+    let requests = harness.stub_llm.captured_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].fast_mode);
+    assert!(!requests[1].fast_mode);
+    assert_eq!(requests[1].reasoning_effort.as_deref(), Some("high"));
+    harness.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn transcript_append_failure_stops_before_the_llm_call() {
     let mut harness = AgentTestHarness::builder().build();
     let session_id = harness.session.id.clone();

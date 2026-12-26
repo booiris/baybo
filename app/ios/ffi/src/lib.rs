@@ -1476,20 +1476,15 @@ impl BayboClient {
         .await
     }
 
-    /// Pin the session to LLM entry `llm` and model `model` within it — clear
-    /// the entry (`llm = None` → follow `default-llm`) and/or fall back to the
-    /// entry's default model (`model = None`). Persisted gateway-side first,
-    /// then applied to any live actor — takes effect from the next turn.
+    /// Replace the session's selection for the next turn.
     pub async fn chat_set_session_model(
         self: Arc<Self>,
         session_id: String,
-        llm: Option<String>,
-        model: Option<String>,
-        effort: Option<String>,
+        pin: SessionModelPin,
     ) -> Result<(), BayboError> {
         runtime::run(async move {
             let client = self.gateway_client()?;
-            gateway_api::set_session_model(&client, session_id, llm, model, effort).await
+            gateway_api::set_session_model(&client, session_id, pin).await
         })
         .await
     }

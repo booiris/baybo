@@ -250,25 +250,13 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// rows but not pending prompts, so a web-held queue could lose a card for
     /// the rest of the connection. Publish only when the pending set changes.
     @Published private(set) var pendingApprovals: [PendingApproval] = []
-    /// The session's model pin (`last_llm`): the LLM entry name its turns
-    /// resolve against, or `nil` to follow the gateway's `default-llm`. Drives
-    /// the header pill + picker checkmarks. Written optimistically by
-    /// `selectModel`, seeded from the session meta by `refreshModelPin`.
-    @Published private(set) var modelPin: String?
-    /// The model chosen WITHIN `modelPin`'s entry (a `model_candidates` id),
-    /// or `nil` for the entry's default model. Paired with `modelPin`
-    /// everywhere; the pill shows this.
-    @Published private(set) var modelPinModel: String?
-    /// The session's reasoning-effort pin (`last_effort`), or `nil` for the
-    /// entry's default effort. Independent of the llm/model pin (applies
-    /// whatever entry runs); drives the header's thinking-level checkmark.
-    @Published private(set) var modelPinEffort: String?
-    /// Whether the pin is trustworthy: a seed fetch succeeded, or the user
-    /// picked locally. Until then the pill shows a neutral placeholder — a
-    /// listed session whose pin read FAILED (offline open) may well be pinned,
-    /// and confidently labelling it with the default entry would misreport
-    /// what the next turn runs. A draft starts resolved: it has no remote row,
-    /// so its nil pin is authoritative.
+    private static let inheritedModel = SessionModelPin(
+        llm: nil, model: nil, effort: nil, fastMode: false)
+    @Published private var selection = ChatStore.inheritedModel
+    var modelPin: String? { selection.llm }
+    var modelPinModel: String? { selection.model }
+    var modelPinEffort: String? { selection.effort }
+    var fastMode: Bool { selection.fastMode }
     @Published private(set) var modelPinResolved: Bool
 
     /// Increments on every successful dial; the webview uses it to retry
@@ -321,16 +309,13 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// pin), stamped with the epoch of that pick: a newer selection supersedes
     /// it and the stale PUT is skipped outright — re-sending it could land
     /// AFTER the newer pick's PUT (writes have no wire order) and flip the
-    /// gateway back. `entry: nil` means "picked the default back": a draft's
-    /// remote pin doesn't exist yet, so there is nothing to create.
-    private var pendingModelPin: (entry: String?, model: String?, effort: String?, epoch: Int)?
+    /// gateway back. Only a fully inherited selection can skip the write.
+    private var pendingModelPin: (pin: SessionModelPin, epoch: Int)?
     /// The last gateway-acknowledged selection (seed fetch or successful PUT)
     /// — what a failed PUT reverts the pill to. Reverting to the previous
     /// DISPLAY value would resurrect a selection the gateway never accepted
     /// (two failures in a row rest on the first failed pick).
-    private var confirmedModelPin: (entry: String?, model: String?, effort: String?) = (
-        nil, nil, nil
-    )
+    private var confirmedModelPin = ChatStore.inheritedModel
     /// A draft-time pin PUT failed inside `ensureRemoteSession`; the notice is
     /// raised by the send path AFTER the send settles, because the dial path
     /// clears `notice` on its way out (the redial-supersedes-notice contract)
@@ -1290,7 +1275,11 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     }
 
     private func ensureRemoteSession() async throws {
-        if remoteSessionEnsured { return }
+        if !remoteSessionEnsured { try await createRemoteSession() }
+        await modelPutTail?.value
+    }
+
+    private func createRemoteSession() async throws {
         if let task = ensureRemoteSessionTask {
             try await task.value
             return
@@ -1321,13 +1310,13 @@ final class ChatStore: ObservableObject, TranscriptTarget {
 
     // MARK: - Model pin
 
-    /// Re-read `last_llm` from the session meta — on EVERY chat open, not once
+    /// Re-read the model settings from the session meta — on EVERY chat open, not once
     /// per store: this store stays cached resident, the gateway broadcasts no
     /// frame when another client re-pins the session, so the open-edge read is
     /// the only sync point. A draft has no remote row to read; its pin starts
     /// nil (authoritative) and any choice rides `pendingModelPin` instead.
     func refreshModelPin() {
-        guard hasRemoteSession, !modelPinFetchInFlight else { return }
+        guard hasRemoteSession, !modelPinFetchInFlight, modelPutsInFlight == 0 else { return }
         modelPinFetchInFlight = true
         let epoch = modelPinEpoch
         Task {
@@ -1339,10 +1328,8 @@ final class ChatStore: ObservableObject, TranscriptTarget {
                 // means the value just read is already stale — applying it
                 // would clobber the optimistic pill with the pre-PUT state.
                 if modelPinEpoch == epoch, modelPutsInFlight == 0 {
-                    modelPin = pin.llm
-                    modelPinModel = pin.model
-                    modelPinEffort = pin.effort
-                    confirmedModelPin = (pin.llm, pin.model, pin.effort)
+                    selection = pin
+                    confirmedModelPin = pin
                     modelPinResolved = true
                 }
             } catch {
@@ -1351,41 +1338,44 @@ final class ChatStore: ObservableObject, TranscriptTarget {
         }
     }
 
-    /// Pin the session to LLM entry `entry` + model `model` within it,
-    /// KEEPING the current reasoning effort. (`entry == nil` ⇒ follow
-    /// `default-llm`; `model == nil` ⇒ the entry's default model.)
-    func selectModel(entry: String?, model: String?) {
-        applySelection(entry: entry, model: model, effort: modelPinEffort)
+    func selectModel(entry: String?, model: String?, catalog: ModelCatalog) {
+        applySelection(entry: entry, model: model, effort: modelPinEffort, fast: fastMode, catalog: catalog)
     }
 
-    /// Pin the session to (entry, model) AND set its reasoning effort — the
-    /// chat header's thinking level, PER-SESSION (no global entry edit). The
-    /// panel calls this with the entry+model the Thinking submenu sits under.
-    func selectEffort(entryName: String, model: String, effort: String, catalog _: ModelCatalog) {
-        applySelection(entry: entryName, model: model, effort: effort)
+    func selectEffort(entryName: String, model: String, effort: String, catalog: ModelCatalog) {
+        applySelection(entry: entryName, model: model, effort: effort, fast: fastMode, catalog: catalog)
     }
 
-    /// The one selection path. Optimistic: the pill flips immediately; a
-    /// failed PUT reverts to the last gateway-acknowledged triple and raises
-    /// the composer notice. Applies from the session's next turn (gateway
-    /// contract). A no-op when the resolved pin already equals the pick.
-    private func applySelection(entry: String?, model: String?, effort: String?) {
-        guard (entry, model, effort) != (modelPin, modelPinModel, modelPinEffort)
-            || !modelPinResolved
-        else { return }
+    func selectFastMode(_ enabled: Bool, for entry: LlmModelInfo, catalog: ModelCatalog) {
+        guard entry.supportsFastMode else { return }
+        let current = entry.name == (modelPin ?? catalog.defaultName)
+        applySelection(
+            entry: current ? modelPin : entry.name, model: current ? modelPinModel : nil,
+            effort: modelPinEffort, fast: enabled, catalog: catalog)
+    }
+
+    private func applySelection(
+        entry: String?, model: String?, effort: String?, fast: Bool, catalog: ModelCatalog
+    ) {
+        let target = catalog.effectiveEntry(pin: entry)
+        let changed = (entry ?? catalog.defaultName) != (modelPin ?? catalog.defaultName)
+        let supportedEffort = effort.flatMap { value in
+            changed && target?.availableEfforts.contains(value) == false ? nil : value
+        }
+        let pin = SessionModelPin(
+            llm: entry, model: model, effort: supportedEffort,
+            fastMode: fast && target?.supportsFastMode == true)
+        guard pin != selection || !modelPinResolved else { return }
         modelPinEpoch += 1
         let epoch = modelPinEpoch
-        modelPin = entry
-        modelPinModel = model
-        modelPinEffort = effort
+        selection = pin
         modelPinResolved = true
         guard hasRemoteSession else {
-            pendingModelPin = (entry: entry, model: model, effort: effort, epoch: epoch)
+            pendingModelPin = (pin, epoch)
             return
         }
         enqueueModelPut { [weak self] in
-            await self?.putModelPin(
-                entry: entry, model: model, effort: effort, epoch: epoch, deferNotice: false)
+            await self?.putModelPin(pin, epoch: epoch, deferNotice: false)
         }
     }
 
@@ -1393,38 +1383,29 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// inside `ensureRemoteSession`'s coalesced task, BEFORE any awaiting send
     /// proceeds, so the first turn's actor already reads the pin. A pick that
     /// was superseded while the draft sat unsent is skipped: the newer
-    /// selection's own PUT covers the wire. A pure-effort pick (no entry) is
-    /// still applied — effort is independent of the llm/model pin. Failure
+    /// selection's own PUT covers the wire. A draft changing only effort
+    /// or Fast mode still needs a write before its first send. Failure
     /// degrades to the default: revert the pill and flag `draftPinFailed` for
     /// the send path to surface, never block the send. (The notice can't be
     /// raised here: the dial that follows clears `notice` as it starts.)
     private func applyPendingModelPin() async {
         guard let pending = pendingModelPin else { return }
         pendingModelPin = nil
-        guard pending.epoch == modelPinEpoch else { return }
-        guard pending.entry != nil || pending.effort != nil else { return }
+        guard pending.epoch == modelPinEpoch, pending.pin != Self.inheritedModel else { return }
         await enqueueModelPut { [weak self] in
-            await self?.putModelPin(
-                entry: pending.entry, model: pending.model, effort: pending.effort,
-                epoch: pending.epoch, deferNotice: true)
+            await self?.putModelPin(pending.pin, epoch: pending.epoch, deferNotice: true)
         }.value
     }
 
-    /// One serialized pin write. On failure — if no newer selection has moved
-    /// the epoch — the pill reverts to the last gateway-acknowledged triple.
-    private func putModelPin(
-        entry: String?, model: String?, effort: String?, epoch: Int, deferNotice: Bool
-    ) async {
+    private func putModelPin(_ pin: SessionModelPin, epoch: Int, deferNotice: Bool) async {
         do {
-            try await client.chatSetSessionModel(
-                sessionId: sessionId, llm: entry, model: model, effort: effort)
-            if modelPinEpoch == epoch { confirmedModelPin = (entry, model, effort) }
+            try await client.chatSetSessionModel(sessionId: sessionId, pin: pin)
+            // Serialized successes remain the rollback point even if a newer pick is queued.
+            confirmedModelPin = pin
         } catch {
             NSLog("baybo: set session model: %@", bayboErrorText(error))
             guard modelPinEpoch == epoch else { return }
-            modelPin = confirmedModelPin.entry
-            modelPinModel = confirmedModelPin.model
-            modelPinEffort = confirmedModelPin.effort
+            selection = confirmedModelPin
             if deferNotice {
                 draftPinFailed = true
             } else {

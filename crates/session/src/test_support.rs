@@ -125,6 +125,7 @@ impl SessionStore for MemorySessionStore {
             to_store.state.last_llm = existing.state.last_llm.clone();
             to_store.state.last_model = existing.state.last_model.clone();
             to_store.state.last_effort = existing.state.last_effort.clone();
+            to_store.state.fast_mode = existing.state.fast_mode;
             to_store.state.agent_id = existing.state.agent_id.clone();
             to_store.state.agent_framework = existing.state.agent_framework;
         }
@@ -192,41 +193,17 @@ impl SessionStore for MemorySessionStore {
         Ok(true)
     }
 
-    async fn set_last_llm(
+    async fn set_model_pin(
         &self,
         session_id: &SessionId,
-        llm: Option<&baybo_model::LlmEntryName>,
+        pin: &baybo_model::SessionModelPin,
     ) -> Result<bool> {
         let mut data = self.data.lock();
-        match data.get_mut(session_id) {
-            Some(s) => {
-                s.state.last_llm = llm.cloned();
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    }
-
-    async fn set_last_model(&self, session_id: &SessionId, model: Option<&str>) -> Result<bool> {
-        let mut data = self.data.lock();
-        match data.get_mut(session_id) {
-            Some(s) => {
-                s.state.last_model = model.map(str::to_string);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    }
-
-    async fn set_last_effort(&self, session_id: &SessionId, effort: Option<&str>) -> Result<bool> {
-        let mut data = self.data.lock();
-        match data.get_mut(session_id) {
-            Some(s) => {
-                s.state.last_effort = effort.map(str::to_string);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        let Some(session) = data.get_mut(session_id) else {
+            return Ok(false);
+        };
+        session.state.set_model_pin(pin);
+        Ok(true)
     }
 
     async fn set_title(&self, session_id: &SessionId, title: Option<&str>) -> Result<bool> {

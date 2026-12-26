@@ -44,7 +44,7 @@ describe('chat model picker', () => {
     ]);
     expect(button(/^standard$/)).toHaveAttribute('aria-current', 'true');
     await user.click(button(/^mini$/));
-    expect(onSelect).toHaveBeenCalledWith({ llm: 'primary', model: 'mini', reasoning_effort: 'high' });
+    expect(onSelect).toHaveBeenCalledWith({ llm: 'primary', model: 'mini', reasoning_effort: 'high', fast_mode: false });
   });
 
   it('matches both entry and model, and only skips the exact pin', async () => {
@@ -60,7 +60,7 @@ describe('chat model picker', () => {
     expect(button(/^mini$/)).toHaveAttribute('aria-current', 'false');
     expect(screen.queryByText('standard')).toBeNull();
     await user.click(button(/^mini$/));
-    expect(onSelect).toHaveBeenCalledWith({ llm: 'backup', model: 'mini', reasoning_effort: null });
+    expect(onSelect).toHaveBeenCalledWith({ llm: 'backup', model: 'mini', reasoning_effort: null, fast_mode: false });
   });
 
   it('distinguishes following either default from pinning the concrete default ID', async () => {
@@ -76,9 +76,9 @@ describe('chat model picker', () => {
     await user.click(trigger());
     await user.click(button(/^Default · primary/));
     expect(onSelect.mock.calls).toEqual([
-      [{ llm: 'primary', model: 'standard', reasoning_effort: 'low' }],
-      [{ llm: 'primary', model: null, reasoning_effort: 'low' }],
-      [{ llm: null, model: null, reasoning_effort: 'low' }],
+      [{ llm: 'primary', model: 'standard', reasoning_effort: 'low', fast_mode: false }],
+      [{ llm: 'primary', model: null, reasoning_effort: 'low', fast_mode: false }],
+      [{ llm: null, model: null, reasoning_effort: 'low', fast_mode: false }],
     ]);
   });
 
@@ -93,6 +93,51 @@ describe('chat model picker', () => {
     expect(trigger()).toHaveFocus();
     expect(trigger()).toHaveAttribute('aria-expanded', 'false');
     expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it('offers Fast mode for a single capable model without pinning the default', async () => {
+    const { user, onSelect } = setup(sessionModelPin({}), [{ ...backup, supports_fast_mode: true }]);
+    await user.click(trigger());
+    const toggle = screen.getByRole('switch', { name: 'Fast mode' });
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith({
+      llm: null, model: null, reasoning_effort: null, fast_mode: true,
+    });
+  });
+
+  it('can turn on Fast mode directly from another entry’s model list', async () => {
+    const { user, onSelect } = setup(sessionModelPin({ last_effort: 'high' }), [
+      primary, { ...backup, supports_fast_mode: true, available_efforts: ['low'] },
+    ]);
+    await user.click(trigger());
+    expect(screen.queryByRole('switch')).toBeNull();
+    await user.click(button(/^backup$/));
+    await user.click(screen.getByRole('switch', { name: 'Fast mode' }));
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith({
+      llm: 'backup', model: null, reasoning_effort: null, fast_mode: true,
+    });
+  });
+
+  it('preserves Fast mode across models and effort, and clears it on unsupported providers', async () => {
+    const current = sessionModelPin({ last_llm: 'primary', last_effort: 'high', fast_mode: true });
+    const { user, onSelect } = setup(current, [{ ...primary, supports_fast_mode: true }, backup]);
+    expect(trigger()).toHaveAccessibleName(/Fast mode/);
+    await user.click(trigger());
+    const toggle = screen.getByRole('switch', { name: 'Fast mode' });
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    expect(onSelect).toHaveBeenLastCalledWith({ ...current, fast_mode: false });
+    await user.click(button(/^Default$/));
+    expect(onSelect).toHaveBeenLastCalledWith({ ...current, reasoning_effort: null });
+    await user.click(button(/^primary$/));
+    await user.click(button(/^mini$/));
+    expect(onSelect).toHaveBeenLastCalledWith({ ...current, model: 'mini' });
+    await user.click(trigger());
+    await user.click(button(/^backup$/));
+    expect(screen.queryByRole('switch')).toBeNull();
+    await user.click(button(/^mini$/));
+    expect(onSelect).toHaveBeenLastCalledWith({ ...current, llm: 'backup', model: 'mini', fast_mode: false });
   });
 
   it('hides a lone model when there is no pin to clear', () => {
@@ -118,9 +163,9 @@ describe('chat model picker', () => {
     expect(slider).toHaveAttribute('aria-valuetext', 'max');
     expect(onSelect).not.toHaveBeenCalled();
     fireEvent.pointerUp(slider, { pointerId: 1 });
-    expect(onSelect).toHaveBeenCalledExactlyOnceWith({ llm: null, model: null, reasoning_effort: 'max' });
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith({ llm: null, model: null, reasoning_effort: 'max', fast_mode: false });
     fireEvent.keyDown(slider, { key: 'ArrowLeft' });
-    expect(onSelect).toHaveBeenLastCalledWith({ llm: null, model: null, reasoning_effort: 'off' });
+    expect(onSelect).toHaveBeenLastCalledWith({ llm: null, model: null, reasoning_effort: 'off', fast_mode: false });
   });
 
   it('resets only effort and drops an incompatible level on provider change', async () => {
@@ -130,11 +175,11 @@ describe('chat model picker', () => {
     );
     await user.click(trigger());
     await user.click(button(/^Default$/));
-    expect(onSelect).toHaveBeenCalledWith({ llm: 'primary', model: 'mini', reasoning_effort: null });
+    expect(onSelect).toHaveBeenCalledWith({ llm: 'primary', model: 'mini', reasoning_effort: null, fast_mode: false });
     await user.click(button(/^backup$/));
     expect(screen.queryByRole('slider')).toBeNull();
     await user.click(button(/^mini$/));
-    expect(onSelect).toHaveBeenLastCalledWith({ llm: 'backup', model: 'mini', reasoning_effort: null });
+    expect(onSelect).toHaveBeenLastCalledWith({ llm: 'backup', model: 'mini', reasoning_effort: null, fast_mode: false });
   });
 
   it('can clear a stale model even after the catalog shrinks to one choice', async () => {
@@ -145,6 +190,6 @@ describe('chat model picker', () => {
     expect(trigger()).toHaveTextContent('retired · backup');
     await user.click(trigger());
     await user.click(button(/^Default · backup$/));
-    expect(onSelect).toHaveBeenCalledWith({ llm: null, model: null, reasoning_effort: null });
+    expect(onSelect).toHaveBeenCalledWith({ llm: null, model: null, reasoning_effort: null, fast_mode: false });
   });
 });

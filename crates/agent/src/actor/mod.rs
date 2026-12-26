@@ -19,8 +19,8 @@ use baybo_channels::{
     AgentEvent, AgentOutput, COMPACT_COMMAND, IncomingMessage, NoticeLevel, OutgoingMessage,
 };
 use baybo_model::{
-    ContentBlock, ControlEventKind, ExecutionOutcome, LlmEntryName, PendingBackgroundResult,
-    PendingCronResult,
+    ContentBlock, ControlEventKind, ExecutionOutcome, PendingBackgroundResult, PendingCronResult,
+    SessionModelPin,
 };
 use baybo_session::SessionMessageAppendOutcome;
 use baybo_turn::{ContentInput, CronInput, IssueRunInput, SpawnedInput, TurnInput};
@@ -142,25 +142,8 @@ pub enum AgentMessage {
     /// background report. No job survives a restart, so every report still
     /// awaited is lost and the conversation says so.
     CronBackgroundWorkLost,
-    /// Re-pin the session's LLM (chat per-session model switch). `llm`
-    /// is the `baybo.json` entry name to resolve against, or `None` to
-    /// revert to `default-llm`. The handler re-pins the live loop in
-    /// place and persists `session.state.last_llm` so the choice
-    /// survives eviction. Processed at a turn boundary (the mailbox is
-    /// drained sequentially), so it never swaps the model mid-turn —
-    /// it takes effect on the next turn. Routed by the gateway's
-    /// `PUT /v1/chat/sessions/{id}/model` via
-    /// [`supervisor::AgentSupervisor::route`].
-    SetModel {
-        llm: Option<LlmEntryName>,
-        /// The model within `llm`'s entry (a `model_list` id), or
-        /// `None` for the entry's default. Persisted to
-        /// `session.state.last_model` alongside `last_llm`.
-        model: Option<String>,
-        /// Per-session reasoning effort, or `None` for the entry default.
-        /// Persisted to `session.state.last_effort`.
-        effort: Option<String>,
-    },
+    /// Apply the gateway's persisted selection at the next turn boundary.
+    SetModel(SessionModelPin),
     /// A human answered an ask of this session whose tool future is gone:
     /// apply the answer under a Resume turn and carry on from it.
     ResumeAsk {
@@ -197,7 +180,7 @@ impl mailbox::Prioritized for AgentMessage {
             | AgentMessage::IssueRun { .. }
             | AgentMessage::SubagentSpawned { .. }
             | AgentMessage::ResumeAsk { .. }
-            | AgentMessage::SetModel { .. } => MessagePriority::Trigger,
+            | AgentMessage::SetModel(_) => MessagePriority::Trigger,
             // Same tier as a finished background job: both are autonomous
             // deliveries that wait for a queued user turn but outrank a stop.
             AgentMessage::BackgroundJobFinished(_)
@@ -621,8 +604,9 @@ impl AgentActor {
             AgentMessage::CronBackgroundWorkLost => {
                 self.handle_cron_background_work_lost().await;
             }
-            AgentMessage::SetModel { llm, model, effort } => {
-                self.handle_set_model(llm, model, effort);
+            AgentMessage::SetModel(pin) => {
+                self.durable.session.state.set_model_pin(&pin);
+                self.volatile.agent_loop.set_model_pin(pin);
             }
             AgentMessage::ResumeAsk { ask_id } => {
                 if let Err(e) = self.handle_resume_ask(&ask_id).await {
@@ -1375,40 +1359,6 @@ impl AgentActor {
             .await;
         self.send_user_reply(response).await;
         Ok(())
-    }
-
-    /// Re-pin this session's LLM in place (chat per-session model switch)
-    /// so the swap lands on the next turn. **In-memory only** — durability
-    /// is the caller's responsibility: the gateway's `PUT
-    /// /v1/chat/sessions/:id/model` does a targeted, race-free
-    /// `set_last_llm` column write *before* routing this message, and that
-    /// column (not the JSON blob) is what a later spawn reads back via
-    /// `get`. Persisting here through a full-blob `save` would instead be
-    /// clobberable by a concurrent `touch`, which is the bug this split
-    /// avoids. The mailbox drains sequentially, so a `SetModel` queued
-    /// behind an in-flight turn applies once that turn ends, never
-    /// mid-turn. The gateway validated `llm` against the pool; even a
-    /// stranded name degrades safely (`LlmClientPool::resolve` falls back
-    /// to the default).
-    fn handle_set_model(
-        &mut self,
-        llm: Option<LlmEntryName>,
-        model: Option<String>,
-        effort: Option<String>,
-    ) {
-        debug!(
-            session_id = %self.durable.session.id,
-            llm = ?llm,
-            model = ?model,
-            effort = ?effort,
-            "re-pinning session LLM",
-        );
-        // Keep the in-memory view consistent (the persisted columns are
-        // authoritative on the next `get`); then swap the live loop.
-        self.durable.session.state.last_llm = llm.clone();
-        self.durable.session.state.last_model = model.clone();
-        self.durable.session.state.last_effort = effort.clone();
-        self.volatile.agent_loop.set_initial_llm(llm, model, effort);
     }
 
     /// Persist actor-owned session state and refresh activity so the reaper

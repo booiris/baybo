@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use baybo_llm::BillableLlm;
-use baybo_model::{LlmEntryName, ModelTier};
+use baybo_model::{LlmEntryName, LlmPin, ModelTier};
 use tracing::warn;
 
 /// Process-wide, hot-swappable handle to the [`LlmClientPool`]. A config
@@ -159,6 +159,12 @@ impl LlmClientPool {
     /// by the gateway to validate a `(entry, model)` session pin.
     pub fn entry_model_ids(&self, name: &LlmEntryName) -> Option<&[String]> {
         self.entry_models.get(name).map(Vec::as_slice)
+    }
+
+    /// Check the client that will serve this selection, including the global default.
+    pub fn supports_fast_mode(&self, pin: &LlmPin) -> bool {
+        let (client, _) = self.resolve(pin.entry.as_ref(), pin.model.as_deref());
+        baybo_llm::providers::supports_fast_mode(&client.model_info().provider)
     }
 
     /// Context window of whichever configured client serves `model_id`,

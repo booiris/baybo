@@ -438,7 +438,8 @@ Update both inline and payload-backed inputs, preserving sub-microsecond
 precision. Old readers reject the added field.
 
 `init_db` applies `ADD_COLUMNS` before installing views, indexes and triggers.
-The list starts empty at this baseline. Add future columns to both the
+The `sessions.fast_mode` addition defaults to 0, preserving existing conversations'
+model choices and leaving Fast mode off. Add future columns to both the
 table definition and the list. `AddColumn::apply` uses `pragma_table_xinfo`
 so repeated opens also recognize generated columns.
 

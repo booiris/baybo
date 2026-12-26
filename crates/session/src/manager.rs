@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use baybo_model::{
     AgentBinding, ChannelType, ChatMessage, ControlEvent, ControlEventKind, FolderId,
-    FolderSummary, LlmEntryName, MAX_FOLDER_NAME_LEN, MAX_SESSION_TITLE_LEN, Role, Session,
-    SessionId, SessionState, TriggerSource, User,
+    FolderSummary, MAX_FOLDER_NAME_LEN, MAX_SESSION_TITLE_LEN, Role, Session, SessionId,
+    SessionModelPin, SessionState, TriggerSource, User,
 };
 use chrono::{DateTime, Duration, Utc};
 use tracing::{debug, warn};
@@ -821,49 +821,11 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Set (or clear, with `None`) the session's per-session LLM pin —
-    /// the chat model switch. Targeted flat-column write that survives a
-    /// concurrent `touch`; see [`baybo_store::SessionStore::set_last_llm`].
-    /// Returns `Err(NotFound)` when the session id is unknown.
-    pub async fn set_last_llm(
-        &self,
-        session_id: &SessionId,
-        llm: Option<&LlmEntryName>,
-    ) -> Result<()> {
-        let updated = self.store.set_last_llm(session_id, llm).await?;
-        if !updated {
+    pub async fn set_model_pin(&self, session_id: &SessionId, pin: &SessionModelPin) -> Result<()> {
+        if !self.store.set_model_pin(session_id, pin).await? {
             return Err(SessionError::NotFound(format!("session {session_id}")));
         }
-        debug!(session_id = %session_id, llm = ?llm, "set session llm pin");
-        Ok(())
-    }
-
-    /// Set (or clear, with `None`) the session's per-session MODEL pick
-    /// within the pinned entry. Targeted flat-column write; see
-    /// [`baybo_store::SessionStore::set_last_model`]. Returns
-    /// `Err(NotFound)` when the session id is unknown.
-    pub async fn set_last_model(&self, session_id: &SessionId, model: Option<&str>) -> Result<()> {
-        let updated = self.store.set_last_model(session_id, model).await?;
-        if !updated {
-            return Err(SessionError::NotFound(format!("session {session_id}")));
-        }
-        debug!(session_id = %session_id, model = ?model, "set session model pick");
-        Ok(())
-    }
-
-    /// Set (or clear, with `None`) the session's per-session reasoning-effort
-    /// pin. Targeted flat-column write; see
-    /// [`baybo_store::SessionStore::set_last_effort`].
-    pub async fn set_last_effort(
-        &self,
-        session_id: &SessionId,
-        effort: Option<&str>,
-    ) -> Result<()> {
-        let updated = self.store.set_last_effort(session_id, effort).await?;
-        if !updated {
-            return Err(SessionError::NotFound(format!("session {session_id}")));
-        }
-        debug!(session_id = %session_id, effort = ?effort, "set session effort pick");
+        debug!(%session_id, ?pin, "set session model pin");
         Ok(())
     }
 

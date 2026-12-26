@@ -1,9 +1,10 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useId, useRef, useState } from 'react';
 import {
   RiArrowDownSLine,
   RiArrowLeftSLine,
   RiArrowRightSLine,
   RiCheckLine,
+  RiFlashlightFill,
   RiLoader4Line,
 } from 'react-icons/ri';
 
@@ -15,7 +16,11 @@ import type { SessionModelPin } from './modelPin';
 
 type CatalogEntry = components['schemas']['LlmModelEntry'];
 type Entry = Pick<CatalogEntry, 'name' | 'provider' | 'model' | 'model_list' | 'reasoning_effort'>
-  & Partial<Pick<CatalogEntry, 'available_efforts'>>;
+  & Partial<Pick<CatalogEntry, 'available_efforts' | 'supports_fast_mode'>>;
+
+function supportsFastMode(entry: Entry | undefined): boolean {
+  return entry?.supports_fast_mode === true;
+}
 
 export function ModelPicker({
   catalog,
@@ -31,6 +36,7 @@ export function ModelPicker({
   const [panel, setPanel] = useState<'closed' | 'entries' | Entry>('closed');
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const fastHintId = useId();
   const open = panel !== 'closed';
   const close = useCallback(() => setPanel('closed'), []);
   useDismiss({ open, root, trigger, onDismiss: close });
@@ -41,23 +47,36 @@ export function ModelPicker({
   const activeName = current.llm ?? defaultName;
   const activeEntry = items.find((entry) => entry.name === activeName);
   const levels = activeEntry?.available_efforts ?? [];
+  const supportsFast = supportsFastMode(activeEntry);
+  const fast = supportsFast && current.fast_mode;
+  const settingsName = typeof panel === 'string' ? activeName : panel.name;
+  const isActive = settingsName === activeName;
+  const settingsEntry = isActive ? activeEntry : items.find(entry => entry.name === settingsName);
+  const fastChecked = isActive && fast;
   if (current.llm === null && items.length === 1 && entryModelIds(items[0]).length === 1
-    && levels.length === 0 && current.reasoning_effort === null) return null;
+    && !supportsFast && levels.length === 0 && current.reasoning_effort === null) return null;
   const activeModel = current.model ?? activeEntry?.model ?? activeName;
   const label = current.llm === null
     ? `Default · ${activeModel}`
     : activeName === activeModel ? activeModel : `${activeModel} · ${activeName}`;
+
+  function selection(llm: string | null, model: string | null, fastMode: boolean): SessionModelPin {
+    const target = items.find(entry => entry.name === (llm ?? defaultName));
+    const effort = current.reasoning_effort;
+    const unsupported = target?.name !== activeName && effort !== null
+      && target?.available_efforts?.includes(effort) === false;
+    return {
+      llm, model, reasoning_effort: unsupported ? null : effort,
+      fast_mode: fastMode && supportsFastMode(target),
+    };
+  }
 
   function pick(llm: string | null, model: string | null) {
     if (busy) return;
     close();
     trigger.current?.focus();
     if (current.llm === llm && current.model === model) return;
-    const target = items.find(entry => entry.name === (llm ?? defaultName));
-    const effort = current.reasoning_effort;
-    const unsupported = target?.name !== activeName && effort !== null
-      && target?.available_efforts?.includes(effort) === false;
-    onSelect({ llm, model, reasoning_effort: unsupported ? null : effort });
+    onSelect(selection(llm, model, fast));
   }
 
   return (
@@ -66,13 +85,14 @@ export function ModelPicker({
         ref={trigger}
         type="button"
         aria-expanded={open}
-        aria-label={`Model ${label}`}
+        aria-label={`Model ${label}${fast ? ', Fast mode' : ''}`}
         onClick={() => setPanel(open ? 'closed' : 'entries')}
         disabled={busy}
         title="Switch the model for this conversation"
         className="flex items-center gap-1.5 px-3 h-8 text-ink-soft rounded-full text-[13px] hover:bg-hover disabled:opacity-50 disabled:cursor-not-allowed max-w-full"
       >
         {busy && <RiLoader4Line className="text-sm animate-spin shrink-0" />}
+        {fast && <RiFlashlightFill aria-hidden className="shrink-0 text-base text-accent" />}
         <span className="font-medium truncate">{label}</span>
         {current.reasoning_effort !== null && (
           <span className="shrink-0 text-xs text-black">{current.reasoning_effort}</span>
@@ -137,14 +157,36 @@ export function ModelPicker({
               </>
             )}
           </div>
-          {(panel === 'entries' || panel.name === activeName)
-            && (levels.length > 0 || current.reasoning_effort !== null) && (
+          {supportsFastMode(settingsEntry) && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={fastChecked}
+              aria-label="Fast mode"
+              aria-describedby={fastHintId}
+              disabled={busy}
+              onClick={() => onSelect(isActive
+                ? { ...current, fast_mode: !fast }
+                : selection(settingsName, null, true))}
+              className="mt-1 flex shrink-0 items-center gap-2 border-t border-line px-3 py-2 text-left hover:bg-hover disabled:opacity-50"
+            >
+              <RiFlashlightFill aria-hidden className="shrink-0 text-base" />
+              <span className="flex-1">
+                <span className="block font-medium">Fast mode</span>
+                <span id={fastHintId} className="block text-[11px] text-ink-soft">May use more of your ChatGPT allowance</span>
+              </span>
+              <span aria-hidden className={`shrink-0 rounded-full w-8 p-0.5 ${fastChecked ? 'bg-accent' : 'bg-neutral-300'}`}>
+                <span className={`block size-4 rounded-full bg-white shadow-sm motion-safe:transition-transform ${fastChecked ? 'translate-x-3' : ''}`} />
+              </span>
+            </button>
+          )}
+          {isActive && (levels.length > 0 || current.reasoning_effort !== null) && (
             <EffortSlider
               levels={levels}
               inherited={activeEntry?.reasoning_effort}
               effort={current.reasoning_effort}
               busy={busy}
-              onChange={reasoning_effort => onSelect({ ...current, reasoning_effort })}
+              onChange={reasoning_effort => onSelect({ ...current, reasoning_effort, fast_mode: fast })}
             />
           )}
         </div>

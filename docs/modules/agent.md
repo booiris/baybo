@@ -402,9 +402,21 @@ time and use Project's retry loop outside the driver lock.
 
 ### Per-session model selection
 
-A **conversation** can pin its own `baybo.json` LLM entry via `session.state.last_llm` (`None` ⇒ follow `default-llm`, so an un-switched session keeps tracking global default changes). A card's run session cannot — `TriggerSource::can_pin_its_own_llm` is false for `Issue`, and both ends honour it: `resolve_spawn_pins` returns the bound agent's profile pin whole without reading the column, and the `PUT` below refuses to write one. A run therefore starts on whatever its agent's profile says at the moment it spawns; see [`agent-profiles.md`](agent-profiles.md). The pin flows into the loop's `initial_llm`: at a cold spawn / post-eviction hydration, `Router::handle_incoming` reads `session.state.last_llm` and passes it to the actor spawner; for a **live** actor, `AgentMessage::SetModel { llm }` (Trigger-tier, so it lands at a turn boundary — never mid-turn) re-pins the loop in place via `AgentLoop::set_initial_llm`. Either way the swap takes effect on the **next** turn: `AgentLoop::refresh_active_llm` re-resolves `initial_llm` against the hot-swappable `LlmClientPool` at the top of every turn — the same hook that absorbs config hot-reloads — swapping the client and context-window budget when the resolved entry changes. A stranded pin (entry later removed from config) degrades safely: `LlmClientPool::resolve` falls back to the default with a `warn!`.
+The chat model picker stores the entry, optional model ID, reasoning effort and
+Fast mode together as a `SessionModelPin`. The gateway validates the selection
+and persists it with one `SessionManager::set_model_pin` call before routing
+`AgentMessage::SetModel` to the live actor. This message is queued at Trigger
+priority and changes the in-memory selection between turns. A session save
+leaves the four dedicated columns intact.
 
-Persistence and the live re-pin are deliberately **split** to avoid a lost-update race. `last_llm` is a **flat `sessions` column**, not a JSON-blob field — exactly like `hidden` — written only by the targeted `SessionStore::set_last_llm` and omitted from `save`'s `DO UPDATE`, so a concurrent `touch` (which is a full-blob `get` + `save` fired on every inbound message) can't clobber it; `get` patches `Session.state.last_llm` from the column on read. The chat `PUT /v1/chat/sessions/{id}/model` refuses a session that may not carry a pin (400; a card's run session reaches the handler because it lives on the owner channel like any conversation, so the scope check alone does not stop it), validates the name against the pool, then (1) **persists** via `set_last_llm` synchronously — authoritative for any later spawn, and a storage failure surfaces as an error rather than a false 200 — and (2) routes `SetModel` to re-pin the live actor **in memory only** (the gateway holds an `AgentSupervisor` clone for this reach-the-live-actor hop, the same way `/stop` reaches one). `SetModel` does not itself persist. Subagent spawns are the other `initial_llm = Some(...)` path, pinning via `model_tier` instead.
+At spawn, `resolve_spawn_pins` applies the [agent profile](agent-profiles.md)
+fallback for entry, model and effort. `Session::resolved_model_pin` adds the
+conversation's Fast preference. Issue runs always follow their profile and
+cannot opt in to Fast mode through chat. At each turn boundary
+`AgentLoop::refresh_active_llm` resolves the entry and model against the current
+pool. A removed entry falls back to the default. Each main chat request
+carries the effort and Fast preference. The [subscription provider](llm-openai-subscription.md#inference-and-model-discovery)
+handles Fast mode on the wire.
 
 ### Timeouts and time limits
 

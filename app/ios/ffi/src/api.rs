@@ -423,6 +423,7 @@ pub struct LlmModelInfo {
     /// effort from baybo at all, and the Thinking row is hidden rather than
     /// offering picks that would never reach the wire.
     pub available_efforts: Vec<String>,
+    pub supports_fast_mode: bool,
 }
 
 /// The gateway's configured LLM entries plus the current `default-llm` name
@@ -434,15 +435,14 @@ pub struct LlmModelCatalog {
     pub items: Vec<LlmModelInfo>,
 }
 
-/// A session's model pin: the entry name (`last_llm`), the chosen model within
-/// it (`last_model`), and the reasoning-effort pick (`last_effort`) — each
-/// `None`. Returned by [`crate::BayboClient::chat_session_model`] to seed the
-/// header picker.
-#[derive(Debug, Clone, uniffi::Record)]
+/// Whole session selection. Explicit nulls restore inherited defaults.
+#[derive(Debug, Clone, Default, serde::Serialize, uniffi::Record)]
 pub struct SessionModelPin {
     pub llm: Option<String>,
     pub model: Option<String>,
+    #[serde(rename = "reasoning_effort")]
     pub effort: Option<String>,
+    pub fast_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Record)]

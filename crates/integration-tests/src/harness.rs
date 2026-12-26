@@ -768,9 +768,7 @@ impl AgentTestHarnessBuilder {
                 });
                 let agent_loop = AgentLoop::from_config(baybo_agent::agent_loop::AgentLoopConfig {
                     llm_pool: llm_pool.clone(),
-                    initial_llm: pins.entry,
-                    initial_model: pins.model,
-                    initial_effort: pins.effort,
+                    model_pin: session.resolved_model_pin(pins),
                     tool_registry: tool_registry.clone(),
                     tool_executor: tool_executor.clone(),
                     context_manager,

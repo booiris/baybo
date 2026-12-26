@@ -28,6 +28,11 @@ pub(crate) mod catalog {
     include!(concat!(env!("OUT_DIR"), "/provider_catalog.rs"));
 }
 
+/// Whether Baybo can request Fast mode through this provider.
+pub fn supports_fast_mode(provider: &str) -> bool {
+    provider == openai_subscription::PROVIDER_NAME
+}
+
 /// Resolve the model's effort dialect through its registered factory.
 pub fn effort_wire_for_model(provider: &str, model: &str) -> crate::effort::EffortWire {
     crate::default_registry()

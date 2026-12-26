@@ -8,6 +8,7 @@ use crate::agent_profile::{AgentFramework, AgentProfileId};
 use crate::approval::ApprovedResource;
 use crate::ids::{SessionId, TurnId};
 use crate::llm_entry_name::LlmEntryName;
+use crate::{LlmPin, SessionModelPin};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
@@ -394,6 +395,14 @@ pub struct Session {
 pub const MAX_SESSION_TITLE_LEN: usize = 80;
 
 impl Session {
+    /// Combine the resolved entry, model and effort with the chat-only preference.
+    pub fn resolved_model_pin(&self, llm: LlmPin) -> SessionModelPin {
+        SessionModelPin {
+            llm,
+            fast_mode: self.trigger.can_pin_its_own_llm() && self.state.fast_mode,
+        }
+    }
+
     /// Whether a turn in this session may create background work (detached
     /// subagents and detached `Bash` commands): whether a job's completion
     /// notification could land here.
@@ -480,13 +489,13 @@ pub struct SessionState {
     /// (the default) means "follow the pool default", so a session that
     /// was never switched tracks global `default-llm` changes. Set via
     /// the chat `PUT /v1/chat/sessions/{id}/model` endpoint and read by
-    /// the actor spawner (`Router::handle_incoming`) as the loop's
-    /// `initial_llm`; a live actor is re-pinned in place via
+    /// the actor spawner as part of the loop's model pin. A live actor
+    /// receives the new pin via
     /// `AgentMessage::SetModel`. A stranded name (entry later removed)
     /// degrades safely — `LlmClientPool::resolve` falls back to the
     /// default with a warn.
     ///
-    /// This field and its two siblings belong to a **conversation**: a
+    /// These model settings apply to a **conversation**: a
     /// session [`TriggerSource::can_pin_its_own_llm`] says no to (a card's
     /// run) is refused at that endpoint and skipped at spawn, so a value
     /// left on such a row by an older build is inert.
@@ -504,13 +513,13 @@ pub struct SessionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_model: Option<String>,
 
-    /// Per-session reasoning-effort pin
-    /// (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`), or `None` to use the
-    /// entry's configured default. Sibling to `last_llm`/`last_model`; the
-    /// agent loop carries it onto every `ChatRequest` so the chat header's
-    /// thinking level is per-session. Consumed only by openai-subscription.
+    /// Per-session reasoning effort. An unset value follows the entry default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_effort: Option<String>,
+
+    /// Opt in to Fast mode on supported chat requests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast_mode: bool,
 
     /// The agent profile this session's work belongs to: its soul, its skill
     /// overlay, and its memory partition. `None` — every pre-binding row, plus
@@ -538,6 +547,13 @@ pub struct SessionState {
 }
 
 impl SessionState {
+    pub fn set_model_pin(&mut self, pin: &SessionModelPin) {
+        self.last_llm.clone_from(&pin.llm.entry);
+        self.last_model.clone_from(&pin.llm.model);
+        self.last_effort.clone_from(&pin.llm.effort);
+        self.fast_mode = pin.fast_mode;
+    }
+
     /// The agent this session runs as, resolving the unbound case to the
     /// built-in profile. Consumers must never read [`Self::agent_id`]
     /// directly: `None` is not "no agent", it is the built-in, whose id is

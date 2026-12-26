@@ -375,11 +375,13 @@ Click the name of a supported document in chat, the composer or a project to ope
 
 ### Per-session model picker
 
-The composer shows [ModelPicker](../app/web/src/pages/chat/ModelPicker.tsx) beside Send once it knows the draft or session pin and the catalog from `GET /v1/llm/models`. A single provider with multiple models is enough. A lone model stays visible when it offers effort controls or the session has a pin to clear.
+The composer shows [ModelPicker](../app/web/src/pages/chat/ModelPicker.tsx) beside Send once it knows the draft or session pin and the catalog from `GET /v1/llm/models`. A single provider with multiple models is enough. A lone model stays visible when it offers effort controls, supports Fast mode or the session has a pin to clear.
 
 The button shows the effective model ID alongside the configured entry name or `Default`. The first level lists the named entries, including the one currently serving as the global default. Opening an entry makes no change. Its second level shows the entry's `model` first, followed by the remaining `model_list` IDs in order, with duplicates removed. A check marks the effective model within that entry. Back returns to the entries. Escape or a click outside closes the panel.
 
 Selecting a model pins its exact ID, even when it happens to be the entry's default today. **Follow entry default** keeps the named entry and lets its model change with configuration. **Default** on the first level follows the global `default-llm` again. Changing models keeps the effort setting. When switching providers, a setting outside the new provider's advertised levels returns to its default. See [per-session model pin](#per-session-model-pin) for persistence.
+
+**Fast mode** appears in the model list of any entry that advertises `supports_fast_mode` ([ChatGPT subscription](modules/llm-openai-subscription.md#inference-and-model-discovery)). It starts off. Enabling it on another entry selects that entry's default model. When the active entry supports it, the switch also appears on the first page of the menu. A lightning bolt on the model button indicates that the conversation requests Fast mode. Changing the model or reasoning effort within that entry keeps the preference. Switching to an unsupported entry clears it.
 
 The **Reasoning effort** control uses the active entry's `available_efforts` in server order. Drag continuously to preview the nearest level. Releasing snaps to that level and commits once. Arrow keys move one level at a time. The current level appears at the left. **Default** clears only the effort override and follows the provider's `reasoning_effort`. Providers without advertised levels have no slider. A saved override that becomes unavailable can still be reset.
 
@@ -737,7 +739,7 @@ The tab keeps one `SessionView` per visited session in a `views` map (`SessionVi
 
 ### Sync vs live frames (protocol v2)
 
-Subscribe is **sticky**: the active-session effect calls `ws.subscribe(sessionId)` and keeps the subscription when the user switches away, so background sessions keep accumulating frames. Transcript **baseline** and forward recovery are **one loop** (docs/sync-protocol.md): on session open / reconnect / gap / safety tick the page runs `GET /v1/chat/sessions/{id}/sync?since_ordinal=<cursor>` — cursor `null` (no baseline yet) omits the param and the newest page REPLACEs the thread; a difference response APPENDs/merges with dedup by the server row `id` (`m<ordinal>` / `w<ordinal>` / `n<seq>`) plus `platform_msg_id` reconciliation. `limit` election is per call site: one UI page (50) for a baseline, the server cap (200) when merging into a rendered thread. Rows are full fidelity on every path — work blocks and notices included. Session metadata (`last_llm`, `last_model`, `last_effort`) still comes from a light `GET /v1/chat/sessions/{id}?limit=1`.
+Subscribe is **sticky**: the active-session effect calls `ws.subscribe(sessionId)` and keeps the subscription when the user switches away, so background sessions keep accumulating frames. Transcript **baseline** and forward recovery are **one loop** (docs/sync-protocol.md): on session open / reconnect / gap / safety tick the page runs `GET /v1/chat/sessions/{id}/sync?since_ordinal=<cursor>` — cursor `null` (no baseline yet) omits the param and the newest page REPLACEs the thread; a difference response APPENDs/merges with dedup by the server row `id` (`m<ordinal>` / `w<ordinal>` / `n<seq>`) plus `platform_msg_id` reconciliation. `limit` election is per call site: one UI page (50) for a baseline, the server cap (200) when merging into a rendered thread. Rows are full fidelity on every path — work blocks and notices included. Session metadata (`last_llm`, `last_model`, `last_effort`, `fast_mode`) still comes from a light `GET /v1/chat/sessions/{id}?limit=1`.
 
 **Recovering answers after a disconnect.** On session open, reconnect or a gap, `syncRequest` requests the newest page when the cursor already covers an unresolved `AskUser` call. A difference starting after the declaration can omit the question the server needs to pair with the answer. Periodic sync continues to use the cursor.
 
@@ -761,11 +763,11 @@ The chat view shows the **real conversation, not the model's active context**. E
 
 ### Per-session model pin
 
-A local New chat draft stores the entry name, model ID and reasoning effort, including effort-only overrides. On first send, `sendFirstMessage` waits for `applyModel` to confirm the choice before sending the message. A new session following all defaults needs no write.
+A local New chat draft stores the entry name, model ID, reasoning effort and Fast mode, including a draft that changes only effort or only Fast mode. On first send, `sendFirstMessage` waits for `applyModel` to confirm the choice before sending the message. A new session following all defaults needs no write.
 
-The gateway sends no WebSocket event for a model change on another client. On each open, including a cached conversation, the session detail read refreshes `SessionView.modelPin` from `last_llm`, `last_model` and `last_effort`. A pending or completed local save takes precedence over an earlier read.
+The gateway sends no WebSocket event for a model change on another client. On each open, including a cached conversation, the session detail read refreshes `SessionView.modelPin` from `last_llm`, `last_model`, `last_effort` and `fast_mode`. A pending or completed local save takes precedence over an earlier read.
 
-`applyModel` sends `{ llm, model, reasoning_effort }` to `PUT /v1/chat/sessions/{session_id}/model`. A null `model` follows the entry default. A null `llm` also clears the entry pin. The picker skips unchanged selections. While the save is pending, the picker and slider show the requested settings from `pendingModelPin` and the composer holds off on sending, except for Stop. The gateway response confirms the selection for the next turn. A failure restores the last confirmed selection and adds an error notice to the transcript.
+`applyModel` sends `{ llm, model, reasoning_effort, fast_mode }` to `PUT /v1/chat/sessions/{session_id}/model`. A null `model` follows the entry default. A null `llm` also clears the entry pin. The picker skips unchanged selections. While the save is pending, the picker and slider show the requested settings from `pendingModelPin` and the composer holds off on sending, except for Stop. The gateway response confirms the selection for the next turn. A failure restores the last confirmed selection and adds an error notice to the transcript.
 
 ## Cron results and navigation
 

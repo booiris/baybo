@@ -560,6 +560,8 @@ struct WireLlmModel {
     /// Thinking row rather than offering inert picks.
     #[serde(default)]
     available_efforts: Vec<String>,
+    #[serde(default)]
+    supports_fast_mode: bool,
 }
 
 #[derive(Deserialize)]
@@ -577,18 +579,8 @@ struct SessionModelMeta {
     last_model: Option<String>,
     #[serde(default)]
     last_effort: Option<String>,
-}
-
-/// `PUT /v1/chat/sessions/{id}/model` body. `None`s must serialize as EXPLICIT
-/// nulls — `{"llm":null}` is the "clear the pin, follow `default-llm`" request
-/// and `{"model":null}` the "use the entry's default model" request; omitting
-/// a field means the same today only because the gateway defaults it, and this
-/// side should not lean on that.
-#[derive(Serialize)]
-struct SetSessionModelRequest<'a> {
-    llm: Option<&'a str>,
-    model: Option<&'a str>,
-    reasoning_effort: Option<&'a str>,
+    #[serde(default)]
+    fast_mode: bool,
 }
 
 #[derive(Serialize)]
@@ -1284,6 +1276,7 @@ pub(crate) async fn list_llm_models<C: GatewayJsonClient + Sync>(
                 model_candidates: m.model_list.into_iter().map(|s| s.model).collect(),
                 reasoning_effort: m.reasoning_effort,
                 available_efforts: m.available_efforts,
+                supports_fast_mode: m.supports_fast_mode,
             })
             .collect(),
     })
@@ -1306,6 +1299,7 @@ pub(crate) async fn fetch_session_model<C: GatewayJsonClient + Sync>(
         llm: meta.last_llm,
         model: meta.last_model,
         effort: meta.last_effort,
+        fast_mode: meta.fast_mode,
     })
 }
 
@@ -1313,17 +1307,11 @@ pub(crate) async fn fetch_session_model<C: GatewayJsonClient + Sync>(
 pub(crate) async fn set_session_model<C: GatewayJsonClient + Sync>(
     client: &C,
     session_id: String,
-    llm: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
+    pin: SessionModelPin,
 ) -> Result<(), String> {
     validate_path_segment(&session_id, "session_id")?;
-    let body = serde_json::to_vec(&SetSessionModelRequest {
-        llm: llm.as_deref(),
-        model: model.as_deref(),
-        reasoning_effort: effort.as_deref(),
-    })
-    .map_err(|e| format!("encode set session model request: {e}"))?;
+    let body =
+        serde_json::to_vec(&pin).map_err(|e| format!("encode set session model request: {e}"))?;
     let path = format!("{PATH_CHAT_SESSIONS}/{session_id}/model");
     client.put_empty(&path, body).await
 }
@@ -3508,7 +3496,7 @@ mod tests {
         let client = RecordingClient::new(
             r#"{"default_name":"fast","items":[
                 {"name":"fast","provider":"anthropic","model":"claude-haiku-4-5","api_key_configured":true,"is_default":true,"effective_context_window":200000,"effective_supports_vision":true,"effective_pricing":{}},
-                {"name":"5.5-max","provider":"openai","model":"gpt-5.5","model_list":[{"model":"gpt-5.5"},{"model":"o3","context_window":200000}],"reasoning_effort":"xhigh","available_efforts":["low","medium","high","xhigh","max"],"api_key_configured":false,"is_default":false,"effective_context_window":400000,"effective_supports_vision":false,"effective_pricing":{}}
+                {"name":"5.5-max","provider":"openai-subscription","supports_fast_mode":true,"model":"gpt-5.5","model_list":[{"model":"gpt-5.5"},{"model":"o3","context_window":200000}],"reasoning_effort":"xhigh","available_efforts":["low","medium","high","xhigh","max"],"api_key_configured":false,"is_default":false,"effective_context_window":400000,"effective_supports_vision":false,"effective_pricing":{}}
             ]}"#,
         );
         let catalog = list_llm_models(&client).await.expect("models");
@@ -3537,6 +3525,8 @@ mod tests {
         // decodes to empty, and the panel hides the row rather than offering
         // picks that would never reach the wire.
         assert!(catalog.items[0].available_efforts.is_empty());
+        assert!(!catalog.items[0].supports_fast_mode);
+        assert!(catalog.items[1].supports_fast_mode);
     }
 
     /// The pin read rides the session detail with `limit=1` — the smallest page
@@ -3545,7 +3535,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_session_model_reads_the_pin_off_a_one_row_detail() {
         let client = RecordingClient::new(
-            r#"{"session_id":"s1","transcript":[{"id":"r9"}],"has_more":true,"last_llm":"5.5-max","last_model":"o3","last_effort":"high"}"#,
+            r#"{"session_id":"s1","transcript":[{"id":"r9"}],"has_more":true,"last_llm":"5.5-max","last_model":"o3","last_effort":"high","fast_mode":true}"#,
         );
         let pin = fetch_session_model(&client, "s1".to_string())
             .await
@@ -3554,6 +3544,7 @@ mod tests {
         assert_eq!(pin.llm.as_deref(), Some("5.5-max"));
         assert_eq!(pin.model.as_deref(), Some("o3"));
         assert_eq!(pin.effort.as_deref(), Some("high"));
+        assert!(pin.fast_mode);
         assert_eq!(client.only_call().path, "/v1/chat/sessions/s1?limit=1");
     }
 
@@ -3569,6 +3560,7 @@ mod tests {
         assert_eq!(pin.llm, None);
         assert_eq!(pin.model, None);
         assert_eq!(pin.effort, None);
+        assert!(!pin.fast_mode);
     }
 
     #[tokio::test]
@@ -3577,9 +3569,12 @@ mod tests {
         set_session_model(
             &client,
             "s1".to_string(),
-            Some("5.5-max".to_string()),
-            Some("o3".to_string()),
-            Some("high".to_string()),
+            SessionModelPin {
+                llm: Some("5.5-max".into()),
+                model: Some("o3".into()),
+                effort: Some("high".into()),
+                fast_mode: true,
+            },
         )
         .await
         .expect("pin");
@@ -3588,7 +3583,9 @@ mod tests {
             RecordedCall {
                 method: "PUT",
                 path: "/v1/chat/sessions/s1/model".to_string(),
-                body: r#"{"llm":"5.5-max","model":"o3","reasoning_effort":"high"}"#.to_string(),
+                body:
+                    r#"{"llm":"5.5-max","model":"o3","reasoning_effort":"high","fast_mode":true}"#
+                        .to_string(),
             }
         );
     }
@@ -3598,12 +3595,12 @@ mod tests {
     #[tokio::test]
     async fn clearing_the_session_model_sends_explicit_nulls() {
         let client = RecordingClient::empty();
-        set_session_model(&client, "s1".to_string(), None, None, None)
+        set_session_model(&client, "s1".to_string(), SessionModelPin::default())
             .await
             .expect("clear");
         assert_eq!(
             client.only_call().body,
-            r#"{"llm":null,"model":null,"reasoning_effort":null}"#
+            r#"{"llm":null,"model":null,"reasoning_effort":null,"fast_mode":false}"#
         );
     }
 
@@ -3616,7 +3613,7 @@ mod tests {
                 "{bad:?} must be rejected"
             );
             assert!(
-                set_session_model(&client, bad.to_string(), None, None, None)
+                set_session_model(&client, bad.to_string(), SessionModelPin::default())
                     .await
                     .is_err(),
                 "{bad:?} must be rejected"

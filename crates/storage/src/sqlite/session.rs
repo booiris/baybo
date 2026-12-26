@@ -7,7 +7,7 @@ use rusqlite::OptionalExtension;
 use super::{SqlitePool, row::RowDecoder};
 use baybo_model::{
     AgentFramework, AgentProfileId, ChatMessage, ControlEvent, ControlEventKind, FolderId,
-    LineageKind, LlmEntryName, Session, SessionId, TriggerKind,
+    LineageKind, Session, SessionId, SessionModelPin, TriggerKind,
 };
 use baybo_store::StorageError;
 use baybo_store::session::{
@@ -37,7 +37,7 @@ fn lineage_kind(tag: &str) -> Option<LineageKind> {
 pub(super) const SESSION_COLUMNS: &str = "id, root_session_id, channel, trigger_kind,
     parent_session_id, parent_turn_id, parent_span_id, lineage_kind,
     created_at, created_subus_ns, last_active, last_active_subus_ns,
-    hidden, last_llm, pinned, folder_id, archived, title, last_model, last_effort,
+    hidden, last_llm, pinned, folder_id, archived, title, last_model, last_effort, fast_mode,
     agent_id, agent_framework, data";
 
 /// The last `limit` active rows of each listed session, ascending.
@@ -378,49 +378,23 @@ impl SessionStore for SqliteSessionStore {
         Ok(affected > 0)
     }
 
-    async fn set_last_llm(
-        &self,
-        session_id: &SessionId,
-        llm: Option<&LlmEntryName>,
-    ) -> Result<bool> {
-        let sid = session_id.as_str().to_string();
-        let value: Option<String> = llm.map(|n| n.as_str().to_string());
+    async fn set_model_pin(&self, session_id: &SessionId, pin: &SessionModelPin) -> Result<bool> {
+        let sid = session_id.as_str().to_owned();
+        let pin = pin.clone();
         let affected = self
             .pool
-            .interact_write("sessions.set_last_llm", move |conn| {
+            .interact_write("sessions.set_model_pin", move |conn| {
                 Ok(conn.execute(
-                    "UPDATE sessions SET last_llm = ?2 WHERE id = ?1",
-                    rusqlite::params![sid, value],
-                )?)
-            })
-            .await?;
-        Ok(affected > 0)
-    }
-
-    async fn set_last_model(&self, session_id: &SessionId, model: Option<&str>) -> Result<bool> {
-        let sid = session_id.as_str().to_string();
-        let value: Option<String> = model.map(str::to_string);
-        let affected = self
-            .pool
-            .interact_write("sessions.set_last_model", move |conn| {
-                Ok(conn.execute(
-                    "UPDATE sessions SET last_model = ?2 WHERE id = ?1",
-                    rusqlite::params![sid, value],
-                )?)
-            })
-            .await?;
-        Ok(affected > 0)
-    }
-
-    async fn set_last_effort(&self, session_id: &SessionId, effort: Option<&str>) -> Result<bool> {
-        let sid = session_id.as_str().to_string();
-        let value: Option<String> = effort.map(str::to_string);
-        let affected = self
-            .pool
-            .interact_write("sessions.set_last_effort", move |conn| {
-                Ok(conn.execute(
-                    "UPDATE sessions SET last_effort = ?2 WHERE id = ?1",
-                    rusqlite::params![sid, value],
+                    r#"UPDATE sessions
+                   SET last_llm = ?2, last_model = ?3, last_effort = ?4, fast_mode = ?5
+                   WHERE id = ?1"#,
+                    rusqlite::params![
+                        sid,
+                        pin.llm.entry.as_ref().map(|name| name.as_str()),
+                        pin.llm.model,
+                        pin.llm.effort,
+                        pin.fast_mode
+                    ],
                 )?)
             })
             .await?;
@@ -2346,20 +2320,21 @@ mod tests {
             });
         store.save(&s).await.unwrap();
         store.set_title(&s.id, Some("Title")).await.unwrap();
-        store
-            .set_last_llm(&s.id, Some(&LlmEntryName::from("provider")))
-            .await
-            .unwrap();
-        store.set_last_model(&s.id, Some("model")).await.unwrap();
-        store.set_last_effort(&s.id, Some("high")).await.unwrap();
+        let pin = SessionModelPin {
+            llm: baybo_model::LlmPin {
+                entry: Some("provider".into()),
+                model: Some("model".into()),
+                effort: Some("high".into()),
+            },
+            fast_mode: true,
+        };
+        store.set_model_pin(&s.id, &pin).await.unwrap();
         store
             .set_folder(&s.id, Some(&FolderId::from("folder")))
             .await
             .unwrap();
         s.title = Some("Title".into());
-        s.state.last_llm = Some(LlmEntryName::from("provider"));
-        s.state.last_model = Some("model".into());
-        s.state.last_effort = Some("high".into());
+        s.state.set_model_pin(&pin);
         s.folder_id = Some(FolderId::from("folder"));
         store.save(&s).await.unwrap();
         let raw = store
@@ -2413,7 +2388,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_does_not_clobber_last_llm_set_by_set_last_llm() {
+    async fn existing_session_gains_fast_mode_off_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.db");
+        let store = SqliteSessionStore::new(SqlitePool::open(&path).await.unwrap());
+        let session = make_root_session("existing");
+        store.save(&session).await.unwrap();
+        store
+            .pool
+            .interact_write("test.previous_schema", |conn| {
+                conn.execute("ALTER TABLE sessions DROP COLUMN fast_mode", [])?;
+                conn.execute("UPDATE sessions SET last_effort = 'high'", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        let reopened = SqliteSessionStore::new(SqlitePool::open(&path).await.unwrap());
+        let loaded = reopened.get(&session.id).await.unwrap().unwrap();
+        assert!(!loaded.state.fast_mode);
+        assert_eq!(loaded.state.last_effort.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn save_preserves_the_whole_model_pin_until_cleared() {
         let tmpdir = tempfile::tempdir().unwrap();
         let pool = SqlitePool::open(tmpdir.path().join("test.db"))
             .await
@@ -2422,26 +2421,34 @@ mod tests {
 
         let s = make_root_session("pin-then-save");
         store.save(&s).await.unwrap();
+        let pin = SessionModelPin {
+            llm: baybo_model::LlmPin {
+                entry: Some("subscription".into()),
+                model: Some("gpt".into()),
+                effort: Some("high".into()),
+            },
+            fast_mode: true,
+        };
+        assert!(store.set_model_pin(&s.id, &pin).await.unwrap());
+        store.save(&s).await.unwrap();
+
+        let loaded = store.get(&s.id).await.unwrap().unwrap();
+        assert_eq!(loaded.state.last_llm, pin.llm.entry);
+        assert_eq!(loaded.state.last_model, pin.llm.model);
+        assert_eq!(loaded.state.last_effort, pin.llm.effort);
+        assert!(loaded.state.fast_mode);
+
         assert!(
             store
-                .set_last_llm(&s.id, Some(&baybo_model::LlmEntryName::from("claude-opus")))
+                .set_model_pin(&s.id, &SessionModelPin::default())
                 .await
                 .unwrap()
         );
-
-        store.save(&s).await.unwrap();
-
-        let loaded = store.get(&s.id).await.unwrap().expect("row present");
-        assert_eq!(
-            loaded.state.last_llm,
-            Some(baybo_model::LlmEntryName::from("claude-opus")),
-            "save must preserve the last_llm column owned by set_last_llm"
-        );
-
-        // Clearing pins back to default-llm (NULL column → None).
-        assert!(store.set_last_llm(&s.id, None).await.unwrap());
-        let cleared = store.get(&s.id).await.unwrap().expect("row present");
+        let cleared = store.get(&s.id).await.unwrap().unwrap();
         assert_eq!(cleared.state.last_llm, None);
+        assert_eq!(cleared.state.last_model, None);
+        assert_eq!(cleared.state.last_effort, None);
+        assert!(!cleared.state.fast_mode);
     }
 
     #[tokio::test]
@@ -2714,13 +2721,23 @@ mod tests {
         store.save(&s).await.unwrap();
         assert!(
             store
-                .set_last_llm(&s.id, Some(&baybo_model::LlmEntryName::from("gpt-4o")))
+                .set_model_pin(
+                    &s.id,
+                    &SessionModelPin {
+                        llm: baybo_model::LlmPin {
+                            entry: Some("gpt-4o".into()),
+                            ..Default::default()
+                        },
+                        fast_mode: true,
+                    }
+                )
                 .await
                 .unwrap()
         );
 
         let listed = store.list_by_channel(&ChannelType::owner()).await.unwrap();
         assert_eq!(listed.len(), 1);
+        assert!(listed[0].state.fast_mode);
         assert_eq!(
             listed[0].state.last_llm,
             Some(baybo_model::LlmEntryName::from("gpt-4o")),

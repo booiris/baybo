@@ -1057,9 +1057,7 @@ pub async fn wire_router(graph: &mut ManagerGraph) -> anyhow::Result<RouterRunHa
 
                 let agent_loop = AgentLoop::from_config(AgentLoopConfig {
                     llm_pool: Arc::clone(&llm_pool),
-                    initial_llm: pins.entry,
-                    initial_model: pins.model,
-                    initial_effort: pins.effort,
+                    model_pin: session.resolved_model_pin(pins),
                     tool_registry: Arc::clone(&tool_registry),
                     tool_executor: Arc::clone(&tool_executor),
                     context_manager: ContextManager::from_config(ContextManagerConfig {

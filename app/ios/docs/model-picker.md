@@ -1,6 +1,6 @@
 # Model picker
 
-*The chat header's model capsule, the hand-rolled `ModelMenuPanel`, the global model catalog, and the per-session `(entry, model, effort)` pin — governing `ChatHeaderView`, `app/ios/App/Screens/ModelMenuPanel.swift`, `ChatStore.modelPin`, and `app/ios/App/Core/ModelCatalog.swift`, plus the root-workspace seam they talk to.*
+*The chat header's model capsule, the hand-rolled `ModelMenuPanel`, the global model catalog, and the per-session model settings — governing `ChatHeaderView`, `app/ios/App/Screens/ModelMenuPanel.swift`, `ChatStore.modelPin`, and `app/ios/App/Core/ModelCatalog.swift`, plus the root-workspace seam they talk to.*
 
 ## The header capsule
 
@@ -54,39 +54,49 @@ Three levels replace in place, sub-levels headed by a back row:
 2. **That entry's models** (`model` + `model_list`, ✓ on the effective model) plus, below a hairline, the **Thinking** row — subtitled with the entry's current level and carrying the panel's one trailing `›`.
 3. **The levels** — whatever the entry's `available_efforts` lists, in that order. The rungs come from the SERVER, not a local list: each provider speaks its own effort vocabulary, so offering one its dialect cannot say would be a pick that never reaches the wire. An entry whose provider baybo tells nothing shows **no Thinking row at all** (level 2 hides it). `EffortLevel` only supplies the localized labels — a rung baybo learns later still renders, as its raw value.
 
+### Fast mode
+
+On level 2, entries advertising `supports_fast_mode` show a Fast mode switch.
+The [ChatGPT subscription provider](../../../docs/modules/llm-openai-subscription.md#inference-and-model-discovery)
+supports it. The switch defaults to off. Turning it on for the current entry
+keeps the model and effort, including inherited values. Enabling it under a
+different entry selects that entry's default model. A bolt in the header and
+the model button's VoiceOver value indicate that Fast mode is on. Switching
+to an unsupported entry clears it. Older gateways and older catalog mirrors
+omit the capability, so the switch stays hidden.
+
 ### Accessibility contract
 
 Panel rows set `accessibilityLabel` = title and `accessibilityValue` = subtitle, so the by-label UI smokes keep working and VoiceOver reads "Thinking, Ultra high".
 
 ## The catalog
 
-The catalog (`GET /v1/llm/models`, FFI `llm_list_models`, narrowed to name/provider/model/**model_list**/reasoning_effort/**available_efforts**) is **global** and cached **per app run** in `ModelCatalog.shared`, plus a server-scoped **`models.json` mirror** (the `deck.json` idiom, written on fetch + effort edits and retained across logout/rebind) for offline cold-paint.
+The catalog (`GET /v1/llm/models`, FFI `llm_list_models`, narrowed to name/provider/model/**model_list**/reasoning_effort/**available_efforts**/supports_fast_mode) is **global** and cached **per app run** in `ModelCatalog.shared`, plus a server-scoped **`models.json` mirror** (the `deck.json` idiom, written on fetch + effort edits and retained across logout/rebind) for offline cold-paint.
 
 Because of the mirror, a cold offline start still paints the pill and the panel. The pill renders only once the catalog has entries, and the pill **NEVER shows a placeholder** — always the best-known model id.
 
 ## The pin
 
-**The pin is an `(entry, model, effort)` TRIPLE** — `ChatStore.modelPin` / `modelPinModel` / `modelPinEffort`:
-
-- the **entry** is `SessionState.last_llm`;
-- the **model** is a `model_list` id in `last_model` (`nil` ⇒ entry default);
-- the **effort** (thinking level) is **PER-SESSION**, not a global entry edit.
-
-`ChatStore.selectEffort` pins (entry, its relevant model, effort); `selectModel` keeps the current effort; both funnel through `applySelection` → one PUT. The panel's Thinking checkmark/subtitle read `store.modelPinEffort ?? entry's default` (session value wins, applies whatever entry — effort is INDEPENDENT of the llm/model pin).
-
-Pin + level apply from the session's NEXT turn — no confirmation UI.
+The UniFFI `SessionModelPin` holds `llm`, `model`, `effort` and `fastMode`.
+`ChatStore` publishes a single selection and keeps a confirmed copy for rollback.
+Changes to any field share `applySelection` and take effect on the next turn.
+An unset model follows the entry default. An unset effort follows the configured
+level. The Thinking checkmark uses the session value first.
 
 ### Re-read on EVERY open
 
-The pin is re-read on EVERY chat open off the session detail with `limit=1` (FFI `chat_session_model` → `SessionModelPin{llm,model}`) — **never latched once-per-store**: the store stays cached resident and no frame broadcasts a re-pin made on another client, so the open edge is the only sync point.
+The pin is re-read on EVERY chat open off the session detail with `limit=1` (FFI `chat_session_model` → `SessionModelPin`) — **never latched once-per-store**: the store stays cached resident and no frame broadcasts a re-pin made on another client, so the open edge is the only sync point.
 
 ### Writes
 
-Writes go over `PUT /v1/chat/sessions/{id}/model` (FFI `chat_set_session_model(llm, model)`, both explicit-nullable — `{"llm":null,"model":null}` = follow `default-llm` + default model).
+Writes use `PUT /v1/chat/sessions/{id}/model` (FFI `chat_set_session_model(session_id, pin)`).
+The body contains `llm`, `model`, `reasoning_effort` and `fast_mode`. Nulls
+restore inheritance. A Fast-only draft still sends this selection before its
+first message.
 
 They are **SERIALIZED** through `enqueueModelPut`, because overlapping PUTs have no wire order.
 
-They are optimistic: a failed PUT reverts to the last **GATEWAY-ACKNOWLEDGED** pair (`confirmedModelPin`) — never the previous display value, which would resurrect a pick the gateway refused. A seed read never applies over a bumped epoch or an in-flight PUT.
+They are optimistic: a failed PUT reverts to the last **GATEWAY-ACKNOWLEDGED** selection (`confirmedModelPin`) — never the previous display value, which would resurrect a pick the gateway refused. A seed read never applies over a bumped epoch or an in-flight PUT.
 
 ### Picking on a draft
 
@@ -96,12 +106,6 @@ That failure path **defers its notice** (`draftPinFailed`, surfaced after the se
 
 ## Server-side seam
 
-Root workspace, **NOT** covered by `app/ios` CI:
-
-- `LlmEntry.model_list` / `lite_model` (config). The LLM pool pre-builds a client per listed model; `resolve(name, model)` picks it.
-- Effort is a rung on baybo's own ladder (`baybo_llm::effort`: `off/minimal/low/medium/high/xhigh/max`), translated per provider on the way out — `reasoning_effort` for the OpenAI dialect, `output_config.effort` for Anthropic, `generationConfig.thinkingConfig.thinkingLevel` for Gemini, and Codex's own body for `openai-subscription`. The per-request `ChatRequest.reasoning_effort` is the session pin; the entry's configured level fills in when it is absent. A rung a provider's dialect cannot express fails the ENTRY at startup; the level a call actually ran at is what lands on its `cost_records` row.
-- `GET /v1/llm/models` carries `available_efforts` per entry — the rungs that provider can be told. Empty for providers baybo has no effort wiring for (`baybo_llm::providers::EFFORT_WIRES` is the table; a registered provider missing a row fails a test).
-- `last_model` + `last_effort` are their own flat SQLite columns (`set_last_model` / `set_last_effort`, additive migrations — keep `last_llm`'s golden JSON).
-- `AgentMessage::SetModel{llm, model, effort}` threads the triple through the spawner (`ActorSpawner`'s `initial_effort`) → `AgentLoop.initial_effort` → every turn's `ChatRequest`.
-- `validate_llm_model` rejects a model outside the entry's `entry_model_ids`; the pin's effort is parsed against the ladder (`ReasoningEffort::parse`) and **canonicalised** on the way in, so `none` and `off` never persist as two spellings of one rung.
-- `PUT /v1/chat/sessions/{id}/model` carries `{llm, model, reasoning_effort}`; the old global `llm_set_reasoning_effort` FFI was removed (superseded).
+The root workspace owns [per-session model selection](../../../docs/modules/agent.md#per-session-model-selection)
+and [the SQLite layout](../../../docs/modules/storage.md#schema-baseline-and-migrations).
+The gateway persists the complete selection atomically before notifying a live actor.

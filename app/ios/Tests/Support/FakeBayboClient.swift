@@ -39,6 +39,7 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
         let llm: String?
         let model: String?
         let effort: String?
+        var fastMode = false
     }
 
     /// A composer upload (`ComposerStaging`). The path proves the bytes never
@@ -119,10 +120,10 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
     private var searchResults: [String: ChatSearchResults] = [:]
     private var searchError: Error?
     private var approvalError: Error?
-    private var sessionModelPin = SessionModelPin(llm: nil, model: nil, effort: nil)
+    private var sessionModelPin = SessionModelPin(llm: nil, model: nil, effort: nil, fastMode: false)
     private var sessionModelError: Error?
     private var sessionModelStallMs: Int = 0
-    private var setModelError: Error?
+    private var setModelError: (error: Error, after: Int)?
     private var llmCatalog: LlmModelCatalog?
 
     /// The baseline answer to a sync: no rows, no cursor. Enough to unwind the
@@ -274,14 +275,18 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
     func failSearch(with error: Error) { lock.withLock { searchError = error } }
 
     /// The session meta's pin answer for `chatSessionModel`.
-    func answerSessionModel(llm: String?, model: String? = nil, effort: String? = nil) {
-        lock.withLock { sessionModelPin = SessionModelPin(llm: llm, model: model, effort: effort) }
+    func answerSessionModel(llm: String?, model: String? = nil, effort: String? = nil, fastMode: Bool = false) {
+        lock.withLock {
+            sessionModelPin = SessionModelPin(llm: llm, model: model, effort: effort, fastMode: fastMode)
+        }
     }
     func failSessionModel(with error: Error) { lock.withLock { sessionModelError = error } }
     /// Hold each `chatSessionModel` answer back — for the race tests where a
     /// pin read must still be in flight when a selection lands.
     func stallSessionModel(ms: Int) { lock.withLock { sessionModelStallMs = ms } }
-    func failSetModel(with error: Error) { lock.withLock { setModelError = error } }
+    func failSetModel(with error: Error, after successfulWrites: Int = 0) {
+        lock.withLock { setModelError = (error, modelSets.count + successfulWrites) }
+    }
     func answerModelCatalog(_ catalog: LlmModelCatalog) { lock.withLock { llmCatalog = catalog } }
 
     /// Push a frame into the session's live sink, exactly as the core's pump
@@ -485,14 +490,14 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
         return try outcome.get()
     }
 
-    func chatSetSessionModel(sessionId: String, llm: String?, model: String?, effort: String?)
-        async throws
-    {
+    func chatSetSessionModel(sessionId: String, pin: SessionModelPin) async throws {
         let error: Error? = lock.withLock {
             modelSets.append(
-                SetModelCall(sessionId: sessionId, llm: llm, model: model, effort: effort))
-            if setModelError == nil { callOrder.append("setModel") }
-            return setModelError
+                SetModelCall(sessionId: sessionId, llm: pin.llm, model: pin.model, effort: pin.effort,
+                             fastMode: pin.fastMode))
+            if let failure = setModelError, modelSets.count > failure.after { return failure.error }
+            callOrder.append("setModel")
+            return nil
         }
         if let error { throw error }
     }

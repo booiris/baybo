@@ -121,7 +121,11 @@ async fn read_json(resp: axum::response::Response) -> (StatusCode, Value) {
 
 #[tokio::test]
 async fn list_models_returns_default_and_effective_fields() {
-    let (router, _dir, _path) = router_with_seed_config(seed_two_entries()).await;
+    let mut config = seed_two_entries();
+    config
+        .llm
+        .push(entry("chatgpt", "openai-subscription", "gpt-5"));
+    let (router, _dir, _path) = router_with_seed_config(config).await;
     let req = auth(
         Request::builder()
             .method("GET")
@@ -133,7 +137,10 @@ async fn list_models_returns_default_and_effective_fields() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["default_name"], "primary");
     let items = body["items"].as_array().expect("items array");
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["supports_fast_mode"], false);
+    assert_eq!(items[1]["supports_fast_mode"], false);
+    assert_eq!(items[2]["supports_fast_mode"], true);
 
     let primary = &items[0];
     assert_eq!(primary["name"], "primary");

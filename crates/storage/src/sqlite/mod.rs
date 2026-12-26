@@ -197,7 +197,11 @@ fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> anyhow:
 /// Keep the migration runner even when the list is empty. A future additive
 /// change belongs both in the table's `CREATE` statement (fresh databases) and
 /// here (databases created from this baseline).
-const ADD_COLUMNS: &[AddColumn] = &[];
+const ADD_COLUMNS: &[AddColumn] = &[AddColumn {
+    table: "sessions",
+    column: "fast_mode",
+    definition: "INTEGER NOT NULL DEFAULT 0",
+}];
 
 /// Pool of sqlite connections.
 ///
@@ -591,6 +595,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     last_llm              TEXT,
                     last_model            TEXT,
                     last_effort           TEXT,
+                    fast_mode             INTEGER NOT NULL DEFAULT 0,
                     pinned                INTEGER NOT NULL DEFAULT 0,
                     archived              INTEGER NOT NULL DEFAULT 0,
                     folder_id             TEXT,

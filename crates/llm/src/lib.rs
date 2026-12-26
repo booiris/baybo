@@ -973,14 +973,12 @@ pub struct ChatRequest {
     pub messages: Vec<baybo_model::ChatMessage>,
     pub temperature: Option<f32>,
     pub tools: Vec<ToolDefinitionForLlm>,
-    /// Per-request reasoning-effort override
-    /// (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`). Consumed only by
-    /// the `openai-subscription` provider (others ignore it); `None` falls
-    /// back to the client's construction-time effort. The agent loop sets
-    /// this from the session's `last_model`-adjacent `last_effort` pin so the
-    /// chat header's thinking level is PER-SESSION, not a global entry edit.
+    /// Per-request override of the entry's configured reasoning effort.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Request Fast mode for this call on supported providers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast_mode: bool,
     #[serde(default)]
     pub tool_choice: ToolChoice,
     /// Provider cache bucket. Billed calls default it to the session id; probes
@@ -1261,6 +1259,7 @@ pub(crate) enum ReasoningWire {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ProviderCallExtras<'a> {
+    pub fast_mode: bool,
     pub effort: Option<&'a str>,
     pub prompt_cache_key: Option<&'a str>,
 }
@@ -1752,10 +1751,7 @@ impl LlmClient {
         // Providers that build their own body take the level directly,
         // already translated into their dialect.
         let native_effort = self.wire_effort(request.reasoning_effort.as_deref());
-        let extras = ProviderCallExtras {
-            effort: native_effort.as_deref(),
-            prompt_cache_key: request.prompt_cache_key.as_deref(),
-        };
+        let extras = self.call_extras(request, native_effort.as_deref());
         let response = self
             .model
             .completion(rig_request, extras)
@@ -1786,10 +1782,7 @@ impl LlmClient {
         let rig_request = self.build_completion_request(request).await;
 
         let native_effort = self.wire_effort(request.reasoning_effort.as_deref());
-        let extras = ProviderCallExtras {
-            effort: native_effort.as_deref(),
-            prompt_cache_key: request.prompt_cache_key.as_deref(),
-        };
+        let extras = self.call_extras(request, native_effort.as_deref());
         let stream = self
             .model
             .stream(rig_request, extras)
@@ -1797,6 +1790,19 @@ impl LlmClient {
             .map_err(rig_completion_to_error)?;
 
         Ok(stream)
+    }
+
+    fn call_extras<'a>(
+        &self,
+        request: &'a ChatRequest,
+        effort: Option<&'a str>,
+    ) -> ProviderCallExtras<'a> {
+        ProviderCallExtras {
+            fast_mode: request.fast_mode
+                && providers::supports_fast_mode(&self.model_info.provider),
+            effort,
+            prompt_cache_key: request.prompt_cache_key.as_deref(),
+        }
     }
 
     /// Build a rig `CompletionRequest` from our `ChatRequest`.
