@@ -309,6 +309,45 @@ struct InterjectionQueueTests {
         #expect(script.components(separatedBy: "baybo.userSent(").count - 1 == (deferred ? 2 : 1))
     }
 
+    @Test(arguments: [false, true])
+    func leaveImmediatelyAfterSteeringDuringBash(overflow: Bool) async throws {
+        try await start()
+        let bridge = TranscriptBridge(store: store)
+        frame(#"{"kind":"tool_started","call_id":"a","tool":"Bash","message_ordinal":1}"#)
+        enqueue("again")
+        enqueue("again")
+        enqueue("next")
+        let ids = queue.items.map(\.id)
+        store.fireQueued(ids[0])
+        store.fireQueued(ids[1])
+        store.leaveChat()
+        bridge.detachCurrent(store)
+        try #require(await waitUntil { client.sentMessages.count == 2 })
+        #expect(client.sentMessages.map(\.msgId) == Array(ids.prefix(2)))
+        for id in ids.prefix(2) {
+            frame(#"{"kind":"message","role":"user","platform_msg_id":"\#(id)","content":"again"}"#)
+        }
+        if overflow {
+            for _ in 0...ChatStore.maxBufferedFrames {
+                frame(#"{"kind":"reasoning","text":"working"}"#)
+            }
+        }
+        frame(#"{"kind":"tool_completed","call_id":"a","status":"ok","result_ordinal":2}"#)
+        frame(#"{"kind":"turn_state","active":false}"#)
+        #expect(queue.items.map(\.id) == [ids[2]])
+        let reply = #"{"kind":"message","role":"assistant","content":"done","ordinal":5}"#
+        frame(reply)
+        frame(reply)
+        bridge.retarget(to: store)
+        try #require(await waitUntil { client.sentMessages.count == 3 })
+        #expect(client.sentMessages.map(\.msgId) == ids)
+        #expect(queue.count == 0)
+        #expect(bridge.pending.contains { $0.contains("baybo.requestSync(") } == overflow)
+        let surface = FakeTranscriptSurface()
+        store.replayUnconfirmedSends(to: surface)
+        #expect(surface.seeded.map(\.msgId) == ids)
+    }
+
     @Test func manualInterjectionKeepsTheTurnAndAttachments() async throws {
         try await start()
         enqueue("first")

@@ -128,13 +128,20 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
             // the index there would blank it with nothing left to re-post it.
             let sameSession = shownSessionId == newStore.sessionId
             if let old = store {
-                call("flushPersist", "")
+                if ready { call("flushPersist", "") }
                 old.detachBridge(self)
             }
             store = newStore
             positionedComposerAnchor = nil
             if !sameSession { contentVisible = false }
-            deliverInit()
+            if ready {
+                deliverInit()
+            } else {
+                // ready initializes the current target before draining pending.
+                // A send queued for the previous target must never follow it.
+                if !sameSession { pending.removeAll() }
+                shownSessionId = newStore.sessionId
+            }
             newStore.attachBridge(self)
             lastBottomInset = Int.min
             pushBottomInset()
@@ -334,15 +341,18 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
         call("requestSync", "")
     }
 
-    func userSent(msgId: String, text: String, attachments: [AttachmentRef]) {
-        userSent(msgId: msgId, text: text, attachments: attachments, automatic: false)
+    func replayUserSend(msgId: String, text: String, attachments: [AttachmentRef]) {
+        userSent(msgId: msgId, text: text, attachments: attachments, replay: true)
     }
 
-    func userSent(msgId: String, text: String, attachments: [AttachmentRef], automatic: Bool) {
+    func userSent(
+        msgId: String, text: String, attachments: [AttachmentRef], automatic: Bool = false, replay: Bool = false
+    ) {
         // The previous document's bottom is no longer a keyboard animation target.
         keyboardMotion?.reset()
         let payload: [String: Any] = [
             "automatic": automatic,
+            "replay": replay,
             "msgId": msgId,
             "text": text,
             "attachments": attachments.map { ref in
@@ -478,7 +488,7 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
         call("setBottomInset", "\(px),\(jsonLiteral(store.sessionId))")
     }
 
-    private var bottomInset: Int? {
+    var bottomInset: Int? {
         guard hasComposer else { return 0 }
         guard let store, let composerTop = composerTops[ObjectIdentifier(store)],
             let window = webView?.window
@@ -745,6 +755,7 @@ extension TranscriptBridge: WKScriptMessageHandler {
     }
 
     private func handle(type: String, body: [String: Any]) {
+        if type != "persist", let target = body["targetId"] as? String, target != store?.sessionId { return }
         if let store, WebMediaDispatch.handle(type: type, body: body, target: store) { return }
         switch type {
         case "ready":

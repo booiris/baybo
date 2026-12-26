@@ -31,7 +31,7 @@ final class FakeTranscriptSurface: TranscriptSurface {
     /// mounted), so this records the ask, not the outcome.
     private(set) var rebuildAsks: [String] = []
 
-    func userSent(msgId: String, text: String, attachments: [AttachmentRef]) {
+    func replayUserSend(msgId: String, text: String, attachments: [AttachmentRef]) {
         seeded.append(Seeded(msgId: msgId, text: text, attachments: attachments))
     }
 

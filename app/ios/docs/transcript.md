@@ -388,13 +388,19 @@ the next send's window. Only a live completion can advance the
 A user echo confirms delivery before the actor decides which turn can take
 the message. A mid-turn send stays visible below the ongoing work and streamed
 reply until its placement is known. Reasoning and tool events keep updating
-the same work block. When the reply lands, one newest-page sync places
-interjections by platform message ID and durable ordinal. A difference from
-the reply's ordinal would skip all the messages that made the last tool
-boundary. Messages that missed it stay together after the reply. The sync
-keeps older loaded history and the relative order of newer live rows, including
-sends whose echoes have no ordinal yet. Later tool results and approval
-decisions locate the original step by ID across intervening bubbles.
+the same work block. The first tool start after a send requests a newest
+page, so a second long Bash call can appear below the interjection while
+the agent is still working. The final reply requests placement again for
+sends that may have missed the last tool boundary. The mirror carries
+`placementPending` until the page arrives. A difference from the reply's
+ordinal would skip the messages the agent already accepted.
+
+The gateway's subscription can cover several work cards. Each durable
+user ordinal separates the preceding tool batch and its narration from
+later work. The client matches sends by platform message ID and tools by
+their declaring ordinal and call ID. This also repairs repeated work in
+older mirrors. The text itself may legitimately repeat. Messages that
+missed the boundary stay together after the reply.
 
 A native `chat_deferred` frame replaces the temporary dimmed bubbles below the
 streaming answer. They are scoped to the mounted session and kept separate

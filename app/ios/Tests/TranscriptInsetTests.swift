@@ -178,12 +178,11 @@ struct TranscriptInsetTests {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
         window.addSubview(host.webView)
         host.bridge.setComposerTop(500, for: old)
-        let sentBeforeRetarget = insets(host)
+        #expect(!insets(host).isEmpty)
 
         host.bridge.retarget(to: next)
-        #expect(host.bridge.pending.last { $0.contains("baybo.init(") }?
-            .contains("\"bottomInset\":null") == true)
-        #expect(insets(host) == sentBeforeRetarget)
+        #expect(host.bridge.bottomInset == nil)
+        #expect(insets(host).isEmpty)
 
         host.bridge.setComposerTop(680, for: next)
         #expect(insets(host).last == "window.baybo && window.baybo.setBottomInset(120,\"next-session\");")
@@ -206,8 +205,7 @@ struct TranscriptInsetTests {
         #expect(insets(host).last == "window.baybo && window.baybo.setBottomInset(300,\"inset-test\");")
 
         host.bridge.retarget(to: next)
-        #expect(host.bridge.pending.last { $0.contains("baybo.init(") }?
-            .contains("\"bottomInset\":120") == true)
+        #expect(host.bridge.bottomInset == 120)
         #expect(insets(host).last == "window.baybo && window.baybo.setBottomInset(120,\"next-session\");")
     }
 
@@ -222,8 +220,7 @@ struct TranscriptInsetTests {
         host.bridge.detachCurrent(old)
         host.bridge.retarget(to: next)
         host.bridge.retarget(to: old)
-        #expect(host.bridge.pending.last { $0.contains("baybo.init(") }?
-            .contains("\"bottomInset\":null") == true)
+        #expect(host.bridge.bottomInset == nil)
     }
 
     @Test func readOnlyHostHasAResolvedZeroInsetBeforeAttachment() {

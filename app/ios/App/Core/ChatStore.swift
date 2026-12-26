@@ -41,7 +41,7 @@ final class BlobProgressForwarder: BlobProgress, @unchecked Sendable {
 /// pinning without standing up a `WKWebView`.
 @MainActor
 protocol TranscriptSurface: AnyObject {
-    func userSent(msgId: String, text: String, attachments: [AttachmentRef])
+    func replayUserSend(msgId: String, text: String, attachments: [AttachmentRef])
     func sendFailed(_ msgId: String)
     /// The return leg of `userSent`: this outbox no longer owes that send. The
     /// webview keeps the ids it was handed so its REPLACE-overlay knows which
@@ -401,6 +401,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// A sync failed while no page was attached; the next `attachBridge`
     /// re-runs the pull in its place.
     private var syncReplyOwed = false
+    private var syncTask: Task<Void, Never>?
 
     convenience init(sessionId: String, client: any BayboClientProtocol = Baybo.client) {
         self.init(
@@ -586,6 +587,8 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     }
 
     private func retireSessionTasks() {
+        syncTask?.cancel()
+        syncTask = nil
         startTimeout?.cancel()
         startTimeout = nil
         composerDraft?.retire()
@@ -745,7 +748,7 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// bubble takes this as a no-op and only a thread missing it gains one.
     func replayUnconfirmedSends(to transcript: any TranscriptSurface) {
         for entry in unconfirmedSends() where entry.state != .parked {
-            transcript.userSent(
+            transcript.replayUserSend(
                 msgId: entry.platformMsgId, text: entry.text,
                 attachments: entry.attachments.map(Self.toAttachmentRef))
             if entry.state == .failed { transcript.sendFailed(entry.platformMsgId) }
@@ -1455,6 +1458,9 @@ final class ChatStore: ObservableObject, TranscriptTarget {
     /// active leg, reconciles the outbox against the returned rows, then pushes
     /// the `sync_page` frame back for the webview to apply.
     func requestSync(sinceOrdinal: Int64?, limit: UInt32) {
+        // A remount or reconnect can start a new pull while UniFFI is
+        // still completing the old one. Only the new page owns the reply.
+        syncTask?.cancel()
         guard hasRemoteSession else {
             #if DEBUG
                 // A demo fixture pushes a canned turn into this very draft, and
@@ -1489,13 +1495,15 @@ final class ChatStore: ObservableObject, TranscriptTarget {
             ])
             return
         }
-        Task {
+        syncTask = Task {
             do {
                 let frame = try await client.chatFetchSync(
                     sessionId: sessionId, sinceOrdinal: sinceOrdinal, limit: limit)
+                guard !Task.isCancelled else { return }
                 pushFrame(frame)
                 retractResyncNotice()
             } catch {
+                guard !Task.isCancelled else { return }
                 NSLog("baybo: sync: %@", bayboErrorText(error))
                 // Unwind the webview's in-flight sync guard so the next trigger
                 // retries; the durable record is intact server-side. With no

@@ -305,6 +305,12 @@ narrower window welds them below the newest answer — the same corruption, one
 door along. `applySyncPage` also retires on a page carrying the
 `platform_msg_id`, which is belt to the bridge call's braces.
 
+On re-entry a buffered reply can arrive before the outbox replays the
+corresponding send. Native tags these `userSent` calls with `replay`. If the
+row is missing from the mirror and the page already has a cursor, the
+transcript requests a newest page to recover the send's position. Several
+replays share one request. A replay leaves the reader's scroll position alone.
+
 ### Resuming a conversation across questions
 
 An `AskUser` question can outlive the execution that raised it. Answering it
@@ -432,9 +438,14 @@ filtering.
 React tree; opening a DIFFERENT session remounts `<Transcript key={sessionId}>`
 from that session's `restoredState`, then its mount effect runs one sync. A
 jetsam silently reloads → `ready` re-fires → re-mounts and re-syncs.
-Cross-session safety rests on `app/ios/web/src/bridge.ts` clearing
-`buffer`/`blobPending`/`pendingPersist` on `init` and `persist` writes being
-session-tagged.
+If the target changes before `ready`, native drops the previous target's
+queued calls. The ready handler initializes the current target and replays
+its outbox. The web bridge clears `buffer`, `blobPending` and `pendingPersist`
+on a cross-session `init`. The mounted tree tags outgoing requests with its
+own session ID until it unmounts. Native accepts a late mirror flush for
+that original session and ignores requests aimed at a different chat.
+Each new pull cancels the previous one in `ChatStore`. The callback checks
+for cancellation after returning from UniFFI, including on failure.
 
 ## Transcript mirror retention (do NOT re-add a sweeper)
 

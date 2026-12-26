@@ -109,6 +109,8 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
     private var sendAfterConnectStallMs: Int = 0
     private var createSessionError: Error?
     private var syncOutcome: Result<String, Error> = .success(FakeBayboClient.emptySyncFrame)
+    private var holdNextSync = false
+    private var parkedSync: CheckedContinuation<String, Error>?
     private var lookupResults: [String: MessageLookup] = [:]
     private var lookupError: Error?
     private var subagentList = ChatSubagentList(items: [], hasMoreOlder: false)
@@ -254,6 +256,16 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
 
     func failSync(with error: Error) { lock.withLock { syncOutcome = .failure(error) } }
 
+    func holdSync() { lock.withLock { holdNextSync = true } }
+    var syncIsParked: Bool { lock.withLock { parkedSync != nil } }
+    func finishHeldSync(_ result: Result<String, Error>) {
+        let waiter = lock.withLock {
+            defer { parkedSync = nil }
+            return parkedSync
+        }
+        waiter?.resume(with: result)
+    }
+
     /// The durability point lookup's answer for one key. An unstubbed key
     /// answers `found: false` — provably absent, which is what resumes the retry
     /// machine.
@@ -367,7 +379,16 @@ final class FakeBayboClient: BayboClientProtocol, @unchecked Sendable {
     func chatFetchSync(sessionId: String, sinceOrdinal: Int64?, limit: UInt32) async throws
         -> String
     {
-        try lock.withLock { syncOutcome }.get()
+        try await withCheckedThrowingContinuation { continuation in
+            lock.withLock {
+                if holdNextSync {
+                    holdNextSync = false
+                    parkedSync = continuation
+                } else {
+                    continuation.resume(with: syncOutcome)
+                }
+            }
+        }
     }
 
     func chatLookupMessage(sessionId: String, platformMsgId: String) async throws -> MessageLookup {
