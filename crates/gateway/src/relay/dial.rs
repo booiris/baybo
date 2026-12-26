@@ -199,36 +199,46 @@ impl RelayDialer {
     /// disables the relay without stopping the rest of the gateway.
     pub fn new(configured: Option<ProxySettings>) -> Self {
         let proxy = configured.or_else(|| ProxySettings::from_env(|k| std::env::var(k).ok()));
-        Self::build(proxy, Vec::new())
+        Self::build(proxy, std::convert::identity)
     }
 
     /// A dialer that always connects directly and ignores the environment.
     #[cfg(any(test, feature = "test-support"))]
     pub fn direct() -> Self {
-        Self::build(None, Vec::new())
+        Self::build(None, std::convert::identity)
     }
 
-    /// A dialer with an explicit proxy (no env) that also trusts `extra_roots`
-    /// on top of the system store.
-    #[cfg(test)]
-    fn with_roots(proxy: Option<ProxySettings>, extra_roots: Vec<reqwest::Certificate>) -> Self {
-        Self::build(proxy, extra_roots)
-    }
-
-    fn build(proxy: Option<ProxySettings>, extra_roots: Vec<reqwest::Certificate>) -> Self {
+    fn build(
+        proxy: Option<ProxySettings>,
+        configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Self {
         let egress = Egress::of(proxy.as_ref());
-        let client = match proxy.as_ref().map(ProxySettings::to_proxy) {
+        let client = match baybo_security::http::client_builder(proxy.as_ref()) {
             // reqwest's own message for a bad proxy URL embeds the raw URL,
             // credentials included, so it is never rendered.
-            Some(Err(_)) => Err(format!(
+            Err(_) => Err(format!(
                 "invalid proxy url {}",
                 proxy
                     .as_ref()
                     .map(ProxySettings::display_url)
                     .unwrap_or_default()
             )),
-            _ => build_client(proxy.as_ref(), extra_roots)
-                .map_err(|e| egress.scrub(error_chain(&e.without_url()))),
+            Ok(builder) => {
+                // The env was already consulted by RelayDialer::new.
+                let builder = if proxy.is_none() {
+                    builder.no_proxy()
+                } else {
+                    builder
+                };
+                configure(builder)
+                    // The upgrade is HTTP/1.1-only; ALPN must not negotiate h2.
+                    .http1_only()
+                    .connect_timeout(RELAY_CONNECT_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .pool_max_idle_per_host(0)
+                    .build()
+                    .map_err(|e| egress.scrub(error_chain(&e.without_url())))
+            }
         };
         Self {
             inner: Arc::new(DialerInner { client, egress }),
@@ -340,26 +350,6 @@ impl RelayDialer {
     }
 }
 
-fn build_client(
-    proxy: Option<&ProxySettings>,
-    extra_roots: Vec<reqwest::Certificate>,
-) -> reqwest::Result<reqwest::Client> {
-    let builder = match proxy {
-        Some(p) => baybo_security::http::client_builder(Some(p))?,
-        // The env was already consulted by `RelayDialer::new`; don't let reqwest
-        // pick up a different variable on its own.
-        None => baybo_security::http::client_builder(None)?.no_proxy(),
-    };
-    builder
-        // The upgrade is HTTP/1.1-only; ALPN must not negotiate h2.
-        .http1_only()
-        .connect_timeout(RELAY_CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(0)
-        .tls_certs_merge(extra_roots)
-        .build()
-}
-
 /// Map a `ws://` / `wss://` URL to the `http://` / `https://` form reqwest dials.
 /// Errors never echo the URL: its path carries the relay leg key.
 fn http_target(url: &str) -> Result<Url, RelayDialError> {
@@ -436,21 +426,31 @@ mod tests {
     use super::*;
     use futures::{SinkExt, StreamExt};
     use parking_lot::Mutex;
+    use std::net::Ipv4Addr;
+    use std::time::SystemTime;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsAcceptor;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::handshake::server::{
         Callback, ErrorResponse, Request, Response,
     };
 
-    const TEST_CA: &[u8] = include_bytes!("testdata/test-ca.pem");
-    const LEAF_CERT: &[u8] = include_bytes!("testdata/relay-test-cert.pem");
-    const LEAF_KEY: &[u8] = include_bytes!("testdata/relay-test-key.pem");
+    const RELAY_HOST: &str = "relay.test";
+    const LAN_HOST: &str = "lan.test";
     const API_KEY: &str = "inst-A";
     const PROXY_PASSWORD: &str = "s3cret";
 
-    fn test_ca() -> Vec<reqwest::Certificate> {
-        vec![reqwest::Certificate::from_pem(TEST_CA).unwrap()]
+    fn trusted_dialer(proxy: Option<ProxySettings>, ca: reqwest::Certificate) -> RelayDialer {
+        RelayDialer::build(proxy, |builder| builder.tls_certs_merge([ca]))
+    }
+
+    // Keep the URL outside the always-direct list without requiring a loopback
+    // alias. Only the LAN tests have local DNS; relay.test stays proxy-only.
+    fn lan_dialer(proxy: Option<ProxySettings>) -> RelayDialer {
+        RelayDialer::build(proxy, |builder| {
+            builder.resolve(LAN_HOST, (Ipv4Addr::LOCALHOST, 0).into())
+        })
     }
 
     fn proxy(url: String) -> Option<ProxySettings> {
@@ -467,47 +467,67 @@ mod tests {
         })
     }
 
-    /// A WS echo server on a loopback alias outside the always-direct list, so
-    /// it stands in for a LAN relay the proxy matcher doesn't exempt.
-    const LAN_HOST: &str = "127.0.0.2";
-
     /// A port nothing listens on.
     async fn dead_port() -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         l.local_addr().unwrap().port()
     }
 
-    fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
-        use rustls::pki_types::pem::PemObject;
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        let certs = CertificateDer::pem_slice_iter(LEAF_CERT)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let key = PrivateKeyDer::from_pem_slice(LEAF_KEY).unwrap();
+    async fn wss_server() -> (u16, SeenHeaders, reqwest::Certificate) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose,
+        };
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+
+        // macOS rejects long-lived server certificates, even with a test root.
+        let now = SystemTime::now();
+        let margin = Duration::from_hours(24);
+        let mut root = CertificateParams::default();
+        root.distinguished_name
+            .push(DnType::CommonName, "baybo relay-dial test CA");
+        root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        root.not_before = (now - margin).into();
+        root.not_after = (now + margin).into();
+        let root_key = KeyPair::generate().unwrap();
+        let ca = root.self_signed(&root_key).unwrap();
+
+        let mut leaf = CertificateParams::new(vec![RELAY_HOST.to_owned()]).unwrap();
+        leaf.distinguished_name.push(DnType::CommonName, RELAY_HOST);
+        leaf.not_before = ca.params().not_before;
+        leaf.not_after = ca.params().not_after;
+        leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        leaf.use_authority_key_identifier_extension = true;
+        let key = KeyPair::generate().unwrap();
+        let cert = leaf.signed_by(&key, &ca, &root_key).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(certs, key)
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
         .unwrap();
-        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+        let (port, seen) = ws_server(Some(TlsAcceptor::from(Arc::new(config)))).await;
+        (
+            port,
+            seen,
+            reqwest::Certificate::from_der(ca.der()).unwrap(),
+        )
     }
 
     /// Request headers the WS server saw, one entry per upgrade.
     type SeenHeaders = Arc<Mutex<Vec<reqwest::header::HeaderMap>>>;
 
-    /// A WS echo server on loopback, TLS (`relay.test` cert) when `tls`.
-    async fn ws_server(tls: bool) -> (u16, SeenHeaders) {
-        ws_server_on("127.0.0.1", tls).await
-    }
-
-    async fn ws_server_on(host: &str, tls: bool) -> (u16, SeenHeaders) {
-        let listener = TcpListener::bind((host, 0)).await.unwrap();
+    async fn ws_server(acceptor: Option<TlsAcceptor>) -> (u16, SeenHeaders) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = SeenHeaders::default();
-        let acceptor = tls.then(tls_acceptor);
         let seen_in = Arc::clone(&seen);
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
@@ -663,7 +683,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_ws_dial_presents_the_admission_key() {
-        let (port, seen) = ws_server(false).await;
+        let (port, seen) = ws_server(None).await;
         let mut ws = RelayDialer::direct()
             .dial(&format!("ws://127.0.0.1:{port}/control"), API_KEY)
             .await
@@ -677,17 +697,17 @@ mod tests {
     /// proxy, TLS verified against a CA the Mozilla bundle doesn't carry.
     #[tokio::test]
     async fn wss_tunnels_through_http_connect_with_remote_resolution() {
-        let (relay_port, seen) = ws_server(true).await;
+        let (relay_port, seen, ca) = wss_server().await;
         let (proxy_port, heads) = connect_proxy().await;
-        let dialer = RelayDialer::with_roots(
+        let dialer = trusted_dialer(
             proxy(format!(
                 "http://alice:{PROXY_PASSWORD}@127.0.0.1:{proxy_port}"
             )),
-            test_ca(),
+            ca,
         );
         let mut ws = dialer
             .dial(
-                &format!("wss://relay.test:{relay_port}/content/host/k"),
+                &format!("wss://{RELAY_HOST}:{relay_port}/content/host/k"),
                 API_KEY,
             )
             .await
@@ -696,7 +716,7 @@ mod tests {
 
         let head = heads.lock()[0].clone();
         assert!(
-            head.starts_with(&format!("CONNECT relay.test:{relay_port} ")),
+            head.starts_with(&format!("CONNECT {RELAY_HOST}:{relay_port} ")),
             "proxy must resolve the relay host: {head}"
         );
         assert!(
@@ -711,28 +731,24 @@ mod tests {
 
     #[tokio::test]
     async fn wss_tunnels_through_socks5h_with_remote_resolution() {
-        let (relay_port, _) = ws_server(true).await;
+        let (relay_port, _, ca) = wss_server().await;
         let (proxy_port, seen) = socks5_proxy().await;
-        let dialer = RelayDialer::with_roots(
-            proxy(format!("socks5h://127.0.0.1:{proxy_port}")),
-            test_ca(),
-        );
+        let dialer = trusted_dialer(proxy(format!("socks5h://127.0.0.1:{proxy_port}")), ca);
         let mut ws = dialer
-            .dial(&format!("wss://relay.test:{relay_port}/control"), API_KEY)
+            .dial(&format!("wss://{RELAY_HOST}:{relay_port}/control"), API_KEY)
             .await
             .expect("dial through socks5h");
         assert_echo(&mut ws).await;
-        assert_eq!(seen.lock()[0], (3, "relay.test".to_string()));
+        assert_eq!(seen.lock()[0], (3, RELAY_HOST.to_string()));
     }
 
     #[tokio::test]
     async fn untrusted_chain_is_rejected() {
-        let (relay_port, seen) = ws_server(true).await;
+        let (relay_port, seen, _) = wss_server().await;
         let (proxy_port, _) = connect_proxy().await;
-        let dialer =
-            RelayDialer::with_roots(proxy(format!("http://127.0.0.1:{proxy_port}")), Vec::new());
+        let dialer = RelayDialer::new(proxy(format!("http://127.0.0.1:{proxy_port}")));
         let err = dialer
-            .dial(&format!("wss://relay.test:{relay_port}/control"), API_KEY)
+            .dial(&format!("wss://{RELAY_HOST}:{relay_port}/control"), API_KEY)
             .await
             .expect_err("test CA is not in the system store");
         let text = err.to_string();
@@ -746,26 +762,30 @@ mod tests {
 
     #[tokio::test]
     async fn certificate_for_another_host_is_rejected() {
-        let (relay_port, _) = ws_server(true).await;
+        let (relay_port, seen, ca) = wss_server().await;
         let (proxy_port, _) = connect_proxy().await;
-        let dialer =
-            RelayDialer::with_roots(proxy(format!("http://127.0.0.1:{proxy_port}")), test_ca());
+        let dialer = trusted_dialer(proxy(format!("http://127.0.0.1:{proxy_port}")), ca);
         let err = dialer
             .dial(&format!("wss://other.test:{relay_port}/control"), API_KEY)
             .await
             .expect_err("cert names relay.test only");
-        assert!(err.to_string().contains("not valid for name"), "{err}");
+        let RelayDialError::Connect { reason, .. } = &err else {
+            panic!("expected a connect error, got {err}");
+        };
+        // Platform verifiers can report NotValidForName without the name context.
+        assert!(
+            reason.contains("not valid for name") || reason.contains("NotValidForName"),
+            "{err}"
+        );
+        assert!(seen.lock().is_empty(), "no upgrade for a mismatched name");
     }
 
     #[tokio::test]
     async fn dead_proxy_fails_closed_without_leaking_credentials() {
         let proxy_port = dead_port().await;
-        let dialer = RelayDialer::with_roots(
-            proxy(format!(
-                "http://alice:{PROXY_PASSWORD}@127.0.0.1:{proxy_port}"
-            )),
-            test_ca(),
-        );
+        let dialer = RelayDialer::new(proxy(format!(
+            "http://alice:{PROXY_PASSWORD}@127.0.0.1:{proxy_port}"
+        )));
         let err = dialer
             .dial("wss://relay.test/control", API_KEY)
             .await
@@ -783,11 +803,8 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_relay_bypasses_the_proxy() {
-        let (port, _) = ws_server(false).await;
-        let dialer = RelayDialer::with_roots(
-            proxy(format!("http://127.0.0.1:{}", dead_port().await)),
-            Vec::new(),
-        );
+        let (port, _) = ws_server(None).await;
+        let dialer = RelayDialer::new(proxy(format!("http://127.0.0.1:{}", dead_port().await)));
         let mut ws = dialer
             .dial(&format!("ws://127.0.0.1:{port}/control"), API_KEY)
             .await
@@ -797,10 +814,7 @@ mod tests {
 
     #[tokio::test]
     async fn plain_ws_to_a_remote_relay_is_refused_while_proxied() {
-        let dialer = RelayDialer::with_roots(
-            proxy(format!("http://127.0.0.1:{}", dead_port().await)),
-            Vec::new(),
-        );
+        let dialer = RelayDialer::new(proxy(format!("http://127.0.0.1:{}", dead_port().await)));
         let err = dialer
             .dial("ws://relay.test/control", API_KEY)
             .await
@@ -809,7 +823,7 @@ mod tests {
         // A loopback alias outside the always-direct list would be proxied too,
         // so it is refused rather than forwarded with the keys in the clear.
         let err = dialer
-            .dial(&format!("ws://{LAN_HOST}:1/control"), API_KEY)
+            .dial("ws://127.0.0.2:1/control", API_KEY)
             .await
             .expect_err("127.0.0.2 is not exempt");
         assert!(matches!(err, RelayDialError::BadUrl(_)), "{err}");
@@ -817,11 +831,11 @@ mod tests {
 
     #[tokio::test]
     async fn plain_ws_relay_listed_in_no_proxy_goes_direct() {
-        let (port, _) = ws_server_on(LAN_HOST, false).await;
-        let dialer = RelayDialer::with_roots(
-            proxy_bypassing(format!("http://127.0.0.1:{}", dead_port().await), LAN_HOST),
-            Vec::new(),
-        );
+        let (port, _) = ws_server(None).await;
+        let dialer = lan_dialer(proxy_bypassing(
+            format!("http://127.0.0.1:{}", dead_port().await),
+            LAN_HOST,
+        ));
         let mut ws = dialer
             .dial(&format!("ws://{LAN_HOST}:{port}/control"), API_KEY)
             .await
@@ -831,27 +845,24 @@ mod tests {
 
     #[tokio::test]
     async fn plain_ws_tunnels_through_socks() {
-        let (relay_port, _) = ws_server_on(LAN_HOST, false).await;
+        let (relay_port, _) = ws_server(None).await;
         let (proxy_port, seen) = socks5_proxy().await;
-        let dialer = RelayDialer::with_roots(
-            proxy(format!("socks5://127.0.0.1:{proxy_port}")),
-            Vec::new(),
-        );
+        let dialer = lan_dialer(proxy(format!("socks5://127.0.0.1:{proxy_port}")));
         let mut ws = dialer
             .dial(&format!("ws://{LAN_HOST}:{relay_port}/control"), API_KEY)
             .await
             .expect("SOCKS tunnels plain http");
         assert_echo(&mut ws).await;
-        assert_eq!(seen.lock()[0], (1, LAN_HOST.to_string()));
+        assert_eq!(seen.lock()[0], (1, Ipv4Addr::LOCALHOST.to_string()));
     }
 
     #[tokio::test]
     async fn bypassed_target_errors_name_the_direct_route() {
         let port = dead_port().await;
-        let dialer = RelayDialer::with_roots(
-            proxy_bypassing(format!("http://127.0.0.1:{}", dead_port().await), LAN_HOST),
-            Vec::new(),
-        );
+        let dialer = lan_dialer(proxy_bypassing(
+            format!("http://127.0.0.1:{}", dead_port().await),
+            LAN_HOST,
+        ));
         let err = dialer
             .dial(&format!("wss://{LAN_HOST}:{port}/control"), API_KEY)
             .await
@@ -869,16 +880,13 @@ mod tests {
             // Schemeless: reqwest's own error would echo this verbatim.
             format!("alice:{PROXY_PASSWORD}@proxy.corp:99999"),
         ] {
-            let err = RelayDialer::with_roots(proxy(url), Vec::new())
+            let err = RelayDialer::new(proxy(url))
                 .ready()
                 .expect_err("unparseable proxy url");
             assert!(matches!(err, RelayDialError::Unavailable(_)), "{err}");
             assert!(!err.to_string().contains(PROXY_PASSWORD), "{err}");
         }
-        let dialer = RelayDialer::with_roots(
-            proxy(format!("http://alice:{PROXY_PASSWORD}@[bad")),
-            Vec::new(),
-        );
+        let dialer = RelayDialer::new(proxy(format!("http://alice:{PROXY_PASSWORD}@[bad")));
         let err = dialer
             .dial("wss://relay.test/control", API_KEY)
             .await

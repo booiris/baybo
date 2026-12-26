@@ -720,6 +720,7 @@ dependencies = [
  "parking_lot",
  "quinn",
  "rand 0.10.1",
+ "rcgen",
  "remote-host-admission",
  "remote-host-protocol",
  "remote-host-relay",

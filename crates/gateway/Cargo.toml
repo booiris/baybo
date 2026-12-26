@@ -149,6 +149,7 @@ tempfile = { workspace = true }
 # `connect` for the e2e harness's mock-app legs (plain ws:// only — no TLS roots).
 tokio-tungstenite = { workspace = true, features = ["connect"] }
 # TLS relay stub for the dialer's trust-root tests.
+rcgen = { workspace = true }
 tokio-rustls = { workspace = true }
 # Boot a real remote-host relay (C) in-process for the relay-content e2e harness,
 # so the spliced A<->C<->P path is proven across the workspace boundary.
