@@ -122,13 +122,15 @@ impl AgentSupervisor {
         let (sender, mailbox) = mailbox::channel(capacity);
         // Count the task before checking admission so shutdown also waits for
         // a spawn that has passed the check but has not started running yet.
+        let execution = crate::runtime::execution::ExecutionContext::caller();
         let task = self.tasks.track_future(crate::actor::runner::run_actor(
             actor,
             mailbox,
             self.recovery.clone(),
+            execution.clone(),
         ));
         if !self.root.is_cancelled() {
-            tokio::spawn(task);
+            execution.spawn(task);
         }
         sender
     }
@@ -665,6 +667,16 @@ async fn project_turn_state(
     response_tx: &mpsc::Sender<AgentOutput>,
     session_id: &SessionId,
 ) {
+    // A turn may precede its session row. Never guess an owner channel for
+    // an unbound turn, and apply the same isolation to inherited triggers.
+    let session = match sessions.lookup_for_chat(session_id).await {
+        Ok(Some(session)) => session,
+        Ok(None) | Err(baybo_session::SessionError::NotFound(_)) => return,
+        Err(error) => {
+            warn!(%session_id, %error, "turn-state projector: session lookup failed");
+            return;
+        }
+    };
     let started_at = match turn_lifecycle.active_turn_started_at(session_id).await {
         Ok(started_at) => started_at,
         Err(e) => {
@@ -672,17 +684,10 @@ async fn project_turn_state(
             return;
         }
     };
-    // TurnState is consumed only by the web dashboard; a session-row miss
-    // falls back to the reserved http channel so the frame still reaches
-    // web subscribers (every other surface drops it regardless).
-    let (channel, user_id) = match sessions.get(session_id).await {
-        Ok(Some(s)) => (s.channel, s.user.id),
-        _ => (baybo_model::ChannelType::owner(), String::new()),
-    };
     let out = AgentOutput {
         session_id: session_id.clone(),
-        user_id,
-        channel,
+        user_id: session.user.id,
+        channel: session.channel,
         event: AgentEvent::TurnState {
             active: started_at.is_some(),
             started_at,
@@ -707,6 +712,53 @@ mod tests {
             tokio_util::sync::CancellationToken::new(),
             TurnRecovery::in_memory(),
         )
+    }
+
+    #[tokio::test]
+    async fn turn_state_requires_a_chat_session_including_for_spawned_turns() {
+        let sessions = SessionManager::new(
+            Arc::new(MemorySessionStore::new()),
+            Arc::new(MemorySessionFolderStore::new()),
+        );
+        let turns = baybo_turn::TurnLifecycle::new(Arc::new(
+            baybo_turn::test_support::MemoryTurnStore::new(),
+        ));
+        let (tx, mut rx) = mpsc::channel(8);
+        let id = SessionId::from("legacy-root");
+        project_turn_state(&turns, &sessions, &tx, &id).await;
+        let root = sessions
+            .worker_root_with_agent(
+                &id,
+                baybo_model::WorkId::new(),
+                "owner",
+                ChannelType::owner(),
+                baybo_model::AgentProfileId::builtin(),
+            )
+            .await
+            .unwrap();
+        let child = sessions
+            .create_spawned_session(
+                root.user.clone(),
+                root.channel.clone(),
+                &root,
+                baybo_model::Lineage {
+                    parent_session_id: id.clone(),
+                    parent_turn_id: baybo_model::TurnId::new(),
+                    parent_span_id: None,
+                    kind: baybo_model::LineageKind::Subagent,
+                },
+            )
+            .await
+            .unwrap();
+        project_turn_state(&turns, &sessions, &tx, &root.id).await;
+        project_turn_state(&turns, &sessions, &tx, &child.id).await;
+        let chat = sessions
+            .create_session(root.user, root.channel)
+            .await
+            .unwrap();
+        project_turn_state(&turns, &sessions, &tx, &chat.id).await;
+        assert_eq!(rx.try_recv().unwrap().session_id, chat.id);
+        assert!(rx.is_empty());
     }
 
     #[test]

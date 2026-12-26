@@ -2,6 +2,7 @@
 
 mod decision;
 mod error;
+mod worker;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -9,18 +10,21 @@ use std::sync::Arc;
 use baybo_model::event_log::EventScope;
 use baybo_model::{AttemptId, EventId, SessionId, TurnId, WorkId};
 use baybo_store::project::IssueRunSettled;
-use baybo_store::work::{Commit, WorkChange, WorkInputAssigned, WorkRow, WorkStore};
+use baybo_store::work::{Commit, WorkChange, WorkRow, WorkStore};
 use baybo_turn::TurnIdle;
 use chrono::{DateTime, Utc};
 
 pub use baybo_store::work::{
-    Attempt, Decision, Deliverable, Failure, Grant, Question, WorkSpec, WorkState,
+    AgentGrant, Attempt, Decision, Deliverable, Failure, Grant, Question, WorkAccess, WorkSpec,
+    WorkState,
 };
-pub use decision::{Execution, Outcome, REPORT_VERSION, WorkerReport};
+pub use baybo_turn::{SuperAgentRunInput as ExecutionRequest, Verification};
+pub use decision::{Execution, Outcome, REPORT_VERSION, WorkerReport, authorized};
 pub use error::SuperAgentError;
+pub use worker::{OUTPUT_VERSION, WorkerOutput};
 
 use SuperAgentError as Error;
-use decision::{authorized, conclude};
+use decision::conclude;
 
 type Result<T> = std::result::Result<T, SuperAgentError>;
 const MAX_INPUTS: u64 = 64;
@@ -34,26 +38,6 @@ pub struct WorkSnapshot {
     pub consumed_seq: u64,
     pub remaining: u32,
     pub state: WorkState,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Verification {
-    pub question_id: AttemptId,
-    pub answer: WorkInputAssigned,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecutionRequest {
-    pub work_id: WorkId,
-    pub session_id: SessionId,
-    pub attempt: Attempt,
-    pub goal: EventId,
-    pub required: Deliverable,
-    pub grant: Grant,
-    pub call_limit: NonZeroU32,
-    /// Resolve before acting on the batch. This grants no permission to retry.
-    pub verification: Option<Verification>,
-    pub inputs: Vec<WorkInputAssigned>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +100,7 @@ impl SuperAgentManager {
         let goal = spec.goal;
         if self.store.load(&self.scope, id).await?.is_none() {
             if spec.attempt_limit == 0
+                || spec.grant.agent.as_ref().is_some_and(|a| !a.valid())
                 || spec.home.as_str().trim().is_empty()
                 || spec.grant.revision == 0
                 || spec.grant.expires_at <= now
@@ -139,9 +124,10 @@ impl SuperAgentManager {
                 input_seq: 1,
                 consumed_seq: 0,
                 spec: spec.clone(),
-                session_id: SessionId::with_prefix("super-agent-"),
+                session_id: SessionId::new_worker(),
                 remaining: spec.attempt_limit,
                 retries: 0,
+                effect_turn: None,
                 state: WorkState::Queued { retry_at: now },
             };
             if self
@@ -223,14 +209,18 @@ impl SuperAgentManager {
     }
 
     async fn request(&self, row: &WorkRow, attempt: Attempt) -> Result<ExecutionRequest> {
+        if attempt.after_seq != row.consumed_seq {
+            return Err(Error::InvalidRange);
+        }
+        self.frozen_request(row, attempt).await
+    }
+
+    async fn frozen_request(&self, row: &WorkRow, attempt: Attempt) -> Result<ExecutionRequest> {
         let count = attempt
             .through_seq
             .checked_sub(attempt.after_seq)
             .ok_or(Error::InvalidRange)?;
-        if !(1..=MAX_INPUTS).contains(&count)
-            || attempt.after_seq != row.consumed_seq
-            || attempt.through_seq > row.input_seq
-        {
+        if !(1..=MAX_INPUTS).contains(&count) || attempt.through_seq > row.input_seq {
             return Err(Error::InvalidRange);
         }
         let inputs = self.store.inputs(&self.scope, row.id, attempt).await?;
@@ -316,8 +306,8 @@ impl SuperAgentManager {
         current: &Grant,
         now: DateTime<Utc>,
     ) -> Result<ExecutionRequest> {
-        let row = self.row(id).await?;
-        if !matches!(row.state, WorkState::Running {active} if active == attempt) {
+        let (row, active) = self.running(id).await?;
+        if active != attempt {
             return Err(Error::StaleAttempt);
         }
         if !authorized(&row.spec.grant, current, now) {

@@ -98,6 +98,7 @@ async fn show(ctx: &CommandContext, id: &str) -> Result<CommandOutput> {
         .map_err(|e: baybo_turn::TurnError| CliError::Manager(format!("get turn: {e}")))?
         .ok_or_else(|| CliError::Manager(format!("turn {id} not found")))?;
 
+    let turn = turn.into_public();
     let value = json!({
         "id": turn.id.to_string(),
         "session": turn.session_id.to_string(),

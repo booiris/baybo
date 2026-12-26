@@ -12062,7 +12062,8 @@
           "user",
           "cron",
           "subagent",
-          "issue"
+          "issue",
+          "super_agent_work"
         ]
       },
       "SetAgentAvatarRequest": {
@@ -12630,6 +12631,7 @@
           "spawned",
           "subagent_notification",
           "issue_run",
+          "super_agent_run",
           "resume",
           "ask_settlement"
         ]
@@ -12641,7 +12643,8 @@
           "user",
           "cron",
           "spawned",
-          "issue"
+          "issue",
+          "super_agent_work"
         ]
       },
       "TurnStatus": {

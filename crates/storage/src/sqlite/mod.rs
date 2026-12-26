@@ -1407,6 +1407,20 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 CREATE INDEX IF NOT EXISTS idx_issue_events_feed
                     ON issue_events(project_id, created_at DESC);
 
+                CREATE TABLE IF NOT EXISTS work_agent_scopes (
+                    scope TEXT NOT NULL,
+                    work_id TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    profile TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    workspace TEXT NOT NULL,
+                    basis TEXT NOT NULL,
+                    access TEXT NOT NULL CHECK (access IN ('Inherit','ReadOnly','MaterialsOnly','Deny')),
+                    effect_turn TEXT,
+                    PRIMARY KEY (scope, work_id),
+                    FOREIGN KEY (scope, work_id) REFERENCES work_items(scope, work_id)
+                ) STRICT;
+
                 CREATE TABLE IF NOT EXISTS work_items (
                     scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
                     work_id TEXT NOT NULL,

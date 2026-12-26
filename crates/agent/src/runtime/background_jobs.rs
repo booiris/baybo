@@ -1,26 +1,23 @@
-//! Runtime side of background jobs: the [`BackgroundJobSink`] every
-//! background-capable tool hands its work to once it runs past its turn, and
-//! the escort that sees each job to its end and routes an
-//! [`AgentMessage::BackgroundJobFinished`] back to the parent session.
-//! Whether a turn may create background work at all is
-//! [`baybo_model::Session::can_host_background_jobs`]; the foreground window
-//! before a job gets here is [`baybo_tools::background::run`].
+//! Tools hand detached work to [`BackgroundJobSink`] through
+//! [`baybo_tools::background::run`] when the session
+//! [can host jobs](baybo_model::Session::can_host_background_jobs).
+//! The escort sends [`AgentMessage::BackgroundJobFinished`] to a parent
+//! actor or returns the result to the Worker for review in the same Turn.
 //!
-//! The escort uses the supervisor's in-flight registry for two things:
-//! pinning the parent against the idle reaper while the job runs, and `/stop`
-//! suppression — `/stop` / `JobStop` cancel the registered token and drain
-//! the entry, so the escort sees the job end and skips delivery (a
-//! user-stopped result must not surface). Process shutdown cancels the job
-//! too, and is never reported as a failure.
+//! The supervisor registry keeps parent actors live. Chat `/stop` and
+//! `JobStop` remove the entry and cancel its token to suppress delivery.
+//! A Worker escort also observes Work cancellation and waits for the job
+//! to exit. Process shutdown cancels jobs on both paths.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use baybo_model::PendingBackgroundResult;
 use baybo_session::SessionManager;
 use baybo_tools::background::{BackgroundJobSink, DetachedJob};
 use baybo_tools::{BackgroundJobControl, BackgroundJobInfo};
 use futures::FutureExt;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::actor::AgentMessage;
 use crate::actor::supervisor::{AgentSupervisor, InFlightJob};
@@ -57,18 +54,16 @@ impl BackgroundJobSink for BackgroundJobManager {
         // Registering and spawning the escort happen with no await between
         // them: `adopt` runs inside a tool call the agent loop may drop at any
         // await, and a registered job with no escort would never clear.
-        let session_manager = Arc::clone(&self.session_manager);
-        tokio::spawn(async move {
-            // A job going to the background is activity on the parent: it
-            // keeps the session's recency honest while nothing else is said.
-            if let Err(e) = session_manager.touch(&job.parent).await {
-                warn!(
-                    parent_session_id = %job.parent,
-                    error = %e,
-                    "background job: failed to touch parent session"
-                );
+        let execution = super::execution::ExecutionContext::caller();
+        let delivery = execution.job_delivery();
+        let sessions = self.session_manager.clone();
+        execution.spawn(async move {
+            if matches!(delivery, JobDelivery::Notify)
+                && let Err(error) = sessions.touch(&job.parent).await
+            {
+                warn!(parent_session_id = %job.parent, %error, "background job: failed to touch parent session");
             }
-            escort(sup, job).await;
+            escort(sup, job, delivery).await;
         });
     }
 }
@@ -94,12 +89,20 @@ impl BackgroundJobControl for BackgroundJobManager {
     }
 }
 
+pub(super) enum JobDelivery {
+    Notify,
+    InTurn {
+        cancel: tokio_util::sync::CancellationToken,
+        finish: Box<dyn FnOnce(Option<PendingBackgroundResult>) + Send>,
+    },
+}
+
 /// See the job to its end, then deliver its result to the parent — unless
 /// `/stop` / `JobStop` drained its in-flight entry, or the process is
 /// shutting down. The entry is cleared only AFTER delivery, so the reaper
 /// cannot tear the parent down between the job ending and its result
 /// reaching the mailbox.
-async fn escort(supervisor: AgentSupervisor, job: DetachedJob) {
+async fn escort(supervisor: AgentSupervisor, job: DetachedJob, delivery: JobDelivery) {
     let shutdown = supervisor.root_token();
     let DetachedJob {
         handle,
@@ -112,65 +115,56 @@ async fn escort(supervisor: AgentSupervisor, job: DetachedJob) {
     // A job that panics still has to leave the registry, or its parent stays
     // pinned against the reaper and listed in `JobList` forever.
     let mut result = std::panic::AssertUnwindSafe(result).catch_unwind();
+    let owner_cancel = match &delivery {
+        JobDelivery::Notify => None,
+        JobDelivery::InTurn { cancel, .. } => Some(cancel.clone()),
+    };
+    let stopped = async {
+        match owner_cancel {
+            Some(token) => tokio::select! {
+                _ = token.cancelled() => {},
+                _ = shutdown.cancelled() => {},
+            },
+            None => shutdown.cancelled().await,
+        }
+    };
     let outcome = tokio::select! {
         biased;
-        _ = shutdown.cancelled() => {
+        _ = stopped => {
             cancel.cancel();
             let _ = result.await;
             None
         }
         outcome = &mut result => Some(outcome),
-    };
-    let Some(outcome) = outcome.filter(|_| !shutdown.is_cancelled()) else {
-        supervisor.note_background_job_finished(&parent, &handle);
-        debug!(
-            parent_session_id = %parent,
-            %handle,
-            "background job stopped during process shutdown; suppressing delivery"
-        );
-        return;
-    };
-    let Ok(mut pending) = outcome else {
-        warn!(
-            parent_session_id = %parent,
-            %handle,
-            "background job panicked; nothing to deliver"
-        );
-        // Told before the entry clears, like a result: the reaper must not
-        // take the parent in between.
-        supervisor
-            .route(&parent, AgentMessage::BackgroundJobLost(handle.clone()))
-            .await;
-        supervisor.note_background_job_finished(&parent, &handle);
-        return;
-    };
-    if !supervisor.is_background_job_in_flight(&parent, &handle) {
-        debug!(
-            parent_session_id = %parent,
-            %handle,
-            "background job was stopped; suppressing delivery"
-        );
-        // No result is delivered, but the parent may be a cron fire waiting
-        // on this job's report: without this it would wait until a restart
-        // and then announce the job as lost.
-        supervisor
-            .route(&parent, AgentMessage::BackgroundJobStopped(handle))
-            .await;
-        return;
     }
-    pending.group = cohort;
-    let delivered = supervisor
-        .route(
-            &parent,
-            AgentMessage::BackgroundJobFinished(Box::new(pending)),
-        )
-        .await;
-    if !delivered {
-        warn!(
-            parent_session_id = %parent,
-            %handle,
-            "background job result could not be routed — parent actor not registered"
-        );
+    .filter(|_| !shutdown.is_cancelled());
+    let active = supervisor.is_background_job_in_flight(&parent, &handle);
+    match delivery {
+        JobDelivery::InTurn { finish, .. } => {
+            if active {
+                finish(outcome.and_then(Result::ok));
+            }
+        }
+        JobDelivery::Notify => {
+            let message = match outcome {
+                None => None,
+                Some(Err(_)) => {
+                    warn!(%parent, %handle, "background job panicked");
+                    Some(AgentMessage::BackgroundJobLost(handle.clone()))
+                }
+                // A recurring fire may be waiting for the job's report.
+                Some(Ok(_)) if !active => Some(AgentMessage::BackgroundJobStopped(handle.clone())),
+                Some(Ok(mut pending)) => {
+                    pending.group = cohort;
+                    Some(AgentMessage::BackgroundJobFinished(Box::new(pending)))
+                }
+            };
+            if let Some(message) = message
+                && !supervisor.route(&parent, message).await
+            {
+                warn!(%parent, %handle, "background job parent actor not registered");
+            }
+        }
     }
     supervisor.note_background_job_finished(&parent, &handle);
 }

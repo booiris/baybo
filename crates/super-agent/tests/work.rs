@@ -9,8 +9,8 @@ use baybo_storage::Store;
 use baybo_store::event_log::{Event, LoggedEvent};
 use baybo_store::project::{IssueRunOutcome, IssueRunSettled};
 use baybo_store::work::{
-    AttemptClaimed, AttemptEnded, NotificationRequested, WorkCompleted, WorkInputAssigned,
-    work_subject,
+    AttemptClaimed, AttemptEnded, Commit, NotificationRequested, WorkChange, WorkCompleted,
+    WorkInputAssigned, work_subject,
 };
 use baybo_super_agent::*;
 use baybo_turn::TurnIdle;
@@ -26,6 +26,7 @@ fn scope() -> EventScope {
 
 fn grant() -> Grant {
     Grant {
+        agent: None,
         revision: 1,
         expires_at: NOW + Duration::days(1),
         project_run: Some(IssueRunId::from("watched")),
@@ -234,6 +235,79 @@ async fn two_pools_one_claim_and_one_settlement() {
     assert_eq!(facts::<WorkCompleted>(&history).len(), 1);
     assert_eq!(facts::<NotificationRequested>(&history).len(), 1);
     assert_eq!(a.manager.snapshot(id).await.unwrap().remaining, 4);
+}
+
+#[tokio::test]
+async fn first_effect_invalidates_an_in_flight_retry_decision() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let executor = Fixture::open(&path).await;
+    let id = WorkId::new();
+    let mut work = spec(db.source("goal").await);
+    work.grant.agent = Some(AgentGrant {
+        owner: "owner".into(),
+        profile: baybo_model::AgentProfileId::builtin(),
+        channel: baybo_model::ChannelType::tui(),
+        workspace: dir.path().to_owned(),
+        basis: "profile-policy-v1".into(),
+        access: WorkAccess::Inherit,
+    });
+    let policy = work.grant.clone();
+    db.manager.create(id, work, NOW).await.unwrap();
+    let request = db.manager.claim(id, &policy, NOW).await.unwrap().unwrap();
+    let attempt = request.attempt;
+    // Pause a retry between reading the Running row and its conditional write.
+    let mut stale = db.store.work.load(&scope(), id).await.unwrap().unwrap();
+    stale.version += 1;
+    stale.retries += 1;
+    stale.state = WorkState::Queued {
+        retry_at: NOW + Duration::seconds(1),
+    };
+    let end = WorkChange::End {
+        attempt,
+        decision: Decision::Queued,
+        notify: false,
+    };
+    executor.manager.begin_effect(&request).await.unwrap();
+    let before = db.history(id).await;
+    assert_eq!(
+        db.store.work.commit(stale, end, NOW).await.unwrap(),
+        Commit::Stale
+    );
+    assert_eq!(db.history(id).await.len(), before.len());
+    assert_eq!(
+        db.manager
+            .settle(id, attempt, Execution::RetrySafe, &policy, NOW)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::WaitingUser)
+    );
+    assert_eq!(
+        db.manager.snapshot(id).await.unwrap().state,
+        WorkState::WaitingUser {
+            question_id: attempt.attempt_id,
+            question: Question::VerifyEffects
+        }
+    );
+    assert!(matches!(
+        executor.manager.begin_effect(&request).await,
+        Err(SuperAgentError::StaleAttempt)
+    ));
+
+    db.manager
+        .answer(id, attempt.attempt_id, db.source("verified").await, NOW)
+        .await
+        .unwrap();
+    let next = db.manager.claim(id, &policy, NOW).await.unwrap().unwrap();
+    assert_eq!(
+        db.manager
+            .settle(id, next.attempt, Execution::RetrySafe, &policy, NOW)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::Queued),
+        "the previous Turn's effect does not apply to a new attempt"
+    );
 }
 
 #[tokio::test]

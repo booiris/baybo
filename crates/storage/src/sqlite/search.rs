@@ -260,6 +260,7 @@ pub(crate) fn index_title(
 /// a bare `s.trigger_kind = 'cron'` would make the whole predicate NULL —
 /// dropping exactly the rows the LEFT JOIN exists to keep findable.
 const SESSION_FLAGS_PREDICATE: &str = r#"
+    AND COALESCE(s.trigger_kind, '') != ?8
     AND (?4 OR COALESCE(s.hidden, 0) = 0)
     AND (?5 OR COALESCE(s.archived, 0) = 0)
     AND (?6 OR NOT (COALESCE(s.trigger_kind, '') = 'cron'
@@ -494,7 +495,8 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
                     include_hidden,
                     include_archived,
                     include_cron_workspaces,
-                    limit
+                    limit,
+                    baybo_model::TriggerKind::SuperAgentWork.as_str()
                 ];
                 MESSAGE_HIT.complete(stmt.query(params)?)
             })
@@ -540,7 +542,8 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
                     include_hidden,
                     include_archived,
                     include_cron_workspaces,
-                    limit
+                    limit,
+                    baybo_model::TriggerKind::SuperAgentWork.as_str()
                 ];
                 TITLE_HIT.complete(stmt.query(params)?)
             })

@@ -37,6 +37,31 @@ pub enum Outcome {
     },
 }
 
+impl WorkerReport {
+    pub(crate) fn belongs_to(&self, work: WorkId, session: &SessionId, active: Attempt) -> bool {
+        self.work_id == work && &self.session_id == session && self.attempt == active
+    }
+
+    pub(crate) fn valid_proposal(&self, required: Deliverable, grant: &Grant) -> bool {
+        self.version == REPORT_VERSION
+            && self.grant_revision == grant.revision
+            && match &self.outcome {
+                Outcome::Ready {
+                    result,
+                    deliverable,
+                } => *result == self.attempt.turn_id && *deliverable == required,
+                Outcome::Wait { run_id } => Some(run_id) == grant.project_run.as_ref(),
+                Outcome::NeedInput {
+                    question: Question::VerifyEffects,
+                }
+                | Outcome::Blocked {
+                    missing: Some(Question::VerifyEffects),
+                } => false,
+                Outcome::NeedInput { .. } | Outcome::Blocked { .. } => true,
+            }
+    }
+}
+
 /// Only the executor can classify an interruption as safe to retry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Execution {
@@ -52,8 +77,22 @@ impl Execution {
     }
 }
 
-pub(crate) fn authorized(grant: &Grant, current: &Grant, now: DateTime<Utc>) -> bool {
-    grant.revision == current.revision
+pub fn authorized(grant: &Grant, current: &Grant, now: DateTime<Utc>) -> bool {
+    let same_authority = match (&grant.agent, &current.agent) {
+        (None, None) => true,
+        (Some(frozen), Some(live)) => {
+            frozen.valid()
+                && frozen.owner == live.owner
+                && frozen.profile == live.profile
+                && frozen.channel == live.channel
+                && frozen.workspace == live.workspace
+                && frozen.basis == live.basis
+        }
+        _ => false,
+    };
+    same_authority
+        && current.access().permits(grant.access())
+        && grant.revision == current.revision
         && grant.expires_at.min(current.expires_at) > now
         && (!grant.private_draft || current.private_draft)
         && (grant.project_run.is_none() || grant.project_run == current.project_run)
@@ -74,6 +113,9 @@ fn evaluate(
     let report = match execution {
         Execution::InvalidReport => return failed(Failure::InvalidReport),
         Execution::UncertainEffects => return ask(Question::VerifyEffects),
+        Execution::RetrySafe if row.effect_turn == Some(active.turn_id) => {
+            return ask(Question::VerifyEffects);
+        }
         Execution::RetrySafe => {
             if row.retries >= spec.retry_limit {
                 return failed(Failure::RetryLimit);
@@ -87,27 +129,19 @@ fn evaluate(
         }
         Execution::Report(report) => report,
     };
-    if report.version != REPORT_VERSION || report.grant_revision != spec.grant.revision {
+    if !report.valid_proposal(spec.required, &spec.grant) {
         return failed(Failure::InvalidReport);
     }
     match &report.outcome {
-        Outcome::Ready {
-            result,
-            deliverable,
-        } if *result == active.turn_id && *deliverable == spec.required => {
-            WorkState::Done { result: *result }
-        }
+        Outcome::Ready { result, .. } => WorkState::Done { result: *result },
         Outcome::NeedInput { question }
         | Outcome::Blocked {
             missing: Some(question),
         } => ask(*question),
-        Outcome::Wait { run_id } if Some(run_id) == spec.grant.project_run.as_ref() => {
-            WorkState::WaitingEvent {
-                run_id: run_id.clone(),
-            }
-        }
+        Outcome::Wait { run_id } => WorkState::WaitingEvent {
+            run_id: run_id.clone(),
+        },
         Outcome::Blocked { missing: None } => failed(Failure::Blocked),
-        _ => failed(Failure::InvalidReport),
     }
 }
 
@@ -119,9 +153,7 @@ pub(crate) fn conclude(
     now: DateTime<Utc>,
 ) -> crate::Result<Decision> {
     if let Execution::Report(report) = execution
-        && (report.work_id != row.id
-            || report.session_id != row.session_id
-            || report.attempt != active)
+        && !report.belongs_to(row.id, &row.session_id, active)
     {
         return Err(crate::SuperAgentError::StaleAttempt);
     }

@@ -132,6 +132,7 @@ impl AgentLoop {
                 let executed = agent
                     .tool_executor
                     .execute(
+                        &agent.execution,
                         &dispatch.name,
                         dispatch.arguments.clone(),
                         &session_ref.id,

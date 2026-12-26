@@ -29,7 +29,7 @@ impl Router {
     ) -> anyhow::Result<()> {
         // Reply target captured before `incoming` is consumed, so a rejection
         // inside `route_incoming` can still close the turn for the client.
-        let session_id = SessionId::from(incoming.message.session_id.as_str());
+        let session_id = incoming.message.session_id.clone();
         let user_id = incoming.message.sender.id.clone();
         let channel = incoming.message.channel.clone();
         let bot_id = incoming.bot_id.clone();
@@ -41,7 +41,7 @@ impl Router {
             // persists nothing. Un-record it, or every retransmission of the
             // same `platform_msg_id` is silently swallowed and the send is
             // permanently unsendable — the client outbox retries under the
-            // same id by design. `/stop` never reaches here (handled, Ok).
+            // same id by design.
             self.inbound_dedup
                 .remove(&channel, &bot_id, &platform_msg_id);
             // A pre-actor rejection (rate limit, cost cap, sanitizer, store
@@ -77,17 +77,16 @@ impl Router {
         let user = incoming.message.sender.clone();
         let channel = incoming.message.channel.clone();
 
-        // `/stop` is an out-of-band control command: cancel the session's
-        // in-flight turn + subagents and clear queued notifications WITHOUT
-        // routing a turn. Handled in the Router (not the actor) because a busy
-        // actor isn't reading its mailbox and so can't preempt its own running
-        // turn. Recognised before the rate-limit / cost gate so a stop always
-        // lands. No `get_or_create`: nothing to stop on a session with no actor.
+        // A busy actor cannot read its mailbox. Stop running work before the
+        // rate and cost gates, leaving completed notifications queued.
         if is_stop_command(&incoming.message.content) {
+            self.session_manager
+                .ensure_chat_control(&session_id)
+                .await?;
             // Carry the command text + send time so the persisted control events
             // record what the user did and when.
             self.handle_stop(
-                &SessionId::from(session_id.as_str()),
+                &session_id,
                 &user.id,
                 &channel,
                 &crate::actor::slash_command_text(&incoming.message.content),
@@ -124,10 +123,9 @@ impl Router {
         })?;
 
         // Get or create session
-        let typed_session_id = SessionId::from(session_id.as_str());
         let mut session = self
             .session_manager
-            .get_or_create(&typed_session_id, user, channel)
+            .get_or_create(&session_id, user, channel)
             .await?;
 
         // Sanitize input through the security gateway before routing.
@@ -145,7 +143,7 @@ impl Router {
         }
 
         // Update last active time
-        self.session_manager.touch(&typed_session_id).await?;
+        self.session_manager.touch(&session_id).await?;
 
         let routed = self
             .route_one_to_actor(&session, AgentMessage::UserInput(Box::new(incoming)))
@@ -167,7 +165,7 @@ impl Router {
         let Some(first) = batch.first() else {
             return Ok(());
         };
-        let session_id = SessionId::from(first.message.session_id.as_str());
+        let session_id = first.message.session_id.clone();
         let user_id = first.message.sender.id.clone();
         let channel = first.message.channel.clone();
         let dedup_keys: Vec<(ChannelType, String, String)> = batch
@@ -250,10 +248,9 @@ impl Router {
             anyhow::anyhow!(e)
         })?;
 
-        let typed_session_id = SessionId::from(session_id.as_str());
         let mut session = self
             .session_manager
-            .get_or_create(&typed_session_id, user, channel)
+            .get_or_create(&session_id, user, channel)
             .await?;
 
         // Sanitize each row independently. A message the security gateway
@@ -288,7 +285,7 @@ impl Router {
             return Ok(());
         }
 
-        self.session_manager.touch(&typed_session_id).await?;
+        self.session_manager.touch(&session_id).await?;
 
         // Defense-in-depth: a slash command is a coalescing barrier and must run
         // as its own turn (the web client never batches one, but a misbehaving
@@ -329,7 +326,7 @@ impl Router {
     /// nothing — the row stays resolved, and the session's next turn or the
     /// next boot applies it.
     pub(super) async fn handle_resume_ask(&self, req: baybo_model::human_ask::ResumeRequest) {
-        let session = match self.session_manager.get(&req.session_id).await {
+        let session = match self.session_manager.lookup_for_chat(&req.session_id).await {
             Ok(Some(session)) => session,
             Ok(None) => {
                 warn!(session_id = %req.session_id, ask_id = %req.ask_id, "resume for a session that does not exist");
@@ -736,6 +733,75 @@ mod tests {
             mailboxes,
             _trigger_tx: trigger_tx,
             _response_rx: response_rx,
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_chat_slash_and_batches_even_without_a_reserved_prefix() {
+        let mut f = fixture(20, LeakDetector::new());
+        let sid = incoming("ordinary").message.session_id;
+        f.sessions
+            .worker_root(&sid, baybo_model::WorkId::new(), "owner")
+            .await
+            .unwrap();
+        for cmd in ["hello", "/compact", "/model"] {
+            let mut input = incoming(cmd);
+            input.message.content = text(cmd);
+            assert!(f.router.route_incoming(input).await.is_err());
+        }
+        assert!(
+            f.router
+                .route_incoming_batch(vec![incoming("a"), incoming("b")])
+                .await
+                .is_err()
+        );
+        assert!(f.mailboxes.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn chat_stop_leaves_worker_jobs_and_control_events_untouched() {
+        for worker in [false, true] {
+            let mut f = fixture(1, LeakDetector::new());
+            let mut input = incoming("stop");
+            input.message.content = text("/stop");
+            let sid = input.message.session_id.clone();
+            let sender = input.message.sender.clone();
+            if worker {
+                f.sessions
+                    .worker_root(&sid, baybo_model::WorkId::new(), &sender.id)
+                    .await
+                    .unwrap();
+            } else {
+                f.sessions
+                    .get_or_create(&sid, sender, input.message.channel.clone())
+                    .await
+                    .unwrap();
+            }
+            let token = CancellationToken::new();
+            f.router.supervisor.note_background_job_started(
+                &sid,
+                InFlightJob {
+                    handle: "bg-test".into(),
+                    kind: "command".into(),
+                    task_summary: "build".into(),
+                    session: None,
+                    cancel_token: token.clone(),
+                },
+            );
+
+            let result = f.router.route_incoming(input).await;
+            let events = f.sessions.list_control_events(&sid).await.unwrap();
+            if worker {
+                assert!(result.is_err());
+                assert!(!token.is_cancelled());
+                assert!(f.router.supervisor.has_in_flight_background_jobs(&sid));
+                assert!(events.is_empty());
+            } else {
+                result.unwrap();
+                assert!(token.is_cancelled());
+                assert_eq!(events.len(), 2);
+            }
+            assert!(f.mailboxes.lock().is_empty());
         }
     }
 

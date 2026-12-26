@@ -481,6 +481,26 @@ complete at insertion and store 1.
 
 ### Super Agent work
 
+Worker roots use the existing session trigger discriminator and a typed
+`work_id` in the trigger payload. A Worker upsert can update state only for the
+same owner, trigger, channel, agent, root and lineage. This lets a spawned
+child persist its backend and profile without opening a Chat takeover path.
+Search and both dream candidate scans exclude the whole Worker tree. Turns
+use existing input and result storage, including payload offloading.
+
+`work_agent_scopes` is an optional one-to-one extension of `work_items`,
+keyed by scope and Work ID. The same transaction inserts typed owner,
+profile, channel, workspace, policy basis and access columns. A left join
+preserves legacy grants without assigning them new authority. Existing
+databases create the table on open. No session or Work rows are rewritten.
+The nullable `effect_turn` marks the latest attempt to cross an effectful
+adapter boundary. A conditional write requires that exact Running Turn.
+A crash after marking and before execution therefore requires verification
+too. `WorkStore::load` reads `WorkRow.effect_turn` in the same join as the
+grant. Ending an attempt compares both the Work version and this marker.
+An intervening first effect makes the settlement stale and leaves the event
+log untouched. This field holds current retry evidence and adds no attempt history.
+
 [`SqliteWorkStore`](../../crates/storage/src/sqlite/super_agent.rs) implements
 [`WorkStore`](../../crates/store/src/work.rs) for [Super Agent](super-agent.md).
 `work_items` is a strict table keyed by `(scope, work_id)`. All current

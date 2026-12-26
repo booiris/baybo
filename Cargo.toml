@@ -249,6 +249,7 @@ tempfile = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 walkdir = "2"
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-axum = "0.2"
 parking_lot = "0.12"

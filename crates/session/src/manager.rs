@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use baybo_model::{
     AgentBinding, ChannelType, ChatMessage, ControlEvent, ControlEventKind, FolderId,
     FolderSummary, LlmEntryName, MAX_FOLDER_NAME_LEN, MAX_SESSION_TITLE_LEN, Role, Session,
-    SessionId, SessionState, TriggerSource, User,
+    SessionId, SessionState, TriggerKind, TriggerSource, User,
 };
 use chrono::{DateTime, Duration, Utc};
 use tracing::{debug, warn};
@@ -22,6 +22,15 @@ type Result<T> = std::result::Result<T, SessionError>;
 /// an agentic turn persists many invisible tool rows per visible reply, so the
 /// count scans up to `cap * this` rows to reach `cap` visible replies.
 const UNREAD_SCAN_MULTIPLIER: usize = 10;
+
+const MAX_LINEAGE_WALK_HOPS: u32 = 128;
+
+fn allows_chat_lookup(kind: TriggerKind) -> bool {
+    match kind {
+        TriggerKind::User | TriggerKind::Cron | TriggerKind::Issue => true,
+        TriggerKind::SuperAgentWork | TriggerKind::Spawned => false,
+    }
+}
 
 /// A row that renders as an unread chat bubble: a final assistant
 /// reply. Intermediate agentic iterations (assistant rows carrying
@@ -165,7 +174,7 @@ impl SessionManager {
         channel: ChannelType,
         binding: Option<AgentBinding>,
     ) -> Result<Session> {
-        if let Some(session) = self.store.get(session_id).await? {
+        if let Some(session) = self.chat_session(session_id).await? {
             return Ok(session);
         }
         self.create_bound_session(
@@ -176,6 +185,93 @@ impl SessionManager {
             binding,
         )
         .await
+    }
+
+    /// Bind a preallocated Work root or verify its durable identity on reentry.
+    pub async fn worker_root(
+        &self,
+        id: &SessionId,
+        work_id: baybo_model::WorkId,
+        owner: &str,
+    ) -> Result<Session> {
+        self.worker_root_with_agent(
+            id,
+            work_id,
+            owner,
+            ChannelType::from("super_agent_worker"),
+            baybo_model::AgentProfileId::builtin(),
+        )
+        .await
+    }
+
+    pub async fn worker_root_with_agent(
+        &self,
+        id: &SessionId,
+        work_id: baybo_model::WorkId,
+        owner: &str,
+        channel: ChannelType,
+        profile: baybo_model::AgentProfileId,
+    ) -> Result<Session> {
+        let trigger = TriggerSource::SuperAgentWork { work_id };
+        let session = match self.store.get(id).await? {
+            Some(session) => session,
+            None => {
+                self.create_bound_session(
+                    id.clone(),
+                    User {
+                        id: owner.to_owned(),
+                        name: None,
+                        channel: channel.clone(),
+                    },
+                    channel.clone(),
+                    trigger.clone(),
+                    Some(AgentBinding {
+                        agent_id: profile.clone(),
+                        framework: baybo_model::AgentFramework::Baybo,
+                    }),
+                )
+                .await?
+            }
+        };
+        if session.trigger != trigger
+            || session.root_session_id != *id
+            || session.lineage.is_some()
+            || session.channel != channel
+            || session.user.id != owner
+            || session.user.channel != channel
+            || session.state.agent_id.as_ref() != Some(&profile)
+            || session.state.agent_framework != Some(baybo_model::AgentFramework::Baybo)
+        {
+            return Err(SessionError::InvalidState("worker binding conflict".into()));
+        }
+        Ok(session)
+    }
+
+    /// Stored identity takes precedence over the prefix, including legacy IDs.
+    async fn chat_session(&self, id: &SessionId) -> Result<Option<Session>> {
+        match self.get(id).await? {
+            Some(session) if !allows_chat_lookup(session.trigger.kind()) => {
+                Err(SessionError::NotFound(format!("session {id}")))
+            }
+            None if id.has_worker_prefix() => {
+                Err(SessionError::InvalidArgument("reserved session id".into()))
+            }
+            session => Ok(session),
+        }
+    }
+
+    /// Resolve an address for Chat without creating it. Only an unreserved,
+    /// unused ID returns `None`. Callers still enforce channel and surface policy.
+    pub async fn lookup_for_chat(&self, id: &SessionId) -> Result<Option<Session>> {
+        self.chat_session(id).await.map_err(|err| match err {
+            SessionError::InvalidArgument(_) => SessionError::NotFound(format!("session {id}")),
+            other => other,
+        })
+    }
+
+    /// Out-of-band commands can target an idle, unallocated chat ID.
+    pub async fn ensure_chat_control(&self, id: &SessionId) -> Result<()> {
+        self.lookup_for_chat(id).await.map(drop)
     }
 
     /// Mint a brand-new session with an explicit `TriggerSource`. Used
@@ -214,6 +310,11 @@ impl SessionManager {
             TriggerSource::User => "",
             TriggerSource::Cron(_) => "cron-",
             TriggerSource::Issue(_) => "issue-",
+            TriggerSource::SuperAgentWork { .. } => {
+                return Err(SessionError::InvalidArgument(
+                    "worker requires a claim".into(),
+                ));
+            }
         };
         let id = if prefix.is_empty() {
             SessionId::new()
@@ -269,6 +370,11 @@ impl SessionManager {
             folder_id: None,
             title: None,
         };
+        if !session.is_direct_child_of(parent) {
+            return Err(SessionError::InvalidArgument(
+                "invalid subagent parent".into(),
+            ));
+        }
         self.store.save(&session).await?;
         debug!(
             session_id = %session.id,
@@ -276,17 +382,6 @@ impl SessionManager {
             "spawned subagent session"
         );
         Ok(session)
-    }
-
-    async fn create_session_with_id(
-        &self,
-        id: SessionId,
-        user: User,
-        channel: ChannelType,
-        trigger: TriggerSource,
-    ) -> Result<Session> {
-        self.create_bound_session(id, user, channel, trigger, None)
-            .await
     }
 
     /// The one creation path. `binding` is applied to `SessionState` before
@@ -329,7 +424,14 @@ impl SessionManager {
         // writer's binding in place and this one silently loses. Returning the
         // struct we just built would hand the caller an agent that the next
         // hydration will not use; read back what actually persisted.
-        let stored = self.store.get(&session.id).await?.unwrap_or(session);
+        let stored = self
+            .store
+            .get(&session.id)
+            .await?
+            .ok_or_else(|| SessionError::NotFound(format!("session {}", session.id)))?;
+        if stored.trigger.is_worker() != session.trigger.is_worker() {
+            return Err(SessionError::InvalidState("worker binding conflict".into()));
+        }
         debug!(session_id = %stored.id, "created new session");
         Ok(stored)
     }
@@ -340,21 +442,7 @@ impl SessionManager {
         user: User,
         channel: ChannelType,
     ) -> Result<Session> {
-        if let Some(session) = self.store.get(session_id).await? {
-            // Idle sessions are NOT deleted on access. Deleting the
-            // session row would cascade to `session_messages` and
-            // strand the still-existing `turns` / `steps` / `spans`
-            // rows pointing at ordinals that get reused by the new
-            // lifetime — trace replay then hydrates LLM spans against
-            // a different epoch's transcript and shows misleading
-            // content. Treat the expiry timeout as an in-memory
-            // signal only (router/supervisor evict the actor); the
-            // persisted history stays intact.
-            debug!(session_id = %session_id, "returning existing session");
-            return Ok(session);
-        }
-        debug!(session_id = %session_id, "session not found, creating new session");
-        self.create_session_with_id(session_id.clone(), user, channel, TriggerSource::User)
+        self.get_or_create_with_agent(session_id, user, channel, None)
             .await
     }
 
@@ -393,15 +481,87 @@ impl SessionManager {
         Ok(sessions)
     }
 
+    async fn require_chat_session(&self, id: &SessionId) -> Result<Session> {
+        self.lookup_for_chat(id)
+            .await?
+            .ok_or_else(|| SessionError::NotFound(format!("session {id}")))
+    }
+
+    /// Follow the stored parent links. The denormalized root alone cannot
+    /// establish access or charge a fan-out slot to the right conversation.
+    async fn lineage_root(&self, mut current: Session) -> Result<(Session, u32)> {
+        for depth in 0..MAX_LINEAGE_WALK_HOPS {
+            let Some(link) = &current.lineage else {
+                if current.id != current.root_session_id {
+                    break;
+                }
+                return Ok((current, depth));
+            };
+            let Some(parent) = self.get(&link.parent_session_id).await? else {
+                break;
+            };
+            if !current.is_direct_child_of(&parent) {
+                break;
+            }
+            current = parent;
+        }
+        Err(SessionError::NotFound("session lineage".into()))
+    }
+
+    pub async fn subagent_scope(&self, parent: &SessionId) -> Result<(SessionId, u32)> {
+        let session = self
+            .get(parent)
+            .await?
+            .ok_or_else(|| SessionError::NotFound(format!("session {parent}")))?;
+        let (root, depth) = self.lineage_root(session).await?;
+        Ok((root.id, depth))
+    }
+
+    async fn chat_lineage(&self, id: &SessionId, channel: &ChannelType) -> Result<Session> {
+        let session = self.require_chat_session(id).await?;
+        let (root, _) = self.lineage_root(session.clone()).await?;
+        if root.channel != *channel || root.trigger.is_private_cron_session() {
+            return Err(SessionError::NotFound(format!("session {id}")));
+        }
+        Ok(session)
+    }
+
+    pub async fn chat_subagent(&self, id: &SessionId, channel: &ChannelType) -> Result<Session> {
+        let child = self.chat_lineage(id, channel).await?;
+        match child.lineage.as_ref().map(|lineage| &lineage.kind) {
+            Some(baybo_model::LineageKind::Subagent) => Ok(child),
+            None => Err(SessionError::NotFound(format!("session {id}"))),
+        }
+    }
+
+    pub async fn chat_subagents(
+        &self,
+        parent: &SessionId,
+        channel: &ChannelType,
+        before: Option<(DateTime<Utc>, SessionId)>,
+        limit: usize,
+    ) -> Result<Vec<Session>> {
+        let session = self.chat_lineage(parent, channel).await?;
+        let children = self
+            .store
+            .list_lineage_children_page(parent, before, limit)
+            .await?;
+        if children
+            .iter()
+            .any(|child| !child.is_direct_child_of(&session))
+        {
+            return Err(SessionError::NotFound(format!("session {parent}")));
+        }
+        Ok(children)
+    }
+
     /// Return the active transcript for the session — non-superseded
     /// rows of the append-only `session_messages` log, in order.
     /// Errors with `SessionError::NotFound` if the session itself
     /// does not exist; an existing session with no turns yet returns
     /// an empty vector.
     pub async fn history(&self, session_id: &SessionId) -> Result<Vec<ChatMessage>> {
-        if self.store.get(session_id).await?.is_none() {
-            return Err(SessionError::NotFound(format!("session {session_id}")));
-        }
+        self.require_chat_session(session_id).await?;
         self.store
             .load_active_session_messages(session_id)
             .await
@@ -440,9 +600,36 @@ impl SessionManager {
         session_id: &SessionId,
         from_ordinal: i64,
     ) -> Result<Vec<StoredMessage>> {
-        if self.store.get(session_id).await?.is_none() {
+        self.require_chat_session(session_id).await?;
+        self.transcript_rows(session_id, from_ordinal).await
+    }
+
+    /// Resolve an authorized Work session's own pre-compaction detail.
+    pub async fn worker_transcript_from(
+        &self,
+        session_id: &SessionId,
+        root: &SessionId,
+        work_id: baybo_model::WorkId,
+        owner: &str,
+        from_ordinal: i64,
+    ) -> Result<Vec<StoredMessage>> {
+        let Some(session) = self.store.get(session_id).await? else {
+            return Err(SessionError::NotFound(format!("session {session_id}")));
+        };
+        if session.root_session_id != *root
+            || session.user.id != owner
+            || session.trigger.work_id() != Some(work_id)
+        {
             return Err(SessionError::NotFound(format!("session {session_id}")));
         }
+        self.transcript_rows(session_id, from_ordinal).await
+    }
+
+    async fn transcript_rows(
+        &self,
+        session_id: &SessionId,
+        from_ordinal: i64,
+    ) -> Result<Vec<StoredMessage>> {
         // The store's bound is exclusive; this one is inclusive, because
         // "start at message N" is what the caller has.
         self.store
@@ -474,9 +661,7 @@ impl SessionManager {
         before_ordinal: Option<i64>,
         limit: usize,
     ) -> Result<Vec<(i64, DateTime<Utc>, ChatMessage)>> {
-        if self.store.get(session_id).await?.is_none() {
-            return Err(SessionError::NotFound(format!("session {session_id}")));
-        }
+        self.require_chat_session(session_id).await?;
         self.store
             .load_active_session_messages_tail(session_id, before_ordinal, limit)
             .await
@@ -495,9 +680,7 @@ impl SessionManager {
         after_ordinal: i64,
         limit: usize,
     ) -> Result<Vec<(i64, DateTime<Utc>, ChatMessage)>> {
-        if self.store.get(session_id).await?.is_none() {
-            return Err(SessionError::NotFound(format!("session {session_id}")));
-        }
+        self.require_chat_session(session_id).await?;
         self.store
             .load_active_session_messages_since(session_id, after_ordinal, limit)
             .await
@@ -514,9 +697,7 @@ impl SessionManager {
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<(i64, DateTime<Utc>)>> {
-        if self.store.get(session_id).await?.is_none() {
-            return Err(SessionError::NotFound(format!("session {session_id}")));
-        }
+        self.require_chat_session(session_id).await?;
         self.store
             .compaction_boundaries(session_id)
             .await
@@ -830,6 +1011,7 @@ impl SessionManager {
         session_id: &SessionId,
         llm: Option<&LlmEntryName>,
     ) -> Result<()> {
+        self.ensure_chat_control(session_id).await?;
         let updated = self.store.set_last_llm(session_id, llm).await?;
         if !updated {
             return Err(SessionError::NotFound(format!("session {session_id}")));
@@ -843,6 +1025,7 @@ impl SessionManager {
     /// [`baybo_store::SessionStore::set_last_model`]. Returns
     /// `Err(NotFound)` when the session id is unknown.
     pub async fn set_last_model(&self, session_id: &SessionId, model: Option<&str>) -> Result<()> {
+        self.ensure_chat_control(session_id).await?;
         let updated = self.store.set_last_model(session_id, model).await?;
         if !updated {
             return Err(SessionError::NotFound(format!("session {session_id}")));
@@ -859,6 +1042,7 @@ impl SessionManager {
         session_id: &SessionId,
         effort: Option<&str>,
     ) -> Result<()> {
+        self.ensure_chat_control(session_id).await?;
         let updated = self.store.set_last_effort(session_id, effort).await?;
         if !updated {
             return Err(SessionError::NotFound(format!("session {session_id}")));
@@ -1146,19 +1330,24 @@ impl SessionManager {
         Ok(self.store.count_sessions().await?)
     }
 
-    /// Channel tag per session (flat column, one grouped query).
-    /// Sessions unknown to the store yield no entry. Powers batch
-    /// scope checks.
-    pub async fn session_channels(
+    /// Validate the whole batch with one grouped read before the caller mutates any row.
+    pub async fn ensure_chat_sessions(
         &self,
-        session_ids: &[SessionId],
-    ) -> Result<HashMap<SessionId, String>> {
-        Ok(self
+        ids: &[SessionId],
+        channel: &ChannelType,
+    ) -> Result<()> {
+        let admitted: HashSet<_> = self
             .store
-            .session_channels(session_ids)
+            .session_routes(ids)
             .await?
             .into_iter()
-            .collect())
+            .filter(|(_, actual, kind)| actual == channel && allows_chat_lookup(*kind))
+            .map(|(id, _, _)| id)
+            .collect();
+        if let Some(id) = ids.iter().find(|id| !admitted.contains(*id)) {
+            return Err(SessionError::NotFound(format!("chat session {id}")));
+        }
+        Ok(())
     }
 
     /// List candidate idle sessions: every "normal" session whose
@@ -1274,6 +1463,88 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(orphan.state.agent_id, None);
+    }
+
+    #[tokio::test]
+    async fn inconsistent_lineage_cannot_authorize_reads_or_spawns() {
+        let store = Arc::new(MemorySessionStore::new());
+        let mgr = SessionManager::new(store.clone(), Arc::new(MemorySessionFolderStore::new()));
+        let parent = mgr
+            .create_session(test_user(), ChannelType::tui())
+            .await
+            .unwrap();
+        let child = mgr
+            .create_spawned_session(
+                test_user(),
+                ChannelType::tui(),
+                &parent,
+                baybo_model::Lineage {
+                    parent_session_id: parent.id.clone(),
+                    parent_turn_id: baybo_model::TurnId::new(),
+                    parent_span_id: None,
+                    kind: baybo_model::LineageKind::Subagent,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            mgr.subagent_scope(&child.id).await.unwrap(),
+            (parent.id.clone(), 1)
+        );
+        mgr.chat_subagent(&child.id, &ChannelType::tui())
+            .await
+            .unwrap();
+
+        let mut wrong_root = child.clone();
+        wrong_root.root_session_id = SessionId::new();
+        let mut cycle = child.clone();
+        cycle.lineage.as_mut().unwrap().parent_session_id = cycle.id.clone();
+        for invalid in [wrong_root, cycle] {
+            store.save(&invalid).await.unwrap();
+            assert!(mgr.subagent_scope(&child.id).await.is_err());
+            assert!(matches!(
+                mgr.chat_subagent(&child.id, &ChannelType::tui()).await,
+                Err(SessionError::NotFound(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_prefix_reserves_new_ids_but_preserves_existing_user_sessions() {
+        let store = Arc::new(MemorySessionStore::new());
+        let mgr = SessionManager::new(store.clone(), Arc::new(MemorySessionFolderStore::new()));
+        let unused = SessionId::new();
+        mgr.ensure_chat_control(&unused).await.unwrap();
+        assert!(mgr.get(&unused).await.unwrap().is_none());
+        let id = SessionId::new_worker();
+        assert!(matches!(
+            mgr.lookup_for_chat(&id).await,
+            Err(SessionError::NotFound(_))
+        ));
+        assert!(mgr.ensure_chat_control(&id).await.is_err());
+        assert!(
+            mgr.get_or_create(&id, test_user(), ChannelType::tui())
+                .await
+                .is_err()
+        );
+        let mut legacy = mgr
+            .create_session(test_user(), ChannelType::tui())
+            .await
+            .unwrap();
+        legacy.id = id.clone();
+        legacy.root_session_id = id.clone();
+        store.save(&legacy).await.unwrap();
+        mgr.ensure_chat_control(&id).await.unwrap();
+        mgr.ensure_chat_sessions(std::slice::from_ref(&id), &ChannelType::tui())
+            .await
+            .unwrap();
+        assert_eq!(
+            mgr.get_or_create(&id, test_user(), ChannelType::tui())
+                .await
+                .unwrap()
+                .id,
+            id
+        );
     }
 
     #[tokio::test]

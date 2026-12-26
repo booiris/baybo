@@ -37,6 +37,7 @@ async fn build_router_with_seeded_turns(sessions: &[(&str, TriggerKind, usize)])
                     run_id: baybo_model::IssueRunId::generate(),
                     brief: vec![ContentBlock::Text("work".into())],
                 }),
+                TriggerKind::SuperAgentWork => panic!("workers require a claim"),
                 TriggerKind::Spawned => TurnInput::Spawned(SpawnedInput {
                     initial_prompt: vec![ContentBlock::Text("task".into())],
                 }),

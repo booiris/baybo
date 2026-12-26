@@ -1,14 +1,8 @@
 //! A-side push dispatcher.
 //!
-//! Subscribes to the `TurnLifecycle` broadcast bus and, for each
-//! **successfully-completed real user turn** (`phase == Completed`,
-//! `kind == UserChat` — which excludes Cron / Compact / Spawned /
-//! SubagentNotification) **on the `owner` chat pool**, encrypts a short
-//! preview **per approved device**
-//! with that device's push key and POSTs the opaque ciphertext to the remote
-//! host (C). A encrypts, C relays blind, and the platform client decrypts — so
-//! the preview is real on the lock screen while C and the provider see only
-//! ciphertext.
+//! Pushes replies and pending approvals for conversations in the owner chat pool.
+//! Each device receives its own encrypted preview through the remote host.
+//! Only the platform client decrypts it.
 //!
 //! The reply's persisted ordinal rides the `Completed` event
 //! ([`TurnPhase::Completed { reply_ordinal }`](baybo_turn::TurnPhase)); the
@@ -495,7 +489,18 @@ impl PushDispatcher {
     /// the user is already holding somewhere else. Scoped off the chat API's
     /// own channel so the two cannot drift.
     fn is_pushable_session(session: &baybo_model::Session) -> bool {
-        session.channel == crate::api::admin::chat::chat_list_channel(None)
+        session.trigger.is_chat_conversation()
+            && session.channel == crate::api::admin::chat::chat_list_channel(None)
+    }
+
+    async fn pushable_session(&self, id: &SessionId) -> Option<baybo_model::Session> {
+        match self.session_manager.get(id).await {
+            Ok(session) => session.filter(Self::is_pushable_session),
+            Err(error) => {
+                tracing::warn!(session = %id, %error, "push: session lookup failed");
+                None
+            }
+        }
     }
 
     /// True iff this terminal event might buzz a phone: a successfully-
@@ -545,50 +550,9 @@ impl PushDispatcher {
             return;
         };
         let reply_ordinal = *reply_ordinal;
-        // Skip a vanished session (nothing to preview), but otherwise fan out to
-        // every approved device — one gateway = one app, so there is no per-user
-        // scoping to apply.
-        let session = match self.session_manager.get(&ev.session_id).await {
-            Ok(Some(session)) => session,
-            Ok(None) => {
-                tracing::debug!(
-                    session = %ev.session_id,
-                    "push: session not found for completed turn; skipping"
-                );
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    session = %ev.session_id,
-                    error = %e,
-                    "push: session lookup failed for completed turn; push skipped"
-                );
-                return;
-            }
+        let Some(session) = self.pushable_session(&ev.session_id).await else {
+            return;
         };
-        if !Self::is_pushable_session(&session) {
-            tracing::debug!(
-                session = %ev.session_id,
-                channel = %session.channel,
-                "push: session is off the owner chat pool; the app cannot open it, not pushing"
-            );
-            return;
-        }
-        // A one-shot fire's session is a private workspace: its reply is
-        // delivered into the conversation that scheduled it, and *that*
-        // delivery pushes (as a `CronNotification`). Pushing here as well would
-        // buzz the phone twice for one scheduled task, with the deep link
-        // pointing at a session the user cannot even open.
-        // An issue run is board work, not a message to the operator: the
-        // card shows its state, and buzzing a phone for every run of every
-        // issue is exactly the noise a board exists to absorb.
-        if session.trigger.is_issue_session() {
-            tracing::debug!(
-                session = %ev.session_id,
-                "push: issue runs report on their card; not pushing"
-            );
-            return;
-        }
         if ev.kind == TurnInputKind::Cron && !session.trigger.is_cron_conversation() {
             tracing::debug!(
                 session = %ev.session_id,
@@ -676,41 +640,7 @@ impl PushDispatcher {
     /// fed by [`ask::AskPushRelay`] rather than the turn lifecycle bus
     /// (nothing terminal has happened; that is the point).
     pub async fn dispatch_ask(&self, push: &ask::AskPush) {
-        let session = match self.session_manager.get(&push.session_id).await {
-            Ok(Some(session)) => session,
-            Ok(None) => {
-                tracing::debug!(
-                    session = %push.session_id,
-                    "push: session not found for approval prompt; skipping"
-                );
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    session = %push.session_id,
-                    error = %e,
-                    "push: session lookup failed for approval prompt; push skipped"
-                );
-                return;
-            }
-        };
-        if !Self::is_pushable_session(&session) {
-            tracing::debug!(
-                session = %push.session_id,
-                channel = %session.channel,
-                "push: approval prompt is off the owner chat pool; the surface that \
-                 raised it owns the answer, not pushing"
-            );
-            return;
-        }
-        // A session owned by a board or a private cron workspace cannot be
-        // opened from global chat, so a notification deep-link would be a
-        // dead end.
-        if crate::api::admin::chat::is_excluded_from_global_chat(&session) {
-            tracing::debug!(
-                session = %push.session_id,
-                "push: approval prompt is outside global chat; not pushing"
-            );
+        if self.pushable_session(&push.session_id).await.is_none() {
             return;
         }
         // Everything between the relay's `try_send` and the POST below — store
@@ -1264,6 +1194,11 @@ mod tests {
     /// chat API enforces.
     #[test]
     fn only_owner_pool_sessions_are_worth_a_push() {
+        let mut worker = session_on(baybo_model::ChannelType::owner());
+        worker.trigger = baybo_model::TriggerSource::SuperAgentWork {
+            work_id: baybo_model::WorkId::new(),
+        };
+        assert!(!PushDispatcher::is_pushable_session(&worker));
         assert!(PushDispatcher::is_pushable_session(&session_on(
             baybo_model::ChannelType::owner()
         )));
@@ -1301,6 +1236,7 @@ mod tests {
             TurnInputKind::Compact,
             TurnInputKind::Spawned,
             TurnInputKind::SubagentNotification,
+            TurnInputKind::SuperAgentRun,
             TurnInputKind::AskSettlement,
         ] {
             assert!(!PushDispatcher::should_dispatch(&event(

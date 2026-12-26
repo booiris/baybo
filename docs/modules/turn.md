@@ -74,6 +74,7 @@ These are two different things, and the docs use the two names deliberately:
 | `CronNotification`     | no                         | yes                                 | yes         |
 | `Compact`              | no                         | no                                  | no          |
 | `AskSettlement`        | yes                        | no                                  | no          |
+| `SuperAgentRun`        | yes                        | private validated answer or question | no          |
 | `IssueRun`             | yes                        | yes                                 | no (issue runs report on their card) |
 
 - **Not "produces a reply".** `CronNotification` appends a durable assistant row
@@ -141,10 +142,10 @@ A turn is described along two independent axes, each with one source of truth �
 ```rust
 // input kind — what payload fed the turn; a projection of TurnInput.
 // The wire tag of TurnInput lives in `turns.kind`.
-pub enum TurnInputKind { UserChat, Cron, CronNotification, Compact, Spawned, SubagentNotification, IssueRun, Resume, AskSettlement }
+pub enum TurnInputKind { UserChat, Cron, CronNotification, Compact, Spawned, SubagentNotification, IssueRun, SuperAgentRun, Resume, AskSettlement }
 ```
 
-- **input kind** (`TurnInputKind`) — `Turn::input_kind()`, projected from `TurnInput`. `TurnInput` is a strongly typed payload enum whose variants line up 1:1 with `TurnInputKind`. `UserChat`, `Cron`, `Spawned`, `SubagentNotification`, `IssueRun`, `Resume` and `AskSettlement` are chat turns; `Compact` (a foreground maintenance command, no reply) and `CronNotification` (the delivery of a one-shot cron fire's result into the conversation that scheduled it) are not — see the subset table above. `CronNotification` still opens a real turn: its `Completed { reply_ordinal }` edge is what drives the push dispatcher off the row it just appended, exactly as a user turn does. `Resume(ResumeInput { resumed_turn_id })` is the continuation of a turn whose asks were answered after its actor was gone, and the payload-free `AskSettlement` is a door's prelude that puts results for a session's unapplied asks on the transcript before the door's own turn (see [`human-ask.md`](human-ask.md#answering-a-dead-ask-the-resume-turn)); the link to the resumed turn rides the payload, not `parent_turn_id`.
+- **input kind** (`TurnInputKind`) — `Turn::input_kind()`, projected from `TurnInput`. `TurnInput` is a strongly typed payload enum whose variants line up 1:1 with `TurnInputKind`. `UserChat`, `Cron`, `Spawned`, `SubagentNotification`, `IssueRun`, `SuperAgentRun`, `Resume` and `AskSettlement` are chat turns; `Compact` (a foreground maintenance command, no reply) and `CronNotification` (the delivery of a one-shot cron fire's result into the conversation that scheduled it) are not — see the subset table above. `CronNotification` still opens a real turn: its `Completed { reply_ordinal }` edge is what drives the push dispatcher off the row it just appended, exactly as a user turn does. `Resume(ResumeInput { resumed_turn_id })` is the continuation of a turn whose asks were answered after its actor was gone, and the payload-free `AskSettlement` is a door's prelude that puts results for a session's unapplied asks on the transcript before the door's own turn (see [`human-ask.md`](human-ask.md#answering-a-dead-ask-the-resume-turn)); the link to the resumed turn rides the payload, not `parent_turn_id`.
 - **origin** (`baybo_model::TriggerKind`, stored on `Turn.origin`) — the owning session's root trigger, recorded **as-is** at creation. It is *not* asserted against the payload: `/compact` can run inside a `User`-trigger session while carrying a `Compact` input. Subagent turns record their session's inherited root (`TriggerSource` has no spawned variant, so `session.trigger.kind()` never yields `TriggerKind::Spawned`).
 
 ### Kind-level predicates
@@ -157,6 +158,7 @@ Three predicates live on `TurnInputKind`, each the one home for its question:
 | `Resume`               | yes            | yes           | yes              |
 | `AskSettlement`        | yes            | yes           | no               |
 | `SubagentNotification` | yes            | yes           | no               |
+| `SuperAgentRun`        | yes            | no            | no               |
 | `IssueRun`             | yes            | yes           | no               |
 | `Compact`              | no             | yes           | no               |
 | `Cron`                 | yes            | no            | no               |
@@ -212,6 +214,15 @@ available only in tests and with `test-support`.
 Agent code uses the [scope helpers](agent.md#turn-execution-and-redelivery).
 Once inserted, even a pending row blocks a second execution. Recovery
 settles orphan rows and never hands their IDs to a new owner.
+
+The [native Worker](agent.md#native-worker) uses
+`SuperAgentRunInput`, also exported as `baybo_super_agent::ExecutionRequest`.
+Its `turn_spec()` pairs the frozen claim with `SuperAgentWork` and no
+parent. Storage uses `super_agent_run` and the existing typed payload
+codec. `Turn::into_public` omits the private result, Agent binding and
+spawned child prompt for CLI and Gateway views. The scoped Worker resolves
+the deliverable for Home. `retain_execution` keeps the parent registration
+live until the last owned actor or Job has finished cleanup.
 
 ### Conditional writes and notifications
 

@@ -32,6 +32,23 @@ Contents:
 
 ## Design Decisions
 
+### Worker roots
+
+`TriggerSource::SuperAgentWork { work_id }` identifies a Work root and is
+inherited by its native children. Its `TriggerKind` serializes as
+`super_agent_work`. These sessions have no project or cron identity and
+cannot pin a model. A [Worker root](agent.md#native-worker) can host detached
+jobs when Work permissions allow. It collects their results in the same Turn.
+Subagent sessions cannot host detached jobs.
+
+The reserved `SessionId::new_worker()` prefix prevents a client taking a new
+ID before dispatch. The stored trigger determines isolation on recovery.
+`TriggerSource::work_id` identifies the Work throughout its tree.
+`Session::is_direct_child_of` checks the parent link, root ID and inherited
+trigger at creation, resume and during [lineage walks](session.md#root-session-ancestry).
+`TriggerSource::is_chat_conversation` admits user conversations and recurring
+Cron conversations for the default Chat list, attachment, badges and push.
+
 ### Business event declarations
 
 `EventFact<E>` is a data envelope. The [persistence contract](../../crates/store/src/event_log.rs)

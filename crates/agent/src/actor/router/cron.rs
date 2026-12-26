@@ -142,8 +142,8 @@ impl Router {
     /// write tier refuses one agent's writes into another's — so a single
     /// fire could only ever tend whichever agent it happened to run as. The
     /// pass is therefore per agent: each fire is bound to that agent and is
-    /// shown only its own conversations. (Shown, not granted — the
-    /// transcript resolver enforces nothing; see `SessionTranscriptReader`.)
+    /// shown only its own conversations. The transcript resolver excludes
+    /// Worker roots but shares ordinary sessions across agents.
     /// They share one job, one schedule and one cron group, so what the user
     /// sees is still a single pass.
     ///
@@ -1170,7 +1170,7 @@ async fn resolve_origin(
     origin_session_id: Option<&SessionId>,
 ) -> Option<Session> {
     let origin_id = origin_session_id?;
-    let session = match session_manager.get(origin_id).await {
+    let session = match session_manager.lookup_for_chat(origin_id).await {
         Ok(session) => session?,
         Err(e) => {
             warn!(session_id = %origin_id, error = %e, "failed to load cron origin session");

@@ -2,10 +2,15 @@
 
 [`SuperAgentManager`](../../crates/super-agent/src/lib.rs) in `baybo-super-agent`
 tracks commitments across Turns. The [SQLite adapter](storage.md#super-agent-work) persists each
-transition. This is step 03 of the [implementation plan](../todo/work.md#implementation-plan).
-Only tests drive it today. No Gateway service, Worker, Home writer, subscription,
-Cron target or public API starts here. Project issues retain their own lifecycle
+transition. This covers steps 03 and 05 of the [implementation plan](../todo/work.md#implementation-plan).
+Only tests drive the Worker today. [Cron](cron.md#durable-handoff-to-super-agent)
+can commit a targeted alarm to the log. No scheduler consumes it here yet.
+Home delivery and public intake remain future work. Project issues retain their own lifecycle
 and [Task](task.md) remains a session checklist.
+
+The [native Worker](agent.md#native-worker) runs the ordinary Agent loop.
+Its [permission contract](../todo/super-agent.md#worker-permissions) combines
+the authority at acceptance, extra Work restrictions and live authorization.
 
 ## Caller contract
 
@@ -35,10 +40,93 @@ from the runtime. A model cannot set them or classify its own retry safety.
   references. New Worker session IDs use the `super-agent-` prefix. Recovery
   reuses the persisted ID regardless of its prefix. Each new claim spends
   one local attempt and reserves one concurrent slot. Redelivery spends no
-  additional attempts. Step 05 must enforce the
-  call limit and use CostManager to account for actual spend.
+  additional attempts. Root, children and tool-side model calls share
+  `calls_per_attempt`, including on free models.
 - **Stopping** uses `stop` and `confirm_exit`. The returned request from
   `stop` is for reconstructing the original cancellation target only.
+
+## Authority at acceptance
+
+For new work set `Grant.agent = Some(AgentGrant { ... })`. Record the
+authenticated owner, native profile, source channel, absolute workspace root
+and immutable policy reference in `basis`. The grant also carries the policy
+revision, expiry and optional project and private-draft authority. The live
+lookup must resolve that same principal and policy reference and invalidate
+the revision when ordinary authority changes, including approval waivers,
+available adapters and resource ownership. A missing or mismatched binding
+fails closed. A wider live ceiling leaves the frozen restrictions in force.
+Changing the accepted authority requires fresh owner authorization.
+
+An omitted `AgentGrant.access` means `Inherit`. Choose `ReadOnly` for workspace
+reads, `MaterialsOnly` for designated notes or a single granted run summary,
+and `Deny` to withhold execution. A missing `Grant.agent` identifies a legacy
+material-only grant. Neither a model proposal nor a clarification can
+upgrade it. See [the adapter rules](agent.md#native-worker).
+
+## Native execution and step 06 handoff
+
+[Worker](../../crates/agent/src/runtime/worker.rs) runs one claim on demand.
+No scheduler starts it yet. The following operations share one scoped manager
+and the **same** process-wide Turn lifecycle, including the cancellation registry.
+
+1. Assemble `Worker::from_config(WorkerConfig { ... })` with that manager and
+   lifecycle, the session manager, authenticated owner, security gateway,
+   per-session SpanRecorder factory and `build`. This factory constructs a
+   normal cold AgentLoop for the supplied session with its profile pins,
+   live billed model pool, registry, ToolExecutor, memory and workspace. Supply a current
+   grant lookup keyed by Work and an owner-scoped `MaterialReader`. The latter
+   must return text for the exact Work and event or granted run. A missing
+   object aborts inference. The file-backed tests use a controlled reader.
+   Step 07 supplies owner materials. Project routing must resolve the exact
+   authorized run before returning a summary.
+2. Pass the unmodified `claim` result to `deliver`. Its `turn_spec()` freezes
+   every field, including ordered input references. A forged request cannot
+   reserve a fresh ID. Admission reconstructs the batch and verification
+   reference from the event log. During execution `check_running` reads only the
+   current row and compares the attempt, session, goal, deliverable, grant and
+   call limit. Later assignments leave that attempt valid. This check assumes
+   the original request already passed admission.
+   `Executed` means the terminal write won. `Active` only
+   identifies a nonterminal row. Never infer liveness or allocate another
+   attempt from that answer. `Terminal` does no work. On error inspect the
+   original Turn ID, since a write can outlive its response.
+3. For Running work, `running_request(id)` reconstructs identity even after
+   grant expiry. Use `Worker::settle(&request, timeout)` to reread the Turn,
+   confirm local exit and apply the decision. Missing, active or unconfirmed
+   returns `None`. Resolve interrupted Turns through startup recovery before
+   retrying. Only a fresh claim can spend another attempt. Before an adapter
+   can produce effects, `begin_effect` records the active Turn on the Work.
+   A failed or interrupted Turn with this marker requires verification.
+   The native Read adapter needs no marker. Unknown adapters are treated
+   conservatively. Even an explicit RetrySafe settlement checks the marker.
+   If a concurrent adapter marks the Turn after that read, the conditional
+   settlement fails and the manager repeats the decision with fresh evidence.
+4. Call `result(id)` only for the winning Done result. It checks the current
+   grant, decision, original claim, full spec and product again. No read calls
+   the model. Home must independently verify the recipient and delivery version.
+5. Call `stop(id, timeout)` for both initial stop and Stopping recovery. It
+   commits the stop before fencing even an undelivered Turn. `None` means
+   no targeted execution. Only `Some(Exited)` confirms exit for a target.
+   Retry unconfirmed stops on the original lifecycle. This includes the
+   native children and Jobs tracked by that delivery. At startup reconcile
+   surviving processes and orphaned Turns before admitting new attempts.
+
+This path assumes one Gateway. If another process already persisted a
+cancellation, repeat the matching cancellation on the owning lifecycle to
+signal the live scope. Confirm exit there before releasing the slot.
+
+`TurnOutput::Structured.value` stores a strict version 1 `WorkerOutput`.
+`WorkerOutput::template` and `WorkerOutput::blocked` bind the same claim
+identity and versions used for validation and recovery. The template's
+empty body cannot pass as a finished result.
+Its `report` is a strict `WorkerReport` and its sibling `body` contains
+nonblank sanitized text exclusively for Ready. The attempted Work, session,
+range, grant revision, result Turn and requested type must agree. A malformed
+final proposal leaves a null structured value and settles as InvalidReport.
+A denied operation produces a trusted Blocked outcome. A follow-up can
+supersede a valid result before settlement. Keep the Turn and the Work's
+transcript private. Business events carry only
+references. See the [restart and isolation tests](../../crates/agent/tests/worker.rs).
 
 ## Decisions and recovery
 
@@ -67,10 +155,13 @@ A concurrent write forces a reread and reevaluation against the winning row.
 `consumed_seq` in place and asks `VerifyEffects`. Pending additions cannot
 wake this question. Only a new assignment through `answer` for its attempt ID
 does so. The first resumed request carries `verification: Some(Verification {
-question_id, answer })` even if the answer is beyond `through_seq`. Step 05
-must include this reference in the immutable Turn input, authorize and resolve
-it before any potentially repeated action, and stop for verification if the
-evidence is missing or inconclusive. An answer supplies evidence only. It
+question_id, answer })` even if the answer is beyond `through_seq`. The Worker
+freezes this reference in the Turn and authorizes `Material::Verification`
+before reading the goal or batch. The trusted reader returns `None` for
+missing or inconclusive evidence. This or a blank response ends the Turn
+without inference. The versioned `unresolved_verification` marker carries
+the question ID outside the model report schema, so reconciliation can
+request verification again after restart. An answer supplies evidence only. It
 cannot grant a capability or classify an interrupted operation as safe to retry.
 
 The reference points to the same assignment retained in the ordered stream.
@@ -85,8 +176,7 @@ Use `redeliver` only after checking liveness of the exact
 request across restarts. Recheck eligibility before inference and permissions
 on each capability call. A changed revision, expired grant or loss of required
 access blocks execution. Current policy can never add capabilities to the
-original request. Authorized material reads and validating actual Turn output
-belong to step 05.
+original request. The native Worker checks each material and validates the persisted Turn output.
 
 Pass the trusted claim identity separately from the persisted structured
 [report](../../crates/super-agent/src/decision.rs). A foreign identity or range
@@ -113,6 +203,8 @@ Use `cancel_or_create` and then `wait_until_idle` on the same Turn lifecycle.
 Timeout, unknown liveness and lost notifications leave the slot reserved.
 Only `TurnIdle::Exited` allows release. Work never removes a session or transcript.
 
+Run `cargo nextest run -p baybo-agent --test worker` for native delivery,
+permission changes, private results, cancellation and cold recovery.
 Run `cargo nextest run -p baybo-super-agent -p baybo-store -p baybo-storage`
 for the pure rules, [file-backed races and recovery](../../crates/super-agent/tests/work.rs)
 and shared log contracts.

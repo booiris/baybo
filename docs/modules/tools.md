@@ -405,6 +405,27 @@ Every refusal a tool or the executor reports to the model is therefore worded fr
 
 `ApprovalGateMap` keeps two `DashMap`s — `type_level: DashMap<ChannelType, Arc<dyn ApprovalGate>>` for sidecar registrations and `session_level: DashMap<(ChannelType, SessionId), Arc<dyn ApprovalGate>>` for session-scoped clients. `get(channel, session_id)` tries the session-level entry first and falls back to the type-level gate, returning `AutoDenyGate` when neither is present. `ChannelRegistry::install` adds type-level gates. Connections can detach and reconnect without removing those gates.
 
+### Work restrictions
+
+The [execution context](agent.md#execution-context) applies the same
+restriction to discovery and the pinned adapter after `ToolInvoke` resolution.
+`Tool::is_native_read` uses `Any` to check the concrete adapter. Registering
+another tool named Read cannot grant it scoped access. The executor records
+possible effects before invoking any other adapter and observes a typed
+denial before error sanitization turns it into text.
+
+The native `ReadTool::execute` uses `ToolContext::read_scope`.
+`ReadScope::Session` permits the supplied virtual resolver and ordinary file
+access. `ReadScope::WorkspaceFiles` skips virtual reads and opens regular
+files beneath the work directory using descriptor-relative `openat` and
+`NOFOLLOW`. A permission waiver leaves this check in force.
+
+`background::DispatchRecord` can carry the owner's task tracker. It counts
+each terminal future from the foreground window through handover and cleanup.
+The supervisor registers all jobs under their normal handles for `JobList`
+and `JobStop`. A common escort handles cancellation, shutdown and cleanup.
+It sends notifications to actors or returns results to the owning Turn.
+
 ### Bash permission policy
 
 `permission`: `auto` (default), `manual`, or `free`. `auto` judges destructive commands before the active execution route and judges sandbox failures before automatic unsandboxed retry; if the judge does not approve automatic escape, Baybo asks for approval.

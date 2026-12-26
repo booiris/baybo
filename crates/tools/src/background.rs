@@ -368,16 +368,28 @@ pub struct HandedOver {
 /// the agent loop counts a grouped one into its cohort, and records every one
 /// as started by its turn. Filled by [`run`], read once the call returns.
 #[derive(Debug, Default)]
-pub struct DispatchRecord(parking_lot::Mutex<Option<HandedOver>>);
+pub struct DispatchRecord {
+    handed_over: parking_lot::Mutex<Option<HandedOver>>,
+    tracker: Option<tokio_util::task::TaskTracker>,
+}
 
 impl DispatchRecord {
+    /// Count terminal cleanup from the start of the foreground window,
+    /// even when the tool call is abandoned before handover.
+    pub fn new(tracker: Option<tokio_util::task::TaskTracker>) -> Self {
+        Self {
+            tracker,
+            ..Self::default()
+        }
+    }
+
     /// The job this call handed to the background, if it handed one over.
     pub fn take(&self) -> Option<HandedOver> {
-        self.0.lock().take()
+        self.handed_over.lock().take()
     }
 
     fn record(&self, handed_over: HandedOver) {
-        *self.0.lock() = Some(handed_over);
+        *self.handed_over.lock() = Some(handed_over);
     }
 }
 
@@ -413,7 +425,11 @@ pub async fn run<T: Send + 'static>(
         into_result,
     } = job;
     let stop_if_abandoned = cancel.clone().drop_guard();
-    let mut work: BoxFuture<'static, T> = tokio::spawn(terminal).map(joined).boxed();
+    let task = match &ctx.background_dispatch.tracker {
+        Some(tracker) => tracker.spawn(terminal),
+        None => tokio::spawn(terminal),
+    };
+    let mut work: BoxFuture<'static, T> = task.map(joined).boxed();
     let detached = |work: BoxFuture<'static, T>, cohort| DetachedJob {
         handle: handle.clone(),
         parent: ctx.session_id.clone(),
@@ -877,12 +893,16 @@ mod tests {
         /// being dropped halfway.
         #[tokio::test]
         async fn an_abandoned_call_still_stops_its_work_and_finishes_cleanup() {
-            let (ctx, _sink) = ctx(true);
+            let (mut ctx, _sink) = ctx(true);
+            let tracker = tokio_util::task::TaskTracker::new();
+            ctx.background_dispatch = DispatchRecord::new(Some(tracker.clone()));
+            let (started, ready) = oneshot::channel();
             let cancel = CancellationToken::new();
             let (cleaned, cleaned_rx) = oneshot::channel::<()>();
             let terminal = {
                 let cancel = cancel.clone();
                 async move {
+                    started.send(()).unwrap();
                     cancel.cancelled().await;
                     // Cleanup that needs more than one poll, like draining a
                     // subprocess or writing a turn row.
@@ -914,12 +934,14 @@ mod tests {
             let call = tokio::spawn(async move {
                 run(&ctx, &BackgroundRequest::default(), WINDOW, job).await;
             });
-            tokio::task::yield_now().await;
+            ready.await.unwrap();
+            tracker.close();
+            assert_eq!(tracker.len(), 1);
             call.abort();
-            tokio::time::timeout(Duration::from_secs(2), cleaned_rx)
+            tokio::time::timeout(Duration::from_secs(2), tracker.wait())
                 .await
-                .expect("the work ran to the end of its cleanup")
-                .expect("cleanup completed");
+                .unwrap();
+            assert_eq!(cleaned_rx.await, Ok(()));
             assert!(
                 cancel.is_cancelled(),
                 "abandoning the call stopped the work"

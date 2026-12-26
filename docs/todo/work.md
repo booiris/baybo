@@ -2,8 +2,11 @@
 
 **Status.** Step 03 implements [Super Agent work](../modules/super-agent.md)
 on the [shared log](event-log.md). Step 04 has delivered the
-[shared Turn lifecycle](../modules/turn.md#delivery-and-ownership). The restricted
-Worker and the persistent scheduler still need integration.
+[shared Turn lifecycle](../modules/turn.md#delivery-and-ownership). Step 05 runs the
+[native Worker](../modules/super-agent.md#native-execution-and-step-06-handoff)
+on demand through the ordinary Agent loop with
+[per-item restrictions](super-agent.md#worker-permissions).
+Step 06 adds persistent scheduling and recovery.
 
 This plan covers work that spans turns, the first Super Agent execution contract
 and the order of delivery for one workspace, one long-running Gateway and SQLite.
@@ -87,8 +90,9 @@ watch leaves the project run alone.
    one item. The Worker plans its own steps.
 
 These objects have no fixed hierarchy. A Turn can stand alone and one item
-can span multiple Turns. In the first release, Workers cannot start background
-operations that outlive their Turn. Chat’s [`work_steps`](../turn-progress-events.md)
+can span multiple Turns. Authorized subagents and background Jobs retain
+their own lifecycle. Track the owning item and attempt until the result or
+stop is confirmed. Chat’s [`work_steps`](../turn-progress-events.md)
 continues to display progress within a Turn with its existing sync semantics.
 
 ### Reusing domain capabilities
@@ -121,8 +125,8 @@ attempt. The model can submit structured proposals only.
 | `Stopping` | Valid stop request during execution | Block new execution. Move to `Cancelled` on confirmed exit. Keep showing stopping after timeout. |
 | `Done`, `Failed`, `Cancelled` | Result or silent decision committed, unrecoverable failure or confirmed stop | Automatic input cannot reopen the item. An explicit continuation requires a new linked ID and fresh authorization. |
 
-Queued and waiting items use no Worker slots. Running items and stopping items
-without confirmed exit retain theirs. Registering an alarm crosses domains.
+Queued and waiting items use no root Worker slots. Release each root or
+child reservation when that execution exits. Registering an alarm crosses domains.
 Persist its target, revision and scheduled time first. Show it as pending until
 registration succeeds, then confirm the watch. Track delivery independently
 of the terminal state.
@@ -134,7 +138,7 @@ The names below describe constraints. Implementation will settle the Rust types 
 
 | Durable fact | Proposed location | Constraints and queries |
 | --- | --- | --- |
-| Current commitment | Super Agent’s `work_items` | Address by instance, owner and `work_id`. Store goal, completion criteria, source, authorization revision, limits, state, version, next condition and result reference. Fetch bounded batches by state and due time. |
+| Current commitment | Super Agent’s `work_items` | Address by instance, owner and `work_id`. Store goal, completion criteria, source, Agent identity, recoverable grant and restrictions, limits, state, version, next condition and result reference. Fetch bounded batches by state and due time. |
 | Active attempt | Same work row | Worker session ID, current `attempt_id`, preallocated `turn_id`, `through_seq`, reservation and retry details. Use conditional writes for claim and release. |
 | Event routing | Super Agent’s `work_subscriptions` | Find active work by scope and `thread_key`. Allow one active subscription per topic and item. Record start position, expiry conditions and version. |
 | Ordered input | `WorkInputAssigned` events and assignment and consumption positions on the item | Deduplicate by scope, `work_id` and source `event_id`. Read ranges in assignment order within each item and preserve source references. |
@@ -194,16 +198,17 @@ events on the same SQLite connection. Send wake-ups only after commit.
    update. The winner fixes the Worker session ID, `attempt_id`, preallocated
    `turn_id`, `through_seq` and permissions, reserves local capacity and appends
    `AttemptClaimed` in one transaction. Other contenders take no slot and send
-   no message. Pass only inputs in `(consumed_seq, through_seq]` to this Turn.
+   no message. Read ordinary inputs in `(consumed_seq, through_seq]`. Check
+   required verification evidence first, even beyond the batch boundary.
 4. **Execute.** Subscribe to lifecycle events before sending the bounded request
    to the designated Worker. The Worker calls
    [`with_turn_id`](../modules/agent.md#turn-execution-and-redelivery). Only the
    caller that inserts the Turn may enter its body. Turn checks session, root
    trigger, parent Turn and complete input. Step 05 validates the work item,
    attempt and input range and reconstructs the same `TurnSpec` from the claim
-   snapshot on redelivery. Halt and alert on identity conflicts. Recheck claim
-   eligibility inside the body before inference and permissions before every
-   capability invocation.
+   snapshot on redelivery. Halt and alert on identity conflicts. The winner
+   enters the ordinary Agent loop once. Recheck claim and permissions before
+   each model or tool call. One root Turn may contain many such calls.
 5. **Settle.** Read and validate the structured report from the durable Turn.
    Match the current work item, active attempt, Turn and allowed state. Release
    the reservation, record `AttemptEnded`, advance the consumed position and set
@@ -225,8 +230,9 @@ primary key without guessing from the latest session Turn or adding a mapping ta
 
 The Worker writes a versioned report to
 [`TurnOutput::Structured`](../../crates/turn/src/kind.rs). Check the format,
-reference ownership, permissions and completeness. Unknown formats and missing
-required results follow the failure path.
+reference ownership, permissions and completeness. Keep intermediate tool
+results in the Work session. Check required child outcomes and receipts before
+declaring success. A broken report does not justify repeating a write.
 
 | Outcome | Domain action |
 | --- | --- |
@@ -251,13 +257,15 @@ Unrouted free text cannot prevent an earlier result from reaching the user.
   pool. Keep queries and stop actions available at capacity. One Actor writes
   each Worker session. Reap idle Actors while waiting and rebuild the waiting
   list from durable state.
-- **Permissions.** Intersect the accepted grant with current policy on every
-  execution. Initially allow user materials, authorized project summaries and
-  private drafts. Isolate Home and Worker access, memory, tools and push.
-  Disable general commands, arbitrary files, MCP, detached operations and
-  outbound communication. Revocation blocks new calls and cancels affected
-  executions. Answers to ordinary questions cannot approve tools through
-  [Human Ask](../modules/human-ask.md).
+- **Permissions.** Follow [Worker permissions](super-agent.md#worker-permissions).
+  Persist the delegating identity, the original scope and any additional
+  restrictions as a versioned snapshot or a reference to an immutable version.
+  Reconstruct the same claim on redelivery. Check live policy before use.
+- **Compatibility.** Existing `Grant` values with `revision`, `expires_at`,
+  `project_run` and `private_draft` retain their original read-only and
+  private-draft semantics. Distinguish legacy grants, new requests without
+  extra limits and explicit denials. An unknown or unrecoverable scope
+  suspends execution pending fresh authorization.
 - **Limits.** Super Agent reserves concurrency and local call allowances during
   claim. [CostManager](../modules/cost.md) checks the model budget on each call
   and accounts for actual spend. Reconcile outstanding reservations on restart.
@@ -282,13 +290,22 @@ proceed. `baybo prompt` leaves the scheduler off.
 | Claimed attempt, missing Turn | Confirm execution never started or has exited, recheck authorization and resend the same attempt | A second concurrent Turn |
 | Running Turn or missed broadcast | Check the exact Turn and execution liveness, then wait or request cancellation | Taking over on timeout |
 | Turn recovered as `SystemCrash` | Evaluate cause, input, permissions and external effects before retrying | Repeating an operation with uncertain effects |
+| Interrupted write | Query domain state or the original receipt. Verify uncertain effects before proceeding. | Inferring that a failed Turn never wrote |
+| Child execution or Job still pending | Reconcile owned children by item and attempt. Recover waiting or cancellation. | Duplicate children or premature success |
 | Completed Turn, running work item | Settle from the durable result. Suppress the report if stopping committed first. | Another model call |
 | Late alarm or report after stop | Record suppression against the schedule revision and attempt ID | Reopening terminal work |
 | Message appended, cursor unconfirmed | Find the original row by notification event ID and acknowledge it | A duplicate message |
 
-**Stopping and releasing capacity.** When recording a stop, disable subscriptions
-and invalidate the schedule revision and unsent reports. Cancel immediately
-without an active attempt. Otherwise enter `Stopping` and reject stale starts.
+**Effect-aware retries.** Turn identity deduplicates admission. Across
+attempts, reuse the same business operation key and check durable receipts.
+The runtime can classify an authorized action as safe to repeat when it was
+read-only, demonstrably never ran or supports idempotent replay. Failure,
+cancellation and timeout alone cannot establish `RetrySafe`. Reconcile
+confirmed effects and use `UncertainEffects` for unresolved ones.
+
+**Stopping and releasing capacity.** Block new calls and children, disable
+subscriptions and invalidate schedules and unsent reports. Cancel directly
+when no owned execution remains. Otherwise enter `Stopping` and reject stale starts.
 Outside the transaction, use the same
 [`TurnLifecycle`](../modules/turn.md#cancellation-and-exit-confirmation) for both operations.
 
@@ -297,10 +314,11 @@ Outside the transaction, use the same
    late delivery. Preserve existing terminal results. Keep the attempt and alert
    on identity conflict or write failure.
 2. Call `wait_until_idle(&turn_id, timeout)`. Only `TurnIdle::Exited` confirms
-   local scope exit. Then conditionally release the current attempt’s reservation
-   and commit `Cancelled` for Work. On `TimedOut`, `Unconfirmed` or lookup failure,
-   keep `Stopping` and the slot, show the reason and continue reconciling. A
-   terminal broadcast cannot substitute for this check.
+   local root exit. Release the root reservation only after that confirmation.
+   On timeout, unknown liveness or lookup failure, keep the slot and reconcile.
+3. Cancel owned subagents and Jobs by their domain IDs. Retain each remaining
+   reservation until that execution exits. Commit `Cancelled` only after all
+   owned executions have stopped. Leave observed external runs alone.
 
 Use event wake-ups and periodic batch scans. At shutdown, stop claiming work,
 wait a bounded time for active executions and leave unresolved items for recovery.
@@ -318,7 +336,7 @@ language dispatch and proactive wake-ups.
 flowchart TB
     E["01 Shared Event Log"] --> P["02 Project settlement events"]
     E --> W["03 Work state and storage"]
-    T["04 Idempotent Turn start and exit confirmation"] --> A["05 Restricted execution"]
+    T["04 Idempotent Turn start and exit confirmation"] --> A["05 Reuse the native Agent loop"]
     W --> A
     A --> R["06 Scheduling and recovery"]
     R --> H["07 Intake and Home"]
@@ -383,22 +401,27 @@ flowchart TB
 
 ### Phase 2 — Accept requests while work runs
 
-**05 Restricted native Worker** depends on 03 and 04.
+**05 Reuse the native Agent loop for Work** depends on 03 and 04.
 
-- Apply [Super Agent session and Turn policies](super-agent.md#sessions-context-and-permissions)
-  in `model / session / turn / agent`. Implement `SuperAgentRun`, structured report
-  validation, context isolation and capability checks before execution. Reuse
-  the model executor, Cost, Trace and cancellation paths.
-- Before enabling real model calls, verify rejection of cross-item reads,
-  ordinary session attachment, unauthorized tools, detached jobs, unauthorized
-  memory writes and direct push. Repeat after compaction and reload.
+- Route `SuperAgentRun` through the ordinary AgentLoop and ToolExecutor.
+  Keep independent sessions, claim validation, structured output and controlled
+  delivery. Replace the single-call limit, blanket tool denial and unconditional
+  retry classification with [per-item policy](super-agent.md#worker-permissions)
+  and reconciliation of actual effects.
+- With identical identity and settings, compare against an ordinary Agent.
+  Without additional restrictions, allow a permitted read, edit, test and
+  revision within one Turn. Redelivery must never enter that loop twice.
+- Repeat with a read-only restriction. Deny writes through direct tools, Bash,
+  MCP and children. Cover missing approval, revocation, compaction, reload,
+  legacy grants, cross-item reads, crashes after writes and Job cancellation.
+  Preserve ordinary Chat approvals and delivery.
 
 **06 Persistent scheduling, cancellation and recovery** depends on 05.
 
 - Connect a feature-gated scheduler at [Gateway startup](../modules/bootstrap.md).
   Implement bounded concurrency, reservations, stopping, backoff, startup
-  reconciliation and occasional scans. Settle from durable results. Broadcasts
-  reduce latency only.
+  reconciliation and occasional scans. Check owned executions and receipts.
+  Settle from durable results. Broadcasts reduce latency only.
 - Inject failures at every [recovery point](#recovery-and-stopping). Cover partial
   startup repair, missed broadcasts, B progressing while A never returns and
   pending work surviving shutdown. Verify zero model calls while idle.
@@ -407,7 +430,7 @@ flowchart TB
 
 - Provide [receipt and work operations](super-agent.md#initial-api-contract)
   in `super-agent / gateway / session / agent`. Start with explicit creation,
-  follow-up, answer and precise stop. Add restricted input storage,
+  optional restrictions, follow-up, answer and precise stop. Add restricted input storage,
   `SuperAgentDelivery`, an independent delivery cursor and idempotent transcript
   append. Return from intake without waiting for a Worker or model.
 - Recover the input and processing state by receipt after restart. Test lost
@@ -473,7 +496,7 @@ and 11. Natural language input also requires 09.
 
 ## Rollout and acceptance
 
-Steps 03 and 04 provide the foundation for restricted execution. After 02,
+Steps 03 and 04 provide the foundation for native execution. After 02,
 two independent consumers can read live project settlements while a test
 executor exercises claim and settlement. To demonstrate proactive
 triggers first, show live event reads and replay from 01 and 02. For an early
