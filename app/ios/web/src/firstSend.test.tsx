@@ -156,13 +156,7 @@ describe("an echo-appended first send survives the raced baseline", () => {
       compaction_points: [],
     });
 
-    // Exact order: keptSends returns behind the page, so the survivor sits
-    // BELOW the reply here. Acceptable because this page shape is artificial —
-    // a persisted reply implies its user row persisted first, so a real
-    // narrow page carries both, and the real raced shape is the EMPTY page,
-    // which applySyncReplace now refuses outright. The pin is survival; any
-    // placement change must be a conscious edit of this line.
-    expect(rowIds()).toEqual(["m12", "pm-1"]);
+    expect(rowIds()).toEqual(["pm-1", "m12"]);
   });
 });
 

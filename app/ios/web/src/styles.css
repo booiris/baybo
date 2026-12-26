@@ -512,7 +512,10 @@ html.awaiting-inset #root { visibility: hidden; }
   content-visibility: auto;
   contain-intrinsic-size: auto 160px;
 }
-.msg-group:not([data-cv="done"]), .work-ladder:not([data-cv="done"]) {
+/* WebKit can leave a spinning layer frozen after skipping its row offscreen.
+   Keep measuring the row until the last download or decode drops its ring. */
+.msg-group:not([data-cv="done"]), .work-ladder:not([data-cv="done"]),
+.msg-group:has(.attachment-spinner, .file-spinner) {
   content-visibility: visible;
 }
 /* PAINT containment rides along with `content-visibility: auto` even while the
@@ -1553,11 +1556,7 @@ html.html-preview-maximized body {
   margin: auto;
   animation:
     send-spin 0.7s linear infinite,
-    attachment-spinner-in 160ms ease-out 400ms both;
-}
-@keyframes attachment-spinner-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
+    delayed-in 160ms ease-out 400ms both;
 }
 
 /* File cards share one width so a stack of them keeps a straight edge (the
@@ -1609,10 +1608,7 @@ html.html-preview-maximized body {
   border-radius: 50%;
   border: 1.5px solid var(--color-line);
   border-top-color: var(--color-ink-soft);
-  animation: file-spin 720ms linear infinite;
-}
-@keyframes file-spin {
-  to { transform: rotate(360deg); }
+  animation: send-spin 720ms linear infinite;
 }
 /* `min-width: 0` is what lets the name actually ellipsize inside the flex row;
    `flex: 1` makes the column claim the row's remaining width instead of

@@ -377,6 +377,10 @@ final class IssueBridge: NSObject, WKScriptMessageHandler, WebMediaSink, BottomI
             ]))
     }
 
+    func retryBlob(id: Int) {
+        shared("retryBlob", String(id))
+    }
+
     func fileState(
         blobId: String, state: String, loaded: UInt64?, total: UInt64?, error: String?
     ) {

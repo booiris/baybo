@@ -1,5 +1,8 @@
 //! Shared local-file helpers for blob cache semantics.
 
+pub(crate) mod download;
+pub(crate) mod error;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -470,32 +473,6 @@ where
     Ok(jpeg)
 }
 
-pub(crate) async fn read_or_download_blob_bytes<D, Fut>(
-    blob_id: String,
-    download_to_path: D,
-) -> Result<Vec<u8>, String>
-where
-    D: FnOnce(String, BlobCacheEntry) -> Fut,
-    Fut: Future<Output = Result<(), String>>,
-{
-    let entry = cache_entry(&blob_id).await?;
-    if !cache_exists(&entry).await {
-        let cache_lock = cache_lock(&entry);
-        let guard = cache_lock.lock().await;
-        let result: Result<(), String> = async {
-            if !cache_exists(&entry).await {
-                download_to_path(blob_id.clone(), entry.clone()).await?;
-            }
-            Ok(())
-        }
-        .await;
-        drop(guard);
-        forget_cache_lock_if_idle(&entry, &cache_lock);
-        result?;
-    }
-    read_cached(&entry).await
-}
-
 pub(crate) fn ensure_blob_id_matches(expected_hex: &str, blob_id: &str) -> Result<(), String> {
     let actual_hex = blob_id_sha256_hex(blob_id)
         .filter(|hex| is_sha256_hex(hex))
@@ -583,9 +560,7 @@ async fn cache_exists(entry: &BlobCacheEntry) -> bool {
     tokio::fs::try_exists(entry.path()).await.unwrap_or(false)
 }
 
-/// Is this blob already on disk? Never downloads. The cache lives under the
-/// OS temp dir, which iOS purges under storage pressure, so a caller must ask
-/// again rather than remembering a `true` from earlier.
+/// Only a verified final file counts as cached.
 pub(crate) async fn is_cached(blob_id: &str) -> bool {
     match cache_entry(blob_id).await {
         Ok(entry) => cache_exists(&entry).await,
@@ -622,17 +597,6 @@ pub(crate) async fn read_cached_bytes(blob_id: &str) -> Option<Vec<u8>> {
     read_cached(&entry).await.ok()
 }
 
-/// The size of a cached blob without reading it (a `stat`) — lets the deck
-/// display route reject an over-cap blob before materializing it. `None` when
-/// the id is malformed or not cached.
-pub(crate) async fn cached_size(blob_id: &str) -> Option<u64> {
-    let entry = cache_entry(blob_id).await.ok()?;
-    tokio::fs::metadata(entry.path())
-        .await
-        .ok()
-        .map(|m| m.len())
-}
-
 /// A foreign progress observer, absent when the caller doesn't want ticks.
 pub(crate) type ProgressSink = Option<Arc<dyn crate::api::BlobProgress>>;
 
@@ -652,6 +616,16 @@ pub(crate) struct ProgressTicker {
 }
 
 impl ProgressTicker {
+    fn pending(sink: ProgressSink, downloaded: u64) -> Self {
+        Self {
+            sink,
+            total: None,
+            downloaded,
+            interval: PROGRESS_TICK_INTERVAL,
+            last_emit: Instant::now(),
+        }
+    }
+
     pub(crate) fn new(sink: ProgressSink, total: Option<u64>, already_on_disk: u64) -> Self {
         Self::with_interval(sink, total, already_on_disk, PROGRESS_TICK_INTERVAL)
     }
@@ -663,11 +637,9 @@ impl ProgressTicker {
         interval: Duration,
     ) -> Self {
         let ticker = Self {
-            sink,
             total,
-            downloaded: already_on_disk,
             interval,
-            last_emit: Instant::now(),
+            ..Self::pending(sink, already_on_disk)
         };
         ticker.emit();
         ticker
@@ -709,64 +681,10 @@ impl ProgressTicker {
     }
 }
 
-async fn read_cached(entry: &BlobCacheEntry) -> Result<Vec<u8>, String> {
+pub(crate) async fn read_cached(entry: &BlobCacheEntry) -> Result<Vec<u8>, String> {
     tokio::fs::read(entry.path())
         .await
         .map_err(|e| format!("read cached blob: {e}"))
-}
-
-pub(crate) async fn hash_existing_part(entry: &BlobCacheEntry) -> Result<(Sha256, u64), String> {
-    let mut hasher = Sha256::new();
-    let mut file = match tokio::fs::File::open(entry.part_path()).await {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((hasher, 0)),
-        Err(e) => return Err(format!("open part for resume: {e}")),
-    };
-    let mut total = 0u64;
-    let mut buf = vec![0u8; FILE_READ_CHUNK_BYTES];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("read part for resume: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-    Ok((hasher, total))
-}
-
-pub(crate) async fn open_part_append(entry: &BlobCacheEntry) -> Result<tokio::fs::File, String> {
-    tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(entry.part_path())
-        .await
-        .map_err(|e| format!("open part: {e}"))
-}
-
-pub(crate) async fn remove_part(entry: &BlobCacheEntry) {
-    let _ = tokio::fs::remove_file(entry.part_path()).await;
-}
-
-pub(crate) async fn finalize_download(
-    mut file: tokio::fs::File,
-    entry: &BlobCacheEntry,
-    hasher: Sha256,
-) -> Result<(), String> {
-    let actual_hex = hex::encode(hasher.finalize());
-    if actual_hex != entry.expected_hex() {
-        drop(file);
-        remove_part(entry).await;
-        return Err("content digest mismatch".into());
-    }
-    file.flush().await.map_err(|e| format!("flush part: {e}"))?;
-    drop(file);
-    tokio::fs::rename(entry.part_path(), entry.path())
-        .await
-        .map_err(|e| format!("rename part -> dest: {e}"))
 }
 
 fn is_sha256_hex(value: &str) -> bool {
@@ -777,12 +695,12 @@ fn is_sha256_hex(value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
 
     #[derive(Default)]
-    struct RecordingProgress {
-        ticks: Mutex<Vec<(u64, Option<u64>)>>,
+    pub(crate) struct RecordingProgress {
+        pub(crate) ticks: Mutex<Vec<(u64, Option<u64>)>>,
     }
 
     impl crate::api::BlobProgress for RecordingProgress {
@@ -790,6 +708,12 @@ mod tests {
             self.ticks.lock().push((downloaded, total));
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::RecordingProgress;
+    use super::*;
 
     fn ticker_with(
         interval: Duration,
@@ -1230,17 +1154,13 @@ mod tests {
             let bytes = bytes.clone();
             let writes = writes.clone();
             tasks.push(tokio::spawn(async move {
-                read_or_download_blob_bytes(blob_id, move |_blob_id, entry| async move {
+                let entry = download::ensure_cached(&blob_id, None, async move |part| {
                     writes.fetch_add(1, Ordering::Relaxed);
-                    let mut file = open_part_append(&entry).await?;
-                    file.write_all(&bytes)
-                        .await
-                        .map_err(|e| format!("write part: {e}"))?;
-                    let mut hasher = Sha256::new();
-                    hasher.update(&bytes);
-                    finalize_download(file, &entry, hasher).await
+                    part.begin(200, Some(bytes.len() as u64), None).await?;
+                    part.write(&bytes).await
                 })
-                .await
+                .await?;
+                read_cached(&entry).await
             }));
         }
 

@@ -73,7 +73,10 @@ both legs (same web bundle, same `GatewayJsonClient` API surface):
 
 ```
 on open / reconnect / gap / buffer-overflow re-attach / safety tick:
-  page = sync(since = syncSince(cursor, rows))   # null → newest-page baseline
+  since = syncSince(cursor, rows)
+  if placing pending sends or recovering question history on reconnect:
+      since = null
+  page = sync(since = since)   # null → newest-page baseline
   if REPAIR (since == null because a rendered row outran a non-null cursor):
       REPLACE the whole thread with page.rows    # order in doubt; newest edge
   elif page.rebased or since == null:
@@ -100,8 +103,9 @@ one of them actually puts the rendered rows in doubt.
   `limit` or its scan bound and here is the newest page instead
   (`docs/sync-protocol.md` "Gap > limit → rebase"). It does **not** mean ordinals
   were rewritten.
-- **Cursor-less baseline** — a fresh install (no older rows to keep anyway), or
-  `refreshRestoredWork` asking the gateway to refresh timing or tool metadata.
+- **Newest-page baseline** — a fresh install, a refresh of timing, tool metadata
+  or cached work position, placement of pending sends or recovery of question
+  history. Existing rows outside the page keep their order.
 
 When the newest window of an older mirror has a closed tool step with a
 call ID but no input or declaring ordinal, the first open asks for a baseline.
@@ -143,7 +147,7 @@ persists hundreds of invisible tool rows — a handful of turns since the cursor
 enough. `refreshRestoredWork` fires whenever the mirror holds a closed work block
 with no duration — or a multi-run ladder missing its per-run bounds (`startedAt`
 or a remark's `at`) — which backing out of a chat mid-turn mints on its own
-(`keepAnchor` strips the anchor on restore, then `closeWork` has nothing to
+(`keepAnchor` strips the anchor on restore, then `closedWork` has nothing to
 compute from; if an active restored block closes untimed during that visit's
 difference sync, one post-close baseline pull re-times it immediately). Before
 this rule, either one landed as: open a long chat, scroll up, watch the pages
@@ -264,11 +268,9 @@ which therefore carries `ordinal: None` by design (`channel/adapter.rs`).
 `markSent` stamps whatever the echo brought, so for our own send it clears the
 send chrome and nothing else.
 
-That distinction is load-bearing, and reading it the other way cost a shipped
-bug. The REPLACE-overlay (`applySyncReplace`) keeps an optimistic send iff its
-id is in **`unconfirmedSends`** — the set `handleUserSent` mints into and only a
-sync page carrying the `platform_msg_id` retires from, the same proof native's
-`reconcileOutboxAfterSync` releases its own outbox entry on, off the same frame.
+The REPLACE overlay (`applySyncReplace`) keeps optimistic sends in
+**`unconfirmedSends`**. A sync page, a history page or a native point lookup
+can retire a matching `platform_msg_id`. An echo alone cannot.
 
 Two cheaper-looking predicates are both wrong, in opposite directions, and the
 tests in `rows.test.ts` pin each:
@@ -303,7 +305,37 @@ narrower window welds them below the newest answer — the same corruption, one
 door along. `applySyncPage` also retires on a page carrying the
 `platform_msg_id`, which is belt to the bridge call's braces.
 
+### Resuming a conversation across questions
+
+An `AskUser` question can outlive the execution that raised it. Answering it
+can start a Resume execution with a fresh channel buffer. Several executions
+may contribute to the same transcript work row before the final reply.
+The subscription's `work_steps` then cover only the latest part of that row.
+Merge them with the held steps, retaining earlier narration and answers.
+The current pending approval set still replaces the old badges.
+
+On open or reconnect, `needsQuestionHistory` requests a newest-page baseline
+if the cursor already covers an unanswered question. A difference would skip
+the original call, leaving the gateway unable to pair its result with the
+question. A baseline also repairs an older mirror whose work row starts
+before its first surviving tool call. The safety tick keeps using the normal
+cursor. See [resuming an ask](../../../docs/modules/human-ask.md#restart-survival).
+
 ### Only the server says two work blocks are one turn
+
+On reconnect, a subscription can deliver partial reasoning before a baseline
+delivers the finished reply. The two copies may share no steps. When the page
+ends with the reply, `applySyncReplace` checks the originating user message,
+the work and tool ordinals, and the server's turn start against the reply's
+server timestamp. Work belonging to that reply goes above it, even when there
+is no reconstructed card to merge into. Pending sends stay below the reply.
+A tool or turn that started after the snapshot keeps its own live card.
+
+An old mirror can contain the misplaced card under a local id. Tool call
+and result ordinals allow `sanitizeRestoredRows` to restore its position.
+For an unnumbered card that appears to have started before the preceding
+reply, the device clock only triggers a fresh baseline. The gateway supplies
+the order.
 
 Two adjacent `work` rows used to be folded into one card on ADJACENCY alone
 ("a healthy turn has a message row between its block and the next"). The
@@ -415,36 +447,18 @@ fills in only once the leg connects, the mirror was **missing**, not gated.
 
 ### The first commit paints the mirror's TAIL, not all of it
 
-`splitForFirstPaint` (`Transcript.tsx`) holds everything older than
-`FIRST_PAINT_ROWS` back; a nested `requestAnimationFrame` folds it in on the
-frame after the paint, through `prependOlder` — the scroll-up seam, so the
-viewport is anchored, `sentIds`/`renderedOrdinals` are re-seeded, and the
-work-block fold runs. The mirror only grows (every turn and every scroll-up page
-a session ever rendered is in it), and seeding `messages` with all of it made the
-first paint wait on the markdown parse, DOM build and WebKit layout of the WHOLE
-conversation — which is why a long chat opened to a longer white screen than a
-short one, off the same disk. Nothing about the sync loop changes: withholding
-rows only removes ordinals BELOW the ones `syncSince` scans for, so the gate
-answers identically on the split thread (pinned in `rows.test.ts`).
+`splitForFirstPaint` mounts the newest `FIRST_PAINT_ROWS` to bound WebKit's
+memory use. Scroll-up takes one page at a time from `deferredHead` through
+`prependOlder` before it asks the gateway. Persistence writes both parts
+together with the mirror's paging floor. The final local page restores that
+floor for network requests.
 
-Two ways the withheld head can be lost, both closed:
-
-- the persist effect **must not write while it is withheld** — that persists the
-  truncated thread over the only copy of rows the cursor has long since passed,
-  and `flushPersist` is synchronous on both `pagehide` and native's detach, so a
-  back-out inside that frame reaches it;
-- a **baseline REPLACE drops the reservoir unrendered** (`applySyncPage`) —
-  those rows describe a thread the repair has just rebuilt away, and the page
-  brings its own paging window. A *rebase* that keeps the rows above its floor
-  keeps the reservoir too: it is older than those, so it still describes the
-  thread on screen.
-
-While the head is withheld, `oldestOrdinal`/`hasMoreOlder` describe what is
-RENDERED (the tail's own floor, and "there is more older"); the drain hands the
-mirror's own values back. `loadOlder` drains the reservoir instead of hitting the
-network — the safety net for a frame callback that never ran (rAF is throttled
-while the webview is hidden), which would otherwise re-fetch what is on disk and
-fail outright offline.
+Both parts count when checking for an existing send by ID. A refresh can
+reach across the split. A normal baseline or rebase keeps older rows before
+the page's floor in their original order, including any unconfirmed sends.
+Only a repair discards the older history. Within the refreshed window,
+`anchorEarlierSends` keeps an unmatched send above the next row shared with
+the page. A pending interjection still waits below the live reply.
 
 So: **a mirror is kept for every session this device has rendered, and no
 capacity sweeper evicts it.** `save()` writes the registry and nothing else.
@@ -540,8 +554,8 @@ Entries are keyed by `platform_msg_id` with a two-stage confirmation:
 
 - the server's Echo (ordinal-less user message, same key) proves transport
   (`sending` → `sent`, observed in `ChatStore.outboxObserveFrame`);
-- an ordinal-stamped row with the same key (from a `sync_page`, scanned in
-  `reconcileOutboxAfterSync` before the frame reaches the webview) proves
+- an ordinal-stamped row with the same key (from `sync_page` or `history_page`,
+  scanned in `reconcileOutboxAfterPage` before the frame reaches the webview) proves
   durability and releases the entry.
 
 No echo within 10 s → one blind resend, capped at 3 transmissions, then `failed` +
@@ -573,6 +587,13 @@ what makes it so**. A user row is keyed by its `platform_msg_id`, so
 send that failed days ago. A live send mints a fresh uuid and can never take that
 exit. Native cannot make the call itself: it does not know whether the tree it is
 seeding came up from a mirror that already carries the bubbles.
+
+Older mirrors can hold both the original user row and a replay appended at
+the bottom. Restore reconciles these by ID before splitting the mirror.
+If only the misplaced copy survives, a point lookup can supply the ordinal
+that places it before later replies. A history page carrying the same key
+supplies the exact position. Device timestamps and message text never decide
+which sends are identical.
 
 The one native-side rule the idempotency needs: `retarget` skips the re-seed
 while the page is not `ready`. Those calls would only queue in the bridge's

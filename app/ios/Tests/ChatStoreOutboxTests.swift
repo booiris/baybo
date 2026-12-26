@@ -132,6 +132,25 @@ struct ChatStoreOutboxTests {
         #expect(client.transmissions.isEmpty)
     }
 
+    @Test func historyReleasesAnOldSendBeforeReopeningWithoutRetryingIt() {
+        enrol()
+        outbox.markEchoed(platformMsgId: Self.msgId)
+        enrol("newer")
+        store.pushDemoFrame(
+            """
+            {"kind":"history_page","rows":[{"id":"m42","kind":"message","role":"user",
+             "platform_msg_id":"\(Self.msgId)","ordinal":42,"text":"hello"}],
+             "oldest_ordinal":42,"has_more":true}
+            """)
+
+        let surface = FakeTranscriptSurface()
+        store.flushPendingSendConfirms(to: surface)
+        store.replayUnconfirmedSends(to: surface)
+        #expect(surface.confirmed == [.init(msgId: Self.msgId, ordinal: 42)])
+        #expect(surface.seeded.map(\.msgId) == ["newer"])
+        #expect(client.transmissions.isEmpty)
+    }
+
     @Test func aLoadedSyncPageIsMarkedReadImmediately() async {
         client.answerSync(with: syncPage())
 

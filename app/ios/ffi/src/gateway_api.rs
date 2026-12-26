@@ -132,9 +132,9 @@ pub(crate) trait GatewayBlobClient {
 
     fn download_blob(
         &self,
-        blob_id: String,
-        progress: crate::blob_helper::ProgressSink,
-    ) -> impl Future<Output = Result<Vec<u8>, String>> + Send + '_;
+        blob_id: &str,
+        part: &mut crate::blob_helper::download::Download,
+    ) -> impl Future<Output = Result<(), crate::blob_helper::error::DownloadError>> + Send;
 }
 
 #[derive(Deserialize)]
@@ -2427,14 +2427,6 @@ pub(crate) async fn video_poster<C: GatewayBlobClient + Sync>(
         return Err("invalid JPEG poster".into());
     }
     Ok(bytes)
-}
-
-pub(crate) async fn download_blob_bytes<C: GatewayBlobClient + Sync>(
-    client: &C,
-    blob_id: String,
-    progress: crate::blob_helper::ProgressSink,
-) -> Result<Vec<u8>, String> {
-    client.download_blob(blob_id, progress).await
 }
 
 fn validate_path_segment(value: &str, name: &str) -> Result<(), String> {

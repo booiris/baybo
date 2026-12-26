@@ -78,6 +78,7 @@ impl From<LegError> for String {
 #[derive(Debug)]
 pub(crate) struct ResponseHead {
     pub(crate) status: u16,
+    pub(super) headers: Vec<TunnelHeader>,
     pub(crate) body_len: Option<u64>,
     /// The gateway's offer to hold this leg open for another request. `None` from
     /// an old gateway, and from every blob leg — which is what makes "blobs are
@@ -285,18 +286,23 @@ impl<F: TunnelFrames> LegIo<F> {
         }
     }
 
-    fn head_of(&self, response: TunnelResponse, request_id: u64) -> Result<ResponseHead, LegError> {
+    pub(super) fn head_of(
+        &self,
+        response: TunnelResponse,
+        request_id: u64,
+    ) -> Result<ResponseHead, LegError> {
         match response {
             TunnelResponse::Head {
                 request_id: id,
                 status,
                 body_len,
                 reuse,
-                ..
+                headers,
             } => {
                 self.check_id(id, request_id)?;
                 Ok(ResponseHead {
                     status,
+                    headers,
                     body_len,
                     reuse,
                 })
@@ -542,6 +548,12 @@ pub(crate) mod testing {
                 silent: true,
                 ..Self::new(vec![])
             }
+        }
+    }
+
+    impl LegIo<ScriptedFrames> {
+        pub(crate) fn sent(&self) -> &[TunnelRequest] {
+            &self.frames.sent
         }
     }
 

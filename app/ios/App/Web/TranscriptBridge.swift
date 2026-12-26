@@ -385,6 +385,10 @@ final class TranscriptBridge: NSObject, ObservableObject, WebMediaSink, BottomIn
         call("blobResult", jsonObjectLiteral(payload))
     }
 
+    func retryBlob(id: Int) {
+        call("retryBlob", String(id))
+    }
+
     /// One file card's lifecycle step. `loaded`/`total` only ride a `loading`
     /// tick; `error` only a `failed` one.
     func fileState(

@@ -1002,11 +1002,9 @@ export function ChatPage() {
 
   /** The one forward-recovery pull (docs/sync-protocol.md "The one client
    *  algorithm"): session open, reconnect, gap nudge and the safety tick
-   *  all land here. `since = syncSince(cursor, thread)` (absent on a fresh
-   *  view, or on one the cursor doesn't cover → baseline REPLACE); a rebased
-   *  response also REPLACEs and dirties the cursor. */
+   *  all land here. A rebased response also REPLACEs and dirties the cursor. */
   const runSyncSession = useCallback(
-    (sid: string): Promise<void> => {
+    (sid: string, reason: SyncReason = 'refresh'): Promise<void> => {
       const inFlight = syncInFlightRef.current.get(sid);
       if (inFlight) return inFlight;
       const failBaseline = (reason: string) => {
@@ -1037,7 +1035,7 @@ export function ChatPage() {
       const task = (async () => {
         const before = cursorsRef.current.get(sid) ?? INITIAL_CURSOR;
         const view = viewsRef.current[sid];
-        const since = syncSince(before.cursor, view === undefined ? [] : view.transcript);
+        const { since, repair } = syncRequest(before.cursor, view?.transcript ?? [], reason);
         const baseline = since === null;
         const beforeSync = outbox.entries(sid);
         try {
@@ -1056,22 +1054,6 @@ export function ChatPage() {
             return;
           }
           const replace = data.rebased || baseline;
-          // Only a REPAIR may throw the loaded history away. Three situations
-          // reach a REPLACE and only one puts the rendered rows in doubt:
-          //   * repair — `syncSince` refused a NON-null cursor because a
-          //     rendered row outran it, so the thread may be out of ORDER and
-          //     the rows dropped are exactly the ones under suspicion;
-          //   * rebase — says only that the difference outran the server's limit
-          //     or its scan bound and here is the newest page instead, NOT that
-          //     ordinals were rewritten;
-          //   * cursor-less baseline — a cold open with no watermark, which has
-          //     no loaded history to keep anyway.
-          // Both non-repair cases are reached by ordinary use: one agentic turn
-          // persists hundreds of invisible tool rows, so a handful of turns
-          // since the cursor is enough to rebase. Dropping the head there costs
-          // the reader every page they scrolled up for, mid-read. iOS has kept
-          // it since af7372bc; this is the same rule.
-          const repair = baseline && before.cursor !== null;
           const pageRows = data.rows.map((item) => transcriptItemToRow(sid, item));
           confirmDurableFromItems(sid, data.rows);
           // A work row is a turn-END signal for the SubscribeState
@@ -1434,10 +1416,10 @@ export function ChatPage() {
           // → sync every subscribed session AND refetch the list/folder
           // plane (no cursor there; pull is its only recovery).
           if (frame.session_id) {
-            void runSyncSession(frame.session_id);
+            void runSyncSession(frame.session_id, 'reconnect');
           } else {
             for (const sid of wsRef.current?.subscribedSessions() ?? []) {
-              void runSyncSession(sid);
+              void runSyncSession(sid, 'reconnect');
             }
             void refetchSessionsAndFolders();
           }
@@ -1715,7 +1697,7 @@ export function ChatPage() {
     if (existing?.historyLoaded !== true && existing?.historyLoading !== true) {
       setViews((prev) => mergeView(prev, sessionId, { historyLoading: true }));
     }
-    void runSyncSession(sessionId);
+    void runSyncSession(sessionId, 'reconnect');
     if (existing?.pendingModelPin != null) return;
 
     let cancelled = false;
@@ -1870,7 +1852,7 @@ export function ChatPage() {
       await Promise.all(
         [...sids].map(async (sid) => {
           const pending = outbox.parkForLookup(sid, 'reconnect');
-          await runSyncSession(sid);
+          await runSyncSession(sid, 'reconnect');
           for (const entry of pending) await resolveUnknownEntry(sid, entry);
         }),
       );
@@ -4899,8 +4881,8 @@ export function openLiveTail(rows: TranscriptRow[], notBefore: number): Transcri
  *  in-flight turn a REST reload reconstructed as collapsed `Worked Xs`),
  *  or — when the tail is no work block at all (turn started, nothing
  *  streamed to this tab yet) — open an empty one as the working
- *  affordance. A closed block with a *different* start belongs to a
- *  finished turn and is left alone (a fresh block opens instead). A null
+ *  affordance. A resumed execution can have a new start while its REST
+ *  history still ends in an explicitly unfinished block. A null
  *  `started_at` under `active` is a stale/lossy artifact and is ignored,
  *  so a finished turn can never be resurrected as a phantom "Working" box.
  *
@@ -4939,12 +4921,8 @@ export function applyTurnState(
   // The turn's block may not be the literal tail — see `tailWorkIndex`.
   const i = tailWorkIndex(prev);
   const last = i === -1 ? undefined : prev[i];
-  if (last?.kind === 'work' && (last.workActive || last.workStartedAt === startedAt)) {
-    // Re-pin an already-open block, or re-open a *closed* block only when
-    // its start matches this turn — the same in-flight turn a REST reload
-    // reconstructed as collapsed. A closed block with a *different* start
-    // belongs to a finished turn; falling through opens a fresh block
-    // rather than resurrecting that turn's steps.
+  const resumed = i === prev.length - 1 && last?.workComplete === false && last.workCancelled !== true;
+  if (last?.kind === 'work' && (last.workActive || last.workStartedAt === startedAt || resumed)) {
     if (last.workActive && last.workStartedAt === startedAt) return prev;
     const next = prev.slice();
     next[i] = {
@@ -5171,6 +5149,29 @@ export function syncSince(cursor: number | null, transcript: TranscriptRow[]): n
   return cursor;
 }
 
+type SyncReason = 'refresh' | 'reconnect';
+
+export function syncRequest(cursor: number | null, transcript: TranscriptRow[], reason: SyncReason) {
+  const since = syncSince(cursor, transcript);
+  // Only a cursor that cannot cover the rendered rows puts their order in doubt.
+  // Other baselines, including question recovery, retain the loaded older pages.
+  if (since === null) return { since, repair: cursor !== null };
+  if (reason === 'reconnect') {
+    // A difference after the question omits its ToolUse, so the gateway cannot
+    // pair it with an answer that landed while this client was disconnected.
+    const index = tailWorkIndex(transcript);
+    const work = index === -1 ? undefined : transcript[index];
+    if (
+      work !== undefined && work.workCancelled !== true && work.workComplete !== true &&
+      work.steps?.some((s) =>
+        s.kind === 'tool' && s.tool === 'AskUser' && s.ask === undefined && s.resultOrdinal === undefined &&
+        (s.toolStatus === undefined || s.toolStatus === 'running') && (s.messageOrdinal ?? since) <= since,
+      ) === true
+    ) return { since: null, repair: false };
+  }
+  return { since, repair: false };
+}
+
 /** Identity of a work step for dedup when fusing two work blocks. A tool step
  *  keys by its call id (both the live and reconstructed shapes now carry it); a
  *  call with no id keys by what it DID (label + status + summary, NUL-separated
@@ -5214,10 +5215,10 @@ function workStepKeys(steps: WorkStep[]): string[] {
   return keys;
 }
 
-// An approval replay or a completion without its start can lack the declaring
-// ordinal. Keep the address learned from the other copy of this turn.
+// A replay can supply the missing declaration or the result of a question
+// answered while this client was disconnected. Never regress a finished call.
 function fillToolDetails(steps: WorkStep[], other: WorkStep[]): WorkStep[] {
-  if (!steps.some((s) => s.kind === 'tool' && (s.messageOrdinal === undefined || s.resultOrdinal === undefined || s.toolInput === undefined))) return steps;
+  if (other.length === 0) return steps;
   const known = new Map<string, WorkStep>();
   for (const s of other) {
     if (s.toolCallId !== undefined) known.set(s.toolCallId, s);
@@ -5229,8 +5230,17 @@ function fillToolDetails(steps: WorkStep[], other: WorkStep[]): WorkStep[] {
     const messageOrdinal = s.messageOrdinal ?? prior.messageOrdinal;
     const resultOrdinal = s.resultOrdinal ?? prior.resultOrdinal;
     const toolInput = s.toolInput === undefined ? prior.toolInput : s.toolInput;
-    if (messageOrdinal === s.messageOrdinal && resultOrdinal === s.resultOrdinal && toolInput === s.toolInput) return s;
-    return { ...s, messageOrdinal, resultOrdinal, toolInput };
+    const completed = (s.toolStatus === undefined || s.toolStatus === 'running') &&
+      prior.toolStatus !== undefined && prior.toolStatus !== 'running';
+    const ask = s.ask ?? prior.ask;
+    const approval = s.approval ?? prior.approval;
+    const toolSummary = completed ? prior.toolSummary ?? s.toolSummary : s.toolSummary ?? prior.toolSummary;
+    if (!completed && ask === s.ask && approval === s.approval && toolSummary === s.toolSummary &&
+      messageOrdinal === s.messageOrdinal && resultOrdinal === s.resultOrdinal && toolInput === s.toolInput) return s;
+    return {
+      ...s, messageOrdinal, resultOrdinal, toolInput, ask, approval, toolSummary,
+      toolStatus: completed ? prior.toolStatus : s.toolStatus,
+    };
   });
 }
 
@@ -5239,6 +5249,13 @@ function fillToolDetails(steps: WorkStep[], other: WorkStep[]): WorkStep[] {
  *  representations of one span (a live block beside its reconstruction, or a
  *  redelivered row) collapse to a single copy instead of doubling every step. */
 function mergeWorkSteps(a: WorkStep[], b: WorkStep[]): WorkStep[] {
+  if (a.length === 0) return b;
+  if (b.length === 0) return a;
+  // A live suffix may arrive before the sync difference that supplies its
+  // prefix. The declaring rows order the two spans even across a resume.
+  const firstA = a.find(s => s.kind === 'tool')?.messageOrdinal;
+  const firstB = b.find(s => s.kind === 'tool')?.messageOrdinal;
+  if (firstA !== undefined && firstB !== undefined && firstB < firstA) [a, b] = [b, a];
   const ka = workStepKeys(a);
   const kb = workStepKeys(b);
   const aLastTool = lastToolIndex(a);
@@ -5498,7 +5515,10 @@ export function applySyncMerge(
         // turn hasn't finished, and the next progress frame then finds a frozen
         // tail and forks a second card. Only a block the server calls whole
         // supersedes: that turn ended while the live frames were missing.
-        next[idx] = row.workComplete === false ? reconcileWork(next[idx], row) : row;
+        // Even the final difference can begin after the earlier questions.
+        next[idx] = row.workComplete === false
+          ? reconcileWork(next[idx], row)
+          : { ...row, steps: mergeWorkSteps(next[idx].steps ?? [], row.steps ?? []) };
         changed = true;
         continue;
       }
@@ -5711,13 +5731,12 @@ export function applySyncReplace(
     if (
       tail?.kind === 'work' &&
       tail.workActive &&
-      (tail.steps?.length ?? 0) === 0 &&
+      ((tail.steps?.length ?? 0) === 0 || tail.workComplete === false) &&
       inherited !== undefined &&
       inherited.length > 0
     ) {
-      // applyTurnState opened a fresh empty block (the page carried no
-      // fold for this turn) — keep the steps we already rendered live.
-      rows = [...rows.slice(0, -1), { ...tail, steps: inherited }];
+      // The subscription can arrive before a page that predates its last steps.
+      rows = [...rows.slice(0, -1), { ...tail, steps: mergeWorkSteps(tail.steps ?? [], inherited) }];
     }
   }
   // Re-overlay the live reply the page cannot know about — but ONLY while the
@@ -5766,12 +5785,13 @@ function questionFromCard(sessionId: string, card: WireQuestionCard): PendingQue
   };
 }
 
-function workStepFromWire(step: WireWorkStep, i: number): WorkStep {
+function workStepFromWire(step: WireWorkStep, i: number, startedAt: number): WorkStep {
+  const key = `snap-${startedAt}-${i}`;
   if (step.kind === 'tool') {
     return {
       // Same key shape as the live `tool_started` path so a later live
       // `tool_completed` pairs with the snapshot step by call id.
-      key: `tool-${step.call_id ?? `snap-${i}`}`,
+      key: `tool-${step.call_id ?? key}`,
       kind: 'tool',
       toolCallId: step.call_id,
       messageOrdinal: step.message_ordinal,
@@ -5794,16 +5814,13 @@ function workStepFromWire(step: WireWorkStep, i: number): WorkStep {
     };
   }
   return {
-    key: `snap-${i}-${step.kind}`,
+    key: `${key}-${step.kind}`,
     kind: step.kind,
     text: step.text,
     at: parseEpochMs(step.at) ?? undefined,
   };
 }
 
-/** REPLACE the steps of the transcript's open work block wholesale (the
- *  `subscribe_state` work-steps half — the shape the retired on-subscribe
- *  WorkSnapshot apply had). No-op when no block is open. */
 /** Drop an open work block the bundle left with no steps, looking PAST a
  *  trailing streaming reply. `writeStreamingAnswer` already does this when the
  *  block is the tail — "the streaming bubble is itself the activity signal, so
@@ -5827,12 +5844,31 @@ function trailingStreamingAnswer(prev: TranscriptRow[]): TranscriptRow | undefin
   return last.streaming === true && last.role === 'assistant' ? last : undefined;
 }
 
-function replaceOpenWorkSteps(prev: TranscriptRow[], steps: WorkStep[]): TranscriptRow[] {
+// A resumed AskUser starts a fresh channel buffer inside the same durable
+// turn. Its snapshot can extend the last reasoning chunk or cover only a suffix.
+function mergeOpenWorkSteps(prev: TranscriptRow[], steps: WorkStep[], answer?: string): TranscriptRow[] {
+  if (steps.length === 0 && answer === undefined) return prev;
   for (let i = prev.length - 1; i >= 0; i--) {
     const row = prev[i];
     if (row.kind !== 'work' || !row.workActive) continue;
     const next = prev.slice();
-    next[i] = { ...row, steps: fillToolDetails(steps, row.steps ?? []) };
+    let held = row.steps ?? [];
+    const last = held.at(-1);
+    // REST may leave a partial reply inside the card. By the time the bundle
+    // arrives it may be streaming in the bubble or precede a new question.
+    if (last?.kind === 'prose' || last?.kind === 'reasoning') {
+      const prefix = last.text ?? '';
+      const hoisted = last.kind === 'prose' && answer?.startsWith(prefix) === true;
+      const index = lastToolIndex(held);
+      const anchor = index < 0 ? undefined : held[index].toolCallId;
+      const after = anchor === undefined ? -1 : steps.findIndex(s => s.toolCallId === anchor);
+      if (hoisted || steps.some((s, i) =>
+        i > after && s.kind === last.kind && s.text !== prefix && s.text?.startsWith(prefix) === true
+      )) {
+        held = held.slice(0, -1);
+      }
+    }
+    next[i] = { ...row, steps: mergeWorkSteps(held, steps) };
     return next;
   }
   return prev;
@@ -5899,7 +5935,7 @@ export function applySubscribeState(
   if (turnEnded) return next;
   const startedAt = parseEpochMs(frame.turn.started_at);
   if (frame.turn.active && startedAt !== null) {
-    const bundle = (frame.work_steps ?? []).map(workStepFromWire);
+    const bundle = (frame.work_steps ?? []).map((step, i) => workStepFromWire(step, i, startedAt));
     // The bundle's TRAILING prose step is the answer streaming RIGHT NOW, which
     // this client renders as the live reply below the block — not as a work
     // step. iOS has always routed it there (`applySubscribeState`); web dropped
@@ -5920,12 +5956,7 @@ export function applySubscribeState(
     const liveReply = trailingStreamingAnswer(view.transcript);
     let transcript = liveReply !== undefined ? view.transcript.slice(0, -1) : view.transcript;
     transcript = applyTurnState(transcript, true, startedAt);
-    // An EMPTY bundle is not a statement that the turn has done nothing — see
-    // `bundleAnswer`. Replacing with it would wipe the steps this client
-    // rendered live, so leave the block alone and let the empty-block drop
-    // below tidy up a stale affordance (mirrors iOS's `workSteps.length === 0`
-    // early-out).
-    if (workSteps.length > 0) transcript = replaceOpenWorkSteps(transcript, workSteps);
+    transcript = mergeOpenWorkSteps(transcript, workSteps, answer.kind === 'recovered' ? answer.text : undefined);
     if (answer.kind === 'recovered') {
       transcript = dropEmptyOpenWork(transcript);
       // Reuse the row when there was one, so React keeps the node and the reply

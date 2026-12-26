@@ -429,53 +429,58 @@ export function formatTime(totalSeconds: number): string {
   return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
 }
 
-function useFileState(blobId: string, active: boolean): { state: FileState; loaded: number } {
+function useFileCard(attachment: WireAttachment, active: boolean, open: typeof previewFile) {
+  const { t } = useTranslation();
+  const { blob_id: blobId, mime_type: mimeType } = attachment;
+  const type = typeLabel(attachment);
+  const name = attachment.filename ?? type;
   const [state, setState] = useState<FileState>("idle");
   const [loaded, setLoaded] = useState(0);
 
   useEffect(() => {
     if (!active) return;
-    // Native may purge its downloaded-file cache between visits, so query the
-    // current state instead of trusting a prior rendered "ready" value.
     const unsubscribe = onFileState(blobId, (payload) => {
       setState(payload.state);
-      if (payload.state === "loading") setLoaded(payload.loaded ?? 0);
+      // The first loading event precedes the disk probe on a retry.
+      if (payload.loaded !== undefined) setLoaded(payload.loaded);
     });
     queryFileState(blobId);
     return unsubscribe;
   }, [blobId, active]);
 
-  return { state, loaded };
-}
-
-function AttachmentFile({ attachment }: { attachment: WireAttachment }) {
-  const rootRef = useRef<HTMLButtonElement | null>(null);
-  const { state, loaded } = useFileState(attachment.blob_id, useNearViewport(rootRef));
-  const type = typeLabel(attachment);
-  // A nameless blob has nothing better to title itself with than its type, so
-  // the meta line would only repeat it.
-  const name = attachment.filename ?? type;
-  const [head, tail] = splitForMiddleEllipsis(name);
-
-  const meta =
-    state === "loading"
-      ? `${formatBytes(loaded)} / ${formatBytes(attachment.size)}`
-      : attachment.filename !== undefined && attachment.filename !== ""
-        ? `${type} · ${formatBytes(attachment.size)}`
-        : formatBytes(attachment.size);
-
   const onTap = useCallback(() => {
     if (state === "loading") return;
-    if (state === "ready") previewFile(attachment.blob_id, name, attachment.mime_type);
-    else downloadFile(attachment.blob_id);
-  }, [state, attachment.blob_id, attachment.mime_type, name]);
+    if (state === "ready") open(blobId, name, mimeType);
+    else downloadFile(blobId);
+  }, [state, open, blobId, mimeType, name]);
 
   const share = useSharePress(
     useCallback(() => {
       if (state !== "ready") return false;
-      shareFile(attachment.blob_id, name, attachment.mime_type);
+      shareFile(blobId, name, mimeType);
       return true;
-    }, [state, attachment.blob_id, attachment.mime_type, name]),
+    }, [state, blobId, mimeType, name]),
+  );
+
+  const status = state === "failed"
+    ? t("chat.retryDownload")
+    : state === "loading"
+      ? `${formatBytes(loaded)} / ${formatBytes(attachment.size)}`
+      : null;
+  return { state, loaded, status, onTap, share, type, name };
+}
+
+function AttachmentFile({ attachment }: { attachment: WireAttachment }) {
+  const rootRef = useRef<HTMLButtonElement | null>(null);
+  const { state, status, onTap, share, type, name } = useFileCard(
+    attachment, useNearViewport(rootRef), previewFile,
+  );
+  const [head, tail] = splitForMiddleEllipsis(name);
+
+  const meta = status ?? (
+    attachment.filename !== undefined && attachment.filename !== ""
+      ? `${type} · ${formatBytes(attachment.size)}`
+      : formatBytes(attachment.size)
   );
 
   return (
@@ -596,10 +601,8 @@ function AttachmentAudio({ attachment }: { attachment: WireAttachment }) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLButtonElement | null>(null);
   const near = useNearViewport(rootRef);
-  const { state, loaded } = useFileState(attachment.blob_id, near);
+  const { state, status, onTap, share, type, name } = useFileCard(attachment, near, audioToggle);
   const audio = useAudioState(attachment.blob_id, near);
-  const type = typeLabel(attachment);
-  const name = attachment.filename ?? type;
   const [head, tail] = splitForMiddleEllipsis(name);
   const playing = audio.state === "playing";
   const engaged = state === "ready" && audio.state !== "stopped" && audio.duration > 0;
@@ -611,31 +614,16 @@ function AttachmentAudio({ attachment }: { attachment: WireAttachment }) {
   const restDurationMs =
     engineDurationMs.current > 0 ? engineDurationMs.current : (attachment.duration_ms ?? null);
 
-  const meta =
-    state === "loading"
-      ? `${formatBytes(loaded)} / ${formatBytes(attachment.size)}`
-      : engaged
-        ? `${formatTime(audio.position)} / ${formatTime(audio.duration)}`
-        : [
-            attachment.filename !== undefined && attachment.filename !== "" ? type : null,
-            restDurationMs != null ? formatTime(restDurationMs / 1000) : null,
-            formatBytes(attachment.size),
-          ]
-            .filter(Boolean)
-            .join(" · ");
-
-  const onTap = useCallback(() => {
-    if (state === "loading") return;
-    if (state === "ready") audioToggle(attachment.blob_id, name, attachment.mime_type);
-    else downloadFile(attachment.blob_id);
-  }, [state, attachment.blob_id, attachment.mime_type, name]);
-
-  const share = useSharePress(
-    useCallback(() => {
-      if (state !== "ready") return false;
-      shareFile(attachment.blob_id, name, attachment.mime_type);
-      return true;
-    }, [state, attachment.blob_id, attachment.mime_type, name]),
+  const meta = status ?? (
+    engaged
+      ? `${formatTime(audio.position)} / ${formatTime(audio.duration)}`
+      : [
+          attachment.filename !== undefined && attachment.filename !== "" ? type : null,
+          restDurationMs != null ? formatTime(restDurationMs / 1000) : null,
+          formatBytes(attachment.size),
+        ]
+          .filter(Boolean)
+          .join(" · ")
   );
 
   return (
@@ -644,7 +632,7 @@ function AttachmentAudio({ attachment }: { attachment: WireAttachment }) {
       type="button"
       className={`attachment-file audio ${state}`}
       onClick={onTap}
-      aria-label={playing ? t("chat.audioPause") : t("chat.audioPlay")}
+      aria-label={status ?? (playing ? t("chat.audioPause") : t("chat.audioPlay"))}
       {...share}
     >
       <span className="file-glyph-slot">
@@ -707,14 +695,13 @@ function AttachmentVideo({ attachment }: { attachment: WireAttachment }) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLButtonElement | null>(null);
   const visible = useNearViewport(rootRef, "0px");
-  const { state, loaded } = useFileState(attachment.blob_id, visible);
+  const { state, loaded, status, onTap, share, name } = useFileCard(attachment, visible, playVideo);
   const imageDims = useContext(ImageDimsContext);
   const digest = blobContentDigest(attachment.blob_id);
   const [dims, setDims] = useState(() => imageDims?.get(digest));
   const [poster, setPoster] = useState<string | null>(null);
   const [measuredMs, setMeasuredMs] = useState<number | null>(null);
   const durationMs = measuredMs ?? attachment.duration_ms ?? null;
-  const name = attachment.filename ?? typeLabel(attachment);
 
   useEffect(() => {
     if (!visible) return;
@@ -750,27 +737,12 @@ function AttachmentVideo({ attachment }: { attachment: WireAttachment }) {
 
   const ratio = clampVideoRatio(dims ? dims[0] / dims[1] : VIDEO_RATIO_DEFAULT);
   const fraction = attachment.size > 0 ? loaded / attachment.size : 0;
-  const chip =
-    state === "loading"
-      ? `${formatBytes(loaded)} / ${formatBytes(attachment.size)}`
-      : durationMs === null
-        ? formatBytes(attachment.size)
-        : state === "ready"
-          ? formatTime(durationMs / 1000)
-          : `${formatTime(durationMs / 1000)} · ${formatBytes(attachment.size)}`;
-
-  const onTap = useCallback(() => {
-    if (state === "loading") return;
-    if (state === "ready") playVideo(attachment.blob_id, name, attachment.mime_type);
-    else downloadFile(attachment.blob_id);
-  }, [state, attachment.blob_id, attachment.mime_type, name]);
-
-  const share = useSharePress(
-    useCallback(() => {
-      if (state !== "ready") return false;
-      shareFile(attachment.blob_id, name, attachment.mime_type);
-      return true;
-    }, [state, attachment.blob_id, attachment.mime_type, name]),
+  const chip = status ?? (
+    durationMs === null
+      ? formatBytes(attachment.size)
+      : state === "ready"
+        ? formatTime(durationMs / 1000)
+        : `${formatTime(durationMs / 1000)} · ${formatBytes(attachment.size)}`
   );
 
   return (
@@ -780,7 +752,7 @@ function AttachmentVideo({ attachment }: { attachment: WireAttachment }) {
       className={`attachment-video ${state}${poster !== null && poster !== "" ? " has-poster" : ""}`}
       style={{ "--video-ar": String(ratio) } as CSSProperties}
       onClick={onTap}
-      aria-label={state === "ready" ? t("chat.videoPlay") : t("chat.videoDownload")}
+      aria-label={status ?? (state === "ready" ? t("chat.videoPlay") : t("chat.videoDownload"))}
       {...share}
     >
       {poster !== null && poster !== "" && (

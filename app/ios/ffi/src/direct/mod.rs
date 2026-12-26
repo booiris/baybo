@@ -12,7 +12,6 @@ mod blob;
 mod chat;
 mod push;
 
-pub(crate) use blob::download_blob_bytes;
 pub(crate) use chat::forget;
 pub(crate) use push::register as register_push;
 

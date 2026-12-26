@@ -1,16 +1,18 @@
 import { describe, expect, it } from 'vitest';
+import type { WireWorkStep } from '../api/chatWs';
 
 import {
   EMPTY_VIEW,
   applySubscribeState,
+  applySyncMerge,
   applySyncReplace,
   bundleAnswer,
   type SessionView,
   type TranscriptRow,
 } from './ChatPage';
 
-// A `subscribe_state` bundle is the whole coalesced turn, so it REPLACES the
-// open block's steps. Its TRAILING prose step, though, is the answer streaming
+// A `subscribe_state` bundle covers the current execution of the turn.
+// Its TRAILING prose step is the answer streaming
 // right now — the live view renders that as the reply bubble BELOW the block,
 // not as a work step. iOS has always routed it there; the web dropped it into
 // the block, so one mid-turn reconnect showed the in-progress answer as a
@@ -20,7 +22,7 @@ import {
 const TURN_START = '2026-08-02T04:00:00Z';
 
 const frame = (
-  steps: Array<{ kind: string; text?: string; call_id?: string; message_ordinal?: number; label?: string; status?: string }>,
+  steps: WireWorkStep[],
   active = true,
 ) =>
   ({
@@ -59,6 +61,95 @@ const shape = (v: SessionView) =>
   v.transcript.map((r) =>
     r.kind === 'work' ? `work[${(r.steps ?? []).map((s) => s.kind).join(',')}]` : `${r.role}:${r.text}`,
   );
+
+describe('resuming a turn parked at AskUser', () => {
+  const ask = { cancelled: false, declined: false, questions: [
+    { header: 'H', question: 'Q', multi_select: false, skipped: false, selected: ['A'] },
+  ] };
+  const history: TranscriptRow = {
+    ...openBlock([
+      { key: 'p1', kind: 'prose', text: 'before' },
+      { key: 't1', kind: 'tool', tool: 'AskUser', toolCallId: 'q1', toolStatus: 'ok', messageOrdinal: 3, ask },
+      { key: 'p2', kind: 'prose', text: 'after' },
+      { key: 't2', kind: 'tool', tool: 'AskUser', toolCallId: 'q2', messageOrdinal: 5 },
+    ]),
+    workComplete: false,
+    workActive: false,
+  };
+  const suffix = frame([
+    { kind: 'prose', text: 'after' },
+    { kind: 'tool', tool: 'AskUser', call_id: 'q2', message_ordinal: 5, result_ordinal: 6, status: 'ok', ask },
+    { kind: 'prose', text: 'next' },
+    { kind: 'tool', tool: 'AskUser', call_id: 'q3', status: 'running' },
+  ]);
+
+  it.each(['active history', 'idle history', 'subscription first'])('merges a shorter snapshot once (%s)', order => {
+    const start = order === 'idle history' ? 1 : history.workStartedAt;
+    const before = order === 'subscription first' ? applySubscribeState(EMPTY_VIEW, suffix, false) : EMPTY_VIEW;
+    const transcript = applySyncReplace(before.transcript, [{ ...history, workStartedAt: start }], new Set(), before.turn);
+    let next = { ...before, transcript };
+    if (order === 'subscription first') expect(shape(next)).toEqual(['work[prose,tool,prose,tool,prose,tool]']);
+    next = applySubscribeState(next, suffix, false);
+    next = applySubscribeState(next, suffix, false);
+    expect(shape(next)).toEqual(['work[prose,tool,prose,tool,prose,tool]']);
+    const steps = next.transcript[0].steps!;
+    expect(steps.map(s => s.text ?? s.toolCallId)).toEqual(['before', 'q1', 'after', 'q2', 'next', 'q3']);
+    expect(steps[1].ask).toEqual(ask);
+    expect(steps[3]).toMatchObject({ messageOrdinal: 5, resultOrdinal: 6, ask, toolStatus: 'ok' });
+    expect(steps[5].toolStatus).toBe('running');
+  });
+
+  it('keeps the answer if a late running snapshot predates it', () => {
+    const next = applySubscribeState(view([history]), frame([{ kind: 'tool', call_id: 'q1' }]), false);
+    expect(next.transcript[0].steps?.[1]).toMatchObject({ toolStatus: 'ok', ask });
+  });
+
+  it('places an older difference before the live suffix when the subscription wins the race', () => {
+    const live = applySubscribeState(EMPTY_VIEW, suffix, false);
+    const rows = applySyncMerge(live.transcript, [{ ...history, key: 'row-s1-w3' }], []);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].steps?.map(s => s.text ?? s.toolCallId)).toEqual(['before', 'q1', 'after', 'q2', 'next', 'q3']);
+    expect(rows[0].steps?.[3].ask).toEqual(ask);
+  });
+
+  it('does not reopen a cancelled or finished turn or cross a final reply', () => {
+    const older = { ...history, workStartedAt: 1 };
+    for (const rows of [
+      [{ ...older, workComplete: true }],
+      [{ ...older, workCancelled: true }],
+      [older, { ...streamingReply('done'), streaming: false }],
+    ]) {
+      const next = applySubscribeState(view(rows), suffix, false);
+      expect(next.transcript.slice(0, -1)).toEqual(rows);
+      expect(next.transcript.at(-1)?.workActive).toBe(true);
+    }
+  });
+
+  it('extends coalesced reasoning once', () => {
+    const before = view([openBlock([{ key: 'r', kind: 'reasoning', text: 'think' }])]);
+    const next = applySubscribeState(before, frame([{ kind: 'reasoning', text: 'thinking' }]), false);
+    expect(next.transcript[0].steps?.map(s => s.text)).toEqual(['thinking']);
+  });
+
+  it('hoists a streaming answer when the baseline arrived before the subscription', () => {
+    const before = view([{ ...history, steps: [...history.steps!, { key: 'answer', kind: 'prose' as const, text: 'rep' }] }]);
+    const next = applySubscribeState(before, frame([{ kind: 'prose', text: 'reply' }]), false);
+    expect(shape(next)).toEqual(['work[prose,tool,prose,tool]', 'assistant:reply']);
+  });
+
+  it('replaces a partial paragraph that has since become narration before a question', () => {
+    const before = view([openBlock([{ key: 'p', kind: 'prose', text: 'af' }])]);
+    const next = applySubscribeState(before, suffix, false);
+    expect(next.transcript[0].steps?.map(s => s.text ?? s.toolCallId)).toEqual(['after', 'q2', 'next', 'q3']);
+  });
+
+  it('does not mistake an earlier question’s narration for an extension of the current paragraph', () => {
+    const before = view([openBlock([...history.steps!, { key: 'p', kind: 'prose', text: 'af' }])]);
+    const older = frame([{ kind: 'prose', text: 'after' }, { kind: 'tool', call_id: 'q2' }]);
+    const next = applySubscribeState(before, older, false);
+    expect(next.transcript[0].steps?.at(-1)?.text).toBe('af');
+  });
+});
 
 describe('applySubscribeState — the trailing prose step is the live reply, not a work step', () => {
   it('routes the tail prose to the streaming bubble and keeps the rest in the block', () => {

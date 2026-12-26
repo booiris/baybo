@@ -61,14 +61,16 @@ final class TranscriptMedia {
         Task {
             do {
                 let bytes = try await attachmentBytes(blobId: blobId)
+                guard blobRecipient(id: id) != nil else { return }
                 // Encode off the main actor: base64 of a large blob (up to
                 // 100 MiB) would stall every tap for seconds.
                 let (encoded, mime) = await Task.detached(priority: .userInitiated) {
                     (bytes.base64EncodedString(), Self.sniffBlobMimeType(bytes))
                 }.value
-                bridge?.blobResult(id: id, dataBase64: encoded, mimeType: mime, error: nil)
+                blobRecipient(id: id)?.blobResult(
+                    id: id, dataBase64: encoded, mimeType: mime, error: nil)
             } catch {
-                bridge?.blobResult(
+                blobRecipient(id: id)?.blobResult(
                     id: id, dataBase64: nil, mimeType: "", error: bayboErrorText(error))
             }
         }
@@ -76,9 +78,13 @@ final class TranscriptMedia {
 
     // MARK: - File attachments (download → preview)
 
-    /// Blobs with a download task in flight, so a second tap joins rather than
-    /// racing a duplicate stream through the core's per-blob cache lock.
-    private var fileDownloads: Set<String> = []
+    private final class FileDownload {
+        var loaded: UInt64?
+        var total: UInt64?
+    }
+
+    private var fileDownloads: [String: FileDownload] = [:]
+    private var cacheProbes: [String: UUID] = [:]
 
     private struct PendingFileState {
         let state: String
@@ -97,6 +103,14 @@ final class TranscriptMedia {
     /// pending map) and is ignored there.
     private var pendingFileStates: [String: PendingFileState] = [:]
     private var pendingPosterReplies: [PendingPosterReply] = []
+    // A full image can be 100 MiB. Keep just the request ID and let the
+    // returning document ask for the cached bytes if it still needs them.
+    private var missedBlobReplies: Set<Int> = []
+
+    private func blobRecipient(id: Int) -> (any WebMediaSink)? {
+        if bridge == nil { missedBlobReplies.insert(id) }
+        return bridge
+    }
 
     private struct PendingPosterReply {
         let id: Int
@@ -137,6 +151,9 @@ final class TranscriptMedia {
     }
 
     private func flushPendingAnswers(to bridge: any WebMediaSink) {
+        let missed = missedBlobReplies
+        missedBlobReplies.removeAll()
+        for id in missed { bridge.retryBlob(id: id) }
         let states = pendingFileStates
         pendingFileStates.removeAll()
         for (blobId, s) in states {
@@ -153,36 +170,44 @@ final class TranscriptMedia {
     }
 
     func queryFileState(blobId: String) {
-        if fileDownloads.contains(blobId) {
-            pushFileState(blobId: blobId, state: "loading")
+        if let download = fileDownloads[blobId] {
+            pushFileState(
+                blobId: blobId, state: "loading", loaded: download.loaded, total: download.total)
             return
         }
+        guard cacheProbes[blobId] == nil else { return }
+        let probe = UUID()
+        cacheProbes[blobId] = probe
         Task {
             let cached = await client.blobIsCached(blobId: blobId)
-            guard !fileDownloads.contains(blobId) else { return }
+            guard cacheProbes[blobId] == probe else { return }
+            cacheProbes[blobId] = nil
             pushFileState(blobId: blobId, state: cached ? "ready" : "idle")
         }
     }
 
     func downloadFile(blobId: String) {
-        guard fileDownloads.insert(blobId).inserted else { return }
-        pushFileState(blobId: blobId, state: "loading", loaded: 0)
-        // The download task holds `self` until the bytes land — it has to, to
-        // clear `fileDownloads` — so the strong capture is spelled out. The
-        // progress ticks stay weak: they hop to the main actor on their own and
-        // may arrive after the task is done.
+        guard fileDownloads[blobId] == nil else { return }
+        cacheProbes[blobId] = nil
+        let download = FileDownload()
+        fileDownloads[blobId] = download
+        pushFileState(blobId: blobId, state: "loading")
         Task { [self] in
-            defer { fileDownloads.remove(blobId) }
             do {
-                _ = try await client.blobDownloadBytes(
+                try await client.blobDownloadToCache(
                     blobId: blobId,
                     progress: BlobProgressForwarder { [weak self] loaded, total in
-                        guard let self, self.fileDownloads.contains(blobId) else { return }
+                        // A delayed tick can arrive after the next tap on the same file.
+                        guard let self, self.fileDownloads[blobId] === download else { return }
+                        download.loaded = loaded
+                        download.total = total
                         self.pushFileState(
                             blobId: blobId, state: "loading", loaded: loaded, total: total)
                     })
+                fileDownloads[blobId] = nil
                 pushFileState(blobId: blobId, state: "ready")
             } catch {
+                fileDownloads[blobId] = nil
                 pushFileState(
                     blobId: blobId, state: "failed", error: bayboErrorText(error))
             }
@@ -427,9 +452,7 @@ final class TranscriptMedia {
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(2))
                 guard let bytes = ChatStore.demoImageBytes(blobId: blobId) else { return }
-                // The web side asked and native is answering, so this reply
-                // cannot outrun the bridge that carried the request.
-                bridge?.blobResult(
+                blobRecipient(id: id)?.blobResult(
                     id: id, dataBase64: bytes.base64EncodedString(),
                     mimeType: mimeType, error: nil)
             }

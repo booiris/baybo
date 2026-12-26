@@ -28,6 +28,7 @@ export const en = {
       audioPlay: "Play audio",
       audioPause: "Pause audio",
       videoPlay: "Play video",
+      retryDownload: "Tap to retry",
       videoDownload: "Download video",
       recoverFailed: "Couldn't reload history: {{error}}",
       jumpNotFound: "Couldn't reach that message — it's further back than this thread has loaded.",

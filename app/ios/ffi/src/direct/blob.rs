@@ -2,12 +2,11 @@
 
 use std::path::Path;
 
-use futures_util::StreamExt;
 use serde::Deserialize;
-use sha2::Digest;
-use tokio::io::AsyncWriteExt;
 
 use crate::blob_helper;
+use crate::blob_helper::download::{Download, network};
+use crate::blob_helper::error::DownloadError;
 use crate::gateway_api::{GatewayBlobClient, PATH_BLOBS};
 
 use super::INVALID_TOKEN_CODE;
@@ -87,12 +86,35 @@ impl GatewayBlobClient for super::DirectHttp {
         async move { upload_file_with_client(self, path, mime_type, deck_card, progress).await }
     }
 
-    fn download_blob(
-        &self,
-        blob_id: String,
-        progress: blob_helper::ProgressSink,
-    ) -> impl std::future::Future<Output = Result<Vec<u8>, String>> + Send + '_ {
-        async move { download_blob_with_client(self, blob_id, progress).await }
+    async fn download_blob(&self, blob_id: &str, part: &mut Download) -> Result<(), DownloadError> {
+        let mut url = reqwest::Url::parse(&self.url(PATH_BLOBS))
+            .map_err(|e| format!("bad Baybo address: {e}"))?;
+        url.path_segments_mut()
+            .map_err(|_| "bad Baybo address".to_string())?
+            .push(blob_id);
+        let mut request = self.client().get(url);
+        if let Some(range) = part.range() {
+            request = request.header(reqwest::header::RANGE, range);
+        }
+        let mut response =
+            network(async { request.send().await.map_err(reqwest::Error::without_url) }).await?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(DownloadError::Failed(INVALID_TOKEN_CODE.into()));
+        }
+        let range = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .map(|value| value.to_str())
+            .transpose()
+            .map_err(|_| "invalid download range".to_string())?;
+        part.begin(response.status().as_u16(), response.content_length(), range)
+            .await?;
+        while let Some(chunk) =
+            network(async { response.chunk().await.map_err(reqwest::Error::without_url) }).await?
+        {
+            part.write(&chunk).await?;
+        }
+        Ok(())
     }
 }
 
@@ -154,99 +176,25 @@ async fn upload_file_with_client(
     Ok(parsed.blob_id)
 }
 
-pub(crate) async fn download_blob_bytes(
-    sessions: &super::DirectSessions,
-    blob_id: String,
-    progress: blob_helper::ProgressSink,
-) -> Result<Vec<u8>, String> {
-    blob_helper::read_or_download_blob_bytes(blob_id, |blob_id, entry| async move {
-        let http = sessions.http_client()?;
-        download_to_path(&http, &blob_id, &entry, progress).await
-    })
-    .await
-}
-
-async fn download_blob_with_client(
-    http: &super::DirectHttp,
-    blob_id: String,
-    progress: blob_helper::ProgressSink,
-) -> Result<Vec<u8>, String> {
-    blob_helper::read_or_download_blob_bytes(blob_id, |blob_id, entry| async move {
-        download_to_path(http, &blob_id, &entry, progress).await
-    })
-    .await
-}
-
-async fn download_to_path(
-    http: &super::DirectHttp,
-    blob_id: &str,
-    entry: &blob_helper::BlobCacheEntry,
-    progress: blob_helper::ProgressSink,
-) -> Result<(), String> {
-    let mut url = reqwest::Url::parse(&http.url(PATH_BLOBS))
-        .map_err(|e| format!("bad Baybo address: {e}"))?;
-    url.path_segments_mut()
-        .map_err(|_| "bad Baybo address".to_string())?
-        .push(blob_id);
-    let (mut hasher, resume_from) = blob_helper::hash_existing_part(entry).await?;
-    let mut req = http.client().get(url);
-    if resume_from > 0 {
-        req = req.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("could not reach Baybo: {e}"))?;
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(INVALID_TOKEN_CODE.into());
-    }
-    if !(resp.status() == reqwest::StatusCode::OK
-        || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT)
-    {
-        return Err(format!("download failed: HTTP {}", resp.status().as_u16()));
-    }
-    if resume_from > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err("download resume was not accepted".into());
-    }
-
-    // `content_length` on a 206 counts the REMAINING bytes, so the blob's full
-    // length is what a resume already holds plus what this response will carry.
-    let total = resp.content_length().map(|len| resume_from + len);
-    let mut ticker = blob_helper::ProgressTicker::new(progress, total, resume_from);
-
-    let mut file = blob_helper::open_part_append(entry).await?;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("read blob: {e}"))?;
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("write part: {e}"))?;
-        hasher.update(&chunk);
-        ticker.advance(chunk.len());
-    }
-    blob_helper::finalize_download(file, entry, hasher).await?;
-    ticker.finish();
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use parking_lot::Mutex;
-    use tokio::io::AsyncReadExt;
+    use crate::blob_helper::testing::RecordingProgress;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    #[derive(Default)]
-    struct RecordingProgress {
-        ticks: Mutex<Vec<(u64, Option<u64>)>>,
-    }
-
-    impl crate::api::BlobProgress for RecordingProgress {
-        fn on_progress(&self, downloaded: u64, total: Option<u64>) {
-            self.ticks.lock().push((downloaded, total));
-        }
+    async fn download_blob_with_client(
+        http: &super::super::DirectHttp,
+        blob_id: String,
+        progress: blob_helper::ProgressSink,
+    ) -> Result<Vec<u8>, String> {
+        let entry = blob_helper::download::ensure_cached(&blob_id, progress, async |part| {
+            http.download_blob(&blob_id, part).await
+        })
+        .await?;
+        blob_helper::read_cached(&entry).await
     }
 
     /// What one upload request actually put on the wire.
@@ -323,34 +271,45 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.expect("accept");
-            let mut req = vec![0u8; 2048];
-            let n = sock.read(&mut req).await.expect("read request");
-            let text = String::from_utf8_lossy(&req[..n]).to_lowercase();
-            assert!(text.starts_with(&format!("get {path} http/1.1\r\n")));
-            let from = text
-                .split("range: bytes=")
-                .nth(1)
-                .and_then(|rest| rest.split('-').next())
-                .and_then(|n| n.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            let slice = &body[from.min(body.len())..];
-            let head = if from > 0 {
-                format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
-                    slice.len(),
-                    from,
-                    body.len() - 1,
-                    body.len()
-                )
-            } else {
-                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", slice.len())
-            };
-            sock.write_all(head.as_bytes()).await.expect("write head");
-            sock.write_all(slice).await.expect("write body");
-            sock.flush().await.expect("flush");
+            serve_download(&listener, &body, &path, None).await;
         });
         format!("http://{addr}")
+    }
+
+    async fn serve_download(
+        listener: &TcpListener,
+        body: &[u8],
+        path: &str,
+        cut: Option<usize>,
+    ) -> usize {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut req = vec![0u8; 2048];
+        let n = sock.read(&mut req).await.expect("read request");
+        let text = String::from_utf8_lossy(&req[..n]).to_lowercase();
+        assert!(text.starts_with(&format!("get {path} http/1.1\r\n")));
+        let from = text
+            .split("range: bytes=")
+            .nth(1)
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|n| n.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let slice = &body[from.min(body.len())..];
+        let head = if from > 0 {
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                slice.len(),
+                from,
+                body.len() - 1,
+                body.len()
+            )
+        } else {
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", slice.len())
+        };
+        sock.write_all(head.as_bytes()).await.expect("write head");
+        let sent = cut.map_or(slice, |len| &slice[..len]);
+        sock.write_all(sent).await.expect("write body");
+        sock.flush().await.expect("flush");
+        from
     }
 
     fn http_for(base_url: String) -> super::super::DirectHttp {
@@ -379,7 +338,7 @@ mod tests {
         assert!(crate::gateway_api::video_poster(&http, &id).await.is_err());
     }
 
-    /// A blob id whose digest matches `body`, so `finalize_download`'s hash
+    /// A blob id whose digest matches `body`, so the download's hash
     /// check passes. The read token is arbitrary — the cache keys on the digest.
     fn blob_id_for(body: &[u8]) -> String {
         format!("sha256:{}.tok", blob_helper::bytes_sha256_hex(body))
@@ -475,6 +434,34 @@ mod tests {
             Some("card-1")
         );
         let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_truncated_http_body_redials_for_only_the_missing_bytes() {
+        let bytes = fresh_body("interrupted").await.repeat(4096);
+        let cut = bytes.len() / 2 + 17;
+        let id = blob_id_for(&bytes);
+        let path = format!("{PATH_BLOBS}/{id}");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = http_for(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            assert_eq!(serve_download(&listener, &bytes, &path, Some(cut)).await, 0);
+            assert_eq!(serve_download(&listener, &bytes, &path, None).await, cut);
+            bytes
+        });
+        let entry = blob_helper::download::ensure_cached(&id, None, async |part| {
+            // Real sockets need wall time. Only fast-forward the backoff.
+            tokio::time::resume();
+            let result = http.download_blob(&id, part).await;
+            tokio::time::pause();
+            result
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            blob_helper::read_cached(&entry).await.unwrap(),
+            server.await.unwrap()
+        );
     }
 
     #[tokio::test]

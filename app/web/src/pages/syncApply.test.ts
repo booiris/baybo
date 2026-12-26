@@ -10,6 +10,7 @@ import {
   pushToolStartedStep,
   rowsAboveFloor,
   shouldAutoLoadOlder,
+  syncRequest,
   syncSince,
   transcriptItemToRow,
   type TranscriptRow,
@@ -45,6 +46,27 @@ function work(key: string, complete: boolean): TranscriptRow {
     steps: [{ key: `${key}-0`, kind: 'tool', tool: 'bash', toolStatus: 'ok' }],
   };
 }
+
+describe('syncRequest around an unanswered question', () => {
+  const pending: TranscriptRow = {
+    ...work(`row-${SID}-w4`, false),
+    steps: [{ key: 'q', kind: 'tool', tool: 'AskUser', messageOrdinal: 6 }],
+  };
+
+  it('requests the declaration again without discarding older loaded pages', () => {
+    expect(syncRequest(6, [pending], 'reconnect')).toEqual({ since: null, repair: false });
+    expect(syncRequest(3, [pending], 'reconnect')).toEqual({ since: null, repair: true });
+  });
+
+  it('keeps the cursor for periodic sync, a newer question, or a settled call', () => {
+    expect(syncRequest(6, [pending], 'refresh').since).toBe(6);
+    expect(syncRequest(5, [pending], 'reconnect').since).toBe(5);
+    const answered = { ...pending, steps: [{ ...pending.steps![0], resultOrdinal: 7 }] };
+    expect(syncRequest(7, [answered], 'reconnect').since).toBe(7);
+    expect(syncRequest(6, [{ ...pending, workCancelled: true }], 'reconnect').since).toBe(6);
+    expect(syncRequest(7, [pending, transcriptItemToRow(SID, msg(7, 'user', 'new'))], 'reconnect').since).toBe(7);
+  });
+});
 
 describe('transcriptItemToRow', () => {
   it('carries a user row platform_msg_id as clientMsgId (reconciles the optimistic bubble)', () => {
@@ -399,6 +421,15 @@ describe('applySyncMerge — a mid-turn difference must not close the turn it is
     expect(out).toHaveLength(1);
     expect(out[0].workActive).toBe(false);
     expect(out[0].key).toBe(`row-${SID}-w7`);
+  });
+
+  it('retains narration older than the final difference and settles the matching tool', () => {
+    const [block] = live();
+    const steps = [{ key: 'p', kind: 'prose' as const, text: 'earlier' }, ...block.steps!];
+    const [merged] = applySyncMerge([{ ...block, steps }], [partial(7, true)], []);
+    expect(merged.steps?.map(s => s.text ?? s.toolCallId)).toEqual(['earlier', 'c1']);
+    expect(merged.steps?.[1].toolStatus).toBe('ok');
+    expect(merged.workActive).toBe(false);
   });
 });
 

@@ -1,11 +1,9 @@
 //! The one direct-vs-relay dispatch seam for the REST surface.
 //!
-//! Every `gateway_api` helper is generic over [`GatewayJsonClient`], whose
-//! RPITIT methods rule out a `dyn` object — so the two concrete clients
-//! (direct's [`DirectHttp`], relay's [`GatewayApi`] tunnel) are unified by
-//! this enum instead. `BayboClient::gateway_client` resolves the active leg
-//! ONCE; call sites stop re-stating the two-arm `match` per method
-//! (dedup-at-the-seam, the `transport.rs` `LegDialer` doctrine).
+//! [`GatewayJsonClient`] and [`GatewayBlobClient`] return opaque futures.
+//! [`ActiveGatewayClient`] dispatches both traits to [`DirectHttp`] or the
+//! [`relay::GatewayApi`] tunnel. [`crate::BayboClient::gateway_client`] selects
+//! the active leg once per request, including each resumed GET.
 
 use serde::de::DeserializeOwned;
 
@@ -104,9 +102,9 @@ impl GatewayBlobClient for ActiveGatewayClient {
 
     async fn download_blob(
         &self,
-        blob_id: String,
-        progress: crate::blob_helper::ProgressSink,
-    ) -> Result<Vec<u8>, String> {
-        forward!(self, c => c.download_blob(blob_id, progress))
+        blob_id: &str,
+        part: &mut crate::blob_helper::download::Download,
+    ) -> Result<(), crate::blob_helper::error::DownloadError> {
+        forward!(self, c => c.download_blob(blob_id, part))
     }
 }

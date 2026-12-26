@@ -6,10 +6,10 @@
   },
   "src/Transcript.tsx": {
     "@typescript-eslint/no-unnecessary-condition": {
-      "count": 11
+      "count": 7
     },
     "@typescript-eslint/strict-boolean-expressions": {
-      "count": 36
+      "count": 30
     }
   },
   "src/bridge.ts": {
