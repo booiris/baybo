@@ -421,6 +421,8 @@ export type Row = ChatMsg | WorkRow;
 /// sentinel number); `oldestOrdinal` the scroll-up paging cursor.
 export type PersistedState = {
   messages: Row[];
+  // A live reply advanced the cursor before the gateway placed our sends.
+  placementPending?: boolean;
   toolDetailsChecked?: boolean;
   lastOrdinal: number | null;
   oldestOrdinal: number | null;

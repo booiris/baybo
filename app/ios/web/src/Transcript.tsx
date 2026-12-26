@@ -12,6 +12,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  bindNativeTarget,
   copyText,
   fetchHistory,
   isRetargeting,
@@ -395,22 +396,58 @@ export function holdsUserSend(rows: Row[], msgId: string): boolean {
   return rows.some((r) => r.role === "user" && r.id === msgId);
 }
 
-// A point lookup can stamp a replayed bubble long after it moved below
-// newer replies. Only a later durable ordinal proves it needs to move.
+// A point lookup can stamp an optimistic send on either side of a reply.
+// Move only user rows, and only past a proven ordinal inversion.
 function repairSendOrder(rows: Row[]): Row[] {
   let newest = -Infinity;
   let result = rows;
+  const move = (row: ChatMsg, from: number, to: number) => {
+    if (result === rows) result = rows.slice();
+    result.splice(from, 1);
+    result.splice(to, 0, { ...row, pendingPlacement: undefined });
+  };
   for (let i = 0; i < result.length; i++) {
     const row = result[i];
     const ordinal = rowCoverageOrdinal(row);
     if (ordinal === null) continue;
     if (row.role === "user" && ordinal < newest) {
       const at = result.findIndex((other) => (rowCoverageOrdinal(other) ?? -Infinity) > ordinal);
-      if (result === rows) result = rows.slice();
-      result.splice(i, 1);
-      result.splice(at, 0, { ...row, pendingPlacement: undefined });
+      move(row, i, at);
     }
     newest = Math.max(newest, ordinal);
+  }
+  let oldest = Infinity;
+  for (let i = result.length - 1; i >= 0; i--) {
+    const row = result[i];
+    const ordinal = rowCoverageOrdinal(row);
+    if (ordinal === null) continue;
+    if (row.role === "user" && ordinal > oldest) {
+      let at = result.length - 1;
+      while (at > i && (rowCoverageOrdinal(result[at]) ?? Infinity) >= ordinal) at--;
+      move(row, i, at);
+    }
+    oldest = Math.min(oldest, ordinal);
+  }
+  // The reply can close a live card before the send's durable position
+  // arrives. Its tools may belong on both sides of that send.
+  for (let i = 1; i < result.length; i++) {
+    const user = result[i];
+    const work = result[i - 1];
+    if (user.role !== "user" || user.ordinal === undefined || work.role !== "work") continue;
+    const after = stepsAfterUser(work.steps, user.ordinal);
+    if (after === work.steps) {
+      if ((firstToolOrdinal(work) ?? -Infinity) > user.ordinal) move(user, i, i - 1);
+      continue;
+    }
+    if (!work.active && after.length === 0) continue;
+    if (result === rows) result = rows.slice();
+    result[i - 1] = {
+      ...closedWork(work), steps: work.steps.slice(0, work.steps.length - after.length), turnComplete: true,
+    };
+    if (after.length > 0) {
+      const active = work.active && !result.slice(i + 1).some((r) => r.role === "assistant");
+      result.splice(i + 1, 0, { id: uid(), role: "work", active, steps: after, turnComplete: work.turnComplete });
+    }
   }
   return result;
 }
@@ -1361,6 +1398,60 @@ function lastWorkOrdinal(row: WorkRow): number | null {
   return last;
 }
 
+// A subscription and a live card can span several interjections. Each
+// persisted user row follows a whole tool batch, including its narration.
+function stepsAfterUser(steps: WorkStep[], ordinal: number): WorkStep[] {
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step.kind !== "tool") continue;
+    const at = step.messageOrdinal ?? step.resultOrdinal;
+    if (at !== undefined && at < ordinal) return steps.slice(i + 1);
+  }
+  return steps;
+}
+
+function currentWorkSteps(rows: Row[], steps: WorkStep[]): WorkStep[] {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.role === "user" && row.ordinal !== undefined) return stepsAfterUser(steps, row.ordinal);
+  }
+  return steps;
+}
+
+function firstToolOrdinal(work: WorkRow): number | undefined {
+  for (const step of work.steps) {
+    if (step.kind === "tool") return step.messageOrdinal ?? step.resultOrdinal;
+  }
+}
+
+// Older baselines appended already closed batches to the last work card.
+// Remove only proven repeats, together with the narration for that call.
+function withoutRepeatedCalls(rows: Row[]): Row[] {
+  const seen = new Set<string>();
+  return rows.flatMap((row): Row[] => {
+    if (row.role !== "work") return [row];
+    let groupStart = 0;
+    let keepFrom = 0;
+    const kept: WorkStep[] = [];
+    for (let i = 0; i < row.steps.length; i++) {
+      const step = row.steps[i];
+      if (step.kind !== "tool") continue;
+      if (step.messageOrdinal !== undefined && step.callId.length > 0) {
+        const key = `${step.messageOrdinal}:${step.callId}`;
+        if (seen.has(key)) {
+          kept.push(...row.steps.slice(keepFrom, groupStart));
+          keepFrom = i + 1;
+        }
+        seen.add(key);
+      }
+      groupStart = i + 1;
+    }
+    if (keepFrom === 0) return [row];
+    kept.push(...row.steps.slice(keepFrom));
+    return kept.length > 0 ? [{ ...row, steps: kept }] : [];
+  });
+}
+
 function answeredWorkPosition(rows: Row[], row: WorkRow, ownsAnswerOrdinal = false) {
   const head = tailRunStart(rows);
   if (head === rows.length - 1) return;
@@ -1436,7 +1527,10 @@ export function mergeSyncPage(
   pageRows: Row[],
   compactionPoints: CompactionPoint[],
 ): Row[] {
-  let next = [...prev];
+  const end = pendingStart(prev);
+  const pending = prev.slice(end);
+  let answered = false;
+  let next = prev.slice(0, end);
   let byId = new Map(next.map((r, i) => [r.id, i] as const));
   const ownsOrdinal = blocksAboveTheirAnswer(pageRows);
   /// Where a page row belongs: just past the last rendered row whose ordinal it
@@ -1475,7 +1569,9 @@ export function mergeSyncPage(
     }
     let at = 0;
     for (let i = 0; i < next.length; i++) {
-      const held = rowCoverageOrdinal(next[i]);
+      const candidate = next[i];
+      const held = rowCoverageOrdinal(candidate) ??
+        (row.role === "user" && candidate.role === "work" ? firstToolOrdinal(candidate) ?? null : null);
       if (held !== null && held <= ord) at = i + 1;
     }
     const anchoredBelow = next.slice(at).some((r) => rowCoverageOrdinal(r) !== null);
@@ -1523,11 +1619,24 @@ export function mergeSyncPage(
     // the same continuing turn, and never across a compaction boundary —
     // the server already broke the block there, so the two halves are
     // different turns and a fused card would swallow the divider's seam.
-    const tail = next[next.length - 1];
+    const tail = next.length > 0 ? next[next.length - 1] : undefined;
+    if (row.role === "work") {
+      // A live card keeps its local id. After an interjection it can be
+      // several rows above the tail when this difference is replayed.
+      const ordinal = firstToolOrdinal(row);
+      if (ordinal !== undefined) {
+        const at = next.findIndex((r) => r.role === "work" && r.steps.some((s) =>
+          s.kind === "tool" && (s.messageOrdinal === ordinal || s.resultOrdinal === ordinal)));
+        const held = next[at];
+        if (at >= 0 && held.role === "work") {
+          next[at] = reconcileWork(held, row);
+          continue;
+        }
+      }
+    }
     if (
       row.role === "work" &&
-      tail &&
-      tail.role === "work" &&
+      tail?.role === "work" &&
       sameContinuingTurn(tail) &&
       !crossesCompaction(tail, row, compactionPoints)
     ) {
@@ -1563,13 +1672,10 @@ export function mergeSyncPage(
       // among older rows ends nothing — the block below it belongs to a later
       // turn, and freezing it would stop the live card mid-run.
       if (row.role === "assistant") {
+        answered = true;
         const before = next.length;
         next = closeTrailingWork(next);
-        if (next.length !== before || pendingStart(next) < next.length) {
-          next = settlePending(next, row);
-          byId = new Map(next.map((r, i) => [r.id, i] as const));
-          continue;
-        }
+        if (next.length !== before) byId = new Map(next.map((r, i) => [r.id, i] as const));
       }
       next.push(row);
       byId.set(row.id, next.length - 1);
@@ -1581,6 +1687,10 @@ export function mergeSyncPage(
     // and the cost is one pass over a thread bounded by the page limit.
     next.splice(at, 0, row);
     byId = new Map(next.map((r, i) => [r.id, i] as const));
+  }
+  if (pending.length > 0) {
+    const rest = pending.filter((r) => !byId.has(r.id));
+    next.push(...(answered ? settlePending(rest) : rest));
   }
   // The tail-append and re-home branches ask the fold guards themselves; the
   // ordinal SPLICE above asks nothing, and `placeAt` always lands a row directly
@@ -1673,9 +1783,9 @@ export function applySyncReplace(
   // kept-set membership is deleted outright). The empty page carries nothing a
   // rebuild could need; the thread it failed to describe is what's on screen.
   if (page.length === 0 && prev.length > 0) return prev;
-  page = anchorEarlierSends(prev, page, unconfirmedSends);
+  page = anchorEarlierSends(prev, withoutRepeatedCalls(page), unconfirmedSends);
   const pageIds = new Set(page.map((r) => r.id));
-  const live = prev.filter((r): r is WorkRow => r.role === "work" && r.active).pop();
+  const open = prev.filter((r): r is WorkRow => r.role === "work" && r.active).pop();
   // Rows the page PREDATES. Its newest ordinal is the instant the server
   // snapshotted it, and a durable row above that is one this page cannot be
   // speaking about — a live reply that landed while the request was in flight.
@@ -1689,12 +1799,17 @@ export function applySyncReplace(
   // Keep arrival order across both predicates. A stale page can predate
   // an entire subsequent turn, including its still-unstamped user messages.
   const kept = prev.filter((r) => {
-    if (pageIds.has(r.id) || r === live) return false;
+    if (pageIds.has(r.id) || r === open) return false;
     if (r.role === "user" && unconfirmedSends.has(r.id)) return true;
     const ordinal = rowCoverageOrdinal(r);
     return ordinal !== null && ordinal > ceiling;
   });
-  if (!live) return [...page, ...kept];
+  if (!open) return [...page, ...kept];
+  const remaining = currentWorkSteps(page, open.steps);
+  if (remaining !== open.steps && remaining.length === 0) return [...page, ...kept];
+  const live: WorkRow = remaining === open.steps
+    ? open
+    : { id: uid(), role: "work", steps: remaining, active: true };
 
   const tail = page.length > 0 ? page[page.length - 1] : undefined;
   if (tail?.role === "work" && sameContinuingTurn(tail)) {
@@ -1734,7 +1849,7 @@ export function applySyncReplace(
   // them to this reply. A background delivery may have no prompt at all.
   const target = head >= 0 && page[head].role === "work" ? page[head] : undefined;
   const promptAt = target ? head - 1 : head;
-  const liveAt = prev.lastIndexOf(live);
+  const liveAt = prev.lastIndexOf(open);
   const samePrompt = promptAt >= 0 && liveAt > 0 && page[promptAt].role === "user"
     && page[promptAt].id === prev[liveAt - 1].id;
   const sameTurn = samePrompt || (timed && serverTurnStart < answeredAt);
@@ -1959,7 +2074,7 @@ export function sanitizeRestoredRows(rows: Row[] | undefined): Row[] {
       out.push(r.role === "user" && r.sendState === "sending" ? { ...r, sendState: undefined } : r);
     }
   }
-  return healAnchorlessClosedWork(repairSendOrder(out));
+  return healAnchorlessClosedWork(repairSendOrder(withoutRepeatedCalls(out)));
 }
 
 /// Re-anchor a closed multi-run work block whose `startedAt` was stripped by a
@@ -2282,6 +2397,7 @@ export function Transcript({
   expandUnansweredTail?: boolean;
 }) {
   const { t } = useTranslation();
+  useLayoutEffect(() => sessionId === undefined ? undefined : bindNativeTarget(sessionId), [sessionId]);
   const [layoutReady, setLayoutReady] = useState(initialBottomInset !== null);
   // The mirror, split so the first commit paints only the newest screenfuls
   // (`splitForFirstPaint`), with the backward-paging state that describes what
@@ -2320,7 +2436,8 @@ export function Transcript({
   const [waitingForFinal, setWaitingForFinal] = useState(false);
   const [restoredPending] = useState(() => restored?.messages.some((r) => r.role === "user" && r.pendingPlacement === true) ?? false);
   const hasInterjections = useRef(restoredPending);
-  const placementSync = useRef<"idle" | "due" | "fetching">("idle");
+  const placementSync = useRef<"idle" | "due" | "fetching">(restored?.placementPending === true ? "due" : "idle");
+  const placeOnNextTool = useRef(restoredPending);
   // Reserve space for the turn indicator before the first output arrives.
   const [awaitingReply, setAwaitingReply] = useState(false);
   // The full streamed answer so far. State updates are coalesced through one
@@ -2622,6 +2739,7 @@ export function Transcript({
       persistState({
         messages: withheld.length > 0 ? [...withheld, ...messages] : messages,
         lastOrdinal: cursorRef.current.cursor,
+        placementPending: placementSync.current !== "idle" || undefined,
         toolDetailsChecked: toolDetailsChecked.current,
         oldestOrdinal:
           withheld.length > 0 ? (restored?.oldestOrdinal ?? null) : oldestOrdinal.current,
@@ -3044,9 +3162,16 @@ export function Transcript({
     (step: WorkStep) => {
       // Live frames carry no time of their own, so arrival IS the step's time.
       const stamped = step.at === undefined ? { ...step, at: Date.now() } : step;
-      withOpenWork((w) => ({ ...w, steps: [...w.steps, stamped] }));
+      enqueueRowOp((rows) => {
+        // A sync response may already contain this start. Providers can
+        // reuse call IDs in a later assistant message.
+        if (step.kind === "tool" && step.messageOrdinal !== undefined &&
+          rows.some((r) => r.role === "work" && r.steps.some((s) => s.kind === "tool" &&
+            s.messageOrdinal === step.messageOrdinal && s.callId === step.callId))) return rows;
+        return openWorkIn(rows, (w) => ({ ...w, steps: [...w.steps, stamped] }));
+      });
     },
-    [withOpenWork],
+    [enqueueRowOp],
   );
 
   const rewriteToolSteps = useCallback(
@@ -3169,7 +3294,7 @@ export function Transcript({
       );
       const steps = wireSteps.map(wireStepToWork);
       const answer = bundleAnswer(steps);
-      const workSteps = answer.kind === "recovered" ? steps.slice(0, -1) : steps;
+      const buffered = answer.kind === "recovered" ? steps.slice(0, -1) : steps;
       // Drive the live reply to the recovered answer tail (or clear it) in one
       // shot, batched with the block replace below — so the reply grows in place
       // rather than blanking for a frame. `unknown` leaves it ALONE: a bundle
@@ -3178,6 +3303,7 @@ export function Transcript({
       if (answer.kind === "recovered") setStreamingText(answer.text);
       else if (answer.kind === "superseded") setStreamingText("");
       setMessages((prev) => updateBeforePending(prev, (rows) => {
+        const workSteps = currentWorkSteps(rows, buffered);
         // Standalone notices must not hide the block being rebuilt.
         const at = lastBeforeNotices(rows);
         const tail = at >= 0 ? rows[at] : undefined;
@@ -3512,8 +3638,9 @@ export function Transcript({
         // A page can hold BOTH halves of a turn it is wide enough to span, or
         // one half beside a turn it cut — fold before anything else reads them,
         // but never across this frame's compaction boundaries.
+        const overtaken = frame.next_cursor !== null && (cursorRef.current.cursor ?? -Infinity) > frame.next_cursor;
         const folded = foldAdjacentWork(
-          serverTurnActive.current || streamText.current.length > 0 ? dropInFlightAnswerStep(pageRows) : pageRows,
+          serverTurnActive.current || streamText.current.length > 0 || overtaken ? dropInFlightAnswerStep(pageRows) : pageRows,
           frame.compaction_points ?? [],
         );
         // Only a REPAIR (`runSync`: a rendered row outran a non-null cursor, so
@@ -3562,10 +3689,11 @@ export function Transcript({
           setHasMoreOlder(more);
           hasMoreOlderRef.current = more;
         }
+        const outstanding = new Set(unconfirmedSends.current);
         setMessages((prev) => {
           // Only overlay sends from the replaced window. Older sends already
           // have a place in the retained history, including the unmounted part.
-          const owed = sendsInWindow(prev, keepFloor, unconfirmedSends.current);
+          const owed = sendsInWindow(prev, keepFloor, outstanding);
           const previousWindow = replacedHistory.length > 0 ? [...replacedHistory, ...prev] : prev;
           const rebuilt = applySyncReplace(previousWindow, folded, owed, serverTurnStart);
           if (keepFloor === null) return rebuilt;
@@ -3622,6 +3750,7 @@ export function Transcript({
   const finishInterjections = (hasReply: boolean) => {
     if (!hasInterjections.current) return;
     hasInterjections.current = false;
+    placeOnNextTool.current = false;
     if (!hasReply) {
       flushRowOps();
       setMessages((rows) => settlePending(closeTrailingWork(rows)));
@@ -3743,6 +3872,13 @@ export function Transcript({
           label: frame.label || frame.tool,
           status: "running",
         });
+        // Once the next batch starts, the actor has already drained steering
+        // for that iteration. A long Bash can delay the final reply for hours.
+        if (placeOnNextTool.current) {
+          placeOnNextTool.current = false;
+          placementSync.current = "due";
+          runSync();
+        }
         break;
       case "tool_completed":
         foldStreamingIntoProse();
@@ -3895,9 +4031,13 @@ export function Transcript({
   };
 
   const appendUser = (message: ChatMsg, automatic = false) => {
-    const working = serverTurnActive.current || hasLiveWork(messagesRef.current);
+    const working = serverTurnActive.current || activeTurnStart.current !== null ||
+      streamText.current.length > 0 || hasLiveWork(messagesRef.current);
     const pending = !automatic && working && message.ordinal === undefined;
-    if (pending) hasInterjections.current = true;
+    if (pending) {
+      hasInterjections.current = true;
+      placeOnNextTool.current = true;
+    }
     setMessages((rows) => {
       if (holdsUserSend(rows, message.id)) return rows;
       return pending
@@ -3937,8 +4077,14 @@ export function Transcript({
     setDeferred((rows) => rows.length > 0 ? rows.filter((row) => row.id !== payload.msgId) : rows);
     unconfirmedSends.current.add(payload.msgId);
     if (holdsUserSend(messagesRef.current, payload.msgId) || holdsUserSend(deferredHead.current, payload.msgId)) return;
+    // During detachment the reply can reach the page before the outbox
+    // replays the missing send. Its cursor already skips that send.
+    if (payload.replay === true && cursorRef.current.cursor !== null && placementSync.current === "idle") {
+      placementSync.current = "due";
+      runSync();
+    }
     sentIds.current.add(payload.msgId);
-    if (payload.automatic !== true) followRef.current = true;
+    if (payload.automatic !== true && payload.replay !== true) followRef.current = true;
     setAwaitingReply(true);
     appendUser({
       id: payload.msgId,

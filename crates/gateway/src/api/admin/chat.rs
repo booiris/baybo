@@ -3469,9 +3469,28 @@ struct WorkAccumulator {
 }
 
 impl WorkAccumulator {
+    // The channel buffers a whole execution. A persisted interjection cuts it
+    // after a completed tool batch, including the prose that introduced it.
+    fn merge_before_interjection(&mut self, buffered: &mut Vec<ChatWorkStep>, ordinal: i64) {
+        let Some(last) = buffered.iter().rposition(|step| {
+            step.kind == WorkStepKind::Tool
+                && step
+                    .message_ordinal
+                    .or(step.result_ordinal)
+                    .map_or_else(|| self.matching_call(step).is_some(), |n| n < ordinal)
+        }) else {
+            return;
+        };
+        let earlier = buffered.drain(..=last);
+        if !self.pending_tools.is_empty() {
+            self.merge_in_flight(earlier);
+        }
+    }
+
     /// An intermediate assistant row persists before its tools finish. The live
     /// buffer still holds the narration and the same calls until turn end.
-    fn merge_in_flight(&mut self, buffered: Vec<ChatWorkStep>) {
+    fn merge_in_flight(&mut self, buffered: impl IntoIterator<Item = ChatWorkStep>) {
+        let first_tool = self.steps.iter().find_map(|s| s.message_ordinal);
         let statuses: std::collections::HashSet<_> = self
             .steps
             .iter()
@@ -3486,6 +3505,16 @@ impl WorkAccumulator {
             }
             if live.kind != WorkStepKind::Tool {
                 pending.push(live);
+                continue;
+            }
+
+            // A newest page can start halfway through the execution. A
+            // persisted tool anchors this card, a bare user prompt cannot.
+            if let (Some(first), Some(ordinal)) =
+                (first_tool, live.message_ordinal.or(live.result_ordinal))
+                && ordinal < first
+            {
+                pending.clear();
                 continue;
             }
 
@@ -3656,7 +3685,7 @@ fn reconstruct_transcript_with_attachments(
     tail: Vec<(i64, DateTime<Utc>, ChatMessage)>,
     control_events: Vec<ControlEvent>,
     active_turn_started: Option<DateTime<Utc>>,
-    in_flight_steps: Vec<ChatWorkStep>,
+    mut in_flight_steps: Vec<ChatWorkStep>,
     attachments_by_ordinal: &HashMap<i64, Vec<ChatAttachment>>,
     // Compaction watermarks (summary-head ordinals) whose machinery is hidden
     // from this display. A work block must never fold ACROSS one: a mid-turn
@@ -3786,6 +3815,9 @@ fn reconstruct_transcript_with_attachments(
         }
         match msg.role {
             Role::User if renders_as_user_bubble(&msg) => {
+                if msg.source() == baybo_model::MessageSource::UserInterjection {
+                    work.merge_before_interjection(&mut in_flight_steps, ordinal);
+                }
                 work.flush(&mut items, None, true);
                 turn_started = Some(created_at);
                 if let Some(mut item) = message_item(
@@ -4933,6 +4965,53 @@ mod tests {
             .expect("work block");
         let ids: Vec<_> = work.steps.iter().map(|s| s.call_id.as_deref()).collect();
         assert_eq!(ids, vec![Some("call_a"), Some("call_b")], "{work:?}");
+    }
+
+    #[test]
+    fn reconstruct_splits_live_bash_at_each_interjection() {
+        let input = serde_json::json!({"command":"sleep 20"});
+        let mut tail = vec![(0, ts(0), ChatMessage::user(vec![text("go")]))];
+        let calls = [(1, "first"), (4, "second")];
+        for (ordinal, id) in calls {
+            tail.push((
+                ordinal,
+                ts(ordinal),
+                ChatMessage::assistant(vec![text("Checking"), tool_use(id, "Bash", input.clone())]),
+            ));
+            tail.push((
+                ordinal + 1,
+                ts(ordinal + 1),
+                ChatMessage::tool_result(id.into(), "ok".into()),
+            ));
+            tail.push((
+                ordinal + 2,
+                ts(ordinal + 2),
+                ChatMessage::user_interjection(vec![text("again")]).with_platform_msg_id(id),
+            ));
+        }
+        for start in 0..tail.len() {
+            let mut live = Vec::new();
+            for (ordinal, id) in calls {
+                live.extend([
+                    ChatWorkStep::prose("Checking".into()).stamped(ts(ordinal)),
+                    ChatWorkStep::tool(ordinal, id.into(), "Bash".into(), &input)
+                        .stamped(ts(ordinal)),
+                ]);
+            }
+            live.push(ChatWorkStep::reasoning("next".into()).stamped(ts(7)));
+            let items = reconstruct_transcript(tail[start..].to_vec(), vec![], Some(ts(0)), live);
+            let ids: Vec<_> = items.iter().map(|r| r.id.as_str()).collect();
+            let expected = ["m0", "w1", "m3", "w4", "m6", "w6"];
+            assert_eq!(ids, expected[start / 3 * 2 + start % 3..], "start={start}");
+            for work in items.iter().filter(|r| r.turn_complete == Some(true)) {
+                assert_eq!(work.steps.len(), 2);
+                assert_eq!(work.steps[0].text, "Checking");
+                assert_eq!(work.steps[1].result_ordinal, work.ordinal.map(|n| n + 1));
+            }
+            let active = items.last().unwrap();
+            assert_eq!(active.steps.len(), 1, "{active:?}");
+            assert_eq!(active.steps[0].text, "next");
+        }
     }
 
     #[test]

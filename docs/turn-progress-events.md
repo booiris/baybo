@@ -105,6 +105,12 @@ Two consequences worth knowing:
   buffer is a superset of what it saw live (progress-narration `status`
   steps included, so the REPLACE no longer drops them) — so the thinking
   it missed while backgrounded reappears without a full reload.
+  A persisted user interjection separates work cards within that execution.
+  The newest-page reconstruction merges each buffered tool batch and its
+  preceding narration into the card above the interjection before closing it.
+  The subscription still covers the whole execution. iOS keeps only steps
+  after the last tool batch preceding the newest durable user message when
+  rebuilding the open card.
   A turn that **completed** while the client was away is recovered by the
   sync call (`GET /v1/chat/sessions/:id/sync`), which reconstructs closed
   work items and notices at full fidelity on every path — see

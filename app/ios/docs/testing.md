@@ -31,6 +31,13 @@ xcodebuild test-without-building -project Baybo.xcodeproj -scheme Baybo \
 
 ### Fast local loop
 
+For interjection ordering, run `(cd web && pnpm exec vitest run src/interjection.test.tsx)`.
+The test checks seeded Bash and send sequences against the server row order,
+then drives the mounted transcript through different delivery and re-entry
+orders. Failures include the seed. The native counterparts are
+`InterjectionQueueTests` and `TranscriptRecoveryTests`. The gateway's
+`reconstruct_splits_live_bash_at_each_interjection` checks each page cut.
+
 The block above is the full run. Iterating on one area, most of its cost is
 avoidable:
 

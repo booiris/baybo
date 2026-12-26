@@ -60,6 +60,40 @@ struct TranscriptRecoveryTests {
         #expect(delivered(bridge, "setConnEpoch(9)"))
     }
 
+    @Test func leavingDuringLoadNeverReplaysASendInAnotherChat() {
+        let bridge = TranscriptBridge(store: store)
+        bridge.userSent(msgId: "first-send", text: "same text", attachments: [])
+        bridge.retarget(to: store)
+        #expect(delivered(bridge, "first-send"))
+        let next = ChatStore(
+            sessionId: "other", client: client, index: temp.makeIndex(),
+            outbox: temp.makeOutbox(sessionId: "other"), supportDirectory: temp.url)
+        bridge.detachCurrent(store)
+        bridge.retarget(to: next)
+        bridge.userSent(msgId: "second-send", text: "same text", attachments: [])
+        #expect(!delivered(bridge, "first-send"))
+        #expect(!delivered(bridge, "baybo.init("))
+        #expect(delivered(bridge, "second-send"))
+        #expect(bridge.shownSessionId == next.sessionId)
+    }
+
+    @Test(arguments: [true, false])
+    func supersededSyncCannotReplaceTheReopenedChat(failed: Bool) async {
+        let bridge = TranscriptBridge(store: store)
+        client.holdSync()
+        store.requestSync(sinceOrdinal: nil, limit: 50)
+        #expect(await waitUntil { client.syncIsParked })
+        store.detachBridge(bridge)
+        store.attachBridge(bridge)
+        store.requestSync(sinceOrdinal: nil, limit: 200)
+        #expect(await waitUntil { delivered(bridge, "sync_page") })
+        client.finishHeldSync(failed ? .failure(CancellationError()) : .success(FakeBayboClient.emptySyncFrame))
+        let extraReply = await waitUntil(timeout: .milliseconds(100)) {
+            bridge.pending.filter { $0.contains("sync_page") || $0.contains("sync_failed") }.count > 1
+        }
+        #expect(!extraReply)
+    }
+
     @Test func aReconnectWhileDetachedReachesTheNextAttach() async {
         let bridge = TranscriptBridge(store: store)
         store.detachBridge(bridge)
