@@ -16,7 +16,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::{ContentBlock, ModelTier, SessionId, SpanId, SubagentBackend, TurnId};
+use crate::{ContentBlock, LlmEntryName, ModelTier, SessionId, SpanId, SubagentBackend, TurnId};
 
 /// Tool name the LLM emits to spawn a subagent.
 pub const SPAWN_SUBAGENT_TOOL_NAME: &str = "spawn_subagent";
@@ -57,6 +57,17 @@ pub enum OnTimeout {
     Kill,
 }
 
+/// Overrides for one invocation, including a continuation of a prior child.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentModelOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast: bool,
+}
+
 /// What the parent LLM asks for when it calls `spawn_subagent`.
 ///
 /// The tool validates `subagent_type` against the registry BEFORE
@@ -89,12 +100,16 @@ pub struct SubagentSpawnRequest {
     /// Self-contained brief — becomes the child actor's first user
     /// message.
     pub prompt: String,
-    /// Coarse model tier for the Baybo backend. Resolution precedence
-    /// (highest first): this field → profile's `default_tier` → pool
-    /// default. Ignored for the External backend, which runs its own
-    /// model.
+    /// Optional Baybo entry name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm: Option<LlmEntryName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// The profile's default, used only when the call leaves model selection open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_tier: Option<ModelTier>,
+    #[serde(flatten)]
+    pub options: SubagentModelOptions,
     /// Root session id used by the dispatcher's fan-out limiter.
     /// Stamped by `spawn_subagent` after it walks the lineage chain
     /// (and reserves a slot in the limiter), so the spawner can release

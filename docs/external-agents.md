@@ -41,9 +41,9 @@ different flavor of LLM:
 ## Where things live
 
 - `baybo_model::SubagentBackend` — `Baybo | External { external_kind:
-  ExternalAgentKind }`. Carried on `SubagentSpawnRequest.backend`; the
-  Baybo backend's model choice travels separately as
-  `SubagentSpawnRequest.model_tier`.
+  ExternalAgentKind }`. Carried on `SubagentSpawnRequest.backend`. Per-call
+  model settings travel in `SubagentSpawnRequest.options`. The Baybo
+  backend also accepts an entry name or provider.
 - `baybo_model::ExternalAgentKind` — discriminator enum: `Claude`,
   `Codex`. Carried on `SubagentBackendTag::External {
   external_kind, workspace_dir, resume_key }`.
@@ -71,25 +71,33 @@ different flavor of LLM:
 
 ```jsonc
 spawn_subagent({
-  "subagent_type": "general-purpose",
-  "description": "3-5 word summary",  // trace label; the child never sees it
-  "prompt": "self-contained brief",   // the child's first user message
-
-  // Backend selection:
-  "backend": "claude",       // or "codex" | "baybo" (default)
-  "model_tier": "lite",      // baybo backend only; lite|balanced|deep
-
-  // Optional:
-  "background": false,
-  "on_timeout": "background",      // or "kill"
-  "resume_session_id": "child-...", // continue a prior subagent
-  "group": "..."                   // barrier cohort
+  "subagent_type": "reviewer",
+  "description": "Review retry logic",
+  "prompt": "Review the retry loop in src/client.rs for duplicate writes and report the relevant lines.",
+  "backend": "codex",
+  "model": "gpt-5.6-sol",
+  "reasoning_effort": "high",
+  "fast": true
 })
 ```
 
-There is no per-spawn timeout: baybo children stop at
-`max_iterations`, external children at a hardcoded 8-hour idle timeout
-(`EXTERNAL_SUBAGENT_TIMEOUT`).
+The child receives the self-contained `prompt`. The `description` is
+a short label for the parent and trace. Both drivers send
+`--model` and `--effort` when requested, including on
+resume. Claude defaults to `--model opus`. Codex selects its own model
+unless overridden. An omitted or `default` effort leaves the CLI's
+preference in place. The CLI and model must support the requested level.
+See [spawn parameters](modules/subagent.md#spawn_subagent-is-a-blocking-dispatch-tool)
+for the accepted levels and Baybo entry selection.
+
+On Codex, `fast: true` adds `--service-tier fast`. Availability depends
+on the model and account. Fast can consume more quota. Omission or
+`false` sends no service-tier flag. Codex CLI 0.180.0 rejects that flag
+on `exec resume` and restores the thread's saved tier. Baybo rejects
+`fast: true` on resume and on other backends before dispatch.
+
+The shared `background`, `group`, `timeout_ms` and `on_timeout` options apply.
+External children also have an 8-hour idle limit (`EXTERNAL_SUBAGENT_TIMEOUT`).
 
 The tool's `to_tool_result_text()` appends
 `[subagent_session_id: <id>]` on a successful return so the parent
@@ -115,8 +123,8 @@ On a resume spawn, the router:
    requested_kind`, where `kind()` discards per-instance state like
    `resume_key` and `workspace_dir`).
 2. Reads the stored `resume_key` from `SubagentBackendTag::External.resume_key`
-   and passes it to the agent's `run(request)`. claude / codex
-   forward it as `--resume <uuid>`.
+   and passes it to the agent's `run(request)`. Claude uses
+   `--resume <uuid>` and Codex uses `exec resume <thread_id>`.
 3. Reads the durable `workspace_dir` from
    `SubagentBackendTag::External.workspace_dir` — resume always lands
    in the same on-disk dir picked at genesis.
@@ -334,7 +342,8 @@ codex exec --json --skip-git-repo-check
            --dangerously-bypass-approvals-and-sandbox
            --cd <workspace_dir>
            [--model <name>]
-           [resume <thread_id>]
+           [--effort <level>]
+           [--service-tier fast | resume <thread_id>]
            -- "<prompt>"
 ```
 

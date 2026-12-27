@@ -268,16 +268,43 @@ pub(crate) mod test_helpers {
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
-    /// Build a fake binary at <tempdir>/<name> that prints `version_line`
-    /// and exits 0. Caller must keep the `TempDir` alive for the duration
-    /// of the test (drop = cleanup).
+    /// Respond to the boot probe, otherwise echo argv and stdin.
     pub(crate) fn fake_binary(name: &str, version_line: &str) -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
         let bin = dir.path().join(name);
-        std::fs::write(&bin, format!("#!/bin/sh\necho '{version_line}'\n")).unwrap();
+        const SCRIPT: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo '{{version}}'
+    exit 0
+fi
+printf '%s\n' "$@"
+cat
+"#;
+        std::fs::write(&bin, SCRIPT.replace("{{version}}", version_line)).unwrap();
         let mut perms = std::fs::metadata(&bin).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&bin, perms).unwrap();
         (dir, bin)
+    }
+
+    pub(crate) fn request(workspace: &Path) -> crate::external_agent::ExternalAgentRequest {
+        crate::external_agent::ExternalAgentRequest {
+            task: "--a positional prompt".into(),
+            options: Default::default(),
+            workspace_dir: workspace.to_owned(),
+            resume_key: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    pub(crate) async fn invocation(child: baybo_process::ManagedChild) -> Vec<String> {
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 }

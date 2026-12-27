@@ -31,101 +31,21 @@ use crate::api::openapi;
 use crate::server::AdminState;
 use crate::{GatewayError, Result};
 
-/// Validate a whole LLM pin — entry, the model within it, and the thinking
-/// rung — against the live pool. The single home of that rule: the session
-/// model switch, the agent-profile pin and the hire form all come through
-/// here, so what a client may send cannot drift between them.
-///
-/// Three checks, and each rejects rather than degrades, because every one of
-/// them is a pick that would otherwise be silently discarded at run time and
-/// leave the UI showing a choice nobody is running:
-///
-/// - an unknown entry is a 400 (`resolve` would fall back safely on a
-///   stranded name, which is exactly what makes it invisible);
-/// - a model is only meaningful *within* an entry, so `model` without `llm`
-///   is refused rather than dropped, and a model outside that entry's
-///   `[model] + model_candidates` is refused rather than degraded to the
-///   entry default;
-/// - a rung outside baybo's ladder is refused so a typo surfaces here
-///   instead of every turn. It is canonicalised on the way in, so `none` and
-///   `off` cannot persist as two spellings of one rung.
-///
-/// Empty strings read as absent throughout: a cleared `<select>` posts `""`.
 pub(crate) fn validate_llm_pin(
     state: &AdminState,
     llm: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<LlmPin> {
-    let entry = match llm.map(str::trim) {
-        None | Some("") => None,
-        Some(name) => {
-            let known = state
-                .llm_pool
-                .read()
-                .entry_names()
-                .iter()
-                .any(|e| e.as_str() == name);
-            if !known {
-                return Err(GatewayError::BadRequest(format!(
-                    "unknown LLM entry {name:?}; see GET /v1/llm/models for valid names"
-                )));
-            }
-            Some(LlmEntryName::from(name))
-        }
-    };
-
-    let model = match (&entry, model.map(str::trim)) {
-        (_, None | Some("")) => None,
-        (None, Some(_)) => {
-            return Err(GatewayError::BadRequest(
-                "model pick requires an llm entry; send llm together with model".to_string(),
-            ));
-        }
-        (Some(entry), Some(model)) => {
-            let pool = state.llm_pool.read();
-            match pool.entry_model_ids(entry) {
-                Some(ids) if ids.iter().any(|m| m == model) => {}
-                _ => {
-                    return Err(GatewayError::BadRequest(format!(
-                        "model {model:?} is not a configured model of LLM entry {entry:?}; \
-                         see GET /v1/llm/models for its model + model_candidates"
-                    )));
-                }
-            }
-            Some(model.to_string())
-        }
-    };
-
-    let effort = match effort.map(str::trim) {
-        None | Some("") => None,
-        Some(level) => match baybo_llm::effort::ReasoningEffort::parse(level) {
-            Some(rung) => Some(rung.as_str().to_string()),
-            None => {
-                return Err(GatewayError::BadRequest(format!(
-                    "unknown reasoning_effort {level:?}; expected one of {}",
-                    effort_ladder()
-                )));
-            }
-        },
-    };
-
-    Ok(LlmPin {
-        entry,
-        model,
-        effort,
-    })
-}
-
-/// The rungs a pin accepts, for the 400's message. The ladder itself lives in
-/// `baybo_llm::effort` — mirroring it here is how the gateway ended up two
-/// rungs behind it.
-fn effort_ladder() -> String {
-    baybo_llm::effort::ReasoningEffort::ALL
-        .iter()
-        .map(|l| l.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
+    let entry = llm
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(LlmEntryName::from);
+    state
+        .llm_pool
+        .read()
+        .validate_pin(entry, model, effort)
+        .map_err(GatewayError::BadRequest)
 }
 
 /// Minimal top-level OpenAPI descriptor. Concrete paths and component
