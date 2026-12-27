@@ -57,12 +57,17 @@ The tool is registered by the runtime wiring code (`crates/baybo/src/runtime.rs`
 **Tool parameters** (`subagent_type`, `description`, `prompt` required):
 
 - `backend` — `"baybo"` (default, full in-process baybo agent) or `"claude"` / `"codex"` (one-shot external CLI backends; see [`../external-agents.md`](../external-agents.md)). Parsed via `SubagentBackend` / `ExternalAgentKind`.
-- `model_tier` — `default` / `lite` / `balanced` / `deep` (`fast` is still accepted as the pre-rename spelling of `lite`); `default` is the strict-schema no-op and preserves the precedence profile `default_tier` > pool default. An explicit non-default tier wins. Only applies to `backend="baybo"`.
+- `model` — a configured Baybo model ID or external CLI model ID or alias. A model ID alone is enough when exactly one live Baybo entry offers it as its default or in `model_list`.
+- `provider` or `llm` — Baybo only. Narrow the choice by `llm[].provider` or name the exact entry with `llm[].name`. The selection must match one live entry. Omitting `model` uses that entry's default model.
+- `reasoning_effort` — `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Empty, omitted or `default` leaves the configured effort in effect. Model support varies. Claude accepts levels from `low` up. Codex receives `none` for `off`.
+- `fast` — `true` requests the Fast service tier on a fresh Codex task. Omit it or pass `false` to leave the service tier alone. A Codex resume keeps the thread's service tier. See [external agents](../external-agents.md#spawn-protocol).
 - `background`, `on_timeout`, `group` — the shared background options, declared through `BackgroundSupport { start_detached: true }` (which also adds `timeout_ms`) and parsed by `BackgroundRequest::parse` (see [`tools.md`](tools.md) → *Background jobs as a capability*); the subagent-specific meaning of each follows.
 - `background` — when `true`, returns a dispatch ack immediately and surfaces the child's final result as an out-of-band notification on the parent's next turn.
 - `on_timeout` — `"background"` (default) or `"kill"`: what to do when a foreground spawn is still running when its `timeout_ms` elapses (by default 2 minutes, or 10 with `kill`). `background` detaches it (handle now, notification on terminal); `kill` cancels it, surfacing `SubagentExitStatus::ForegroundWaitElapsed` — distinct from `Timeout`, which means the backend emitted nothing at all. Both render the child's transcript path so the parent can read the work the kill interrupted instead of re-running it. Ignored when `background=true`. On a turn that is not `background_eligible` (see [`agent.md`](agent.md) → *Background jobs*), and in a cron fire's own turn, an overrun is always killed — there `timeout_ms` (10 minutes by default, at most an hour) is the spawn's hard limit. Parsed via `OnTimeout`.
 - `group` — barrier cohort name. Subagents sharing a `group` (spawned together in one turn) are forced background-from-start and deliver a single merged notification only once they all finish; `background::run` namespaces the cohort by the dispatching turn's id (`CohortKey::new`).
 - `resume_session_id` — continue a prior child's conversation (foreground results carry a `[subagent_session_id: …]` tail the parent can pass back).
+
+When `model`, `provider` and `llm` are all empty or omitted, Baybo resolves the profile's `default_tier` through `agent.model_tiers`. A missing or unmapped tier uses `default-llm`. Setting only `reasoning_effort` preserves this selection.
 
 ### Fan-out limiter is a per-root capacity gate
 
@@ -80,7 +85,7 @@ Four profiles are compiled into the binary via `include_str!` (`builtin/*.md`) a
 
 ## Constraints
 
-- Internal deps: `baybo-model` (spawn protocol + domain types), `baybo-session` (lineage walk for the depth check), `baybo-tools` (the `Tool` trait). **No** dependency on `baybo-agent` or `baybo-context` — those depend on this crate, never the reverse.
+- Internal deps: `baybo-model` (spawn protocol + domain types), `baybo-llm` (effort levels and provider spellings), `baybo-session` (lineage walk for the depth check), `baybo-tools` (the `Tool` trait). **No** dependency on `baybo-agent` or `baybo-context` — those depend on this crate, never the reverse.
 - Mirrors `baybo-skills` / `baybo-cron`: a domain crate owning its own `Tool` is only acyclic because `baybo-tools`'s dependency graph never reaches back here.
 - The crate is pure domain + tool logic; it persists nothing itself. Profile discovery is filesystem-only (`<workspace>/agents/`); there is no `SubagentStore`.
 

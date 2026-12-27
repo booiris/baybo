@@ -64,9 +64,6 @@ const CODEX_FILE_CHANGE_FAILED: &str = "codex reported the file change did not c
 pub struct CodexCliAgent {
     binary_path: PathBuf,
     process_manager: Arc<baybo_process::ProcessManager>,
-    /// `--model <NAME>` override. Empty = let codex pick from its
-    /// own config (`~/.codex/`).
-    model: String,
     /// Egress proxy injected into the child's env so the external CLI's
     /// own LLM calls route through it. `None` = inherit the parent env.
     proxy: Option<baybo_security::http::ProxySettings>,
@@ -94,7 +91,6 @@ impl CodexCliAgent {
         Ok(Arc::new(Self {
             binary_path: resolved,
             process_manager,
-            model: String::new(),
             proxy,
         }))
     }
@@ -113,13 +109,7 @@ impl ExternalAgent for CodexCliAgent {
     async fn run(&self, request: ExternalAgentRequest) -> Result<ExternalAgentStream> {
         ensure_workspace_dir(&request.workspace_dir, AGENT_NAME).await?;
 
-        let child = self
-            .spawn_codex(
-                &request.workspace_dir,
-                request.resume_key.as_deref(),
-                &request.task,
-            )
-            .await?;
+        let child = self.spawn_codex(&request)?;
         spawn_stream_parser(
             child,
             request.cancel.clone(),
@@ -130,12 +120,7 @@ impl ExternalAgent for CodexCliAgent {
 }
 
 impl CodexCliAgent {
-    async fn spawn_codex(
-        &self,
-        workspace_dir: &Path,
-        resume_id: Option<&str>,
-        prompt: &str,
-    ) -> Result<baybo_process::ManagedChild> {
+    fn spawn_codex(&self, request: &ExternalAgentRequest) -> Result<baybo_process::ManagedChild> {
         let mut cmd = Command::new(&self.binary_path);
         // Global flags must come BEFORE the `resume` subcommand.
         cmd.arg("exec")
@@ -143,18 +128,19 @@ impl CodexCliAgent {
             .arg("--skip-git-repo-check")
             .arg("--dangerously-bypass-approvals-and-sandbox")
             .arg("--cd")
-            .arg(workspace_dir);
-        if !self.model.is_empty() {
-            cmd.arg("--model").arg(&self.model);
+            .arg(&request.workspace_dir);
+        request.apply_model_args(&mut cmd, None);
+        if request.options.fast {
+            cmd.arg("--service-tier").arg("fast");
         }
-        if let Some(id) = resume_id {
+        if let Some(id) = &request.resume_key {
             cmd.arg("resume").arg(id);
         }
         // `--` separator so a prompt starting with `-` isn't parsed as
         // a flag. Safe in both fresh and resume invocations.
-        cmd.arg("--").arg(prompt);
+        cmd.arg("--").arg(&request.task);
 
-        cmd.current_dir(workspace_dir)
+        cmd.current_dir(&request.workspace_dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -546,7 +532,60 @@ fn clamp_to_usize(n: i64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::external_agent::probe::test_helpers::fake_binary;
+    use crate::external_agent::probe::test_helpers::{fake_binary, invocation, request};
+
+    #[tokio::test]
+    async fn codex_overrides_precede_resume_and_prompt_and_do_not_leak() {
+        let (dir, bin) = fake_binary("codex", "codex 0.180.0");
+        let agent = CodexCliAgent::probe_and_build(
+            baybo_process::ProcessManager::transient(),
+            bin.to_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut req = request(dir.path());
+        req.options.model = Some("gpt-test".into());
+        req.options.reasoning_effort = Some("xhigh".into());
+        req.options.fast = true;
+        let args = invocation(agent.spawn_codex(&req).unwrap()).await;
+        assert!(
+            args.ends_with(
+                &[
+                    "--model",
+                    "gpt-test",
+                    "--effort",
+                    "xhigh",
+                    "--service-tier",
+                    "fast",
+                    "--",
+                    &req.task
+                ]
+                .map(String::from)
+            ),
+            "{args:?}"
+        );
+
+        req.options.fast = false;
+        req.resume_key = Some("thread".into());
+        let args = invocation(agent.spawn_codex(&req).unwrap()).await;
+        assert!(
+            args.ends_with(
+                &[
+                    "--model", "gpt-test", "--effort", "xhigh", "resume", "thread", "--", &req.task
+                ]
+                .map(String::from)
+            ),
+            "{args:?}"
+        );
+
+        let args = invocation(agent.spawn_codex(&request(dir.path())).unwrap()).await;
+        assert!(
+            !args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--model" | "--effort" | "--service-tier"))
+        );
+    }
 
     #[tokio::test]
     async fn probe_succeeds_with_working_binary() {

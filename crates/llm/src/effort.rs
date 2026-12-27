@@ -137,7 +137,7 @@ impl EffortPick {
 
 /// A rung this provider's dialect has no way to say.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UnsupportedLevel {
+pub struct UnsupportedLevel {
     pub(crate) level: ReasoningEffort,
     pub(crate) dialect: &'static str,
     /// The rungs this dialect can express, for the error message.
@@ -239,10 +239,7 @@ impl EffortWire {
     /// is reported as inexpressible rather than approximated by their lowest
     /// level. Every other rung shares baybo's own spelling, which is why the
     /// rest reads as a pass-through guarded by a membership test.
-    pub(crate) fn level_name(
-        self,
-        level: ReasoningEffort,
-    ) -> Result<&'static str, UnsupportedLevel> {
+    pub fn level_name(self, level: ReasoningEffort) -> Result<&'static str, UnsupportedLevel> {
         if !self.levels().contains(&level) {
             return Err(UnsupportedLevel {
                 level,

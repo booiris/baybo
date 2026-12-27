@@ -1201,6 +1201,7 @@ name = "baybo-subagent"
 version = "0.2.1"
 dependencies = [
  "async-trait",
+ "baybo-llm",
  "baybo-model",
  "baybo-session",
  "baybo-tools",

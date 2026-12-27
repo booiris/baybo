@@ -41,7 +41,6 @@ const INSTALL_HINT: &str = "Install Claude Code (npm install -g @anthropic-ai/cl
 pub struct ClaudeCliAgent {
     binary_path: PathBuf,
     process_manager: Arc<baybo_process::ProcessManager>,
-    model: String,
     /// Egress proxy injected into the child's env so the external CLI's
     /// own LLM calls route through it. `None` = inherit the parent env.
     proxy: Option<baybo_security::http::ProxySettings>,
@@ -72,7 +71,6 @@ impl ClaudeCliAgent {
         Ok(Arc::new(Self {
             binary_path: resolved,
             process_manager,
-            model: DEFAULT_MODEL_FLAG.to_string(),
             proxy,
         }))
     }
@@ -93,13 +91,7 @@ impl ExternalAgent for ClaudeCliAgent {
     async fn run(&self, request: ExternalAgentRequest) -> Result<ExternalAgentStream> {
         ensure_workspace_dir(&request.workspace_dir, AGENT_NAME).await?;
 
-        let child = self
-            .spawn_claude(
-                &request.workspace_dir,
-                request.resume_key.as_deref(),
-                &request.task,
-            )
-            .await?;
+        let child = self.spawn_claude(&request).await?;
         spawn_stream_parser(
             child,
             request.cancel.clone(),
@@ -112,9 +104,7 @@ impl ExternalAgent for ClaudeCliAgent {
 impl ClaudeCliAgent {
     async fn spawn_claude(
         &self,
-        workspace_dir: &Path,
-        resume_id: Option<&str>,
-        prompt: &str,
+        request: &ExternalAgentRequest,
     ) -> Result<baybo_process::ManagedChild> {
         let mut cmd = Command::new(&self.binary_path);
         cmd.arg("-p")
@@ -125,14 +115,12 @@ impl ClaudeCliAgent {
             .arg("--permission-mode")
             .arg(PERMISSION_MODE)
             .arg("--add-dir")
-            .arg(workspace_dir);
-        if !self.model.is_empty() {
-            cmd.arg("--model").arg(&self.model);
-        }
-        if let Some(id) = resume_id {
+            .arg(&request.workspace_dir);
+        request.apply_model_args(&mut cmd, Some(DEFAULT_MODEL_FLAG));
+        if let Some(id) = &request.resume_key {
             cmd.arg("--resume").arg(id);
         }
-        cmd.current_dir(workspace_dir)
+        cmd.current_dir(&request.workspace_dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -156,7 +144,7 @@ impl ClaudeCliAgent {
             .take_stdin()
             .ok_or_else(|| ExternalAgentError::Transient("claude: stdin not captured".into()))?;
         stdin
-            .write_all(prompt.as_bytes())
+            .write_all(request.task.as_bytes())
             .await
             .map_err(|e| ExternalAgentError::Transient(format!("claude: write stdin: {e}")))?;
         drop(stdin);
@@ -590,6 +578,7 @@ impl StreamJsonUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::external_agent::probe::test_helpers::{fake_binary, invocation, request};
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
@@ -633,19 +622,41 @@ mod tests {
         assert_eq!(ToolResultContent::Empty.into_string(), "");
     }
 
-    fn fake_claude(version: &str) -> (TempDir, PathBuf) {
-        let dir = TempDir::new().unwrap();
-        let bin = dir.path().join("claude");
-        std::fs::write(&bin, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
-        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&bin, perms).unwrap();
-        (dir, bin)
+    #[tokio::test]
+    async fn claude_model_and_effort_override_only_this_invocation() {
+        let (dir, bin) = fake_binary("claude", "claude 1.2.3");
+        let agent = ClaudeCliAgent::probe_and_build(
+            baybo_process::ProcessManager::transient(),
+            bin.to_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut req = request(dir.path());
+        req.options.model = Some("sonnet".into());
+        req.options.reasoning_effort = Some("high".into());
+        req.resume_key = Some("old".into());
+        let args = invocation(agent.spawn_claude(&req).await.unwrap()).await;
+        assert!(
+            args.ends_with(
+                &[
+                    "--model", "sonnet", "--effort", "high", "--resume", "old", &req.task
+                ]
+                .map(String::from)
+            ),
+            "{args:?}"
+        );
+        let fresh = request(dir.path());
+        let args = invocation(agent.spawn_claude(&fresh).await.unwrap()).await;
+        assert!(
+            args.ends_with(&["--model", "opus", &fresh.task].map(String::from)),
+            "{args:?}"
+        );
     }
 
     #[tokio::test]
     async fn probe_succeeds_with_working_binary() {
-        let (_dir, bin) = fake_claude("claude 1.2.3");
+        let (_dir, bin) = fake_binary("claude", "claude 1.2.3");
         let agent = ClaudeCliAgent::probe_and_build(
             baybo_process::ProcessManager::transient(),
             Some(bin.to_str().unwrap()),

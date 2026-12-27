@@ -1,12 +1,5 @@
-//! Cross-crate model-tier enum used by:
-//!  - `spawn_subagent` (parent LLM picks a tier per spawn)
-//!  - `SubagentProfile.default_tier` (per-type default)
-//!  - `LlmClientPool` (resolves tier → entry name via `baybo.json`)
-//!
-//! The tier abstraction lets the parent LLM express intent ("this is a
-//! cheap exploration", "this is a deep reasoning task") without knowing
-//! which specific `baybo.json` entry name happens to be bound to that
-//! tier in the current deployment. Mapping lives in config.
+//! A subagent profile selects a default tier. The LLM pool maps it to an
+//! entry through `agent.model_tiers` when a call leaves model selection open.
 //!
 //! [`ModelTier::Lite`] does double duty: it is also the process-wide
 //! fallback for the agent's auxiliary LLM calls when the resolved entry
@@ -58,8 +51,7 @@ impl ModelTier {
         }
     }
 
-    /// All three tiers in lite→deep order. Useful for config printers
-    /// and the `spawn_subagent` description renderer.
+    /// All three tiers in lite→deep order.
     pub fn all() -> [Self; 3] {
         [Self::Lite, Self::Balanced, Self::Deep]
     }

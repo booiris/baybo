@@ -22,9 +22,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use baybo_llm::effort::{EffortWire, ReasoningEffort};
+use baybo_model::spawn_protocol::SubagentModelOptions;
 use baybo_model::{
-    BAYBO_BACKEND_TAG, ExternalAgentKind, ModelTier, PendingBackgroundResult,
-    SPAWN_SUBAGENT_TOOL_NAME, SessionId, SubagentBackend, SubagentExitStatus,
+    BAYBO_BACKEND_TAG, ExternalAgentKind, LlmEntryName, PendingBackgroundResult,
+    SPAWN_SUBAGENT_TOOL_NAME, SessionId, SubagentBackend, SubagentBackendKind, SubagentExitStatus,
     SubagentParentContext, SubagentResult, SubagentSpawnRequest, TrustLevel,
 };
 use baybo_session::SessionManager;
@@ -73,10 +75,10 @@ acting on it.
 /// so this exists only because the tool executor requires a `max_timeout`.
 /// Pegged high enough never to fire in practice.
 const TOOL_WAIT_BACKSTOP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-const DEFAULT_MODEL_TIER: &str = "default";
+const USE_DEFAULT: &str = "default";
 
 /// Raw JSON shape the LLM emits as `spawn_subagent`'s arguments.
-/// `subagent_type` and `prompt` are required; everything else is
+/// `subagent_type`, `description` and `prompt` are required. Everything else is
 /// optional with documented defaults.
 #[derive(Debug, Clone, Deserialize)]
 struct SpawnParams {
@@ -89,8 +91,10 @@ struct SpawnParams {
     /// `"baybo"` (default), `"claude"`, or `"codex"`.
     #[serde(default)]
     backend: Option<String>,
-    #[serde(default)]
-    model_tier: Option<String>,
+    llm: Option<String>,
+    provider: Option<String>,
+    #[serde(flatten)]
+    options: SubagentModelOptions,
     #[serde(default)]
     resume_session_id: Option<String>,
 }
@@ -103,6 +107,54 @@ struct ParsedSpawn {
     /// The call's background options. The spawner never sees them: how the
     /// parent waits is `baybo_tools::background::run`'s business.
     background: BackgroundRequest,
+}
+
+fn nonblank(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn model_options(
+    options: SubagentModelOptions,
+    backend: SubagentBackendKind,
+    resuming: bool,
+) -> Result<SubagentModelOptions, String> {
+    let model = nonblank(options.model.as_deref());
+    let effort = nonblank(options.reasoning_effort.as_deref()).filter(|s| *s != USE_DEFAULT);
+    if options.fast && backend != SubagentBackendKind::External(ExternalAgentKind::Codex) {
+        return Err("fast=true requires backend='codex'".into());
+    }
+    if options.fast && resuming {
+        return Err(
+            "Codex keeps the service tier on resume. Omit fast or start a new task.".into(),
+        );
+    }
+    if matches!(backend, SubagentBackendKind::External(_))
+        && model.is_some_and(|id| id.starts_with('-') || id.contains(char::is_control))
+    {
+        return Err("external model id cannot start with '-' or contain control characters".into());
+    }
+    let reasoning_effort = effort
+        .map(|value| {
+            let level = ReasoningEffort::parse(value)
+                .ok_or_else(|| format!("unknown reasoning_effort {value:?}"))?;
+            let dialect = match backend {
+                SubagentBackendKind::Baybo => return Ok(level.to_string()),
+                SubagentBackendKind::External(ExternalAgentKind::Claude) => EffortWire::Anthropic,
+                SubagentBackendKind::External(ExternalAgentKind::Codex) => {
+                    EffortWire::ProviderNative
+                }
+            };
+            dialect
+                .level_name(level)
+                .map(str::to_owned)
+                .map_err(|e| e.to_string())
+        })
+        .transpose()?;
+    Ok(SubagentModelOptions {
+        model: model.map(str::to_owned),
+        reasoning_effort,
+        fast: options.fast,
+    })
 }
 
 fn parse_spawn_request(value: &Value, registry: &SubagentRegistry) -> Result<ParsedSpawn, String> {
@@ -138,18 +190,6 @@ fn parse_spawn_request(value: &Value, registry: &SubagentRegistry) -> Result<Par
         return Err("`prompt` must be a non-empty self-contained brief".into());
     }
 
-    let model_tier = match p.model_tier.as_deref().map(str::trim) {
-        None | Some("") | Some(DEFAULT_MODEL_TIER) => profile.default_tier,
-        Some(label) => match ModelTier::parse(label) {
-            Some(t) => Some(t),
-            None => {
-                return Err(format!(
-                    "unknown model_tier '{label}'; expected lite|balanced|deep"
-                ));
-            }
-        },
-    };
-
     let backend = match p.backend.as_deref().map(str::trim) {
         None | Some("") => SubagentBackend::Baybo,
         Some(t) if t == BAYBO_BACKEND_TAG => SubagentBackend::Baybo,
@@ -163,12 +203,16 @@ fn parse_spawn_request(value: &Value, registry: &SubagentRegistry) -> Result<Par
             }
         }
     };
-    let resume_session_id = p
-        .resume_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(SessionId::from);
+    let llm = nonblank(p.llm.as_deref()).map(LlmEntryName::from);
+    let provider = nonblank(p.provider.as_deref()).map(str::to_owned);
+    if (llm.is_some() || provider.is_some()) && backend != SubagentBackend::Baybo {
+        return Err("llm and provider select configured entries only for backend='baybo'".into());
+    }
+    if llm.is_some() && provider.is_some() {
+        return Err("choose either llm (entry name) or provider, not both".into());
+    }
+    let resume_session_id = nonblank(p.resume_session_id.as_deref()).map(SessionId::from);
+    let options = model_options(p.options, backend.kind(), resume_session_id.is_some())?;
 
     let background = BackgroundRequest::parse(value, &SPAWN_BACKGROUND)?;
 
@@ -178,7 +222,10 @@ fn parse_spawn_request(value: &Value, registry: &SubagentRegistry) -> Result<Par
             tool_allowlist: profile.tools.clone(),
             task_summary: p.description,
             prompt: p.prompt,
-            model_tier,
+            model_tier: profile.default_tier,
+            llm,
+            provider,
+            options,
             // Filled in by the tool after the lineage walk; the
             // synthesized request leaves it `None` so test fixtures
             // can build a `SubagentSpawnRequest` without knowing the
@@ -377,6 +424,9 @@ fn parameters_schema(registered: &[String]) -> Value {
     } else {
         json!({ "type": "string", "enum": registered })
     };
+    let efforts = std::iter::once(USE_DEFAULT)
+        .chain(ReasoningEffort::ALL.map(ReasoningEffort::as_str))
+        .collect::<Vec<_>>();
     let schema = json!({
         "type": "object",
         "required": ["subagent_type", "description", "prompt"],
@@ -390,10 +440,26 @@ fn parameters_schema(registered: &[String]) -> Value {
                 "type": "string",
                 "description": PROMPT_FIELD_DESCRIPTION
             },
-            "model_tier": {
+            "llm": {
                 "type": "string",
-                "enum": [DEFAULT_MODEL_TIER, "lite", "balanced", "deep"],
-                "description": "Coarse model selection; `default` uses the profile's own default tier. Only applies to backend='baybo'."
+                "description": "Baybo only. Optional exact baybo.json entry name (llm[].name). Leave provider empty when set."
+            },
+            "provider": {
+                "type": "string",
+                "description": "Baybo only. Optional provider name. Use llm instead if multiple entries match."
+            },
+            "model": {
+                "type": "string",
+                "description": "Configured model ID or external CLI model alias. With Baybo, specify provider or llm if ambiguous. Leave all three empty for profile defaults."
+            },
+            "reasoning_effort": {
+                "type": "string",
+                "enum": efforts,
+                "description": "Thinking level supported by the model. Use default to keep the configured level. Claude requires low or higher."
+            },
+            "fast": {
+                "type": "boolean",
+                "description": "Request Fast service on a NEW codex task only. May use more quota. Use false otherwise. Resumes keep their existing service tier."
             },
             "backend": {
                 "type": "string",
@@ -624,10 +690,10 @@ pub fn make(config: SpawnSubagentToolConfig) -> (Arc<dyn Tool>, ToolManifest) {
 mod tests {
     use super::*;
     use crate::{SubagentRegistry, unbounded_limiter};
-    use baybo_model::OnTimeout;
     use baybo_model::{
         ChannelType, Lineage, LineageKind, Session, SessionId, SubagentExitStatus, User,
     };
+    use baybo_model::{ModelTier, OnTimeout};
     use baybo_session::SessionStore;
     use baybo_session::test_support::{MemorySessionFolderStore, MemorySessionStore};
     use serde_json::json;
@@ -833,7 +899,9 @@ mod tests {
                     "subagent_type": "general-purpose",
                     "description": "look up X",
                     "prompt": "Investigate X and report what you find.",
-                    "model_tier": "lite",
+                    "llm": " work ",
+                    "model": " primary-v2 ",
+                    "reasoning_effort": " HIGH ",
                 }),
                 &ctx(),
             )
@@ -853,7 +921,10 @@ mod tests {
         assert_eq!(req.subagent_type, "general-purpose");
         assert_eq!(req.task_summary, "look up X");
         assert_eq!(req.prompt, "Investigate X and report what you find.");
-        assert_eq!(req.model_tier, Some(ModelTier::Lite));
+        assert_eq!(req.llm.unwrap(), "work");
+        assert_eq!(req.options.model.as_deref(), Some("primary-v2"));
+        assert_eq!(req.options.reasoning_effort.as_deref(), Some("high"));
+        assert!(!req.options.fast);
         assert!(
             matches!(&req.backend, SubagentBackend::Baybo),
             "default backend should be Baybo, got {:?}",
@@ -1424,6 +1495,93 @@ mod tests {
     }
 
     #[test]
+    fn model_options_are_optional_and_flat_on_the_wire() {
+        let reg = registry_with_builtins();
+        let parsed = parse_spawn_request(
+            &json!({
+                "subagent_type": "planner", "description": "plan", "prompt": "plan",
+                "llm": " ", "provider": "", "model": "",
+                "reasoning_effort": "default", "fast": false,
+            }),
+            &reg,
+        )
+        .unwrap();
+        let request = parsed.request;
+        assert_eq!(request.model_tier, Some(ModelTier::Deep));
+        assert_eq!(request.options, SubagentModelOptions::default());
+        let wire = serde_json::to_value(&request).unwrap();
+        for key in [
+            "llm",
+            "provider",
+            "model",
+            "reasoning_effort",
+            "fast",
+            "options",
+        ] {
+            assert!(wire.get(key).is_none(), "{wire}");
+        }
+        let legacy: SubagentSpawnRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(legacy.options, request.options);
+
+        let schema = parameters_schema(&[]);
+        let props = &schema["properties"];
+        assert!(props.get("model_tier").is_none());
+        assert_eq!(props["fast"]["type"], "boolean");
+        for key in ["llm", "provider", "model", "reasoning_effort"] {
+            assert_eq!(props[key]["type"], "string");
+        }
+        let levels = props["reasoning_effort"]["enum"].as_array().unwrap();
+        assert!(levels.contains(&json!("default")));
+        for level in ReasoningEffort::ALL {
+            assert!(levels.contains(&json!(level.as_str())));
+        }
+    }
+
+    #[test]
+    fn codex_fast_only_applies_to_new_threads() {
+        let reg = registry_with_builtins();
+        let mut args = json!({
+            "subagent_type": "general-purpose", "description": "test", "prompt": "test",
+            "backend": "codex", "model": "gpt-test", "reasoning_effort": "off", "fast": true,
+        });
+        let request = parse_spawn_request(&args, &reg).unwrap().request;
+        assert_eq!(request.options.reasoning_effort.as_deref(), Some("none"));
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["model"], "gpt-test");
+        assert_eq!(wire["fast"], true);
+        args["resume_session_id"] = json!("child");
+        assert!(
+            parse_spawn_request(&args, &reg)
+                .unwrap_err()
+                .contains("resume")
+        );
+        args["fast"] = json!(false);
+        assert!(parse_spawn_request(&args, &reg).is_ok());
+    }
+
+    #[test]
+    fn incompatible_model_options_fail_before_dispatch() {
+        let reg = registry_with_builtins();
+        for mut args in [
+            json!({"backend": "claude", "fast": true}),
+            json!({"backend": "baybo", "fast": true}),
+            json!({"backend": "claude", "reasoning_effort": "minimal"}),
+            json!({"backend": "codex", "reasoning_effort": "typo"}),
+            json!({"backend": "codex", "model": "--profile"}),
+            json!({"backend": "claude", "model": "alias\0x"}),
+            json!({"backend": "codex", "llm": "work"}),
+            json!({"backend": "claude", "provider": "anthropic"}),
+            json!({"llm": "work", "provider": "openai"}),
+            json!({"fast": "true"}),
+        ] {
+            args["subagent_type"] = json!("general-purpose");
+            args["description"] = json!("test");
+            args["prompt"] = json!("test");
+            assert!(parse_spawn_request(&args, &reg).is_err(), "{args}");
+        }
+    }
+
+    #[test]
     fn parse_spawn_request_backend_claude() {
         let reg = registry_with_builtins();
         let v = json!({
@@ -1431,8 +1589,12 @@ mod tests {
             "description": "investigate",
             "prompt": "investigate",
             "backend": "claude",
+            "model": "sonnet",
+            "reasoning_effort": "xhigh",
         });
         let req = parse_spawn_request(&v, &reg).unwrap().request;
+        assert_eq!(req.options.model.as_deref(), Some("sonnet"));
+        assert_eq!(req.options.reasoning_effort.as_deref(), Some("xhigh"));
         assert_eq!(
             req.backend,
             SubagentBackend::External {
@@ -1674,27 +1836,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_spawn_request_rejects_unknown_model_tier() {
-        let registry = registry_with_builtins();
-        let v = json!({
-            "subagent_type": "general-purpose",
-            "description": "x",
-            "prompt": "x",
-            "model_tier": "ultradeep",
-        });
-        assert!(parse_spawn_request(&v, &registry).is_err());
-    }
-
-    #[test]
-    fn default_model_tier_uses_the_profile_default() {
+    fn only_the_profile_supplies_a_tier() {
         let registry = registry_with_builtins();
         let v = json!({
             "subagent_type": "planner",
             "description": "plan work",
             "prompt": "Make a plan.",
-            "model_tier": "default",
+            "model_tier": "lite",
+            "reasoning_effort": "high",
         });
         let parsed = parse_spawn_request(&v, &registry).expect("valid request");
         assert_eq!(parsed.request.model_tier, Some(ModelTier::Deep));
+        assert_eq!(
+            parsed.request.options.reasoning_effort.as_deref(),
+            Some("high")
+        );
     }
 }

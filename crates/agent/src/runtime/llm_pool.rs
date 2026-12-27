@@ -6,10 +6,9 @@
 //! `resolve(Some(name))` returns that entry if present, otherwise the
 //! default with a `warn!` (stranded reference).
 //!
-//! Optional `model_tiers` (Lite / Balanced / Deep → entry name) lets
-//! `spawn_subagent` ask for "a cheap model" without knowing which
-//! `baybo.json` entry happens to be wired to that tier. Unmapped tiers
-//! return `None` and the caller falls through to the pool default.
+//! Subagent profiles use `model_tiers` (Lite / Balanced / Deep → entry name)
+//! when a call leaves model selection open. Unmapped tiers fall through
+//! to the pool default.
 //!
 //! [`LlmClientPool::resolve_lite`] resolves the agent's **auxiliary**
 //! model — the Bash risk judges, WebFetch's page summary, and title
@@ -19,7 +18,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use baybo_llm::BillableLlm;
-use baybo_model::{LlmEntryName, ModelTier};
+use baybo_llm::effort::ReasoningEffort;
+use baybo_model::spawn_protocol::SubagentModelOptions;
+use baybo_model::{LlmEntryName, LlmPin, ModelTier};
 use tracing::warn;
 
 /// Process-wide, hot-swappable handle to the [`LlmClientPool`]. A config
@@ -154,11 +155,89 @@ impl LlmClientPool {
         self.clients.keys().cloned().collect()
     }
 
-    /// The model ids entry `name` can be pinned to (`[default] + candidates`
-    /// that built a client), or `None` if the entry isn't in the pool. Used
-    /// by the gateway to validate a `(entry, model)` session pin.
+    /// The default model and successfully built candidates for this entry.
     pub fn entry_model_ids(&self, name: &LlmEntryName) -> Option<&[String]> {
         self.entry_models.get(name).map(Vec::as_slice)
+    }
+
+    fn offers(&self, entry: &LlmEntryName, model: &str) -> bool {
+        self.entry_model_ids(entry)
+            .is_some_and(|ids| ids.iter().any(|id| id == model))
+    }
+
+    /// Reject invalid new pins before `resolve` can apply the recovery
+    /// fallback intended for previously valid pins stranded by a reload.
+    pub fn validate_pin(
+        &self,
+        entry: Option<LlmEntryName>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<LlmPin, String> {
+        if let Some(name) = &entry
+            && !self.clients.contains_key(name)
+        {
+            return Err(format!("unknown LLM entry {name:?}"));
+        }
+        let model = model.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(id) = model {
+            let Some(name) = &entry else {
+                return Err("model pick requires an llm entry".into());
+            };
+            if !self.offers(name, id) {
+                return Err(format!(
+                    "model {id:?} is not a configured model of LLM entry {name:?}"
+                ));
+            }
+        }
+        let effort = effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|level| {
+                ReasoningEffort::parse(level)
+                    .map(|rung| rung.to_string())
+                    .ok_or_else(|| {
+                        let levels = ReasoningEffort::ALL.map(ReasoningEffort::as_str).join(", ");
+                        format!("unknown reasoning_effort {level:?}; expected one of {levels}")
+                    })
+            })
+            .transpose()?;
+        Ok(LlmPin {
+            entry,
+            model: model.map(str::to_owned),
+            effort,
+        })
+    }
+
+    pub(crate) fn subagent_pin(
+        &self,
+        llm: Option<&LlmEntryName>,
+        provider: Option<&str>,
+        profile_tier: Option<ModelTier>,
+        options: &SubagentModelOptions,
+    ) -> Result<LlmPin, String> {
+        let model = options.model.as_deref();
+        let entry = if let Some(name) = llm {
+            Some(name.clone())
+        } else if provider.is_some() || model.is_some() {
+            let mut matches = self.clients.iter().filter(|(name, client)| {
+                provider.is_none_or(|p| client.model_info().provider == p)
+                    && model.is_none_or(|id| self.offers(name, id))
+            });
+            let Some((name, _)) = matches.next() else {
+                return Err(
+                    "no configured LLM entry matches the requested provider or model".into(),
+                );
+            };
+            if matches.next().is_some() {
+                return Err(
+                    "multiple LLM entries match. Specify the exact llm entry instead.".into(),
+                );
+            }
+            Some(name.clone())
+        } else {
+            profile_tier.and_then(|tier| self.resolve_tier(tier))
+        };
+        self.validate_pin(entry, model, options.reasoning_effort.as_deref())
     }
 
     /// Context window of whichever configured client serves `model_id`,
@@ -479,6 +558,106 @@ mod tests {
             tier_map,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn explicit_subagent_selection_overrides_the_profile_and_carries_the_whole_pin() {
+        let pool = lite_fixture(false, true);
+        let options = SubagentModelOptions {
+            model: Some("model-alt".into()),
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let entry = LlmEntryName::from("primary");
+        let pin = pool
+            .subagent_pin(Some(&entry), None, Some(ModelTier::Lite), &options)
+            .unwrap();
+        assert_eq!(pin.entry, Some(entry));
+        assert_eq!(pin.effort.as_deref(), Some("high"));
+        let (client, _) = pool.resolve(pin.entry.as_ref(), pin.model.as_deref());
+        assert_eq!(client.model_info().id, "model-alt");
+        assert_eq!(
+            pool.subagent_pin(None, Some("stub"), Some(ModelTier::Lite), &options)
+                .unwrap(),
+            pin
+        );
+        assert_eq!(pool.subagent_pin(None, None, None, &options).unwrap(), pin);
+        assert_eq!(
+            pool.subagent_pin(None, None, Some(ModelTier::Lite), &options)
+                .unwrap(),
+            pin
+        );
+        assert!(
+            pool.subagent_pin(Some(&"cheap".into()), None, None, &options)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_model_id_must_match_one_entry_even_when_the_profile_has_a_default() {
+        let mut clients = HashMap::new();
+        clients.insert(LlmEntryName::from("work"), stub_with_id("shared"));
+        clients.insert(LlmEntryName::from("home"), stub_with_id("shared"));
+        let pool = LlmClientPool::with_tier_map(
+            clients,
+            "work".into(),
+            HashMap::from([(ModelTier::Lite, "home".into())]),
+        )
+        .unwrap();
+        let mut options = SubagentModelOptions {
+            model: Some("shared".into()),
+            ..Default::default()
+        };
+        let err = pool
+            .subagent_pin(None, None, Some(ModelTier::Lite), &options)
+            .unwrap_err();
+        assert!(err.contains("multiple") && err.contains("llm"), "{err}");
+        let work = LlmEntryName::from("work");
+        assert_eq!(
+            pool.subagent_pin(Some(&work), None, None, &options)
+                .unwrap()
+                .entry,
+            Some(work)
+        );
+        options.model = Some("missing".into());
+        assert!(
+            pool.subagent_pin(None, None, Some(ModelTier::Lite), &options)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn subagent_selection_rejects_unknown_or_ambiguous_entries_and_preserves_defaults() {
+        let pool = lite_fixture(false, true);
+        let empty = SubagentModelOptions::default();
+        for tier in [None, Some(ModelTier::Deep)] {
+            assert!(
+                pool.subagent_pin(None, None, tier, &empty)
+                    .unwrap()
+                    .is_unpinned()
+            );
+        }
+        let effort_only = SubagentModelOptions {
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let pin = pool
+            .subagent_pin(None, None, Some(ModelTier::Lite), &effort_only)
+            .unwrap();
+        assert_eq!(pin.entry.unwrap(), "cheap");
+        assert_eq!(pin.effort.as_deref(), Some("low"));
+        let err = pool
+            .subagent_pin(None, Some("stub"), None, &empty)
+            .unwrap_err();
+        assert!(err.contains("multiple") && err.contains("llm"), "{err}");
+        assert!(
+            pool.subagent_pin(None, Some("missing"), None, &empty)
+                .is_err()
+        );
+        assert!(
+            pool.subagent_pin(Some(&"missing".into()), None, None, &empty)
+                .is_err()
+        );
     }
 
     #[test]
