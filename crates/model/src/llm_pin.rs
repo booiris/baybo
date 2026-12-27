@@ -16,8 +16,8 @@
 //! The invariant `model.is_some() => entry.is_some()` is not enforced by this
 //! type: the fields stay public so the sqlite row maps onto them one column
 //! each, exactly as `SessionState`'s `last_llm` / `last_model` / `last_effort`
-//! do. Its one home is the gateway's `validate_llm_pin`, which every write
-//! surface goes through.
+//! do. The live LLM pool validates this invariant for gateway writes and
+//! in-process subagent spawns.
 
 use crate::LlmEntryName;
 

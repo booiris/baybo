@@ -167,6 +167,15 @@ impl ActorSubagentSpawner {
         parent_ctx: SubagentParentContext,
         request: SubagentSpawnRequest,
     ) -> SpawnedSubagent {
+        let pin = match self.llm_pool.read().subagent_pin(
+            request.llm.as_ref(),
+            request.provider.as_deref(),
+            request.model_tier,
+            &request.options,
+        ) {
+            Ok(pin) => pin,
+            Err(reason) => return SpawnedSubagent::Failed(SubagentResult::failed(reason)),
+        };
         let effective_parent_token = self.anchor(&parent_ctx);
         let SubagentParentContext {
             turn_id: parent_turn_id,
@@ -207,23 +216,13 @@ impl ActorSubagentSpawner {
             bot_id: String::new(),
         };
         let child_session_id = child_session.id.clone();
-        // Tier resolution: `model_tier` lookup, falling through to the
-        // pool default (handled inside the spawner closure when `None`
-        // is passed). The tool already merged the profile's default_tier
-        // into `model_tier`, so this is the final step.
-        let llm = request
-            .model_tier
-            .and_then(|t| self.llm_pool.read().resolve_tier(t));
 
         let (output_tx, output_rx) = mpsc::channel::<AgentOutput>(SUBAGENT_OUTPUT_BUFFER);
         let (mailbox, actor_token) = build_oneshot_actor(
             &self.actor_spawner,
             &effective_parent_token,
             child_session,
-            baybo_model::LlmPin {
-                entry: llm,
-                ..baybo_model::LlmPin::unpinned()
-            },
+            pin,
             output_tx,
         );
 
@@ -328,7 +327,8 @@ impl ActorSubagentSpawner {
             parent_turn_id,
         };
         let external_request = ExternalAgentRequest {
-            task: request.prompt.clone(),
+            task: request.prompt,
+            options: request.options,
             workspace_dir,
             resume_key,
             cancel: cancel.clone(),

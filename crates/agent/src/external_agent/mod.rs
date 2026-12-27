@@ -55,6 +55,7 @@ pub const EXTERNAL_SUBAGENT_TIMEOUT: Duration = Duration::from_secs(8 * 60 * 60)
 #[derive(Debug, Clone)]
 pub struct ExternalAgentRequest {
     pub task: String,
+    pub options: baybo_model::spawn_protocol::SubagentModelOptions,
     /// Working directory for the agent's filesystem activity. Caller
     /// guarantees it exists and is writable. Each spawn gets its own
     /// dir under `<workspace_root>/work/<kind>/<dir>/`.
@@ -64,6 +65,17 @@ pub struct ExternalAgentRequest {
     pub resume_key: Option<String>,
     pub cancel: CancellationToken,
     pub timeout: Duration,
+}
+
+impl ExternalAgentRequest {
+    fn apply_model_args(&self, cmd: &mut tokio::process::Command, default_model: Option<&str>) {
+        if let Some(model) = self.options.model.as_deref().or(default_model) {
+            cmd.arg("--model").arg(model);
+        }
+        if let Some(effort) = &self.options.reasoning_effort {
+            cmd.arg("--effort").arg(effort);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +300,7 @@ mod tests {
         let mut stream = agent
             .run(ExternalAgentRequest {
                 task: "hi".into(),
+                options: Default::default(),
                 workspace_dir: PathBuf::from("/tmp"),
                 resume_key: None,
                 cancel: CancellationToken::new(),

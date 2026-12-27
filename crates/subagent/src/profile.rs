@@ -11,9 +11,8 @@
 //!   actor. The author owns the full system contract (identity,
 //!   security, output conventions); base Soul is not threaded through.
 //!   See `docs/grilling/subagent-redesign.md` (TBD).
-//! * `default_tier` — `ModelTier` resolved when the spawn call omits
-//!   both `model_tier` and `llm`. The pool default fires only when this
-//!   too is `None`.
+//! * `default_tier` — `ModelTier` resolved when a Baybo spawn omits
+//!   `llm`, `provider` and `model`. Unmapped tiers use the pool default.
 //!
 //! Profiles are loaded as a single `<name>.md` markdown file with a
 //! YAML frontmatter block — see [`crate::loader`].

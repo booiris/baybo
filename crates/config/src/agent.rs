@@ -25,10 +25,8 @@ pub struct AgentConfig {
     /// Maps coarse `ModelTier` (Lite / Balanced / Deep) to a concrete
     /// `llm[*].name`. Two consumers:
     ///
-    /// - `spawn_subagent`'s tier resolution, when neither the call's
-    ///   explicit `llm` override nor the profile's default supplies a
-    ///   name. Unmapped tiers fall through to the pool's `default-llm`
-    ///   with a `warn!` so operator misconfig is visible.
+    /// - Subagent profiles use their default tier when the call leaves
+    ///   model selection open. Unmapped tiers use `default-llm`.
     /// - `LlmClientPool::resolve_lite`, which uses the **`Lite`** entry as
     ///   the fallback for auxiliary LLM calls (the Bash risk judges,
     ///   WebFetch's page summary, title generation) when the resolved

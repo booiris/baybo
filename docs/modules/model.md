@@ -20,7 +20,7 @@ Contents:
 - **Cron types**: `CronJob`, `CronExecution`, `CronTarget`, `CronSchedule`, `CronStatus`, `ExecutionStatus`, `CronPreflight`, `PreflightDecision`, `PreflightResult`
 - **Human asks**: `AskKind`, `AskPhase`, `AskRequest`, `AskResolution`. The during-execute approval phases are `DuringExecuteResumable` and `DuringExecuteNonResumable`, serialized and stored in snake_case. Questions remain resumable by kind. WebSocket events and REST transcripts share `AskStepSummary`, `AskStepQuestion`, and `QuestionOption`. These types derive `utoipa::ToSchema` for the REST schema.
 - **Approval types**: `ApprovalDecision`, `ApprovedResource`, `HostPattern`, `ResourceAccess`
-- **Subagent spawn protocol** (`spawn_protocol`): `SubagentSpawnRequest`, `SubagentParentContext`, `SubagentResult`, `SubagentExitStatus`, `PendingBackgroundResult`, `BackgroundJobKind`, `OnTimeout`, the `SPAWN_SUBAGENT_TOOL_NAME` const, and related markers (`SUBAGENT_CHANNEL_TAG`, `BACKGROUND_SUBAGENT_HANDLE_PREFIX`, `BACKGROUND_DISPATCH_YIELD_GUIDANCE`)
+- **Subagent spawn protocol** (`spawn_protocol`): `SubagentSpawnRequest`, `SubagentModelOptions`, `SubagentParentContext`, `SubagentResult`, `SubagentExitStatus`, `PendingBackgroundResult`, `BackgroundJobKind`, `OnTimeout`, the `SPAWN_SUBAGENT_TOOL_NAME` const, and related markers (`SUBAGENT_CHANNEL_TAG`, `BACKGROUND_SUBAGENT_HANDLE_PREFIX`, `BACKGROUND_DISPATCH_YIELD_GUIDANCE`)
 - **External-agent types**: `ExternalAgentKind`, `SubagentBackend`, `SubagentBackendKind`, `SubagentBackendTag`, the `BAYBO_BACKEND_TAG` const
 - **LLM routing types**: `LlmEntryName`, `ModelTier`, `LlmPricingOverride`
 - **Fingerprints**: `FileFingerprint` (mtime + size, used by the read-before-write tracker)
