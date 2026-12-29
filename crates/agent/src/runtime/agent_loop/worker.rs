@@ -1,11 +1,11 @@
 use super::*;
-use crate::runtime::worker::Execution;
+use crate::runtime::worker::WorkClaim;
 
 impl AgentLoop {
     pub(crate) async fn run_worker(
         &mut self,
         session: &mut Session,
-        work: Arc<Execution>,
+        work: Arc<WorkClaim>,
         recorder: Arc<SpanRecorder>,
         brief: Vec<ContentBlock>,
     ) -> anyhow::Result<(TurnOutput, Option<PendingMemoryWrite>)> {
@@ -14,26 +14,19 @@ impl AgentLoop {
             self.context_manager.session_id() == &request.session_id && work.owns(session),
             "worker context mismatch"
         );
-        if let Some(agent) = &request.grant.agent {
-            anyhow::ensure!(
-                self.context_manager.matches_binding(
-                    &agent.workspace,
-                    &agent.profile,
-                    &agent.channel
-                ),
-                "worker context binding mismatch"
-            );
-        }
+        let agent = &request.grant.agent;
+        anyhow::ensure!(
+            self.context_manager
+                .matches_binding(&agent.workspace, &agent.profile, &agent.channel),
+            "worker context binding mismatch"
+        );
         self.execution = ExecutionContext::claimed(work.clone());
         let inherit = self.execution.shared_context();
         work.check().await?;
         if !inherit {
             self.context_manager.restrict_to_materials();
         }
-        // Legacy contexts had no durable authority for a cached transcript.
-        if request.grant.agent.is_some() {
-            self.restore_transcript_from_store().await;
-        }
+        self.restore_transcript_from_store().await;
         self.refresh_active_llm();
         work.check().await?;
         self.context_manager.ensure_seeded().await?;

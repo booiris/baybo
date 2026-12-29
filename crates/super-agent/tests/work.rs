@@ -26,7 +26,14 @@ fn scope() -> EventScope {
 
 fn grant() -> Grant {
     Grant {
-        agent: None,
+        agent: baybo_store::work::AgentGrant {
+            owner: "owner".into(),
+            profile: baybo_model::AgentProfileId::builtin(),
+            channel: baybo_model::ChannelType::tui(),
+            workspace: "/workspace".into(),
+            basis: "profile-policy-v1".into(),
+            access: Default::default(),
+        },
         revision: 1,
         expires_at: NOW + Duration::days(1),
         project_run: Some(IssueRunId::from("watched")),
@@ -245,14 +252,7 @@ async fn first_effect_invalidates_an_in_flight_retry_decision() {
     let executor = Fixture::open(&path).await;
     let id = WorkId::new();
     let mut work = spec(db.source("goal").await);
-    work.grant.agent = Some(AgentGrant {
-        owner: "owner".into(),
-        profile: baybo_model::AgentProfileId::builtin(),
-        channel: baybo_model::ChannelType::tui(),
-        workspace: dir.path().to_owned(),
-        basis: "profile-policy-v1".into(),
-        access: WorkAccess::Inherit,
-    });
+    work.grant.agent.workspace = dir.path().to_owned();
     let policy = work.grant.clone();
     db.manager.create(id, work, NOW).await.unwrap();
     let request = db.manager.claim(id, &policy, NOW).await.unwrap().unwrap();

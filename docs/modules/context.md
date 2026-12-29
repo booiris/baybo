@@ -125,6 +125,9 @@ bound to their own session. With a material or read-only ceiling,
 skill listings and deferred notices across seeding, hot reload and
 compaction. The Agent controls memory hooks and tool access separately.
 An unrestricted Work retains normal profile and memory behavior.
+`PromptShape::Worker` keeps the Chat persona and omits the Chat instruction
+to yield for a later notification Turn. [Worker jobs](agent.md#native-worker)
+return results before the next inference in the current Turn.
 
 ### The system prompt's lifecycle
 

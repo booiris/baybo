@@ -206,6 +206,9 @@ fn derive_session_kind(session: &Session) -> SessionKind {
 }
 
 fn session_summary_title(session: &Session, turns: &[Turn]) -> Option<String> {
+    if session.trigger.is_worker() {
+        return None;
+    }
     session.title.clone().or_else(|| {
         turns
             .iter()
@@ -622,7 +625,11 @@ impl QueryApi {
     // ── 1. load_session ────────────────────────────────────────
 
     pub async fn load_session(&self, id: &SessionId) -> Result<Option<Session>> {
-        Ok(self.sessions.get(id).await.map_err(SessionError::from)?)
+        let mut session = self.sessions.get(id).await.map_err(SessionError::from)?;
+        if let Some(s) = &mut session {
+            s.title = session_summary_title(s, &[]);
+        }
+        Ok(session)
     }
 
     // ── 2. list_turns ───────────────────────────────────────────
@@ -998,8 +1005,7 @@ impl QueryApi {
             let needle = text.to_lowercase();
             sessions.retain(|s| {
                 s.id.as_str().to_lowercase().contains(&needle)
-                    || s.title
-                        .as_ref()
+                    || session_summary_title(s, &[])
                         .is_some_and(|title| title.to_lowercase().contains(&needle))
             });
         }
@@ -1377,11 +1383,13 @@ impl QueryApi {
         let mut summaries = self.list_turns(session_id, TurnFilter::default()).await?;
         summaries.sort_by_key(|t| t.created_at);
 
+        let session = self.load_session(session_id).await?;
         let (session_messages, supersede_watermark): (Vec<SessionMessageRow>, Option<i64>) =
             match since_ordinal {
-                _ if summaries
-                    .iter()
-                    .any(|turn| turn.origin == TriggerKind::SuperAgentWork) =>
+                _ if session.as_ref().is_some_and(|s| s.trigger.is_worker())
+                    || summaries
+                        .iter()
+                        .any(|turn| turn.origin == TriggerKind::SuperAgentWork) =>
                 {
                     (Vec::new(), None)
                 }
@@ -1420,7 +1428,7 @@ impl QueryApi {
             };
 
         let turns = self.attach_turn_tokens(session_id, summaries).await;
-        let backend = self.subagent_backend_of(session_id).await;
+        let backend = Self::subagent_backend_of(session);
 
         Ok(TraceOverview {
             session_id: session_id.clone(),
@@ -1471,8 +1479,8 @@ impl QueryApi {
     /// flushed its first step yet", and a running external child renders
     /// as an empty turn. A missing session row or an untagged one
     /// degrades to `None` rather than failing the overview.
-    async fn subagent_backend_of(&self, session_id: &SessionId) -> SubagentBackendView {
-        let Ok(Some(session)) = self.sessions.get(session_id).await else {
+    fn subagent_backend_of(session: Option<Session>) -> SubagentBackendView {
+        let Some(session) = session else {
             return SubagentBackendView::default();
         };
         SubagentBackendView {

@@ -34,9 +34,16 @@ const WAIT: Duration = Duration::from_secs(2);
 const OWNER: &str = "owner";
 const PRIVATE: &str = "draft for owner only";
 const MATERIAL: &str = "scoped material";
-fn grant() -> Grant {
+fn grant(workspace: &Path) -> Grant {
     Grant {
-        agent: None,
+        agent: AgentGrant {
+            owner: OWNER.into(),
+            profile: baybo_model::AgentProfileId::builtin(),
+            channel: baybo_model::ChannelType::tui(),
+            workspace: workspace.to_owned(),
+            basis: "profile-policy-v1".into(),
+            access: WorkAccess::MaterialsOnly,
+        },
         revision: 1,
         expires_at: Utc::now() + chrono::Duration::days(1),
         project_run: Some(IssueRunId::from("watch")),
@@ -75,6 +82,7 @@ impl Fixture {
         let paths = WorkspacePaths::new(path.parent().unwrap().to_path_buf());
         std::fs::create_dir_all(paths.work_dir()).unwrap();
         Self {
+            policy: Arc::new(RwLock::new(grant(paths.root()))),
             paths,
             memory: None,
             calls: 12,
@@ -91,7 +99,6 @@ impl Fixture {
                 NonZeroU32::MIN,
             ),
             turns: Arc::new(baybo_turn::TurnLifecycle::new(store.turn.clone())),
-            policy: Arc::new(RwLock::new(grant())),
             models: Arc::new(RwLock::new(pool(&stub, &cost))),
             store,
             cost,
@@ -333,12 +340,7 @@ impl Fixture {
                     home: SessionId::from("home"),
                     notify: true,
                     attempt_limit: 3,
-                    calls_per_attempt: NonZeroU32::new(if policy.agent.is_some() {
-                        self.calls
-                    } else {
-                        1
-                    })
-                    .unwrap(),
+                    calls_per_attempt: NonZeroU32::new(self.calls).unwrap(),
                     retry_limit: 1,
                 },
                 Utc::now(),
@@ -353,12 +355,8 @@ impl Fixture {
     }
 }
 
-fn ready(req: &ExecutionRequest) -> serde_json::Value {
-    json!({"version":OUTPUT_VERSION, "report": WorkerReport {
-        version: REPORT_VERSION, work_id: req.work_id, session_id: req.session_id.clone(),
-        attempt: req.attempt, grant_revision: req.grant.revision,
-        outcome: Outcome::Ready{result:req.attempt.turn_id,deliverable:req.required},
-    }, "body": PRIVATE})
+fn ready() -> serde_json::Value {
+    json!({"outcome": "Ready", "body": PRIVATE})
 }
 
 fn reply(value: serde_json::Value) -> LlmResponse {
@@ -379,7 +377,7 @@ async fn one_billed_call_then_reconcile_from_the_same_turn_after_restart() {
         let db = Fixture::open(&path).await;
         let req = db.claim().await;
         let worker = db.worker();
-        db.stub.push_response(reply(ready(&req)));
+        db.stub.push_response(reply(ready()));
         let (a, b) = tokio::join!(worker.deliver(&req), worker.deliver(&req));
         let deliveries = [a.unwrap(), b.unwrap()];
         assert_eq!(
@@ -389,7 +387,17 @@ async fn one_billed_call_then_reconcile_from_the_same_turn_after_restart() {
                 .count(),
             1
         );
-        assert_eq!(db.stub.captured_requests().len(), 1);
+        let calls = db.stub.captured_requests();
+        assert_eq!(calls.len(), 1);
+        let system = serde_json::to_string(&calls[0].messages[0]).unwrap();
+        assert!(system.contains("a private draft"));
+        for id in [
+            req.work_id.to_string(),
+            req.attempt.turn_id.to_string(),
+            req.attempt.attempt_id.to_string(),
+        ] {
+            assert!(!system.contains(&id));
+        }
         db.cost.drain().await;
         assert_eq!(db.cost.metrics().recorded(), 1);
         let cost = db
@@ -420,7 +428,17 @@ async fn one_billed_call_then_reconcile_from_the_same_turn_after_restart() {
     let turn = db.turns.get(&req.attempt.turn_id).await.unwrap().unwrap();
     assert!(turn.matches_spec(&req.turn_spec()));
     assert_eq!(turn.input_kind(), TurnInputKind::SuperAgentRun);
-    assert!(turn.into_public().final_result.is_none());
+    let TurnOutput::Structured { value } = turn.final_result.as_ref().unwrap() else {
+        panic!()
+    };
+    assert_eq!(value["report"]["work_id"], json!(req.work_id));
+    assert_eq!(value["report"]["attempt"], json!(req.attempt));
+    assert_eq!(value["report"]["grant_revision"], json!(req.grant.revision));
+    let public = turn.into_public();
+    assert!(public.final_result.is_none());
+    let json = serde_json::to_value(&public.input).unwrap();
+    assert!(json["grant"].get("agent").is_none());
+    assert!(!public.matches_spec(&req.turn_spec()));
     assert_eq!(worker.deliver(&restored).await.unwrap(), Delivery::Terminal);
     let mut conflict = req.clone();
     conflict.call_limit = NonZeroU32::new(2).unwrap();
@@ -517,16 +535,12 @@ async fn forged_material_and_revocation_cannot_reach_inference() {
 }
 
 #[tokio::test]
-async fn need_input_ends_execution_and_reload_never_imports_compacted_context_or_runs_tools() {
+async fn need_input_ends_execution_and_material_only_reentry_cannot_run_tools() {
     let dir = tempdir().unwrap();
     let db = Fixture::open(&dir.path().join("db")).await;
     let req = db.claim().await;
     let worker = db.worker();
-    let mut ask = ready(&req);
-    ask["report"]["outcome"] = json!(Outcome::NeedInput {
-        question: Question::Material
-    });
-    ask["body"] = json!(null);
+    let ask = json!({"outcome":"NeedInput", "question":"Material"});
     db.stub.push_response(reply(ask));
     worker.deliver(&req).await.unwrap();
     assert_eq!(
@@ -553,17 +567,6 @@ async fn need_input_ends_execution_and_reload_never_imports_compacted_context_or
             .await
             .is_err()
     );
-    let foreign = ChatMessage::user(vec![ContentBlock::Text("foreign transcript".into())]);
-    db.store
-        .session
-        .append_session_message(&root.id, &foreign)
-        .await
-        .unwrap();
-    db.store
-        .session
-        .apply_session_compaction(&root.id, &[foreign])
-        .await
-        .unwrap();
     assert!(db.sessions.transcript_from(&root.id, 0).await.is_err());
     assert!(
         db.store
@@ -577,7 +580,7 @@ async fn need_input_ends_execution_and_reload_never_imports_compacted_context_or
         db.store
             .message_search
             .search_messages(
-                "foreign",
+                MATERIAL,
                 &baybo_store::SearchScope {
                     session: Some(root.id.clone()),
                     include_hidden: true,
@@ -593,7 +596,13 @@ async fn need_input_ends_execution_and_reload_never_imports_compacted_context_or
     );
     assert!(
         db.sessions
-            .worker_root(&root.id, WorkId::new(), OWNER)
+            .worker_root(
+                &root.id,
+                WorkId::new(),
+                OWNER,
+                root.channel.clone(),
+                req.grant.agent.profile.clone()
+            )
             .await
             .is_err()
     );
@@ -610,11 +619,11 @@ async fn need_input_ends_execution_and_reload_never_imports_compacted_context_or
         .unwrap();
     let next = db
         .manager
-        .claim(req.work_id, &grant(), Utc::now())
+        .claim(req.work_id, &grant(db.paths.root()), Utc::now())
         .await
         .unwrap()
         .unwrap();
-    let mut response = reply(ready(&next));
+    let mut response = reply(ready());
     for name in [
         "Read",
         "Bash",
@@ -636,13 +645,42 @@ async fn need_input_ends_execution_and_reload_never_imports_compacted_context_or
     assert_eq!(calls.len(), 1);
     assert!(calls[0].tools.is_empty());
     let brief = serde_json::to_string(&calls[0].messages).unwrap();
-    assert!(!brief.contains("foreign transcript"));
     assert!(brief.contains(MATERIAL));
     assert_eq!(
         worker.settle(&next, WAIT).await.unwrap(),
         Some(Settlement::Applied(Decision::Failed(Failure::Blocked)))
     );
     assert!(worker.result(req.work_id).await.is_err());
+}
+
+#[tokio::test]
+async fn proposals_cannot_supply_identity_authority_or_retry_decisions() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let req = db.claim().await;
+    let proposal = |value: serde_json::Value| WorkerOutput::from_proposal(&req, &value.to_string());
+    for bad in [
+        json!({"outcome":"Ready","body":" "}),
+        json!({"outcome":"Ready","body":"draft","work_id":req.work_id}),
+        json!({"outcome":"Ready","body":"draft","grant_revision":1}),
+        json!({"outcome":"Ready","body":"draft","retry_safe":true}),
+        json!({"outcome":"NeedInput","question":"VerifyEffects"}),
+        json!({"outcome":"Wait","run_id":"other"}),
+        json!({"outcome":"Blocked","missing":"VerifyEffects"}),
+        json!({"outcome":"Blocked","body":"draft"}),
+    ] {
+        assert!(proposal(bad.clone()).is_none(), "{bad}");
+    }
+    let wait = proposal(json!({"outcome":"Wait"})).unwrap();
+    assert_eq!(
+        wait.report.outcome,
+        Outcome::Wait {
+            run_id: req.grant.project_run.clone().unwrap()
+        }
+    );
+    let mut no_run = req.clone();
+    no_run.grant.project_run = None;
+    assert!(WorkerOutput::from_proposal(&no_run, r#"{"outcome":"Wait"}"#).is_none());
 }
 
 #[tokio::test]
@@ -661,10 +699,12 @@ async fn a_corrupt_persisted_result_is_never_a_completion() {
         "wrong_run",
     ] {
         let req = db.claim().await;
-        let mut value = ready(&req);
+        let mut value =
+            serde_json::to_value(WorkerOutput::from_proposal(&req, &ready().to_string()).unwrap())
+                .unwrap();
         match mutator {
             "empty" => value["body"] = json!(" "),
-            "version" => value["version"] = json!(99),
+            "version" => value["report"]["version"] = json!(99),
             "identity" => value["report"]["work_id"] = json!(WorkId::new()),
             "extra" => value["report"]["retry_safe"] = json!(true),
             "verification" => {
@@ -753,7 +793,7 @@ async fn wider_policy_cannot_add_a_project_and_late_input_keeps_the_draft_privat
         assert_eq!(material, Material::Input(goal));
         Box::pin(async { Some(MATERIAL.into()) })
     }));
-    db.stub.push_response(reply(ready(&req)));
+    db.stub.push_response(reply(ready()));
     worker.deliver(&req).await.unwrap();
     assert_eq!(
         worker.settle(&req, WAIT).await.unwrap(),
@@ -784,7 +824,7 @@ async fn verification_precedes_the_batch_even_beyond_its_upper_bound() {
                 id,
                 first.attempt,
                 Execution::UncertainEffects,
-                &grant(),
+                &grant(db.paths.root()),
                 Utc::now(),
             )
             .await
@@ -796,7 +836,7 @@ async fn verification_precedes_the_batch_even_beyond_its_upper_bound() {
             .unwrap();
         let req = db
             .manager
-            .claim(id, &grant(), Utc::now())
+            .claim(id, &grant(db.paths.root()), Utc::now())
             .await
             .unwrap()
             .unwrap();
@@ -822,7 +862,7 @@ async fn verification_precedes_the_batch_even_beyond_its_upper_bound() {
                 Box::pin(async move { response.map(str::to_owned) })
             }
         }));
-        db.stub.push_response(reply(ready(&req)));
+        db.stub.push_response(reply(ready()));
         worker.deliver(&req).await.unwrap();
         let calls = db.stub.captured_requests();
         assert_eq!(calls.len(), usize::from(evidence.is_some()));
@@ -869,14 +909,7 @@ async fn verification_precedes_the_batch_even_beyond_its_upper_bound() {
 
 impl Fixture {
     fn authorize(&self, access: WorkAccess) {
-        self.policy.write().agent = Some(AgentGrant {
-            owner: OWNER.into(),
-            profile: baybo_model::AgentProfileId::builtin(),
-            channel: baybo_model::ChannelType::tui(),
-            workspace: self.paths.root().to_owned(),
-            basis: "profile-policy-v1".into(),
-            access,
-        });
+        self.policy.write().agent.access = access;
     }
 
     fn tool(&self, name: &str, arguments: serde_json::Value) {
@@ -917,7 +950,7 @@ async fn ordinary_agent_and_unrestricted_worker_read_edit_test_and_revise() {
             "Edit",
             json!({"file_path":path,"old_string":"intermediate","new_string":"final"}),
         );
-        db.stub.push_response(reply(ready(&req)));
+        db.stub.push_response(reply(ready()));
         let config = db.config(Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })));
         if ordinary {
             let channel = baybo_model::ChannelType::tui();
@@ -996,7 +1029,7 @@ async fn scoped_read_pins_the_file_and_denies_other_adapters_even_with_free_perm
     let worker = db.worker();
     let req = db.claim().await;
     db.tool("Read", json!({"file_path":path}));
-    db.stub.push_response(reply(ready(&req)));
+    db.stub.push_response(reply(ready()));
     worker.deliver(&req).await.unwrap();
     assert_eq!(
         worker.settle(&req, WAIT).await.unwrap(),
@@ -1068,7 +1101,7 @@ async fn replacing_read_by_name_does_not_grant_the_adapter_scoped_access() {
         let req = db.claim().await;
         db.tool(baybo_tools::READ_TOOL_NAME, json!({}));
         if access == WorkAccess::Inherit {
-            db.stub.push_response(reply(ready(&req)));
+            db.stub.push_response(reply(ready()));
         }
         worker.deliver(&req).await.unwrap();
         let decision = if access == WorkAccess::Inherit {
@@ -1100,7 +1133,7 @@ async fn unattended_approval_denial_blocks_without_executing_or_claiming_success
         "Bash",
         json!({"command":format!("touch '{}'",path.display())}),
     );
-    db.stub.push_response(reply(ready(&req)));
+    db.stub.push_response(reply(ready()));
     worker.deliver(&req).await.unwrap();
     assert_eq!(
         worker.settle(&req, WAIT).await.unwrap(),
@@ -1174,7 +1207,7 @@ async fn failed_turn_reopens_for_verification_after_write_but_retries_after_nati
 
 #[tokio::test]
 async fn native_child_contributes_to_the_same_budget_and_returns_only_to_parent() {
-    for limit in [2, 3] {
+    for (limit, background) in [(2, false), (3, false), (2, true), (3, true)] {
         let dir = tempdir().unwrap();
         let mut db = Fixture::open(&dir.path().join("db")).await;
         db.calls = limit;
@@ -1184,12 +1217,12 @@ async fn native_child_contributes_to_the_same_budget_and_returns_only_to_parent(
         db.tool(
             baybo_model::SPAWN_SUBAGENT_TOOL_NAME,
             json!({
-                "subagent_type":"explorer","description":"review small patch","prompt":"child-only"
+                "subagent_type":"explorer","description":"review small patch","prompt":"child-only", "background":background
             }),
         );
         db.stub
             .push_stream(vec![baybo_llm::StreamEvent::Text("child-evidence".into())]);
-        db.stub.push_response(reply(ready(&req)));
+        db.stub.push_response(reply(ready()));
         tokio::time::timeout(WAIT, worker.deliver(&req))
             .await
             .unwrap()
@@ -1204,8 +1237,8 @@ async fn native_child_contributes_to_the_same_budget_and_returns_only_to_parent(
         assert!(
             !serde_json::to_string(&calls[1].messages)
                 .unwrap()
-                .contains(&req.attempt.turn_id.to_string()),
-            "child inherited the root report template"
+                .contains("Return only one JSON object"),
+            "child inherited root report instructions"
         );
         let expected = if limit == 3 {
             assert!(
@@ -1225,36 +1258,6 @@ async fn native_child_contributes_to_the_same_budget_and_returns_only_to_parent(
 }
 
 #[tokio::test]
-async fn detached_bash_result_is_reviewed_within_the_same_turn() {
-    let dir = tempdir().unwrap();
-    let db = Fixture::open(&dir.path().join("db")).await;
-    db.authorize(WorkAccess::Inherit);
-    let worker = db.worker();
-    let req = db.claim().await;
-    db.tool(
-        "Bash",
-        json!({"command":"sleep 0.25 && printf done-from-job","timeout_ms":40}),
-    );
-    db.stub.push_response(reply(ready(&req)));
-    db.stub.push_response(reply(ready(&req)));
-    tokio::time::timeout(WAIT, worker.deliver(&req))
-        .await
-        .unwrap()
-        .unwrap();
-    let calls = db.stub.captured_requests();
-    assert_eq!(calls.len(), 3);
-    assert!(
-        serde_json::to_string(&calls[2].messages.last())
-            .unwrap()
-            .contains("done-from-job")
-    );
-    assert_eq!(
-        worker.settle(&req, WAIT).await.unwrap(),
-        Some(Settlement::Applied(Decision::Completed))
-    );
-}
-
-#[tokio::test]
 async fn stop_and_revocation_reap_a_detached_command_before_releasing_the_slot() {
     for revoke in [false, true] {
         let dir = tempdir().unwrap();
@@ -1264,9 +1267,18 @@ async fn stop_and_revocation_reap_a_detached_command_before_releasing_the_slot()
         let req = db.claim().await;
         let pid_file = db.paths.work_dir().join("pid");
         db.tool("Bash",json!({"command":format!("echo $$ > '{}'; exec sleep 30",pid_file.display()),"timeout_ms":40}));
-        db.stub.push_response(reply(ready(&req)));
+        db.stub.push_response(reply(ready()));
         let stop = async {
-            while db.stub.captured_requests().len() < 2 || !pid_file.exists() {
+            while !pid_file.exists()
+                || !db
+                    .store
+                    .session
+                    .load_active_session_messages(&req.session_id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.role == baybo_model::Role::Tool)
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             if revoke {
@@ -1343,9 +1355,21 @@ async fn memory_sees_validated_answer_only_and_is_absent_from_material_only_work
         db.authorize(access);
         let worker = db.worker();
         let req = db.claim().await;
-        db.stub.push_response(reply(ready(&req)));
+        db.stub.push_response(reply(ready()));
         worker.deliver(&req).await.unwrap();
         let messages = serde_json::to_string(&db.stub.captured_requests()[0].messages).unwrap();
+        assert_eq!(
+            memory.0.lock().len(),
+            usize::from(access == WorkAccess::Inherit)
+        );
+        assert_eq!(
+            worker.settle(&req, WAIT).await.unwrap(),
+            Some(Settlement::Applied(Decision::Completed))
+        );
+        assert_eq!(
+            worker.settle(&req, WAIT).await.unwrap(),
+            Some(Settlement::Duplicate(Decision::Completed))
+        );
         let observed = memory.0.lock();
         if access == WorkAccess::Inherit {
             assert!(messages.contains("recalled-note"));
@@ -1373,7 +1397,7 @@ async fn deferred_target_obeys_the_frozen_ceiling_even_if_live_permissions_expan
             "ToolInvoke",
             json!({"name":"mail/send","params":destination}),
         );
-        db.stub.push_response(reply(ready(&req)));
+        db.stub.push_response(reply(ready()));
         worker.deliver(&req).await.unwrap();
         let expected = if access == WorkAccess::Inherit {
             assert_eq!(db.delegated.invocations(), vec![destination]);
@@ -1397,11 +1421,7 @@ async fn cold_reentry_restores_only_this_works_compacted_history_and_rechecks_po
     db.authorize(WorkAccess::MaterialsOnly);
     let req = db.claim().await;
     let worker = db.worker();
-    let mut ask = ready(&req);
-    ask["report"]["outcome"] = json!(Outcome::NeedInput {
-        question: Question::Clarification
-    });
-    ask["body"] = json!(null);
+    let ask = json!({"outcome":"NeedInput", "question":"Clarification"});
     db.stub.push_response(reply(ask));
     worker.deliver(&req).await.unwrap();
     assert_eq!(
@@ -1420,7 +1440,7 @@ async fn cold_reentry_restores_only_this_works_compacted_history_and_rechecks_po
         .await
         .unwrap();
     let other = db.claim().await;
-    db.stub.push_response(reply(ready(&other)));
+    db.stub.push_response(reply(ready()));
     worker.deliver(&other).await.unwrap();
     assert!(
         !serde_json::to_string(&db.stub.captured_requests()[1].messages)
@@ -1442,7 +1462,7 @@ async fn cold_reentry_restores_only_this_works_compacted_history_and_rechecks_po
     let db = Fixture::open(&path).await;
     *db.policy.write() = req.grant.clone();
     let mut forged = req.grant.clone();
-    forged.agent.as_mut().unwrap().basis = "changed".into();
+    forged.agent.basis = "changed".into();
     assert!(
         db.manager
             .claim(req.work_id, &forged, Utc::now())
@@ -1456,7 +1476,7 @@ async fn cold_reentry_restores_only_this_works_compacted_history_and_rechecks_po
         .unwrap()
         .unwrap();
     let worker = db.worker();
-    db.stub.push_response(reply(ready(&next)));
+    db.stub.push_response(reply(ready()));
     worker.deliver(&next).await.unwrap();
     let requests = db.stub.captured_requests();
     assert!(
@@ -1539,10 +1559,10 @@ async fn transcript_recovery_read_is_limited_to_the_calling_worker_even_for_the_
     db.authorize(WorkAccess::Inherit);
     let worker = db.worker();
     let req = db.claim().await;
-    let agent = req.grant.agent.as_ref().unwrap();
+    let agent = &req.grant.agent;
     let session = db
         .sessions
-        .worker_root_with_agent(
+        .worker_root(
             &req.session_id,
             req.work_id,
             OWNER,
@@ -1572,6 +1592,20 @@ async fn transcript_recovery_read_is_limited_to_the_calling_worker_even_for_the_
             .await
             .unwrap();
     }
+    // The transcript may already exist when there is no Turn to infer privacy from.
+    let api = baybo_query::QueryApi::without_costs(
+        db.store.session.clone(),
+        db.turns.clone(),
+        db.store.trace.clone(),
+    );
+    for since in [None, Some(0)] {
+        let overview = api.load_trace_overview(&session.id, since).await.unwrap();
+        assert!(overview.turns.is_empty());
+        assert!(overview.session_messages.is_empty());
+        assert!(overview.supersede_watermark.is_none());
+    }
+    let ordinary = api.load_trace_overview(&home.id, None).await.unwrap();
+    assert_eq!(ordinary.session_messages.len(), 1);
     db.store
         .session
         .apply_session_compaction(
@@ -1588,7 +1622,7 @@ async fn transcript_recovery_read_is_limited_to_the_calling_worker_even_for_the_
             json!({"file_path":db.paths.session_log_file(id.as_str())}),
         );
     }
-    db.stub.push_response(reply(ready(&req)));
+    db.stub.push_response(reply(ready()));
     worker.deliver(&req).await.unwrap();
     let calls = db.stub.captured_requests();
     assert_eq!(calls.len(), 3);
@@ -1625,7 +1659,7 @@ private-work-guide-body"#,
             .unwrap(),
         );
         db.tool(baybo_skills::SKILL_TOOL_NAME, json!({"skill":"work-guide"}));
-        db.stub.push_response(reply(ready(&req)));
+        db.stub.push_response(reply(ready()));
         worker.deliver(&req).await.unwrap();
         let calls = db.stub.captured_requests();
         let expected = if access == WorkAccess::Inherit {
@@ -1664,7 +1698,7 @@ async fn another_principal_cannot_consume_the_claim_or_retrieve_the_product() {
     assert!(other.deliver(&req).await.is_err());
     assert!(db.turns.get(&req.attempt.turn_id).await.unwrap().is_none());
     let worker = db.worker();
-    db.stub.push_response(reply(ready(&req)));
+    db.stub.push_response(reply(ready()));
     worker.deliver(&req).await.unwrap();
     assert!(other.settle(&req, WAIT).await.is_err());
     assert_eq!(
@@ -1673,4 +1707,188 @@ async fn another_principal_cannot_consume_the_claim_or_retrieve_the_product() {
     );
     assert!(other.result(req.work_id).await.is_err());
     assert_eq!(worker.result(req.work_id).await.unwrap(), PRIVATE);
+}
+
+#[tokio::test]
+async fn worker_child_titles_and_prompts_are_private_in_trace_search() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    db.authorize(WorkAccess::Inherit);
+    let worker = db.worker();
+    let req = db.claim().await;
+    let description = "review small patch";
+    let prompt = "child-only";
+    db.tool(
+        baybo_model::SPAWN_SUBAGENT_TOOL_NAME,
+        json!({"subagent_type":"explorer", "description":description, "prompt":prompt}),
+    );
+    db.stub
+        .push_stream(vec![baybo_llm::StreamEvent::Text("child-evidence".into())]);
+    db.stub.push_response(reply(ready()));
+    tokio::time::timeout(WAIT, worker.deliver(&req))
+        .await
+        .unwrap()
+        .unwrap();
+    let api = baybo_query::QueryApi::without_costs(
+        db.store.session.clone(),
+        db.turns.clone(),
+        db.store.trace.clone(),
+    );
+    let page = api
+        .list_session_summaries(
+            Default::default(),
+            baybo_query::SessionSummaryPage {
+                offset: 0,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    let child = page
+        .items
+        .iter()
+        .find(|s| s.session_id != req.session_id)
+        .unwrap();
+    let session = api.load_session(&child.session_id).await.unwrap().unwrap();
+    assert!(session.trigger.is_worker());
+    assert!(child.title.is_none());
+    assert!(session.title.is_none());
+    assert!(
+        db.sessions
+            .get(&child.session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .is_none()
+    );
+
+    // A pre-existing title must not leak through search or direct lookup either.
+    db.sessions
+        .set_title_if_absent(&child.session_id, description)
+        .await
+        .unwrap();
+    assert!(
+        api.load_session(&child.session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .is_none()
+    );
+    for (needle, count) in [
+        (description, 0),
+        (prompt, 0),
+        (child.session_id.as_str(), 1),
+    ] {
+        let hits = api
+            .list_session_summaries(
+                baybo_query::SessionSummaryFilter {
+                    search: Some(needle.to_owned()),
+                    ..Default::default()
+                },
+                baybo_query::SessionSummaryPage {
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.items.len(), count);
+        assert!(hits.items.iter().all(|item| item.title.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn superseded_draft_stays_out_of_shared_memory() {
+    let dir = tempdir().unwrap();
+    let mut db = Fixture::open(&dir.path().join("db")).await;
+    let memory = Arc::new(baybo_memory::test_support::RecordingMemory::new());
+    db.memory = Some(memory.clone());
+    db.authorize(WorkAccess::Inherit);
+    let worker = db.worker();
+    let req = db.claim().await;
+    db.manager
+        .assign(req.work_id, db.source().await, Utc::now())
+        .await
+        .unwrap();
+    db.stub.push_response(reply(ready()));
+    worker.deliver(&req).await.unwrap();
+    let before = memory.turn_complete_count();
+    assert_eq!(
+        worker.settle(&req, WAIT).await.unwrap(),
+        Some(Settlement::Applied(Decision::Queued))
+    );
+    assert!(worker.result(req.work_id).await.is_err());
+    assert_eq!(before, 0, "memory was written before Work settlement");
+    assert_eq!(memory.turn_complete_count(), 0);
+}
+
+#[tokio::test]
+async fn revoked_and_stopped_work_never_publish_a_completed_turn_to_memory() {
+    for stop in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut db = Fixture::open(&dir.path().join("db")).await;
+        let memory = Arc::new(baybo_memory::test_support::RecordingMemory::new());
+        db.memory = Some(memory.clone());
+        db.authorize(WorkAccess::Inherit);
+        let worker = db.worker();
+        let req = db.claim().await;
+        db.stub.push_response(reply(ready()));
+        worker.deliver(&req).await.unwrap();
+        if stop {
+            assert_eq!(
+                worker.stop(req.work_id, WAIT).await.unwrap(),
+                Some(TurnIdle::Exited)
+            );
+        } else {
+            db.policy.write().revision += 1;
+            assert_eq!(
+                worker.settle(&req, WAIT).await.unwrap(),
+                Some(Settlement::Applied(Decision::Failed(Failure::Permission)))
+            );
+        }
+        assert_eq!(memory.turn_complete_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn detached_bash_result_reaches_the_second_and_last_call_in_the_same_turn() {
+    let dir = tempdir().unwrap();
+    let mut db = Fixture::open(&dir.path().join("db")).await;
+    db.calls = 2;
+    db.authorize(WorkAccess::Inherit);
+    let worker = db.worker();
+    let req = db.claim().await;
+    db.tool(
+        "Bash",
+        json!({"command":"sleep 0.12 && printf done-from-job","timeout_ms":20}),
+    );
+    db.stub.push_response(reply(ready()));
+    tokio::time::timeout(WAIT, worker.deliver(&req))
+        .await
+        .unwrap()
+        .unwrap();
+    let requests = db.stub.captured_requests();
+    assert_eq!(requests.len(), 2);
+    let text = serde_json::to_string(&requests[1].messages).unwrap();
+    assert!(
+        text.contains("The result will follow this tool batch"),
+        "{text}"
+    );
+    assert!(!text.contains("fresh turn"), "{text}");
+    assert!(
+        !serde_json::to_string(&requests[1].tools)
+            .unwrap()
+            .contains("later turn")
+    );
+    assert!(
+        serde_json::to_string(&requests[1].messages.last())
+            .unwrap()
+            .contains("done-from-job")
+    );
+    assert_eq!(
+        worker.settle(&req, WAIT).await.unwrap(),
+        Some(Settlement::Applied(Decision::Completed))
+    );
 }

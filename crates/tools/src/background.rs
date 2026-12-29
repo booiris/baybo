@@ -16,7 +16,7 @@
 //! - **The lifecycle.** [`run`] owns the foreground run time: it waits on the
 //!   work, stops it with the turn, and on overrun either kills it or hands it
 //!   to the [`BackgroundJobSink`] — which registers it, escorts it to its end
-//!   and delivers the result as a notification turn. It also writes the
+//!   and delivers the result to the owning session. It also writes the
 //!   "moved to the background" answer the model gets back ([`ack`]).
 //!
 //! What stays with the tool is what genuinely differs: how its work is run
@@ -127,7 +127,7 @@ fn insert_options(props: &mut Map<String, Value>, support: &BackgroundSupport) {
             "enum": [ON_TIMEOUT_BACKGROUND, ON_TIMEOUT_KILL],
             "default": ON_TIMEOUT_BACKGROUND,
             "description": format!(
-                "For a call still running when `{TIMEOUT_PARAM}` elapses: 'background' (default) detaches it — handle now, result in a later turn — and 'kill' terminates it.{ignored_when_detached}"
+                "For a call still running when `{TIMEOUT_PARAM}` elapses: 'background' (default) detaches it — handle now, automatic result delivery — and 'kill' terminates it.{ignored_when_detached}"
             ),
         }),
     );
@@ -136,14 +136,14 @@ fn insert_options(props: &mut Map<String, Value>, support: &BackgroundSupport) {
             BACKGROUND_PARAM.to_string(),
             json!({
                 "type": "boolean",
-                "description": "Return a handle immediately instead of blocking; the result arrives in a later turn.",
+                "description": "Return a handle immediately. The runtime delivers the result automatically.",
             }),
         );
         props.insert(
             GROUP_PARAM.to_string(),
             json!({
                 "type": "string",
-                "description": "Barrier cohort name. Calls sharing a group, made in one turn, run in parallel and deliver ONE merged notification once they ALL finish, instead of one each. A group always runs in the background.",
+                "description": "Barrier cohort name. Calls sharing a group, made in one turn, run in parallel and return results together once they all finish. A group always runs in the background.",
             }),
         );
     }
@@ -317,6 +317,7 @@ pub enum Ran<T> {
 pub struct Backgrounded {
     pub handle: BackgroundHandle,
     pub how: BackgroundedHow,
+    guidance: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,7 +361,7 @@ pub trait BackgroundJobSink: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandedOver {
     pub handle: BackgroundHandle,
-    /// The group it was started under, if it was part of one.
+    /// The notification group to register. Same-turn delivery needs no cohort.
     pub group: Option<BackgroundGroupName>,
 }
 
@@ -402,8 +403,8 @@ impl DispatchRecord {
 ///   background where [`ToolContext::overrun_moves_to_background`] says so,
 ///   and is cancelled otherwise.
 ///
-/// The turn's own cancellation reaches the job only while it runs in the
-/// foreground — once handed over it is stopped through `JobStop` / `/stop`.
+/// Once handed over, the sink handles cancellation through `JobStop`,
+/// `/stop` or the owning Work.
 ///
 /// The work runs on its own task from the start, so it always reaches its
 /// end — its cleanup included — even when the caller stops polling: the agent
@@ -441,21 +442,29 @@ pub async fn run<T: Send + 'static>(
         result: work.then(into_result).boxed(),
     };
 
+    let same_turn = ctx.session_trigger.is_worker();
+    let guidance = if same_turn {
+        "The result will follow this tool batch in the current turn. Review it before reporting."
+    } else {
+        BACKGROUND_DISPATCH_YIELD_GUIDANCE
+    };
     let sink = ctx
         .background_jobs
         .as_ref()
         .filter(|_| ctx.can_hand_over_background());
     if let (Some(sink), BackgroundRequest::Detach { group }) = (sink, request) {
-        let cohort = group.as_ref().map(|g| CohortKey::new(ctx.turn_id, g));
+        let group = group.as_ref().filter(|_| !same_turn);
+        let cohort = group.map(|g| CohortKey::new(ctx.turn_id, g));
         sink.adopt(detached(work, cohort)).await;
         stop_if_abandoned.disarm();
         ctx.background_dispatch.record(HandedOver {
             handle: handle.clone(),
-            group: group.clone(),
+            group: group.cloned(),
         });
         return Ran::Backgrounded(Backgrounded {
             handle,
             how: BackgroundedHow::Dispatched,
+            guidance,
         });
     }
     let overrun_sink = sink.filter(|_| ctx.overrun_moves_to_background(request));
@@ -472,7 +481,7 @@ pub async fn run<T: Send + 'static>(
                 let handle = handle.clone();
                 sink.adopt(detached(work, None)).await;
                 ctx.background_dispatch.record(HandedOver { handle: handle.clone(), group: None });
-                Ran::Backgrounded(Backgrounded { handle, how: BackgroundedHow::Converted(run_time) })
+                Ran::Backgrounded(Backgrounded { handle, how: BackgroundedHow::Converted(run_time), guidance })
             }
             None => {
                 cancel.cancel();
@@ -510,7 +519,7 @@ pub fn ack(backgrounded: &Backgrounded, details: &[String]) -> String {
         out.push_str(line);
     }
     out.push_str("\n\n");
-    out.push_str(BACKGROUND_DISPATCH_YIELD_GUIDANCE);
+    out.push_str(backgrounded.guidance);
     out
 }
 
@@ -668,6 +677,7 @@ mod tests {
             &Backgrounded {
                 handle: "bg-7".into(),
                 how: BackgroundedHow::Converted(Duration::from_secs(120)),
+                guidance: BACKGROUND_DISPATCH_YIELD_GUIDANCE,
             },
             &["output: streaming to `/w/out.log`".to_string()],
         );
@@ -860,6 +870,24 @@ mod tests {
             assert!(matches!(ran, Ran::Cancelled("cancelled")));
             assert!(cancel.is_cancelled());
             assert!(sink.0.lock().is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn worker_groups_run_detached_without_opening_a_notification_cohort() {
+            let (mut ctx, sink) = ctx(true);
+            ctx.session_trigger = baybo_model::TriggerSource::SuperAgentWork {
+                work_id: baybo_model::WorkId::new(),
+            };
+            let (job, _finish, _) = job();
+            let grouped =
+                BackgroundRequest::parse(&json!({"group": "g"}), &STARTS_DETACHED).unwrap();
+            let Ran::Backgrounded(receipt) = run(&ctx, &grouped, WINDOW, job).await else {
+                panic!("a group starts detached");
+            };
+            assert_eq!(receipt.how, BackgroundedHow::Dispatched);
+            assert!(!ack(&receipt, &[]).contains(BACKGROUND_DISPATCH_YIELD_GUIDANCE));
+            assert!(ctx.background_dispatch.take().unwrap().group.is_none());
+            assert!(sink.0.lock().pop().unwrap().cohort.is_none());
         }
 
         #[tokio::test(start_paused = true)]

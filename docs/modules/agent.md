@@ -111,7 +111,8 @@ and retains its bounded best-effort control-event anchoring behavior.
 
 Each `AgentLoop` holds an [`ExecutionContext`](../../crates/agent/src/runtime/execution.rs).
 The default preserves the session's existing policy. An admitted Work adds
-its frozen claim and live authorization checks. The context checks actor
+a shared `WorkClaim` with the frozen request, live authorization checks,
+call budget and task ownership. The context checks actor
 and Turn admission, filters offered tools, checks the resolved adapter and
 supplies the call's read scope, transcript reader and task tracker.
 `ToolExecutor::execute` takes the context explicitly. Direct ordinary callers
@@ -122,13 +123,14 @@ Their callbacks capture the calling context during the tool invocation.
 The supervisor passes it to the child runner before hydration. Spawned
 tasks receive their owner explicitly because a Tokio task-local value
 does not follow `spawn`. The child shares cancellation and the call budget.
-Only the root receives the report template and waits for collected results.
+Only the root receives the output instructions and collects background results.
 
 `run_inner` returns answer blocks and optional memory input. The caller
 commits the assistant row, using the ordinary reply for Chat and the
 validated report content for Work. Exhausting iterations produces no
-assistant row. Both paths prepare the same deferred memory write and run
-it only after Turn completion wins the cancellation race.
+assistant row. Both paths prepare the same deferred memory write.
+Chat starts it after Turn completion wins the cancellation race.
+Work holds it until the corresponding Work reaches Done.
 
 ### Native Worker
 
@@ -154,9 +156,10 @@ releasing the execution slot.
 The bounded brief contains verification evidence first, then the goal,
 ordered inputs and any granted project summary. Read the verification
 answer once even if it also belongs to the batch. Restore the Work's own
-history and read tracker for each new claim. Add the current report template
-to model requests so compaction cannot remove it and a previous attempt
-cannot supply its identifiers. Only a validated, sanitized final answer or
+history and read tracker for each new claim. Add the requested deliverable
+and [proposal format](super-agent.md#native-execution-and-step-06-handoff)
+to each root model request so compaction cannot remove them. The runtime
+binds identifiers from the claim. Only a validated, sanitized final answer or
 typed question goes into the private transcript. NeedInput ends this Turn.
 Home delivery, titles, push and progress narration stay separate.
 
@@ -173,8 +176,8 @@ Trace keeps timing, identifiers and usage while omitting prompts, arguments,
 results, reasoning and raw failure details.
 
 - **Inherit** uses the supplied Agent's registry, skills, memory, channel,
-  approval policy and sandbox. Memory receives the validated answer after
-  Turn completion. The unattended Human Ask policy denies required approvals.
+  approval policy and sandbox. Only a winning settlement can send the
+  validated answer to the automatic memory hook. The unattended Human Ask policy denies required approvals.
   A denied approval or Work operation blocks the attempt. A model cannot
   turn that denial into a successful report.
 - **ReadOnly** offers the native Read adapter alone. After ToolInvoke
@@ -184,13 +187,15 @@ results, reasoning and raw failure details.
   delegation are unavailable under this ceiling.
 - **MaterialsOnly** allows the authorized brief and private history.
   Both restricted modes omit persona files, skills, shared memory and
-  deferred discovery during seed, reload and compaction. Legacy grants
-  rebuild the brief without hydrating cached rows. **Deny** prevents admission.
+  deferred discovery during seed, reload and compaction. **Deny** prevents admission.
 
 Native subagents retain their normal profiles, lineage and fan-out limits.
 An opaque external CLI cannot enforce the shared model budget and is refused.
-Jobs stay in the supervisor registry for JobList and JobStop. Their escort
-returns sanitized outcomes to the same Turn for review before completion.
+Jobs stay in the supervisor registry for JobList and JobStop. The root waits
+for the batch's jobs and children after tool execution. It adds sanitized
+outcomes to the same Turn before the next model call. A slow job delays
+that call. The batch can run in parallel and the model sees the results
+before spending its remaining budget on a final proposal.
 Cancellation reaches the child actor and detached command. A retained Turn
 guard keeps exit unconfirmed through cleanup even when the root future is
 dropped. A failed write, child or command also affects

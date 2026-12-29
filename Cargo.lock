@@ -386,6 +386,7 @@ dependencies = [
  "baybo-model",
  "baybo-process",
  "baybo-project",
+ "baybo-query",
  "baybo-sandbox",
  "baybo-security",
  "baybo-session",

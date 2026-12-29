@@ -47,7 +47,7 @@ from the runtime. A model cannot set them or classify its own retry safety.
 
 ## Authority at acceptance
 
-For new work set `Grant.agent = Some(AgentGrant { ... })`. Record the
+Every Work requires `Grant.agent` of type `AgentGrant`. Record the
 authenticated owner, native profile, source channel, absolute workspace root
 and immutable policy reference in `basis`. The grant also carries the policy
 revision, expiry and optional project and private-draft authority. The live
@@ -59,9 +59,9 @@ Changing the accepted authority requires fresh owner authorization.
 
 An omitted `AgentGrant.access` means `Inherit`. Choose `ReadOnly` for workspace
 reads, `MaterialsOnly` for designated notes or a single granted run summary,
-and `Deny` to withhold execution. A missing `Grant.agent` identifies a legacy
-material-only grant. Neither a model proposal nor a clarification can
-upgrade it. See [the adapter rules](agent.md#native-worker).
+and `Deny` to withhold execution. A missing Agent binding fails to decode.
+Model proposals and clarifications cannot upgrade a grant.
+See [the adapter rules](agent.md#native-worker).
 
 ## Native execution and step 06 handoff
 
@@ -101,6 +101,11 @@ and the **same** process-wide Turn lifecycle, including the cancellation registr
    conservatively. Even an explicit RetrySafe settlement checks the marker.
    If a concurrent adapter marks the Turn after that read, the conditional
    settlement fails and the manager repeats the decision with fresh evidence.
+   Reuse the same Worker for delivery, settlement and stop. It keeps the
+   optional automatic memory write in process, keyed by Turn ID. Only
+   `Applied(Completed)` runs it, subject to live policy and the remaining
+   call budget. Superseded drafts, failures and stops discard it. A restart
+   can lose that best-effort write. Recovery never replays it.
 4. Call `result(id)` only for the winning Done result. It checks the current
    grant, decision, original claim, full spec and product again. No read calls
    the model. Home must independently verify the recipient and delivery version.
@@ -115,11 +120,15 @@ This path assumes one Gateway. If another process already persisted a
 cancellation, repeat the matching cancellation on the owning lifecycle to
 signal the live scope. Confirm exit there before releasing the slot.
 
-`TurnOutput::Structured.value` stores a strict version 1 `WorkerOutput`.
-`WorkerOutput::template` and `WorkerOutput::blocked` bind the same claim
-identity and versions used for validation and recovery. The template's
-empty body cannot pass as a finished result.
-Its `report` is a strict `WorkerReport` and its sibling `body` contains
+The model returns a single proposal such as
+`{"outcome":"Ready","body":"Draft text"}`. A `NeedInput` proposal names
+`Material` or `Clarification` in `question`. `Wait` refers to the single
+granted project run. `Blocked` may identify a missing input. Unknown
+fields, including model-supplied IDs or revisions, invalidate the proposal.
+
+`WorkerOutput::from_proposal` binds the admitted claim and requested
+deliverable. `TurnOutput::Structured.value` stores the private `WorkerOutput`.
+Its `report` is a strict version 1 `WorkerReport` and its sibling `body` contains
 nonblank sanitized text exclusively for Ready. The attempted Work, session,
 range, grant revision, result Turn and requested type must agree. A malformed
 final proposal leaves a null structured value and settles as InvalidReport.

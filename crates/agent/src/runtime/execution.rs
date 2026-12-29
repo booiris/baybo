@@ -11,13 +11,13 @@ use baybo_trace::SpanRecorder;
 use baybo_turn::TurnInput;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use super::worker::Execution;
+use super::worker::WorkClaim;
 
 /// Ordinary turns use the default context. Only an admitted claim can supply
 /// additional authority checks, a shared budget and a task owner.
 #[derive(Clone, Default)]
 pub struct ExecutionContext {
-    claim: Option<Arc<Execution>>,
+    claim: Option<Arc<WorkClaim>>,
 }
 
 // Tool adapters call back through process-wide ports (subagent spawn and
@@ -28,7 +28,7 @@ tokio::task_local! {
 }
 
 impl ExecutionContext {
-    pub(super) fn claimed(claim: Arc<Execution>) -> Self {
+    pub(super) fn claimed(claim: Arc<WorkClaim>) -> Self {
         Self { claim: Some(claim) }
     }
 
@@ -116,21 +116,8 @@ impl ExecutionContext {
         Ok(())
     }
 
-    pub(super) fn job_delivery(&self) -> super::background_jobs::JobDelivery {
-        use super::background_jobs::JobDelivery;
-        match &self.claim {
-            Some(owner) => {
-                let owner = owner.clone();
-                JobDelivery::InTurn {
-                    cancel: owner.cancel.clone(),
-                    finish: Box::new(move |result| match result {
-                        Some(pending) => owner.results.lock().push(pending),
-                        None => owner.block(),
-                    }),
-                }
-            }
-            None => JobDelivery::Notify,
-        }
+    pub(super) fn job_owner(&self) -> Option<Arc<WorkClaim>> {
+        self.claim.clone()
     }
 
     pub(super) fn cancel_token(&self) -> Option<CancellationToken> {
@@ -154,9 +141,9 @@ impl ExecutionContext {
     }
 
     fn access(&self) -> WorkAccess {
-        self.claim
-            .as_ref()
-            .map_or(WorkAccess::Inherit, |owner| owner.request.grant.access())
+        self.claim.as_ref().map_or(WorkAccess::Inherit, |owner| {
+            owner.request.grant.agent.access
+        })
     }
 
     pub(super) fn shared_context(&self) -> bool {
@@ -250,7 +237,7 @@ impl ExecutionContext {
         }
     }
 
-    fn root(&self, session: &SessionId) -> Option<&Execution> {
+    fn root(&self, session: &SessionId) -> Option<&WorkClaim> {
         self.claim
             .as_deref()
             .filter(|owner| owner.request.session_id == *session)
@@ -263,7 +250,7 @@ impl ExecutionContext {
     ) -> Result<()> {
         self.check().await?;
         if let Some(owner) = self.root(session) {
-            let instructions = ContentBlock::Text(owner.instructions()?);
+            let instructions = ContentBlock::Text(owner.instructions());
             if let Some(system) = messages.first_mut().filter(|m| m.role == Role::System) {
                 system.content.push(instructions);
             } else {

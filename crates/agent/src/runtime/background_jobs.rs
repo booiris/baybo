@@ -12,13 +12,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use baybo_model::PendingBackgroundResult;
 use baybo_session::SessionManager;
 use baybo_tools::background::{BackgroundJobSink, DetachedJob};
 use baybo_tools::{BackgroundJobControl, BackgroundJobInfo};
 use futures::FutureExt;
 use tracing::warn;
 
+use super::worker::WorkClaim;
 use crate::actor::AgentMessage;
 use crate::actor::supervisor::{AgentSupervisor, InFlightJob};
 
@@ -55,15 +55,15 @@ impl BackgroundJobSink for BackgroundJobManager {
         // them: `adopt` runs inside a tool call the agent loop may drop at any
         // await, and a registered job with no escort would never clear.
         let execution = super::execution::ExecutionContext::caller();
-        let delivery = execution.job_delivery();
+        let owner = execution.job_owner();
         let sessions = self.session_manager.clone();
         execution.spawn(async move {
-            if matches!(delivery, JobDelivery::Notify)
+            if owner.is_none()
                 && let Err(error) = sessions.touch(&job.parent).await
             {
                 warn!(parent_session_id = %job.parent, %error, "background job: failed to touch parent session");
             }
-            escort(sup, job, delivery).await;
+            escort(sup, job, owner).await;
         });
     }
 }
@@ -89,20 +89,12 @@ impl BackgroundJobControl for BackgroundJobManager {
     }
 }
 
-pub(super) enum JobDelivery {
-    Notify,
-    InTurn {
-        cancel: tokio_util::sync::CancellationToken,
-        finish: Box<dyn FnOnce(Option<PendingBackgroundResult>) + Send>,
-    },
-}
-
 /// See the job to its end, then deliver its result to the parent — unless
 /// `/stop` / `JobStop` drained its in-flight entry, or the process is
 /// shutting down. The entry is cleared only AFTER delivery, so the reaper
 /// cannot tear the parent down between the job ending and its result
 /// reaching the mailbox.
-async fn escort(supervisor: AgentSupervisor, job: DetachedJob, delivery: JobDelivery) {
+async fn escort(supervisor: AgentSupervisor, job: DetachedJob, owner: Option<Arc<WorkClaim>>) {
     let shutdown = supervisor.root_token();
     let DetachedJob {
         handle,
@@ -115,14 +107,10 @@ async fn escort(supervisor: AgentSupervisor, job: DetachedJob, delivery: JobDeli
     // A job that panics still has to leave the registry, or its parent stays
     // pinned against the reaper and listed in `JobList` forever.
     let mut result = std::panic::AssertUnwindSafe(result).catch_unwind();
-    let owner_cancel = match &delivery {
-        JobDelivery::Notify => None,
-        JobDelivery::InTurn { cancel, .. } => Some(cancel.clone()),
-    };
     let stopped = async {
-        match owner_cancel {
-            Some(token) => tokio::select! {
-                _ = token.cancelled() => {},
+        match &owner {
+            Some(claim) => tokio::select! {
+                _ = claim.cancel.cancelled() => {},
                 _ = shutdown.cancelled() => {},
             },
             None => shutdown.cancelled().await,
@@ -139,13 +127,13 @@ async fn escort(supervisor: AgentSupervisor, job: DetachedJob, delivery: JobDeli
     }
     .filter(|_| !shutdown.is_cancelled());
     let active = supervisor.is_background_job_in_flight(&parent, &handle);
-    match delivery {
-        JobDelivery::InTurn { finish, .. } => {
+    match owner {
+        Some(claim) => {
             if active {
-                finish(outcome.and_then(Result::ok));
+                claim.finish_job(outcome.and_then(Result::ok));
             }
         }
-        JobDelivery::Notify => {
+        None => {
             let message = match outcome {
                 None => None,
                 Some(Err(_)) => {

@@ -85,6 +85,22 @@ pub struct AgentGrant {
 }
 
 impl AgentGrant {
+    /// Public Turn projections must neither disclose nor carry usable authority.
+    pub fn redacted() -> Self {
+        Self {
+            owner: String::new(),
+            profile: baybo_model::AgentProfileId::builtin(),
+            channel: baybo_model::ChannelType::from(""),
+            workspace: std::path::PathBuf::new(),
+            basis: String::new(),
+            access: WorkAccess::Deny,
+        }
+    }
+
+    fn is_redacted(&self) -> bool {
+        self.owner.is_empty()
+    }
+
     pub fn valid(&self) -> bool {
         !self.owner.trim().is_empty()
             && !self.basis.trim().is_empty()
@@ -119,21 +135,12 @@ impl WorkAccess {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
-    /// Absent in legacy grants, which never carried Agent authority.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<AgentGrant>,
+    #[serde(skip_serializing_if = "AgentGrant::is_redacted")]
+    pub agent: AgentGrant,
     pub revision: u64,
     pub expires_at: DateTime<Utc>,
     pub project_run: Option<IssueRunId>,
     pub private_draft: bool,
-}
-
-impl Grant {
-    pub fn access(&self) -> WorkAccess {
-        self.agent
-            .as_ref()
-            .map_or(WorkAccess::MaterialsOnly, |a| a.access)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

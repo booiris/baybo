@@ -242,7 +242,9 @@ impl Turn {
             self.final_result = None;
             match &mut self.input {
                 TurnInput::Spawned(child) => child.initial_prompt.clear(),
-                TurnInput::SuperAgentRun(request) => request.grant.agent = None,
+                TurnInput::SuperAgentRun(request) => {
+                    request.grant.agent = baybo_store::work::AgentGrant::redacted()
+                }
                 _ => {}
             }
         }

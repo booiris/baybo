@@ -85,10 +85,9 @@ impl WorkStore for SqliteWorkStore {
         self.pool
             .interact_write("work.begin_effect", move |conn| {
                 Ok(conn.execute(
-                    "UPDATE work_agent_scopes SET effect_turn=?3
-                   WHERE scope=?1 AND work_id=?2 AND access='Inherit'
-                   AND EXISTS (SELECT 1 FROM work_items WHERE scope=?1 AND work_id=?2
-                               AND state='Running' AND turn_id=?3)",
+                    "UPDATE work_items SET effect_turn=?3
+                   WHERE scope=?1 AND work_id=?2 AND grant_access='Inherit'
+                     AND state='Running' AND turn_id=?3",
                     params![scope.0, id.to_string(), turn.to_string()],
                 )? == 1)
             })
@@ -131,12 +130,8 @@ impl WorkStore for SqliteWorkStore {
         let scope = scope.clone();
         self.pool
             .interact("work.load", move |conn| {
-                let mut stmt = conn.prepare(
-                    r#"SELECT w.*, a.owner, a.profile, a.channel, a.workspace, a.basis,
-                                  a.access, a.effect_turn
-                           FROM work_items w LEFT JOIN work_agent_scopes a USING(scope,work_id)
-                           WHERE w.scope=?1 AND w.work_id=?2"#,
-                )?;
+                let mut stmt =
+                    conn.prepare("SELECT * FROM work_items WHERE scope=?1 AND work_id=?2")?;
                 WORK.optional(stmt.query(params![scope.0, id.to_string()])?)
             })
             .await

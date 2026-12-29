@@ -129,11 +129,11 @@ Recalled memories enter the prompt as a **persisted, framed** block — never
 
 ## Flow & hook points
 
-- **`memory_recall_query(&TurnInput)`** — per-turn gate for the read/write hooks
-  on a turn. Exhaustive match: returns the query for `UserChat` / `Cron` /
-  `IssueRun`, and `None` for `Compact`, `Spawned` (subagent),
-  `SubagentNotification`, and `CronNotification` (no direct user input would
-  pollute or double-write).
+`memory_recall_query(&TurnInput)` supplies a query for `UserChat`, `Cron`
+and `IssueRun`. Other inputs get no automatic query from this helper.
+A [native Worker](agent.md#native-worker) passes its authorized brief to
+the same loop only under `Inherit`. Restricted work and spawned children
+skip both hooks.
 
 The agent loop (`agent_loop.rs`) owns both hooks. Actor shutdown has no memory
 side effect.
@@ -145,12 +145,13 @@ side effect.
    the turn.
 2. **Recall — inline, interjection.** Each mid-turn interjection drained at a
    tool boundary is recalled against too, and folded into the turn's input.
-3. **`on_turn_complete` — background, turn end.** At `IterationOutcome::Final`,
-   `spawn_turn_complete_write` detaches a task (so the actor returns the answer
-   without waiting) that opens a `MemoryWrite` step and calls `on_turn_complete`.
-   **Only on a clean `Final`** — a max-iterations, cancelled, or errored turn
-   writes nothing (those paths return before this point), so memory only ever
-   sees completed exchanges.
+3. **Automatic write.** `memory_write` prepares a deferred `MemoryWrite`
+   step for a final answer. Chat spawns it after successful Turn completion.
+   A Worker keeps the validated body private until Work settlement.
+   Only the winner that commits Done may invoke `on_turn_complete`.
+   A superseding input, stop or failed settlement leaves the draft out of
+   shared memory. Recovery never repeats an automatic write. Explicit memory
+   tools remain subject to the ordinary tool and Work permission checks.
 
 With `memory == None` every hook above is skipped entirely — no trace step is
 opened and nothing is billed, so the no-op path is genuinely inert.

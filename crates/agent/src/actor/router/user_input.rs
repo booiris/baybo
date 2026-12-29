@@ -741,7 +741,13 @@ mod tests {
         let mut f = fixture(20, LeakDetector::new());
         let sid = incoming("ordinary").message.session_id;
         f.sessions
-            .worker_root(&sid, baybo_model::WorkId::new(), "owner")
+            .worker_root(
+                &sid,
+                baybo_model::WorkId::new(),
+                "owner",
+                baybo_model::ChannelType::owner(),
+                baybo_model::AgentProfileId::builtin(),
+            )
             .await
             .unwrap();
         for cmd in ["hello", "/compact", "/model"] {
@@ -768,7 +774,13 @@ mod tests {
             let sender = input.message.sender.clone();
             if worker {
                 f.sessions
-                    .worker_root(&sid, baybo_model::WorkId::new(), &sender.id)
+                    .worker_root(
+                        &sid,
+                        baybo_model::WorkId::new(),
+                        &sender.id,
+                        sender.channel.clone(),
+                        baybo_model::AgentProfileId::builtin(),
+                    )
                     .await
                     .unwrap();
             } else {

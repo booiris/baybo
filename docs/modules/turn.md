@@ -219,8 +219,10 @@ The [native Worker](agent.md#native-worker) uses
 `SuperAgentRunInput`, also exported as `baybo_super_agent::ExecutionRequest`.
 Its `turn_spec()` pairs the frozen claim with `SuperAgentWork` and no
 parent. Storage uses `super_agent_run` and the existing typed payload
-codec. `Turn::into_public` omits the private result, Agent binding and
-spawned child prompt for CLI and Gateway views. The scoped Worker resolves
+codec. The stored input requires the complete Agent binding.
+`Turn::into_public` omits the private result, Agent binding and
+spawned child prompt for CLI and Gateway views. The public projection
+cannot serve as a dispatch request. The scoped Worker resolves
 the deliverable for Home. `retain_execution` keeps the parent registration
 live until the last owned actor or Job has finished cleanup.
 

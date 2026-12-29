@@ -261,11 +261,10 @@ Unrouted free text cannot prevent an earlier result from reaching the user.
   Persist the delegating identity, the original scope and any additional
   restrictions as a versioned snapshot or a reference to an immutable version.
   Reconstruct the same claim on redelivery. Check live policy before use.
-- **Compatibility.** Existing `Grant` values with `revision`, `expires_at`,
-  `project_run` and `private_draft` retain their original read-only and
-  private-draft semantics. Distinguish legacy grants, new requests without
-  extra limits and explicit denials. An unknown or unrecoverable scope
-  suspends execution pending fresh authorization.
+- **Binding.** Require the accepted Agent identity and policy basis on every
+  grant. Only the additional ceiling defaults to `Inherit`. Use explicit
+  `MaterialsOnly` for private drafting from supplied notes. Reject a missing
+  binding and require fresh authorization for an unrecoverable scope.
 - **Limits.** Super Agent reserves concurrency and local call allowances during
   claim. [CostManager](../modules/cost.md) checks the model budget on each call
   and accounts for actual spend. Reconcile outstanding reservations on restart.
@@ -413,7 +412,7 @@ flowchart TB
   revision within one Turn. Redelivery must never enter that loop twice.
 - Repeat with a read-only restriction. Deny writes through direct tools, Bash,
   MCP and children. Cover missing approval, revocation, compaction, reload,
-  legacy grants, cross-item reads, crashes after writes and Job cancellation.
+  missing bindings, cross-item reads, crashes after writes and Job cancellation.
   Preserve ordinary Chat approvals and delivery.
 
 **06 Persistent scheduling, cancellation and recovery** depends on 05.

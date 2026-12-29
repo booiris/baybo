@@ -193,22 +193,6 @@ impl SessionManager {
         id: &SessionId,
         work_id: baybo_model::WorkId,
         owner: &str,
-    ) -> Result<Session> {
-        self.worker_root_with_agent(
-            id,
-            work_id,
-            owner,
-            ChannelType::from("super_agent_worker"),
-            baybo_model::AgentProfileId::builtin(),
-        )
-        .await
-    }
-
-    pub async fn worker_root_with_agent(
-        &self,
-        id: &SessionId,
-        work_id: baybo_model::WorkId,
-        owner: &str,
         channel: ChannelType,
         profile: baybo_model::AgentProfileId,
     ) -> Result<Session> {

@@ -3270,7 +3270,7 @@ async fn a_grandchild_is_readable_through_its_own_parent() {
 async fn owner_worker(tg: &baybo_gateway::test_support::TestGateway) -> baybo_model::Session {
     tg.deps
         .session_manager
-        .worker_root_with_agent(
+        .worker_root(
             &SessionId::from("legacy-work-session"),
             baybo_model::WorkId::new(),
             "owner",

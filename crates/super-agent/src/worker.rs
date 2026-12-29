@@ -10,13 +10,20 @@ use crate::{
     Settlement, SuperAgentManager, Verification, WorkState, WorkerReport,
 };
 
-pub const OUTPUT_VERSION: u32 = 1;
+/// Untrusted proposal. The runtime supplies all identifiers from the admitted claim.
+#[derive(Deserialize)]
+#[serde(tag = "outcome", deny_unknown_fields)]
+enum Proposal {
+    Ready { body: String },
+    NeedInput { question: crate::Question },
+    Wait {},
+    Blocked { missing: Option<crate::Question> },
+}
 
 /// Private Turn payload. Only the report is passed to the decision engine.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerOutput {
-    pub version: u32,
     pub report: WorkerReport,
     pub body: Option<String>,
 }
@@ -24,7 +31,6 @@ pub struct WorkerOutput {
 impl WorkerOutput {
     fn for_request(request: &ExecutionRequest, outcome: Outcome, body: Option<String>) -> Self {
         Self {
-            version: OUTPUT_VERSION,
             report: WorkerReport {
                 version: REPORT_VERSION,
                 work_id: request.work_id,
@@ -37,16 +43,26 @@ impl WorkerOutput {
         }
     }
 
-    /// The empty placeholder must be filled before this can pass validation.
-    pub fn template(request: &ExecutionRequest) -> Self {
-        Self::for_request(
-            request,
-            Outcome::Ready {
-                result: request.attempt.turn_id,
-                deliverable: request.required,
-            },
-            Some(String::new()),
-        )
+    pub fn from_proposal(request: &ExecutionRequest, text: &str) -> Option<Self> {
+        let (outcome, body) = match serde_json::from_str::<Proposal>(text).ok()? {
+            Proposal::Ready { body } => (
+                Outcome::Ready {
+                    result: request.attempt.turn_id,
+                    deliverable: request.required,
+                },
+                Some(body),
+            ),
+            Proposal::NeedInput { question } => (Outcome::NeedInput { question }, None),
+            Proposal::Wait {} => (
+                Outcome::Wait {
+                    run_id: request.grant.project_run.clone()?,
+                },
+                None,
+            ),
+            Proposal::Blocked { missing } => (Outcome::Blocked { missing }, None),
+        };
+        let output = Self::for_request(request, outcome, body);
+        output.valid_for(request).then_some(output)
     }
 
     pub fn blocked(request: &ExecutionRequest) -> Self {
@@ -57,16 +73,14 @@ impl WorkerOutput {
     /// model report schema so a model cannot classify its own effects.
     pub fn unresolved_verification(verification: &Verification) -> serde_json::Value {
         serde_json::json!({
-            "version": OUTPUT_VERSION,
+            "version": REPORT_VERSION,
             "unresolved_verification": verification.question_id,
         })
     }
 
     pub fn valid_for(&self, request: &ExecutionRequest) -> bool {
-        self.version == OUTPUT_VERSION
-            && self
-                .report
-                .belongs_to(request.work_id, &request.session_id, request.attempt)
+        self.report
+            .belongs_to(request.work_id, &request.session_id, request.attempt)
             && self.report.valid_proposal(request.required, &request.grant)
             && match self.report.outcome {
                 Outcome::Ready { .. } => self.body.as_ref().is_some_and(|s| !s.trim().is_empty()),

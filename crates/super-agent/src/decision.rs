@@ -78,20 +78,15 @@ impl Execution {
 }
 
 pub fn authorized(grant: &Grant, current: &Grant, now: DateTime<Utc>) -> bool {
-    let same_authority = match (&grant.agent, &current.agent) {
-        (None, None) => true,
-        (Some(frozen), Some(live)) => {
-            frozen.valid()
-                && frozen.owner == live.owner
-                && frozen.profile == live.profile
-                && frozen.channel == live.channel
-                && frozen.workspace == live.workspace
-                && frozen.basis == live.basis
-        }
-        _ => false,
-    };
-    same_authority
-        && current.access().permits(grant.access())
+    let frozen = &grant.agent;
+    let live = &current.agent;
+    frozen.valid()
+        && frozen.owner == live.owner
+        && frozen.profile == live.profile
+        && frozen.channel == live.channel
+        && frozen.workspace == live.workspace
+        && frozen.basis == live.basis
+        && live.access.permits(frozen.access)
         && grant.revision == current.revision
         && grant.expires_at.min(current.expires_at) > now
         && (!grant.private_draft || current.private_draft)

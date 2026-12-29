@@ -51,9 +51,12 @@ The trace-browser listing must scale with page size, not total history. Everythi
 ### Worker visibility
 
 Worker sessions appear as `super_agent_work` in administrative traces.
+The root and its descendants remain addressable by session ID. Their trigger
+excludes stored titles from direct lookup, listing and search, including
+titles saved by older builds. Untitled entries never fall back to a prompt.
 Turn detail, turn trace and replay (including CLI export) project Turns
 through `Turn::into_public` so private Worker results stay in storage.
-The overview omits Worker transcript rows.
+The overview omits Worker transcript rows even before the first Turn exists.
 
 ### Trace trees assemble from batched reads
 

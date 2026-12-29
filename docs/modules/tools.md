@@ -515,21 +515,25 @@ tool can name things after it before the work starts), a kind and summary for
   time. Where `ToolContext::overrun_moves_to_background` says an overrun moves
   to the background (`on_timeout = background`, a `background_eligible`
   session, a sink wired, and a turn that is not a cron fire's own), the job is
-  handed over when its run time elapses; otherwise it is cancelled then. The turn's own stop cancels a job only
-  while it is in the foreground.
+  handed over when its run time elapses. Other overruns are cancelled.
+  An ordinary Turn's cancellation only covers foreground work.
+  A Worker retains cancellation ownership after hand-over.
 - **The hand-over** to the `BackgroundJobSink` (`ToolContext::background_jobs`,
   `baybo_agent::BackgroundJobManager` in production): one in-flight registry
-  entry keyed by handle, one escort that delivers the result as
+  entry keyed by handle. For ordinary sessions an escort delivers the result as
   `BackgroundJobFinished` unless `/stop` / `JobStop` drained the entry or the
-  process is shutting down, and the turn-scoped cohort key for a grouped job.
+  process is shutting down. A [Worker](agent.md#native-worker) collects
+  escorted results within the same Turn before the next model call.
 - **The answer** the model gets: `background::ack`, one header per way the
   job got there, the handle, the tool's own detail lines, and
-  `BACKGROUND_DISPATCH_YIELD_GUIDANCE`.
+  guidance for the session's delivery mode. Chat gets
+  `BACKGROUND_DISPATCH_YIELD_GUIDANCE`. Workers see that the result will
+  follow the current batch.
 - **The hand-over record.** `run` records every hand-over
   (`HandedOver { handle, group }`) on `ToolContext::background_dispatch`; the
-  executor surfaces it as `ExecutedTool::handed_over`, and the agent loop
-  counts a grouped one into the turn's cohort and keeps the turn's handles —
-  for any tool, with no string matching on the answer.
+  executor surfaces it as `ExecutedTool::handed_over`. Ordinary sessions
+  count grouped jobs into the turn's notification cohort. Worker batches
+  already wait for all their jobs and skip this notification state.
 
 The tool keeps what differs: how its work survives the turn (Bash: a detached
 process group streaming to output files; `spawn_subagent`: a child actor or

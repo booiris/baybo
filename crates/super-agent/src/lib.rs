@@ -21,7 +21,7 @@ pub use baybo_store::work::{
 pub use baybo_turn::{SuperAgentRunInput as ExecutionRequest, Verification};
 pub use decision::{Execution, Outcome, REPORT_VERSION, WorkerReport, authorized};
 pub use error::SuperAgentError;
-pub use worker::{OUTPUT_VERSION, WorkerOutput};
+pub use worker::WorkerOutput;
 
 use SuperAgentError as Error;
 use decision::conclude;
@@ -100,7 +100,7 @@ impl SuperAgentManager {
         let goal = spec.goal;
         if self.store.load(&self.scope, id).await?.is_none() {
             if spec.attempt_limit == 0
-                || spec.grant.agent.as_ref().is_some_and(|a| !a.valid())
+                || !spec.grant.agent.valid()
                 || spec.home.as_str().trim().is_empty()
                 || spec.grant.revision == 0
                 || spec.grant.expires_at <= now

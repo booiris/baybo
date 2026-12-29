@@ -47,11 +47,10 @@ A spawned session's `trigger` is **inherited from the root** session (so a subag
 
 ### Worker sessions
 
-`worker_root_with_agent` binds the durable session ID, Work, authenticated
+`worker_root` binds the durable session ID, Work, authenticated
 owner, source channel and native profile. Reentry verifies the entire binding.
-Legacy `worker_root` uses the internal channel and built-in profile.
 Ordinary get-or-create and `lookup_for_chat` share a check that rejects
-reserved new IDs and persisted Worker triggers, including legacy IDs.
+reserved new IDs and persisted Worker triggers regardless of ID prefix.
 An existing ordinary session keeps working even if its ID has the reserved
 prefix. A native child inherits the root and Work trigger.
 `lookup_for_chat` returns `None` only for a free ID. Callers still check the

@@ -14,7 +14,14 @@ fn running() -> (WorkRow, WorkerReport) {
         through_seq: 2,
     };
     let grant = Grant {
-        agent: None,
+        agent: baybo_store::work::AgentGrant {
+            owner: "owner".into(),
+            profile: baybo_model::AgentProfileId::builtin(),
+            channel: baybo_model::ChannelType::tui(),
+            workspace: "/workspace".into(),
+            basis: "profile-policy-v1".into(),
+            access: Default::default(),
+        },
         revision: 1,
         expires_at: NOW + Duration::hours(1),
         project_run: None,
@@ -54,6 +61,20 @@ fn running() -> (WorkRow, WorkerReport) {
         state: WorkState::Running { active: attempt },
     };
     (row, report)
+}
+
+#[test]
+fn grants_require_an_agent_and_default_only_the_additional_ceiling() {
+    let (row, _) = running();
+    let grant = row.spec.grant;
+    let mut value = serde_json::to_value(&grant).unwrap();
+    value["agent"].as_object_mut().unwrap().remove("access");
+    assert_eq!(
+        serde_json::from_value::<Grant>(value.clone()).unwrap(),
+        grant
+    );
+    value.as_object_mut().unwrap().remove("agent");
+    assert!(serde_json::from_value::<Grant>(value).is_err());
 }
 
 #[test]

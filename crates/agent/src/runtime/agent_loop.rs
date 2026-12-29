@@ -478,7 +478,7 @@ struct LoopAnswer {
     memory_input: Option<Vec<ContentBlock>>,
 }
 
-type PendingMemoryWrite = futures::future::BoxFuture<'static, ()>;
+pub(super) type PendingMemoryWrite = futures::future::BoxFuture<'static, ()>;
 
 pub struct UserInterjectionInput {
     pub content: Vec<ContentBlock>,
@@ -1230,19 +1230,19 @@ impl AgentLoop {
 
             match outcome {
                 IterationOutcome::Final { content } => {
-                    let results = self.execution.pending_results(&session.id).await?;
-                    if !results.is_empty() {
-                        self.context_manager
-                            .append(&ChatMessage::agent_context(results))
-                            .await?;
-                        continue;
-                    }
                     return Ok(Some(LoopAnswer {
                         content,
                         memory_input: turn_user_input,
                     }));
                 }
                 IterationOutcome::Continue { task_mutated } => {
+                    // Join this batch before spending the next call on a report.
+                    let results = self.execution.pending_results(&session.id).await?;
+                    if !results.is_empty() {
+                        self.context_manager
+                            .append(&ChatMessage::agent_context(results))
+                            .await?;
+                    }
                     // Continue to the next LLM iteration; `run_iteration`
                     // has already appended each tool's result to the
                     // context. If a checklist-mutating tool ran this
