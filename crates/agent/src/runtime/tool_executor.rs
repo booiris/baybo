@@ -1174,7 +1174,7 @@ impl ToolExecutor {
                     // `ReadTool` consults this before the filesystem; today
                     // just the session transcript. Cheap clone (Arc bump).
                     virtual_reads: scope.virtual_reads(self.virtual_reads.clone(), session_id),
-                    read_scope: scope.read_scope(),
+                    read_policy: scope.read_policy(),
                     // Read-before-write tracker is always wired for the
                     // interactive agent loop, so `Edit`/`Write` enforce the
                     // contract here (unlike the background-summary pass).
@@ -1183,7 +1183,7 @@ impl ToolExecutor {
                     overrun_to_background: background.overrun_to_background,
                     background_jobs: self.background_jobs.clone(),
                     background_control: self.background_control.clone(),
-                    background_dispatch: DispatchRecord::new(scope.tracker()),
+                    background_dispatch: DispatchRecord::new(scope.task_tracker()),
                     notify_silence,
                     checkout_root: checkout.as_ref().map(|c| c.root.clone()),
                     agent_handle,

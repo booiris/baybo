@@ -114,16 +114,18 @@ The default preserves the session's existing policy. An admitted Work adds
 a shared `WorkClaim` with the frozen request, live authorization checks,
 call budget and task ownership. The context checks actor
 and Turn admission, filters offered tools, checks the resolved adapter and
-supplies the call's read scope, transcript reader and task tracker.
+supplies the call's [read policy](tools.md#work-restrictions), transcript
+reader and task tracker.
 `ToolExecutor::execute` takes the context explicitly. Direct ordinary callers
 can pass `&ExecutionContext::default()`. That context cannot run a Work session.
 
 The subagent spawner and background job sink are shared across sessions.
 Their callbacks capture the calling context during the tool invocation.
 The supervisor passes it to the child runner before hydration. Spawned
-tasks receive their owner explicitly because a Tokio task-local value
+tasks receive the claim explicitly because a Tokio task-local value
 does not follow `spawn`. The child shares cancellation and the call budget.
-Only the root receives the output instructions and collects background results.
+Only the Work root receives the output instructions. Its call to
+`wait_for_job_results` waits for the current batch and drains its results.
 
 `run_inner` returns answer blocks and optional memory input. The caller
 commits the assistant row, using the ordinary reply for Chat and the
@@ -136,7 +138,7 @@ Work holds it until the corresponding Work reaches Done.
 
 [Worker](../../crates/agent/src/runtime/worker.rs) admits a [frozen claim](super-agent.md#native-execution-and-step-06-handoff)
 through `with_turn_id`. Only the insert winner creates the task tracker,
-call counter and execution reservation or opens the Work session. The owner
+call counter and execution reservation or opens the Work session. The `WorkerTaskGuard`
 outlives Turn settlement so cleanup cannot reclassify a provider failure as
 cancellation. The [Worker entry point](../../crates/agent/src/runtime/agent_loop/worker.rs) calls
 the same `AgentLoop::run_inner` as Chat. This preserves model resolution,

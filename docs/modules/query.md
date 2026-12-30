@@ -56,7 +56,7 @@ incremental message history, status details and replay. Trace can show
 an attempt's result before Work settlement. The root Turn's input carries
 event references. Its resolved brief is in the session message log.
 Turn detail, turn trace, replay (including CLI export) and the recoverable
-Turn list use `Turn::into_public` to omit the Agent authorization binding.
+Turn list use `Turn::with_redacted_agent_grant` to omit the Agent authorization binding.
 Startup recovery reads the original request from `TurnLifecycle` directly.
 
 ### Trace trees assemble from batched reads

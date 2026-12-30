@@ -20,7 +20,7 @@ enum Proposal {
     Blocked { missing: Option<crate::Question> },
 }
 
-/// Private Turn payload. Only the report is passed to the decision engine.
+/// The Turn stores both fields. Only the report goes to the decision engine.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerOutput {

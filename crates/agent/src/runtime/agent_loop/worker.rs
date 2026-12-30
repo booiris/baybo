@@ -5,13 +5,13 @@ impl AgentLoop {
     pub(crate) async fn run_worker(
         &mut self,
         session: &mut Session,
-        work: Arc<WorkClaim>,
+        claim: Arc<WorkClaim>,
         recorder: Arc<SpanRecorder>,
         brief: Vec<ContentBlock>,
     ) -> anyhow::Result<(TurnOutput, Option<PendingMemoryWrite>)> {
-        let request = &work.request;
+        let request = &claim.request;
         anyhow::ensure!(
-            self.context_manager.session_id() == &request.session_id && work.owns(session),
+            self.context_manager.session_id() == &request.session_id && claim.owns(session),
             "worker context mismatch"
         );
         let agent = &request.grant.agent;
@@ -20,17 +20,17 @@ impl AgentLoop {
                 .matches_binding(&agent.workspace, &agent.profile, &agent.channel),
             "worker context binding mismatch"
         );
-        self.execution = ExecutionContext::claimed(work.clone());
-        let inherit = self.execution.shared_context();
-        work.check().await?;
-        if !inherit {
+        self.execution = ExecutionContext::from_claim(claim.clone());
+        let inherits_access = self.execution.inherits_agent_access();
+        claim.check().await?;
+        if !inherits_access {
             self.context_manager.restrict_to_materials();
         }
         self.restore_transcript_from_store().await;
         self.refresh_active_llm();
-        work.check().await?;
+        claim.check().await?;
         self.context_manager
-            .ensure_seeded_with_instructions(Some(work.instructions()))
+            .ensure_seeded_with_instructions(Some(claim.instructions()))
             .await?;
         self.context_manager
             .append(&ChatMessage::user(brief.clone()))
@@ -38,7 +38,7 @@ impl AgentLoop {
         let turn_id = request.attempt.turn_id;
         let cancellation = TurnCancellation {
             tokens: TurnTokens {
-                turn: work.cancel.clone(),
+                turn: claim.cancel.clone(),
                 release: CancellationToken::new(),
             },
             observed: OnceLock::new(),
@@ -51,18 +51,18 @@ impl AgentLoop {
                 None,
                 &cancellation,
                 None,
-                inherit.then_some(brief),
+                inherits_access.then_some(brief),
                 TurnInputKind::SuperAgentRun,
                 None,
             )
             .await;
-        let (content, pending) = match result {
+        let (content, memory_input) = match result {
             Ok(Some(answer)) => (answer.content, answer.memory_input),
             Ok(None) => (Vec::new(), None),
-            Err(_) if work.blocked() => (Vec::new(), None),
+            Err(_) if claim.blocked() => (Vec::new(), None),
             Err(error) => return Err(error),
         };
-        let output = work.validate(&content).await?;
+        let output = claim.validate_proposal(&content).await?;
         let mut write = None;
         if let Some(output) = &output {
             let text = match &output.body {
@@ -70,12 +70,12 @@ impl AgentLoop {
                 None => serde_json::to_string(&output.report.outcome)?,
             };
             let answer = vec![ContentBlock::Text(text)];
-            work.check().await?;
+            claim.check().await?;
             self.context_manager
                 .append(&ChatMessage::assistant(answer.clone()))
                 .await?;
             if output.body.is_some() {
-                write = self.memory_write(session, turn_id, &recorder, pending, &answer);
+                write = self.memory_write(session, turn_id, &recorder, memory_input, &answer);
             }
         }
         Ok((

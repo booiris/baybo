@@ -54,11 +54,11 @@ pub struct WorkerConfig {
     pub sessions: Arc<SessionManager>,
     pub owner: String,
     /// Same configured loop factory used for a cold Agent session.
-    pub build: Arc<dyn Fn(&Session) -> AgentLoop + Send + Sync>,
+    pub build_agent_loop: Arc<dyn Fn(&Session) -> AgentLoop + Send + Sync>,
     pub security: Arc<SecurityGateway>,
-    pub recorder: Arc<dyn Fn(&SessionId) -> SpanRecorder + Send + Sync>,
-    pub policy: Arc<dyn Fn(WorkId) -> Grant + Send + Sync>,
-    pub read: MaterialReader,
+    pub build_span_recorder: Arc<dyn Fn(&SessionId) -> SpanRecorder + Send + Sync>,
+    pub current_grant: Arc<dyn Fn(WorkId) -> Grant + Send + Sync>,
+    pub read_material: MaterialReader,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,30 +71,30 @@ pub enum Delivery {
 pub struct Worker {
     config: Arc<WorkerConfig>,
     // Like Chat's completion hook, best-effort and never replayed after a crash.
-    pending_memory: Mutex<HashMap<TurnId, (Arc<WorkClaim>, PendingMemoryWrite)>>,
+    pending_memory_writes: Mutex<HashMap<TurnId, (Arc<WorkClaim>, PendingMemoryWrite)>>,
 }
 
 // Transfer the reservation only after the last root future is dropped.
 // No task may add a new child after its own tracker entry is released.
-struct OwnedTasks {
-    execution: Arc<WorkClaim>,
+struct WorkerTaskGuard {
+    claim: Arc<WorkClaim>,
     reservation: Option<TurnCancellationGuard>,
 }
 
-impl OwnedTasks {
+impl WorkerTaskGuard {
     fn new(
         config: &Arc<WorkerConfig>,
         request: &ExecutionRequest,
         cancel: CancellationToken,
     ) -> Self {
         Self {
-            execution: Arc::new(WorkClaim {
+            claim: Arc::new(WorkClaim {
                 config: config.clone(),
                 request: request.clone(),
                 cancel,
                 tasks: TaskTracker::new(),
-                results: Mutex::default(),
-                remaining: AtomicU32::new(request.call_limit.get()),
+                job_results: Mutex::default(),
+                remaining_calls: AtomicU32::new(request.call_limit.get()),
                 blocked: AtomicBool::new(false),
             }),
             reservation: Some(config.turns.retain_execution(request.attempt.turn_id)),
@@ -102,12 +102,12 @@ impl OwnedTasks {
     }
 }
 
-impl Drop for OwnedTasks {
+impl Drop for WorkerTaskGuard {
     fn drop(&mut self) {
-        let tasks = &self.execution.tasks;
+        let tasks = &self.claim.tasks;
         tasks.close();
         if !tasks.is_empty() {
-            self.execution.cancel.cancel();
+            self.claim.cancel.cancel();
             let tasks = tasks.clone();
             let reservation = self.reservation.take();
             tokio::spawn(async move {
@@ -118,13 +118,13 @@ impl Drop for OwnedTasks {
     }
 }
 
-struct PrivateTranscript {
+struct WorkerTranscript {
     claim: Arc<WorkClaim>,
     session: SessionId,
 }
 
 #[async_trait::async_trait]
-impl SessionTranscript for PrivateTranscript {
+impl SessionTranscript for WorkerTranscript {
     async fn transcript_from(
         &self,
         session_id: &SessionId,
@@ -153,8 +153,8 @@ pub(crate) struct WorkClaim {
     pub request: ExecutionRequest,
     pub cancel: CancellationToken,
     pub tasks: TaskTracker,
-    results: Mutex<Vec<PendingBackgroundResult>>,
-    remaining: AtomicU32,
+    job_results: Mutex<Vec<PendingBackgroundResult>>,
+    remaining_calls: AtomicU32,
     blocked: AtomicBool,
 }
 
@@ -168,7 +168,7 @@ impl WorkClaim {
             return None;
         }
         Some(Arc::new(SessionTranscriptReader::new(
-            Arc::new(PrivateTranscript {
+            Arc::new(WorkerTranscript {
                 claim: self.clone(),
                 session: session.clone(),
             }),
@@ -179,10 +179,10 @@ impl WorkClaim {
     pub fn owns(&self, session: &Session) -> bool {
         session.root_session_id == self.request.session_id
             && session.user.id == self.config.owner
-            && self.matches(&session.trigger)
+            && self.matches_trigger(&session.trigger)
     }
 
-    pub fn matches(&self, trigger: &TriggerSource) -> bool {
+    pub fn matches_trigger(&self, trigger: &TriggerSource) -> bool {
         trigger.work_id() == Some(self.request.work_id)
     }
 
@@ -190,7 +190,7 @@ impl WorkClaim {
         !self.cancel.is_cancelled()
             && baybo_super_agent::authorized(
                 &self.request.grant,
-                &(self.config.policy)(self.request.work_id),
+                &(self.config.current_grant)(self.request.work_id),
                 Utc::now(),
             )
     }
@@ -227,19 +227,19 @@ impl WorkClaim {
         Ok(())
     }
 
-    pub async fn scope<F: Future>(self: &Arc<Self>, future: F) -> F::Output {
-        let execution = self.clone();
+    pub async fn with_call_guard<F: Future>(self: &Arc<Self>, future: F) -> F::Output {
+        let claim = self.clone();
         let guard: LlmCallGuard = Arc::new(move || {
-            if !execution.authorized() {
-                execution.cancel.cancel();
+            if !claim.authorized() {
+                claim.cancel.cancel();
                 return Err(LlmError::GuardRejected("Work revoked".into()));
             }
-            execution
-                .remaining
+            claim
+                .remaining_calls
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .map(|_| ())
                 .map_err(|_| {
-                    execution.block();
+                    claim.block();
                     LlmError::GuardRejected("Work call budget exhausted".into())
                 })
         });
@@ -247,7 +247,7 @@ impl WorkClaim {
     }
 
     async fn while_authorized<F: Future>(self: &Arc<Self>, future: F) -> Result<F::Output> {
-        let body = self.scope(future);
+        let body = self.with_call_guard(future);
         tokio::pin!(body);
         let mut tick = tokio::time::interval(POLICY_POLL);
         loop {
@@ -262,20 +262,20 @@ impl WorkClaim {
 
     pub fn finish_job(&self, result: Option<PendingBackgroundResult>) {
         match result {
-            Some(result) => self.results.lock().push(result),
+            Some(result) => self.job_results.lock().push(result),
             None => self.block(),
         }
     }
 
-    pub async fn drain(&self) -> Result<Vec<ContentBlock>> {
-        if self.tasks.is_empty() && self.results.lock().is_empty() {
+    pub async fn wait_for_job_results(&self) -> Result<Vec<ContentBlock>> {
+        if self.tasks.is_empty() && self.job_results.lock().is_empty() {
             return Ok(Vec::new());
         }
         self.tasks.close();
         self.tasks.wait().await;
         self.tasks.reopen();
         self.check().await?;
-        let results = std::mem::take(&mut *self.results.lock());
+        let results = std::mem::take(&mut *self.job_results.lock());
         let mut blocks = Vec::new();
         for result in results {
             let summary = self
@@ -307,7 +307,10 @@ impl WorkClaim {
         INSTRUCTIONS.replace("{{deliverable}}", deliverable)
     }
 
-    pub async fn validate(&self, content: &[ContentBlock]) -> Result<Option<WorkerOutput>> {
+    pub async fn validate_proposal(
+        &self,
+        content: &[ContentBlock],
+    ) -> Result<Option<WorkerOutput>> {
         self.check().await?;
         if self.blocked() {
             return Ok(Some(WorkerOutput::blocked(&self.request)));
@@ -338,7 +341,7 @@ impl Worker {
     pub fn from_config(config: WorkerConfig) -> Self {
         Self {
             config: Arc::new(config),
-            pending_memory: Mutex::default(),
+            pending_memory_writes: Mutex::default(),
         }
     }
 
@@ -364,23 +367,23 @@ impl Worker {
             );
         }
         let token = CancellationToken::new();
-        // Drop the task owner only after the Turn has classified its exit.
+        // Drop the task guard only after the Turn has classified its exit.
         // Earlier cleanup would turn a provider failure into a cancellation.
-        let mut owned = None;
+        let mut task_guard = None;
         let run = scope::with_turn_id(&self.config.turns, id, token.clone(), spec, |_| async {
-            let execution = &owned
-                .insert(OwnedTasks::new(&self.config, request, token))
-                .execution;
-            let (output, write) = execution
-                .while_authorized(Box::pin(self.execute(execution)))
+            let claim = &task_guard
+                .insert(WorkerTaskGuard::new(&self.config, request, token))
+                .claim;
+            let (output, write) = claim
+                .while_authorized(Box::pin(self.execute(claim)))
                 .await??;
-            Ok((output, write.map(|write| (execution.clone(), write))))
+            Ok((output, write.map(|write| (claim.clone(), write))))
         })
         .await?;
         Ok(match run {
             TurnRun::Executed(pending) => {
                 if let Some(pending) = pending {
-                    self.pending_memory.lock().insert(id, pending);
+                    self.pending_memory_writes.lock().insert(id, pending);
                 }
                 Delivery::Executed
             }
@@ -404,7 +407,7 @@ impl Worker {
         {
             return Ok(None);
         }
-        let current = (self.config.policy)(request.work_id);
+        let current = (self.config.current_grant)(request.work_id);
         let settlement = self
             .config
             .manager
@@ -412,7 +415,7 @@ impl Worker {
             .await?;
         // Only the writer of the winning Work transition may consume the hook.
         if let Settlement::Applied(decision) = settlement {
-            let pending = self.pending_memory.lock().remove(&id);
+            let pending = self.pending_memory_writes.lock().remove(&id);
             if decision == Decision::Completed
                 && let Some((claim, write)) = pending
                 && claim.authorized()
@@ -433,7 +436,7 @@ impl Worker {
             .get(&result)
             .await?
             .ok_or_else(|| anyhow!("worker result missing"))?;
-        let current = (self.config.policy)(id);
+        let current = (self.config.current_grant)(id);
         self.check_owner(&current)?;
         Ok(self
             .config
@@ -457,7 +460,7 @@ impl Worker {
             .cancel_or_create(turn, request.turn_spec(), CancelReason::UserStopped)
             .await?;
         let idle = self.config.turns.wait_until_idle(&turn, timeout).await?;
-        self.pending_memory.lock().remove(&turn);
+        self.pending_memory_writes.lock().remove(&turn);
         self.config
             .manager
             .confirm_exit(id, request.attempt, idle, Utc::now())
@@ -467,15 +470,15 @@ impl Worker {
 
     async fn execute(
         &self,
-        execution: &Arc<WorkClaim>,
+        claim: &Arc<WorkClaim>,
     ) -> Result<(TurnOutput, Option<PendingMemoryWrite>)> {
-        let request = &execution.request;
-        execution.check().await?;
+        let request = &claim.request;
+        claim.check().await?;
         let agent = &request.grant.agent;
         let mut session = self
             .config
             .sessions
-            .worker_root(
+            .get_or_create_worker_root(
                 &request.session_id,
                 request.work_id,
                 &agent.owner,
@@ -483,7 +486,7 @@ impl Worker {
                 agent.profile.clone(),
             )
             .await?;
-        let Some(brief) = self.brief(execution).await? else {
+        let Some(brief) = self.brief(claim).await? else {
             let verification = request
                 .verification
                 .as_ref()
@@ -495,22 +498,22 @@ impl Worker {
                 None,
             ));
         };
-        execution.check().await?;
-        let recorder = (self.config.recorder)(&request.session_id);
+        claim.check().await?;
+        let recorder = (self.config.build_span_recorder)(&request.session_id);
         ensure!(
             recorder.session_id() == &request.session_id,
             "worker trace mismatch"
         );
-        let mut agent = (self.config.build)(&session);
+        let mut agent = (self.config.build_agent_loop)(&session);
         let result =
-            Box::pin(agent.run_worker(&mut session, execution.clone(), Arc::new(recorder), brief))
+            Box::pin(agent.run_worker(&mut session, claim.clone(), Arc::new(recorder), brief))
                 .await?;
-        execution.check().await?;
+        claim.check().await?;
         Ok(result)
     }
 
-    async fn brief(&self, execution: &WorkClaim) -> Result<Option<Vec<ContentBlock>>> {
-        let request = &execution.request;
+    async fn brief(&self, claim: &WorkClaim) -> Result<Option<Vec<ContentBlock>>> {
+        let request = &claim.request;
         let mut messages = Vec::new();
         let answer_seq = request.verification.as_ref().map(|v| v.answer.input_seq);
         let inputs = request
@@ -537,8 +540,8 @@ impl Worker {
                     .map(Material::ProjectSummary),
             );
         for object in materials {
-            execution.check().await?;
-            let raw = (self.config.read)(request.work_id, object.clone()).await;
+            claim.check().await?;
+            let raw = (self.config.read_material)(request.work_id, object.clone()).await;
             if matches!(object, Material::Verification(_))
                 && raw.as_ref().is_none_or(|s| s.trim().is_empty())
             {

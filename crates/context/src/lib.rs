@@ -232,7 +232,7 @@ fn message_carries_audio(msg: &ChatMessage) -> bool {
 /// `ContextManager` shadow them via a token cache is folded into one
 /// owner here, eliminating the drift-detection logic.
 pub struct ContextManager {
-    scoped_only: bool,
+    materials_only: bool,
     pub(crate) tokenizer: Arc<dyn Tokenizer>,
     /// Source of truth for per-session paths: the JSONL transcript the
     /// continuation-summary message points at, the identity files, and the
@@ -515,7 +515,7 @@ impl ContextManager {
             notification_cue: None,
             system_prompt_version: None,
             skills_version: None,
-            scoped_only: false,
+            materials_only: false,
             deferred_tool_notice: (!config.deferred_tool_servers.is_empty()).then(|| {
                 crate::prompts::deferred_tools::render_deferred_tool_reminder(
                     &config.deferred_tool_servers,
@@ -560,7 +560,7 @@ impl ContextManager {
     /// Material-only contexts must stay independent of persona files and
     /// registry updates across both hydration and compaction.
     pub fn restrict_to_materials(&mut self) {
-        self.scoped_only = true;
+        self.materials_only = true;
         self.deferred_tool_notice = None;
         self.skill_registry = Arc::new(SkillRegistry::new());
     }
@@ -759,7 +759,7 @@ impl ContextManager {
     /// the caller decides whether to fall back (seed) or keep the prior row
     /// (reseed).
     async fn try_resolve_system_prompt(&self) -> Option<crate::prompts::soul::AssembledPrompt> {
-        if self.scoped_only {
+        if self.materials_only {
             return None;
         }
         if let Some((registry, profile_name)) = &self.subagent_profile {
@@ -818,7 +818,7 @@ impl ContextManager {
     /// the session's source via [`Self::replace_first_message`] (which
     /// re-totals the budget); on a resolution failure the prior row is kept.
     async fn reseed_system_row(&mut self) {
-        if self.scoped_only || !self.leads_with_system_text() {
+        if self.materials_only || !self.leads_with_system_text() {
             return;
         }
         match self.try_resolve_system_prompt().await {
@@ -883,7 +883,7 @@ impl ContextManager {
     /// [`Self::ensure_seeded`] runs there is no prompt to be stale, and
     /// reporting an entire prompt as a "change" would be nonsense.
     pub async fn reconcile_system_prompt(&mut self) -> Result<()> {
-        if self.scoped_only || !self.leads_with_system_text() {
+        if self.materials_only || !self.leads_with_system_text() {
             return Ok(());
         }
         let version = self.current_system_prompt_version().await;

@@ -220,11 +220,11 @@ The [native Worker](agent.md#native-worker) uses
 Its `turn_spec()` pairs the frozen claim with `SuperAgentWork` and no
 parent. Storage uses `super_agent_run` and the existing typed payload
 codec. The stored input requires the complete Agent binding.
-`Turn::into_public` omits the Agent binding from the frozen request so a
-trace export cannot serve as a dispatch request. Status details, spawned
-child prompts and final results remain available for inspection.
-The scoped Worker resolves
-the deliverable for Home. `retain_execution` keeps the parent registration
+`Turn::with_redacted_agent_grant` omits the Agent binding from the frozen
+request so a trace export cannot serve as a dispatch request. Status
+details, spawned child prompts and final results remain available for
+inspection. The scoped Worker resolves the deliverable for Home.
+`retain_execution` keeps the parent registration
 live until the last owned actor or Job has finished cleanup.
 
 ### Conditional writes and notifications

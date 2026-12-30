@@ -47,8 +47,9 @@ A spawned session's `trigger` is **inherited from the root** session (so a subag
 
 ### Worker sessions
 
-`worker_root` binds the durable session ID, Work, authenticated
-owner, source channel and native profile. Reentry verifies the entire binding.
+`get_or_create_worker_root` binds the durable session ID, Work,
+authenticated owner, source channel and native profile on creation.
+Reentry verifies the entire binding.
 Ordinary get-or-create and `lookup_for_chat` share a check that rejects
 reserved new IDs and persisted Worker triggers regardless of ID prefix.
 An existing ordinary session keeps working even if its ID has the reserved

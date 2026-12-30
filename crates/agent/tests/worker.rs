@@ -219,7 +219,7 @@ impl Fixture {
             sessions: self.sessions.clone(),
             owner: OWNER.into(),
             security: security.clone(),
-            build: Arc::new(move |session| {
+            build_agent_loop: Arc::new(move |session| {
                 AgentLoop::from_config(AgentLoopConfig {
                     llm_pool: models.clone(),
                     initial_llm: None,
@@ -256,14 +256,14 @@ impl Fixture {
                     asks: asks.clone(),
                 })
             }),
-            recorder: Arc::new(move |id| {
+            build_span_recorder: Arc::new(move |id| {
                 SpanRecorder::new(id.clone(), OWNER.into(), trace.clone(), Default::default())
             }),
-            policy: Arc::new(move |_| policy.read().clone()),
-            read,
+            current_grant: Arc::new(move |_| policy.read().clone()),
+            read_material: read,
         };
-        let build = Arc::downgrade(&config.build);
-        let recorder = config.recorder.clone();
+        let build_agent_loop = Arc::downgrade(&config.build_agent_loop);
+        let build_span_recorder = config.build_span_recorder.clone();
         let sessions = self.sessions.clone();
         let turns = self.turns.clone();
         let workspace = Arc::new(self.paths.clone());
@@ -280,10 +280,10 @@ impl Fixture {
             workspace_paths: workspace.clone(),
             actor_spawner: Arc::new(move |session, _, registry, response_tx, actor_token| {
                 let resources = VolatileResources {
-                    agent_loop: build.upgrade().unwrap()(&session),
+                    agent_loop: build_agent_loop.upgrade().unwrap()(&session),
                     response_tx,
                     turn_lifecycle: turns.clone(),
-                    span_recorder: Arc::new(recorder(&session.id)),
+                    span_recorder: Arc::new(build_span_recorder(&session.id)),
                     actor_token,
                     supervisor: registry,
                     session_manager: sessions.clone(),
@@ -679,7 +679,7 @@ async fn need_input_ends_execution_and_material_only_reentry_cannot_run_tools() 
     );
     assert!(
         db.sessions
-            .worker_root(
+            .get_or_create_worker_root(
                 &root.id,
                 WorkId::new(),
                 OWNER,
@@ -1043,14 +1043,14 @@ async fn ordinary_agent_and_unrestricted_worker_read_edit_test_and_revise() {
                 channel: channel.clone(),
             };
             let mut session = db.sessions.create_session(user, channel).await.unwrap();
-            let mut agent = (config.build)(&session);
+            let mut agent = (config.build_agent_loop)(&session);
             let content = vec![ContentBlock::Text(MATERIAL.into())];
             db.sessions
                 .append_session_message(&session.id, &ChatMessage::user(content.clone()))
                 .await
                 .unwrap();
             agent.restore_transcript_from_store().await;
-            let recorder = Arc::new((config.recorder)(&session.id));
+            let recorder = Arc::new((config.build_span_recorder)(&session.id));
             Box::pin(agent.run(
                 &mut session,
                 baybo_turn::TurnInput::UserChat(baybo_turn::ContentInput { content }),
@@ -1698,7 +1698,7 @@ async fn transcript_recovery_read_is_limited_to_the_calling_worker_even_for_the_
     let agent = &req.grant.agent;
     let session = db
         .sessions
-        .worker_root(
+        .get_or_create_worker_root(
             &req.session_id,
             req.work_id,
             OWNER,

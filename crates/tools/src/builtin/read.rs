@@ -8,7 +8,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use super::paths::require_absolute;
 use crate::{
-    ResourceAccess, Tool, ToolConcurrency, ToolContext, ToolError, ToolOutput, VirtualReadAccess,
+    ReadPolicy, ResourceAccess, Tool, ToolConcurrency, ToolContext, ToolError, ToolOutput,
+    VirtualReadAccess,
 };
 
 /// Canonical name of the file-reading builtin. A const so `name()`, the
@@ -183,8 +184,10 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, params: Value, ctx: &ToolContext) -> crate::Result<ToolOutput> {
-        let root = (ctx.read_scope == crate::ReadScope::WorkspaceFiles)
-            .then(|| ctx.workspace_paths.work_dir());
+        let root = match ctx.read_policy {
+            ReadPolicy::Standard => None,
+            ReadPolicy::WorkDirOnly => Some(ctx.workspace_paths.work_dir()),
+        };
         let p: Params =
             serde_json::from_value(params).map_err(|e| ToolError::InvalidParams(e.to_string()))?;
         let offset = p.offset.filter(|offset| *offset > 0);
@@ -518,7 +521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_same_read_adapter_enforces_the_callers_file_scope() {
+    async fn work_dir_only_skips_virtual_reads_and_rejects_paths_outside_work_dir() {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = ctx_with(Arc::new(StubResolver::Content("virtual".into())));
         ctx.workspace_paths = baybo_workspace::WorkspacePaths::new(dir.path().to_owned());
@@ -532,7 +535,7 @@ mod tests {
         };
         assert!(normal.contains("virtual"));
 
-        ctx.read_scope = crate::ReadScope::WorkspaceFiles;
+        ctx.read_policy = ReadPolicy::WorkDirOnly;
         let ToolOutput::Text(scoped) = ReadTool.execute(read, &ctx).await.unwrap() else {
             panic!()
         };

@@ -72,12 +72,13 @@ No scheduler starts it yet. The following operations share one scoped manager
 and the **same** process-wide Turn lifecycle, including the cancellation registry.
 
 1. Assemble `Worker::from_config(WorkerConfig { ... })` with that manager and
-   lifecycle, the session manager, authenticated owner, security gateway,
-   per-session SpanRecorder factory and `build`. This factory constructs a
-   normal cold AgentLoop for the supplied session with its profile pins,
-   live billed model pool, registry, ToolExecutor, memory and workspace. Supply a current
-   grant lookup keyed by Work and an owner-scoped `MaterialReader`. The latter
-   must return text for the exact Work and event or granted run. A missing
+   lifecycle, the session manager, authenticated owner and security gateway.
+   `build_agent_loop` constructs a normal cold AgentLoop for the supplied
+   session with its profile pins, live billed model pool, registry,
+   ToolExecutor, memory and workspace. `build_span_recorder` creates the
+   recorder for that session. `current_grant` resolves live authorization by
+   Work ID. The owner-scoped `read_material` callback must return text for
+   the exact Work and event or granted run. A missing
    object aborts inference. The file-backed tests use a controlled reader.
    Step 07 supplies owner materials. Project routing must resolve the exact
    authorized run before returning a summary.

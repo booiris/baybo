@@ -188,7 +188,7 @@ impl SessionManager {
     }
 
     /// Bind a preallocated Work root or verify its durable identity on reentry.
-    pub async fn worker_root(
+    pub async fn get_or_create_worker_root(
         &self,
         id: &SessionId,
         work_id: baybo_model::WorkId,

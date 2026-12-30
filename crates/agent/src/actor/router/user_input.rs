@@ -742,7 +742,7 @@ mod tests {
         let mut f = fixture(20, LeakDetector::new());
         let sid = incoming("ordinary").message.session_id;
         f.sessions
-            .worker_root(
+            .get_or_create_worker_root(
                 &sid,
                 baybo_model::WorkId::new(),
                 "owner",
@@ -775,7 +775,7 @@ mod tests {
             let sender = input.message.sender.clone();
             if worker {
                 f.sessions
-                    .worker_root(
+                    .get_or_create_worker_root(
                         &sid,
                         baybo_model::WorkId::new(),
                         &sender.id,

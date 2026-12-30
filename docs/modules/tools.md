@@ -414,10 +414,10 @@ another tool named Read cannot grant it scoped access. The executor records
 possible effects before invoking any other adapter and observes a typed
 denial before error sanitization turns it into text.
 
-The native `ReadTool::execute` uses `ToolContext::read_scope`.
-`ReadScope::Session` permits the supplied virtual resolver and ordinary file
-access. `ReadScope::WorkspaceFiles` skips virtual reads and opens regular
-files beneath the work directory using descriptor-relative `openat` and
+The native `ReadTool::execute` uses `ToolContext::read_policy`.
+`ReadPolicy::Standard` consults the configured virtual resolver before
+ordinary file access. `ReadPolicy::WorkDirOnly` skips virtual reads and opens
+only regular files beneath `<workspace>/work/` using descriptor-relative `openat` and
 `NOFOLLOW`. A permission waiver leaves this check in force.
 
 `background::DispatchRecord` can carry the owner's task tracker. It counts

@@ -56,15 +56,15 @@ impl BackgroundJobSink for BackgroundJobManager {
         // them: `adopt` runs inside a tool call the agent loop may drop at any
         // await, and a registered job with no escort would never clear.
         let execution = ExecutionContext::caller();
-        let owner = execution.job_owner();
+        let claim = execution.worker_claim();
         let sessions = self.session_manager.clone();
         execution.spawn(async move {
-            if owner.is_none()
+            if claim.is_none()
                 && let Err(error) = sessions.touch(&job.parent).await
             {
                 warn!(parent_session_id = %job.parent, %error, "background job: failed to touch parent session");
             }
-            escort(sup, job, owner).await;
+            escort(sup, job, claim).await;
         });
     }
 }
@@ -95,7 +95,7 @@ impl BackgroundJobControl for BackgroundJobManager {
 /// shutting down. The entry is cleared only AFTER delivery, so the reaper
 /// cannot tear the parent down between the job ending and its result
 /// reaching the mailbox.
-async fn escort(supervisor: AgentSupervisor, job: DetachedJob, owner: Option<Arc<WorkClaim>>) {
+async fn escort(supervisor: AgentSupervisor, job: DetachedJob, claim: Option<Arc<WorkClaim>>) {
     let shutdown = supervisor.root_token();
     let DetachedJob {
         handle,
@@ -109,7 +109,7 @@ async fn escort(supervisor: AgentSupervisor, job: DetachedJob, owner: Option<Arc
     // pinned against the reaper and listed in `JobList` forever.
     let mut result = std::panic::AssertUnwindSafe(result).catch_unwind();
     let stopped = async {
-        match &owner {
+        match &claim {
             Some(claim) => tokio::select! {
                 _ = claim.cancel.cancelled() => {},
                 _ = shutdown.cancelled() => {},
@@ -128,7 +128,7 @@ async fn escort(supervisor: AgentSupervisor, job: DetachedJob, owner: Option<Arc
     }
     .filter(|_| !shutdown.is_cancelled());
     let active = supervisor.is_background_job_in_flight(&parent, &handle);
-    match owner {
+    match claim {
         Some(claim) => {
             if active {
                 claim.finish_job(outcome.and_then(Result::ok));

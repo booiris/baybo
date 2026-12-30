@@ -661,7 +661,7 @@ impl QueryApi {
             Step::from_row,
         );
         Ok(TurnDetail {
-            turn: turn.into_public(),
+            turn: turn.with_redacted_agent_grant(),
             steps,
         })
     }
@@ -795,7 +795,7 @@ impl QueryApi {
             .list_recoverable()
             .await?
             .into_iter()
-            .map(Turn::into_public)
+            .map(Turn::with_redacted_agent_grant)
             .collect())
     }
 
@@ -1335,7 +1335,7 @@ impl QueryApi {
                 step_blocks.truncate(pos + 1);
             }
             turns.push(ReplayTurn {
-                turn: turn.into_public(),
+                turn: turn.with_redacted_agent_grant(),
                 steps: step_blocks,
             });
             if Some(turn_id) == truncate_after_turn {
@@ -1499,7 +1499,7 @@ impl QueryApi {
             .ok_or_else(|| QueryError::NotFound(format!("turn {turn_id}")))?;
         let step_blocks = self.load_step_tree_for_turn(turn_id).await?;
         Ok(TurnTrace {
-            turn: turn.into_public(),
+            turn: turn.with_redacted_agent_grant(),
             steps: step_blocks,
         })
     }

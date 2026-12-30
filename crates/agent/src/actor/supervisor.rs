@@ -730,7 +730,7 @@ mod tests {
         let id = SessionId::from("legacy-root");
         project_turn_state(&turns, &sessions, &tx, &id).await;
         let root = sessions
-            .worker_root(
+            .get_or_create_worker_root(
                 &id,
                 baybo_model::WorkId::new(),
                 "owner",

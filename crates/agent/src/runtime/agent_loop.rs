@@ -1192,7 +1192,7 @@ impl AgentLoop {
             // compression gate, so the gate charges the reminder's tokens to the
             // budget and the list rides this request's tail. Only fires on
             // iteration 1 and after a checklist mutation; cheap indexed read.
-            if task_reminder_dirty && self.execution.shared_context() {
+            if task_reminder_dirty && self.execution.inherits_agent_access() {
                 self.refresh_task_reminder(session, delta_tx.as_ref(), inject_task_reminder)
                     .await;
                 task_reminder_dirty = false;
@@ -1242,10 +1242,10 @@ impl AgentLoop {
                 }
                 IterationOutcome::Continue { task_mutated } => {
                     // Join this batch before spending the next call on a report.
-                    let results = self.execution.pending_results(&session.id).await?;
-                    if !results.is_empty() {
+                    let job_results = self.execution.wait_for_job_results(&session.id).await?;
+                    if !job_results.is_empty() {
                         self.context_manager
-                            .append(&ChatMessage::agent_context(results))
+                            .append(&ChatMessage::agent_context(job_results))
                             .await?;
                     }
                     // Continue to the next LLM iteration; `run_iteration`
@@ -2775,7 +2775,7 @@ impl AgentLoop {
                 session.state.tool_allowlist.as_deref(),
             )
             .into_iter()
-            .filter(|td| self.execution.offers(&td.name, &self.tool_registry))
+            .filter(|td| self.execution.offers_tool(&td.name, &self.tool_registry))
             .map(|td| ToolDefinitionForLlm {
                 name: td.name,
                 description: td.description,

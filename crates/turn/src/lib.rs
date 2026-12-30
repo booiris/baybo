@@ -236,7 +236,7 @@ pub struct TurnSpec {
 
 impl Turn {
     /// Trace exports retain execution details without carrying a dispatchable claim.
-    pub fn into_public(mut self) -> Self {
+    pub fn with_redacted_agent_grant(mut self) -> Self {
         if let TurnInput::SuperAgentRun(request) = &mut self.input {
             request.grant.agent = baybo_store::work::AgentGrant::redacted();
         }
