@@ -94,7 +94,7 @@ impl TurnSummary {
             session_id: j.session_id.clone(),
             input_kind: j.input_kind(),
             origin: j.origin,
-            status: j.public_status(),
+            status: j.status.clone(),
             created_at: j.created_at,
             started_at: j.started_at,
             ended_at: j.ended_at,
@@ -206,9 +206,6 @@ fn derive_session_kind(session: &Session) -> SessionKind {
 }
 
 fn session_summary_title(session: &Session, turns: &[Turn]) -> Option<String> {
-    if session.trigger.is_worker() {
-        return None;
-    }
     session.title.clone().or_else(|| {
         turns
             .iter()
@@ -625,11 +622,7 @@ impl QueryApi {
     // ── 1. load_session ────────────────────────────────────────
 
     pub async fn load_session(&self, id: &SessionId) -> Result<Option<Session>> {
-        let mut session = self.sessions.get(id).await.map_err(SessionError::from)?;
-        if let Some(s) = &mut session {
-            s.title = session_summary_title(s, &[]);
-        }
-        Ok(session)
+        Ok(self.sessions.get(id).await.map_err(SessionError::from)?)
     }
 
     // ── 2. list_turns ───────────────────────────────────────────
@@ -1011,7 +1004,8 @@ impl QueryApi {
             let needle = text.to_lowercase();
             sessions.retain(|s| {
                 s.id.as_str().to_lowercase().contains(&needle)
-                    || session_summary_title(s, &[])
+                    || s.title
+                        .as_ref()
                         .is_some_and(|title| title.to_lowercase().contains(&needle))
             });
         }
@@ -1119,7 +1113,7 @@ impl QueryApi {
                         title: session_summary_title(&session, &turns),
                         created_at: session.created_at,
                         last_active: session.last_active,
-                        latest_turn_status: latest.map(Turn::public_status),
+                        latest_turn_status: latest.map(|j| j.status.clone()),
                         kind: derive_session_kind(&session),
                         turn_count: turns.len(),
                         span_count,
@@ -1389,16 +1383,8 @@ impl QueryApi {
         let mut summaries = self.list_turns(session_id, TurnFilter::default()).await?;
         summaries.sort_by_key(|t| t.created_at);
 
-        let session = self.load_session(session_id).await?;
         let (session_messages, supersede_watermark): (Vec<SessionMessageRow>, Option<i64>) =
             match since_ordinal {
-                _ if session.as_ref().is_some_and(|s| s.trigger.is_worker())
-                    || summaries
-                        .iter()
-                        .any(|turn| turn.origin == TriggerKind::SuperAgentWork) =>
-                {
-                    (Vec::new(), None)
-                }
                 // The incremental page holds only a suffix, so the watermark
                 // needs its own (indexed MAX) query.
                 Some(since) => {
@@ -1434,7 +1420,7 @@ impl QueryApi {
             };
 
         let turns = self.attach_turn_tokens(session_id, summaries).await;
-        let backend = Self::subagent_backend_of(session);
+        let backend = self.subagent_backend_of(session_id).await;
 
         Ok(TraceOverview {
             session_id: session_id.clone(),
@@ -1485,8 +1471,8 @@ impl QueryApi {
     /// flushed its first step yet", and a running external child renders
     /// as an empty turn. A missing session row or an untagged one
     /// degrades to `None` rather than failing the overview.
-    fn subagent_backend_of(session: Option<Session>) -> SubagentBackendView {
-        let Some(session) = session else {
+    async fn subagent_backend_of(&self, session_id: &SessionId) -> SubagentBackendView {
+        let Ok(Some(session)) = self.sessions.get(session_id).await else {
             return SubagentBackendView::default();
         };
         SubagentBackendView {
@@ -3181,73 +3167,6 @@ mod tests {
         );
         let live = api.list_active_subagents(&parent).await.unwrap();
         assert_eq!(live, vec![active_child]);
-    }
-
-    #[tokio::test]
-    async fn worker_body_is_private_on_every_trace_export() {
-        let store = Arc::new(MemSessionStore::default());
-        let mut session = make_session("worker");
-        session.trigger = TriggerSource::SuperAgentWork {
-            work_id: baybo_model::WorkId::new(),
-        };
-        store.save(&session).await.unwrap();
-        let lifecycle = Arc::new(TurnLifecycle::new(Arc::new(MemoryTurnStore::new())));
-        let turn = lifecycle
-            .start_turn(
-                session.id.clone(),
-                session.trigger.kind(),
-                TurnInput::Compact,
-                None,
-            )
-            .await
-            .unwrap();
-        lifecycle.start(&turn.id).await.unwrap();
-        lifecycle
-            .complete(
-                &turn.id,
-                baybo_turn::TurnOutput::Structured {
-                    value: serde_json::json!({"body":"private"}),
-                },
-            )
-            .await
-            .unwrap();
-        let api = QueryApi::new(
-            store,
-            lifecycle.clone(),
-            Arc::new(MemoryTraceStore::new()),
-            Arc::new(MemoryCostStore::default()),
-        );
-        assert!(
-            api.load_turn(&turn.id)
-                .await
-                .unwrap()
-                .turn
-                .final_result
-                .is_none()
-        );
-        assert!(
-            api.load_turn_trace(&turn.id)
-                .await
-                .unwrap()
-                .turn
-                .final_result
-                .is_none()
-        );
-        assert!(
-            api.replay(&session.id, None).await.unwrap().turns[0]
-                .turn
-                .final_result
-                .is_none()
-        );
-        assert!(
-            lifecycle
-                .get(&turn.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .final_result
-                .is_some()
-        );
     }
 
     #[tokio::test]

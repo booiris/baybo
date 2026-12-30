@@ -29,7 +29,9 @@ impl AgentLoop {
         self.restore_transcript_from_store().await;
         self.refresh_active_llm();
         work.check().await?;
-        self.context_manager.ensure_seeded().await?;
+        self.context_manager
+            .ensure_seeded_with_instructions(Some(work.instructions()))
+            .await?;
         self.context_manager
             .append(&ChatMessage::user(brief.clone()))
             .await?;

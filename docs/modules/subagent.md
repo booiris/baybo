@@ -106,7 +106,6 @@ Reading a child session back — the three GET-only `/v1/chat/subagents` routes,
 the lineage-scoped readability predicate they admit on, and why the child
 transcript needs `seed_as_user` to have a visible task at all — is documented in
 [`../../app/ios/docs/subagents.md`](../../app/ios/docs/subagents.md).
-`resolve_child_session` sets a missing child title from the task summary
-for that surface. A child with a Worker trigger skips this write.
-[Trace queries](query.md#worker-visibility) suppress any existing Worker
-titles and prompt previews.
+`resolve_child_session` sets a missing child title from the task summary.
+[Trace queries](query.md#worker-visibility) can search these titles even
+when the parent is a Worker and Chat excludes its children.

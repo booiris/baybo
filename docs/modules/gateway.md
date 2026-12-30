@@ -346,14 +346,13 @@ it registers.
 ### Gateway DTOs and shared model types
 
 Administrative trace labels include `super_agent_work` and
-`super_agent_run`. Turn DTOs withhold Worker output. Chat attachment and
+`super_agent_run`. Turn DTOs include results and diagnostics for all
+origins. The background jobs dashboard shows command and task summaries
+for every parent. Chat attachment and
 subscription use [`SessionManager::lookup_for_chat`](session.md#worker-sessions)
 before checking the channel. The TurnState projector requires a resolved
 session, so a preallocated Turn with no session row emits no Chat frame.
-Worker roots and their native children remain private, including on push.
-The cross-session `/v1/background-jobs` response includes live Worker job
-handles and kinds with an empty `summary` to keep commands and task
-descriptions private.
+Chat and push exclude Worker roots and their native children.
 The default list, attachment, badge count and both push paths share
 `TriggerSource::is_chat_conversation`. The operator list can additionally
 show private Cron workspaces. Subagent detail, sync and listing go through

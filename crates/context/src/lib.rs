@@ -823,9 +823,10 @@ impl ContextManager {
         }
         match self.try_resolve_system_prompt().await {
             Some(prompt) => {
-                self.replace_first_message(ChatMessage::system(vec![ContentBlock::Text(
-                    prompt.text(),
-                )]));
+                // Only the persona changes. Later blocks hold session instructions.
+                let mut system = self.messages[0].clone();
+                system.content[0] = ContentBlock::Text(prompt.text());
+                self.replace_first_message(system);
                 self.system_prompt_version = Some(self.current_system_prompt_version().await);
             }
             None => {
@@ -1228,11 +1229,24 @@ impl ContextManager {
     }
 
     pub async fn ensure_seeded(&mut self) -> Result<()> {
-        if self
-            .messages
-            .first()
-            .is_some_and(|m| m.role == Role::System)
-        {
+        self.ensure_seeded_with_instructions(None).await
+    }
+
+    /// Keep fixed session instructions beside the persona so compaction,
+    /// token accounting and trace replay all see the same system message.
+    pub async fn ensure_seeded_with_instructions(
+        &mut self,
+        instructions: Option<String>,
+    ) -> Result<()> {
+        let instructions = instructions.map(ContentBlock::Text);
+        if let Some(system) = self.messages.first().filter(|m| m.role == Role::System) {
+            if let Some(block) = instructions
+                && !system.content.contains(&block)
+            {
+                let mut system = system.clone();
+                system.content.push(block);
+                self.replace_first_message(system);
+            }
             return Ok(());
         }
         let resolved = self.try_resolve_system_prompt().await;
@@ -1241,8 +1255,9 @@ impl ContextManager {
             .as_ref()
             .map(|p| p.text())
             .unwrap_or_else(|| crate::prompts::soul::FALLBACK_SYSTEM_PROMPT.to_string());
-        self.append(&ChatMessage::system(vec![ContentBlock::Text(prompt)]))
-            .await?;
+        let mut content = vec![ContentBlock::Text(prompt)];
+        content.extend(instructions);
+        self.append(&ChatMessage::system(content)).await?;
         // Record the version ONLY for a row that really is the assembly of
         // those sources. Stamping it on the fallback would claim the one-liner
         // matches a healthy `SOUL.md` and mute the reconciler for the life of
@@ -6342,6 +6357,37 @@ mod tests {
         assert_eq!(ctx.message_count(), 1);
         ctx.ensure_seeded().await.unwrap();
         assert_eq!(ctx.message_count(), 1, "re-seeding is a no-op");
+    }
+
+    #[tokio::test]
+    async fn session_instructions_survive_compaction_and_cold_reentry_once() {
+        let mut ctx = make_ctx(2, 100_000, 0.75);
+        let instructions = "respond with a structured report";
+        ctx.ensure_seeded_with_instructions(Some(instructions.into()))
+            .await
+            .unwrap();
+        for i in 0..12 {
+            ctx.append(&make_msg(Role::User, &bulky(&format!("m{i}"))))
+                .await
+                .unwrap();
+        }
+        let outcome = ctx
+            .force_compress("test-model", Vec::new(), ok_summary_chat)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, CompressionOutcome::Compressed));
+        let mut restored = make_ctx(2, 100_000, 0.75);
+        restored.restore_messages(ctx.messages().to_vec());
+        assert_eq!(
+            restored.messages()[0].content[1],
+            ContentBlock::Text(instructions.into())
+        );
+        restored
+            .ensure_seeded_with_instructions(Some(instructions.into()))
+            .await
+            .unwrap();
+        assert_eq!(restored.messages()[0], ctx.messages()[0]);
+        assert_eq!(restored.messages()[0].content.len(), 2);
     }
 
     #[tokio::test]

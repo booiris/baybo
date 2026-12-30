@@ -21,10 +21,7 @@ pub(super) async fn run_actor(
     let response_tx = actor.volatile.response_tx.clone();
     let supervisor = actor.volatile.supervisor.clone();
     let result = tokio::spawn(async move {
-        if let Err(error) = execution
-            .admit_actor(&actor.durable.session, &mut actor.volatile.span_recorder)
-            .await
-        {
+        if let Err(error) = execution.admit_actor(&actor.durable.session).await {
             warn!(%error, "actor admission denied");
             return;
         }

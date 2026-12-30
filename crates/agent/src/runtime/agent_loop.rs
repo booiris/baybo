@@ -1869,12 +1869,9 @@ impl AgentLoop {
         // original unmerged transcript so each logical entry — reminder,
         // user prompt, assistant turn — stays separately inspectable.
         // Merging is a transport concern, not a storage one.
-        let mut messages = self.context_manager.messages_for_llm();
-        self.execution
-            .prepare_request(&session.id, &mut messages)
-            .await?;
+        self.execution.check().await?;
         let request = ChatRequest {
-            messages,
+            messages: self.context_manager.messages_for_llm(),
             temperature: None,
             tools: tool_defs,
             reasoning_effort: self.initial_effort.clone(),
@@ -2040,7 +2037,7 @@ impl AgentLoop {
                             cached_input_tokens: partial_usage.cached_input_tokens,
                             cache_creation_input_tokens: partial_usage.cache_creation_input_tokens,
                         };
-                        (finalize, Err(self.execution.model_error(e)))
+                        (finalize, Err(anyhow::Error::new(e)))
                     }
                 };
 

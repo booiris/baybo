@@ -17,7 +17,7 @@ use baybo_context::prompts::soul::PromptShape;
 use baybo_context::{ContextManager, ContextManagerConfig, HeuristicTokenizer};
 use baybo_cost::{CostManager, cost_hooks};
 use baybo_human_ask::{AskCore, AskQueues, HumanAskManager, HumanAskManagerConfig, PolicyDenyGate};
-use baybo_llm::{BillableLlm, LlmResponse, ToolCallInfo, test_support::StubLlm};
+use baybo_llm::{BillableLlm, LlmCompletion, LlmResponse, ToolCallInfo, test_support::StubLlm};
 use baybo_model::event_log::{EventFact, EventScope};
 use baybo_model::{
     ChatMessage, ContentBlock, EventId, IssueEventId, IssueId, IssueRunId, LlmEntryName, ProjectId,
@@ -31,7 +31,7 @@ use baybo_tools::{
     ChannelGates, ToolRegistry,
     builtin::{DefaultToolsConfig, LivePermissionMode, PermissionMode},
 };
-use baybo_trace::SpanRecorder;
+use baybo_trace::{SpanKind, SpanRecorder};
 use baybo_turn::{TurnError, TurnIdle, TurnInputKind, TurnOutput, TurnStatus};
 use baybo_workspace::WorkspacePaths;
 use chrono::Utc;
@@ -136,7 +136,7 @@ impl Fixture {
         let policy = self.policy.clone();
         let trace = self.store.trace.clone();
         let security = Arc::new(SecurityGateway::new(
-            Arc::new(LeakDetector::new()),
+            Arc::new(LeakDetector::with_default_rules()),
             Arc::new(SecretVault::new(
                 EncryptionKey::new(vec![1; 32]).unwrap(),
                 Arc::new(MemorySecretStore::new()),
@@ -382,6 +382,47 @@ fn reply(value: serde_json::Value) -> LlmResponse {
 }
 
 #[tokio::test]
+async fn large_material_uses_the_configured_agent_context_window() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    db.authorize(WorkAccess::Inherit);
+    db.policy.write().project_run = None;
+    let mut info = db.stub.model_info().clone();
+    info.context_window = 128_000;
+    let model = Arc::new(StubLlm::new().with_model_info(info));
+    *db.models.write() = pool(&model, &db.cost);
+    let worker = db.worker_with(Arc::new(|_, _| {
+        Box::pin(async { Some(format!("{}end of document", "review notes\n".repeat(6000))) })
+    }));
+    let req = db.claim().await;
+    model.push_response(reply(ready()));
+    worker.deliver(&req).await.unwrap();
+    let calls = model.captured_requests();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        serde_json::to_string(&calls[0].messages)
+            .unwrap()
+            .contains("end of document")
+    );
+}
+
+#[tokio::test]
+async fn worker_trace_keeps_model_output_with_ordinary_secret_masking() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let req = db.claim().await;
+    let example = "AKIAIOSFODNN7EXAMPLE";
+    db.stub.push_response(reply(
+        json!({"outcome":"Ready","body":format!("example key {example}")}),
+    ));
+    db.worker().deliver(&req).await.unwrap();
+    let replay = db.query().replay(&req.session_id, None).await.unwrap();
+    let exported = serde_json::to_string(&replay.turns).unwrap();
+    assert!(exported.contains("example key [{REDACTED_SECRET_"));
+    assert!(!exported.contains(example));
+}
+
+#[tokio::test]
 async fn one_billed_call_then_reconcile_from_the_same_turn_after_restart() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
@@ -420,16 +461,33 @@ async fn one_billed_call_then_reconcile_from_the_same_turn_after_restart() {
             .unwrap();
         assert_eq!(cost.record_count, 1);
         assert_eq!(cost.total_cost_usd, baybo_model::MicroUsd::ZERO);
-        let spans = db
-            .store
-            .trace
-            .list_spans_by_turn(&req.attempt.turn_id)
+        let api = db.query();
+        let trace = api.load_turn_trace(&req.attempt.turn_id).await.unwrap();
+        let span = &trace.steps[0].spans[0];
+        let SpanKind::LlmCall {
+            result: Some(result),
+            ..
+        } = &span.kind
+        else {
+            panic!("expected a completed model call");
+        };
+        assert_eq!(result.output_content, ready().to_string());
+        assert_eq!(result.thinking.as_deref(), Some("private thinking"));
+        let input = api
+            .load_span_input(&req.session_id, &span.id)
             .await
             .unwrap();
-        assert_eq!(spans.len(), 1);
-        for sensitive in [MATERIAL, PRIVATE, "private thinking"] {
-            assert!(!spans[0].data.contains(sensitive));
-        }
+        assert_eq!(input.messages[0], calls[0].messages[0]);
+        assert!(
+            serde_json::to_string(&input.messages)
+                .unwrap()
+                .contains(MATERIAL)
+        );
+        assert!(
+            input.tools.is_empty(),
+            "MaterialsOnly still limits the call"
+        );
+        assert!(trace.turn.final_result.is_some());
         assert!(worker.result(req.work_id).await.is_err());
         req
     };
@@ -446,8 +504,10 @@ async fn one_billed_call_then_reconcile_from_the_same_turn_after_restart() {
     assert_eq!(value["report"]["work_id"], json!(req.work_id));
     assert_eq!(value["report"]["attempt"], json!(req.attempt));
     assert_eq!(value["report"]["grant_revision"], json!(req.grant.revision));
-    let public = turn.into_public();
-    assert!(public.final_result.is_none());
+    let public = db.query().load_turn(&turn.id).await.unwrap().turn;
+    assert!(
+        matches!(&public.final_result, Some(TurnOutput::Structured { value: stored }) if stored == value)
+    );
     let json = serde_json::to_value(&public.input).unwrap();
     assert!(json["grant"].get("agent").is_none());
     assert!(!public.matches_spec(&req.turn_spec()));
@@ -504,10 +564,8 @@ async fn stop_fences_late_delivery_and_keeps_the_slot_while_a_scope_is_live() {
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0].id, req.attempt.turn_id);
     assert!(!visible[0].matches_spec(&req.turn_spec()));
-    assert!(
-        matches!(&visible[0].status, TurnStatus::Stuck(reason) if !reason.reason.contains(PRIVATE))
-    );
     let original = db.turns.list_recoverable().await.unwrap();
+    assert_eq!(visible[0].status, original[0].status);
     assert!(original[0].matches_spec(&req.turn_spec()));
     assert!(matches!(&original[0].status, TurnStatus::Stuck(reason) if reason.reason == PRIVATE));
     db.authorize(WorkAccess::Deny);
@@ -977,7 +1035,7 @@ async fn ordinary_agent_and_unrestricted_worker_read_edit_test_and_revise() {
         );
         db.stub.push_response(reply(ready()));
         let config = db.config(Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })));
-        if ordinary {
+        let session_id = if ordinary {
             let channel = baybo_model::ChannelType::tui();
             let user = baybo_model::User {
                 id: OWNER.into(),
@@ -1009,6 +1067,7 @@ async fn ordinary_agent_and_unrestricted_worker_read_edit_test_and_revise() {
             ))
             .await
             .unwrap();
+            session.id
         } else {
             let worker = Worker::from_config(config);
             worker.deliver(&req).await.unwrap();
@@ -1018,7 +1077,33 @@ async fn ordinary_agent_and_unrestricted_worker_read_edit_test_and_revise() {
                 Some(Settlement::Applied(Decision::Completed))
             );
             assert_eq!(worker.result(req.work_id).await.unwrap(), PRIVATE);
-        }
+            req.session_id.clone()
+        };
+        let api = db.query();
+        let replay = api.replay(&session_id, None).await.unwrap();
+        let spans: Vec<_> = replay.turns[0]
+            .steps
+            .iter()
+            .flat_map(|s| &s.spans)
+            .collect();
+        let first = spans[0];
+        let input = api.load_span_input(&session_id, &first.id).await.unwrap();
+        assert!(input.tools.iter().any(|t| t.name == "Bash"));
+        assert!(
+            serde_json::to_string(&input.messages)
+                .unwrap()
+                .contains(MATERIAL)
+        );
+        assert!(
+            spans.iter().any(|s| matches!(
+                &s.kind,
+                SpanKind::ToolCall { begin, result: Some(result) }
+                    if begin.tool_name == "Read" && begin.params["file_path"] == json!(path)
+                        && begin.triggered_by.is_some() && result.success
+                        && serde_json::to_string(&result.output).unwrap().contains("initial")
+            )),
+            "ordinary={ordinary}"
+        );
         assert_eq!(
             std::fs::read_to_string(&tested).unwrap(),
             "intermediate\n",
@@ -1196,7 +1281,7 @@ async fn failed_turn_reopens_for_verification_after_write_but_retries_after_nati
                     .unwrap()
                     .unwrap()
                     .status,
-                baybo_turn::TurnStatus::Failed(_)
+                TurnStatus::Failed(reason) if reason.reason.contains("interrupted")
             ),
             "cleanup must preserve the provider failure"
         );
@@ -1318,7 +1403,7 @@ async fn stop_and_revocation_reap_a_detached_command_before_releasing_the_slot()
             let dashboard = supervisor.list_all_in_flight_background();
             assert_eq!(dashboard.len(), 1);
             assert_eq!(dashboard[0].1.handle, own[0].handle);
-            assert!(dashboard[0].1.task_summary.is_empty());
+            assert_eq!(dashboard[0].1.task_summary, command);
             if revoke {
                 db.policy.write().revision += 1;
             } else {
@@ -1517,6 +1602,20 @@ async fn cold_reentry_restores_only_this_works_compacted_history_and_rechecks_po
     db.stub.push_response(reply(ready()));
     worker.deliver(&next).await.unwrap();
     let requests = db.stub.captured_requests();
+    let replay = db.query().replay(&next.session_id, None).await.unwrap();
+    let resumed = replay.turns.last().unwrap();
+    let span = &resumed.steps[0].spans[0];
+    let input = db
+        .query()
+        .load_span_input(&next.session_id, &span.id)
+        .await
+        .unwrap();
+    assert_eq!(input.messages[0], requests[0].messages[0]);
+    assert!(
+        serde_json::to_string(&input.messages[0])
+            .unwrap()
+            .contains("a private draft")
+    );
     assert!(
         serde_json::to_string(&requests[0].messages)
             .unwrap()
@@ -1629,12 +1728,16 @@ async fn transcript_recovery_read_is_limited_to_the_calling_worker_even_for_the_
             .await
             .unwrap();
     }
-    // The transcript may already exist when there is no Turn to infer privacy from.
+    // Trace inspection is independent of the model's virtual Read permissions.
     let api = db.query();
-    for since in [None, Some(0)] {
+    for since in [None, Some(-1)] {
         let overview = api.load_trace_overview(&session.id, since).await.unwrap();
         assert!(overview.turns.is_empty());
-        assert!(overview.session_messages.is_empty());
+        assert_eq!(overview.session_messages.len(), 1);
+        assert_eq!(
+            overview.session_messages[0].message.content,
+            vec![ContentBlock::Text("compacted-private-note".into())]
+        );
         assert!(overview.supersede_watermark.is_none());
     }
     let ordinary = api.load_trace_overview(&home.id, None).await.unwrap();
@@ -1745,7 +1848,7 @@ async fn another_principal_cannot_consume_the_claim_or_retrieve_the_product() {
 }
 
 #[tokio::test]
-async fn worker_child_failure_keeps_provider_details_out_of_trace() {
+async fn worker_child_failure_is_visible_in_trace_and_session_summaries() {
     let dir = tempdir().unwrap();
     let db = Fixture::open(&dir.path().join("db")).await;
     db.authorize(WorkAccess::Inherit);
@@ -1797,12 +1900,12 @@ async fn worker_child_failure_keeps_provider_details_out_of_trace() {
         let TurnStatus::Failed(reason) = status else {
             panic!()
         };
-        assert!(!reason.reason.contains(PRIVATE), "{reason:?}");
+        assert!(reason.reason.contains(PRIVATE), "{reason:?}");
     }
 }
 
 #[tokio::test]
-async fn worker_child_titles_and_prompts_are_private_in_trace_search() {
+async fn worker_child_has_a_searchable_title_and_a_replayable_trace() {
     let dir = tempdir().unwrap();
     let db = Fixture::open(&dir.path().join("db")).await;
     db.authorize(WorkAccess::Inherit);
@@ -1839,36 +1942,24 @@ async fn worker_child_titles_and_prompts_are_private_in_trace_search() {
         .unwrap();
     let session = api.load_session(&child.session_id).await.unwrap().unwrap();
     assert!(session.trigger.is_worker());
-    assert!(child.title.is_none());
-    assert!(session.title.is_none());
+    assert_eq!(child.title.as_deref(), Some(description));
+    assert_eq!(session.title, child.title);
+    let replay = api.replay(&child.session_id, None).await.unwrap();
+    let turn = &replay.turns[0];
     assert!(
-        db.sessions
-            .get(&child.session_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .title
-            .is_none()
+        matches!(&turn.turn.input, baybo_turn::TurnInput::Spawned(input)
+        if input.initial_prompt == [ContentBlock::Text(prompt.into())])
     );
-
-    // A pre-existing title must not leak through search or direct lookup either.
-    db.sessions
-        .set_title_if_absent(&child.session_id, description)
-        .await
-        .unwrap();
     assert!(
-        api.load_session(&child.session_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .title
-            .is_none()
+        turn.steps
+            .iter()
+            .flat_map(|step| &step.spans)
+            .any(|span| matches!(
+                &span.kind, SpanKind::LlmCall { result: Some(result), .. }
+                    if result.output_content.contains("child-evidence")
+            ))
     );
-    for (needle, count) in [
-        (description, 0),
-        (prompt, 0),
-        (child.session_id.as_str(), 1),
-    ] {
+    for needle in [description, child.session_id.as_str()] {
         let hits = api
             .list_session_summaries(
                 baybo_query::SessionSummaryFilter {
@@ -1882,8 +1973,8 @@ async fn worker_child_titles_and_prompts_are_private_in_trace_search() {
             )
             .await
             .unwrap();
-        assert_eq!(hits.items.len(), count);
-        assert!(hits.items.iter().all(|item| item.title.is_none()));
+        assert_eq!(hits.items.len(), 1);
+        assert_eq!(hits.items[0].title, child.title);
     }
 }
 

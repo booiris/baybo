@@ -437,18 +437,16 @@ impl ActorSubagentSpawner {
                     child.id,
                 )));
             }
-            if !child.trigger.is_worker() {
-                // The row already exists and save() deliberately preserves its title.
-                match self
-                    .session_manager
-                    .set_title_if_absent(&child.id, &request.task_summary)
-                    .await
-                {
-                    Ok(true) => child.title = Some(request.task_summary.clone()),
-                    Ok(false) => {}
-                    Err(error) => {
-                        warn!(session_id = %child.id, %error, "failed to stamp subagent task title")
-                    }
+            // The row already exists and save() deliberately preserves its title.
+            match self
+                .session_manager
+                .set_title_if_absent(&child.id, &request.task_summary)
+                .await
+            {
+                Ok(true) => child.title = Some(request.task_summary.clone()),
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(session_id = %child.id, %error, "failed to stamp subagent task title")
                 }
             }
             Ok(child)

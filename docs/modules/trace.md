@@ -243,14 +243,12 @@ process is still alive, `TurnRecovery::on_actor_panic` performs the same repair
 for all non-terminal turns in the panicked session, using the actor task's crash time
 as the close time.
 
-### Private Worker traces
+### Worker traces
 
-`SpanRecorder::metadata_only` keeps the session, Turn, timing, lifecycle,
-tool identity and token usage. It clears input and output references,
-arguments, reasoning and raw failures before persistence and broadcast.
-It skips tool-set persistence and span events. The [Worker](agent.md#native-worker)
-and its native children use this mode. The private structured product stays
-on the authoritative Turn.
+The [Worker](agent.md#native-worker) and its native children use the same
+`SpanRecorder`, event stream and secret masking as other Agent sessions.
+[Trace queries](query.md#worker-visibility) can inspect intermediate work,
+including attempts that never deliver a result to Home.
 
 ## Constraints
 

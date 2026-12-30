@@ -314,7 +314,7 @@ the execution scope may still be unwinding and Work may need further action.
 
 **Concurrent additions.** Fix `through_seq` at claim. Check later input and
 the active attempt together at settlement. If “Remove client names” is queued
-but unconsumed when B finishes, keep the draft private, continue work and
+but unconsumed when B finishes, withhold the draft from Home, continue work and
 deliver the revision. Check the version again before publication. Unrouted
 free text cannot recall a delivered result. Show “Follow-up received” and
 “Applied” separately. Use a stop action targeting the item for immediate
@@ -338,7 +338,11 @@ as independent root sessions. Bind native identity through
 [`AgentProfile`](../modules/agent-profiles.md) and retain model selection rules.
 Business IDs connect Work to Home. Each keeps separate Trace and context and
 uses [Session](../modules/session.md) for single-Actor writes, cold recovery
-and compaction. Keep Workers out of ordinary chat lists. Reject ordinary Chat
+and compaction. Workers and their children use the ordinary Agent's
+[Trace](../modules/trace.md#worker-traces) recording, secret masking and
+replay. An operator can inspect drafts, failed attempts and tool calls
+before settlement. Only the winning result is eligible for Home delivery.
+Keep Workers out of ordinary chat lists. Reject ordinary Chat
 writes to both session types. Prevent slash commands, model changes and direct
 session attachment from bypassing dispatch. `hidden` controls display only.
 

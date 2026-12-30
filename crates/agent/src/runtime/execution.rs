@@ -2,12 +2,9 @@
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
-use baybo_model::{
-    ChatMessage, ContentBlock, Role, Session, SessionId, SubagentBackend, TriggerSource,
-};
+use baybo_model::{ContentBlock, Session, SessionId, SubagentBackend, TriggerSource};
 use baybo_super_agent::WorkAccess;
 use baybo_tools::{ApprovalDecision, ReadScope, Tool, ToolContext, ToolError};
-use baybo_trace::SpanRecorder;
 use baybo_turn::TurnInput;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -77,17 +74,9 @@ impl ExecutionContext {
         self.owns(session) && (self.claim.is_none() || session.lineage.is_some())
     }
 
-    pub(crate) async fn admit_actor(
-        &self,
-        session: &Session,
-        recorder: &mut Arc<SpanRecorder>,
-    ) -> Result<()> {
+    pub(crate) async fn admit_actor(&self, session: &Session) -> Result<()> {
         ensure!(self.owns_actor(session), "actor execution scope mismatch");
-        if let Some(owner) = &self.claim {
-            owner.check().await?;
-            *recorder = Arc::new(recorder.metadata_only());
-        }
-        Ok(())
+        self.check().await
     }
 
     pub(super) fn admit_turn(&self, session: &Session, input: &TurnInput) -> Result<()> {
@@ -122,16 +111,6 @@ impl ExecutionContext {
 
     pub(super) fn cancel_token(&self) -> Option<CancellationToken> {
         self.claim.as_ref().map(|owner| owner.cancel.clone())
-    }
-
-    pub(super) fn model_error(&self, error: baybo_llm::LlmError) -> anyhow::Error {
-        let error = anyhow::Error::new(error);
-        if self.claim.is_some() {
-            // Retain the typed cause for retry classification without quoting it in logs or Turns.
-            error.context("private model request failed")
-        } else {
-            error
-        }
     }
 
     pub(super) async fn check(&self) -> Result<()> {
@@ -251,23 +230,6 @@ impl ExecutionContext {
         self.claim
             .as_deref()
             .filter(|owner| owner.request.session_id == *session)
-    }
-
-    pub(super) async fn prepare_request(
-        &self,
-        session: &SessionId,
-        messages: &mut Vec<ChatMessage>,
-    ) -> Result<()> {
-        self.check().await?;
-        if let Some(owner) = self.root(session) {
-            let instructions = ContentBlock::Text(owner.instructions());
-            if let Some(system) = messages.first_mut().filter(|m| m.role == Role::System) {
-                system.content.push(instructions);
-            } else {
-                messages.insert(0, ChatMessage::system(vec![instructions]));
-            }
-        }
-        Ok(())
     }
 
     pub(super) async fn pending_results(&self, session: &SessionId) -> Result<Vec<ContentBlock>> {

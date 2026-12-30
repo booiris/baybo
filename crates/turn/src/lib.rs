@@ -235,35 +235,10 @@ pub struct TurnSpec {
 }
 
 impl Turn {
-    fn is_worker(&self) -> bool {
-        self.origin == TriggerKind::SuperAgentWork
-            || self.input_kind() == TurnInputKind::SuperAgentRun
-    }
-
-    /// A provider error may quote a private prompt, including on a spawned Turn.
-    pub fn public_status(&self) -> TurnStatus {
-        match &self.status {
-            TurnStatus::Failed(_) if self.is_worker() => TurnStatus::Failed(TurnReason {
-                reason: "Worker execution failed".into(),
-            }),
-            TurnStatus::Stuck(_) if self.is_worker() => TurnStatus::Stuck(TurnReason {
-                reason: "Worker execution stalled".into(),
-            }),
-            status => status.clone(),
-        }
-    }
-
+    /// Trace exports retain execution details without carrying a dispatchable claim.
     pub fn into_public(mut self) -> Self {
-        if self.is_worker() {
-            self.status = self.public_status();
-            self.final_result = None;
-            match &mut self.input {
-                TurnInput::Spawned(child) => child.initial_prompt.clear(),
-                TurnInput::SuperAgentRun(request) => {
-                    request.grant.agent = baybo_store::work::AgentGrant::redacted()
-                }
-                _ => {}
-            }
+        if let TurnInput::SuperAgentRun(request) = &mut self.input {
+            request.grant.agent = baybo_store::work::AgentGrant::redacted();
         }
         self
     }
@@ -529,24 +504,6 @@ mod tests {
             content: vec![ContentBlock::Text("ok".into())],
             ordinal: None,
         }
-    }
-
-    #[test]
-    fn public_turns_keep_status_but_hide_worker_diagnostics() {
-        let check = |turn: &Turn| {
-            assert_eq!(turn.clone().into_public().status, turn.status);
-            let mut worker = turn.clone();
-            worker.origin = TriggerKind::SuperAgentWork;
-            let visible = worker.into_public().status;
-            assert_eq!(visible.kind(), turn.status.kind());
-            assert_ne!(visible, turn.status);
-        };
-        let mut turn = fresh_turn();
-        turn.start().unwrap();
-        turn.stuck("provider detail").unwrap();
-        check(&turn);
-        turn.fail("provider detail").unwrap();
-        check(&turn);
     }
 
     // -- TurnStatusKind state machine --

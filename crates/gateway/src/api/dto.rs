@@ -681,7 +681,6 @@ pub struct Turn {
 
 impl From<baybo_turn::Turn> for Turn {
     fn from(v: baybo_turn::Turn) -> Self {
-        let v = v.into_public();
         Self {
             id: v.id.to_string(),
             session_id: v.session_id.to_string(),

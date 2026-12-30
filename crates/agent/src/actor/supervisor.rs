@@ -34,8 +34,6 @@ pub struct InFlightJob {
     /// detached `Bash` command.
     pub kind: String,
     pub task_summary: String,
-    /// Keep command lines and task descriptions in the parent's own JobList.
-    pub private_summary: bool,
     /// The session the job itself runs in, when it has one (a subagent's
     /// child), so `/stop` can stamp that session's turn as user-stopped.
     pub session: Option<SessionId>,
@@ -290,13 +288,7 @@ impl AgentSupervisor {
                 parent
                     .value()
                     .values()
-                    .map(move |info| {
-                        let mut job = info.clone();
-                        if job.private_summary {
-                            job.task_summary.clear();
-                        }
-                        (parent_id.clone(), job)
-                    })
+                    .map(move |info| (parent_id.clone(), info.clone()))
                     .collect::<Vec<_>>()
             })
             .collect()
@@ -1189,7 +1181,6 @@ mod tests {
                 handle: "bg-c1".into(),
                 kind: "explorer".to_string(),
                 task_summary: "find X".to_string(),
-                private_summary: false,
                 session: Some(c1.clone()),
                 cancel_token: CancellationToken::new(),
             },
@@ -1200,7 +1191,6 @@ mod tests {
                 handle: "bg-c2".into(),
                 kind: "planner".to_string(),
                 task_summary: "draft Y".to_string(),
-                private_summary: false,
                 session: Some(c2.clone()),
                 cancel_token: CancellationToken::new(),
             },
@@ -1237,7 +1227,6 @@ mod tests {
                 handle: "bg-c1".into(),
                 kind: "explorer".to_string(),
                 task_summary: "find X".to_string(),
-                private_summary: false,
                 session: Some(c1.clone()),
                 cancel_token: tok1.clone(),
             },
@@ -1248,7 +1237,6 @@ mod tests {
                 handle: "bg-c2".into(),
                 kind: "planner".to_string(),
                 task_summary: "draft Y".to_string(),
-                private_summary: false,
                 session: Some(c2.clone()),
                 cancel_token: CancellationToken::new(),
             },
@@ -1297,7 +1285,6 @@ mod tests {
                 handle: "bg-handle-1".into(),
                 kind: "explorer".to_string(),
                 task_summary: "find X".to_string(),
-                private_summary: false,
                 session: Some(child.clone()),
                 cancel_token: tok.clone(),
             },
@@ -1325,7 +1312,6 @@ mod tests {
                 handle: "bg-1".into(),
                 kind: "explorer".to_string(),
                 task_summary: "a".to_string(),
-                private_summary: false,
                 session: Some(SessionId::from("c1").clone()),
                 cancel_token: CancellationToken::new(),
             },
@@ -1336,7 +1322,6 @@ mod tests {
                 handle: "bg-2".into(),
                 kind: "planner".to_string(),
                 task_summary: "b".to_string(),
-                private_summary: false,
                 session: Some(SessionId::from("c2").clone()),
                 cancel_token: CancellationToken::new(),
             },
@@ -1347,14 +1332,12 @@ mod tests {
                 handle: "bg-3".into(),
                 kind: "reviewer".to_string(),
                 task_summary: "c".to_string(),
-                private_summary: false,
                 session: Some(SessionId::from("c3").clone()),
                 cancel_token: CancellationToken::new(),
             },
         );
         let all = sup.list_all_in_flight_background();
         assert_eq!(all.len(), 3, "collects across both parents");
-        assert!(all.iter().all(|(_, job)| !job.task_summary.is_empty()));
         let mut handles: Vec<_> = all.iter().map(|(_, info)| info.handle.clone()).collect();
         handles.sort();
         assert_eq!(handles, vec!["bg-1", "bg-2", "bg-3"]);
@@ -1397,7 +1380,6 @@ mod tests {
                 handle: "bg-child".into(),
                 kind: "explorer".to_string(),
                 task_summary: "task".to_string(),
-                private_summary: false,
                 session: Some(child.clone()),
                 cancel_token: CancellationToken::new(),
             },

@@ -51,14 +51,13 @@ The trace-browser listing must scale with page size, not total history. Everythi
 ### Worker visibility
 
 Worker sessions appear as `super_agent_work` in administrative traces.
-The root and its descendants remain addressable by session ID. Their trigger
-excludes stored titles from direct lookup, listing and search, including
-titles saved by older builds. Untitled entries never fall back to a prompt.
+Root and child sessions use ordinary title lookup and search, full and
+incremental message history, status details and replay. Trace can show
+an attempt's result before Work settlement. The root Turn's input carries
+event references. Its resolved brief is in the session message log.
 Turn detail, turn trace, replay (including CLI export) and the recoverable
-Turn list use `Turn::into_public`. Summaries and details use
-`Turn::public_status` to hide failure and stall text for the whole Work tree.
-Startup recovery reads the original requests from `TurnLifecycle` directly.
-The overview omits Worker transcript rows even before the first Turn exists.
+Turn list use `Turn::into_public` to omit the Agent authorization binding.
+Startup recovery reads the original request from `TurnLifecycle` directly.
 
 ### Trace trees assemble from batched reads
 

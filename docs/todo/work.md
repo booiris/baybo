@@ -245,8 +245,9 @@ declaring success. A broken report does not justify repeating a write.
 **When a follow-up races completion.** B claims through input 4. The user adds
 input 5, “Remove client names.” The version changes. On a failed conditional
 update, reread the item and check the active attempt. If it still matches,
-settle through 4, keep the draft private and queue input 5. Settle and release
-capacity exactly once. If stopping committed first, follow the stop protocol.
+settle through 4 and queue input 5. Keep the draft in Trace and withhold
+it from Home and automatic memory writes. Settle and release capacity
+exactly once. If stopping committed first, follow the stop protocol.
 If completion committed first, new input requires explicit continuation.
 Unrouted free text cannot prevent an earlier result from reaching the user.
 

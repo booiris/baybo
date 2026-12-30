@@ -130,14 +130,15 @@ granted project run. `Blocked` may identify a missing input. Unknown
 fields, including model-supplied IDs or revisions, invalidate the proposal.
 
 `WorkerOutput::from_proposal` binds the admitted claim and requested
-deliverable. `TurnOutput::Structured.value` stores the private `WorkerOutput`.
+deliverable. `TurnOutput::Structured.value` stores the attempt's `WorkerOutput`.
 Its `report` is a strict version 1 `WorkerReport` and its sibling `body` contains
 nonblank sanitized text exclusively for Ready. The attempted Work, session,
 range, grant revision, result Turn and requested type must agree. A malformed
 final proposal leaves a null structured value and settles as InvalidReport.
 A denied operation produces a trusted Blocked outcome. A follow-up can
-supersede a valid result before settlement. Keep the Turn and the Work's
-transcript private. Business events carry only
+supersede a valid result before settlement. [Administrative traces](query.md#worker-visibility)
+show each attempt, including superseded drafts. Home must obtain the
+winning result through `Worker::result`. Business events carry only
 references. See the [restart and isolation tests](../../crates/agent/tests/worker.rs).
 
 ## Decisions and recovery

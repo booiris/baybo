@@ -153,14 +153,16 @@ touching either or writing control events. For a running Work,
 records `Stopping` before cancellation and waits for confirmed exit before
 releasing the execution slot.
 
-The bounded brief contains verification evidence first, then the goal,
-ordered inputs and any granted project summary. Read the verification
-answer once even if it also belongs to the batch. Restore the Work's own
-history and read tracker for each new claim. Add the requested deliverable
-and [proposal format](super-agent.md#native-execution-and-step-06-handoff)
-to each root model request so compaction cannot remove them. The runtime
-binds identifiers from the claim. Only a validated, sanitized final answer or
-typed question goes into the private transcript. NeedInput ends this Turn.
+The brief contains verification evidence first, then the goal, ordered
+inputs and any granted project summary. Read the verification answer once
+even if it also belongs to the batch. The Agent's context window and
+compaction policy apply to the brief. Restore the Work's own history and
+read tracker for each new claim. Seed the requested deliverable and
+[proposal format](super-agent.md#native-execution-and-step-06-handoff)
+in the root system message so trace replay and the model see the same
+instructions across compaction. The runtime binds identifiers from the
+claim. The final assistant row contains the validated, sanitized answer
+or typed outcome. NeedInput ends this Turn.
 Home delivery, titles, push and progress narration stay separate.
 
 The execution scope carries the frozen authority, live policy lookup,
@@ -172,10 +174,10 @@ The immutable input batch stays in memory through these checks. Revocation inter
 ongoing work. The additional LLM guard follows the bound client into tool
 tasks. Native children enter the same scope. Every provider call still
 passes the ordinary CostManager gate, including retries and compression.
-Trace keeps timing, identifiers and usage while omitting prompts, arguments,
-results, reasoning and raw failure details. The loop keeps the typed model
-error for retry decisions and uses a generic message for logs and Turn
-failures, including those of native children.
+The root and its native children use the ordinary [Trace](trace.md)
+recorder, including model inputs, outputs, tool calls, errors and usage.
+Operators can inspect attempts before settlement. Home delivery and
+automatic memory writes still require a winning result.
 
 - **Inherit** uses the supplied Agent's registry, skills, memory, channel,
   approval policy and sandbox. Only a winning settlement can send the
@@ -319,7 +321,7 @@ Cron jobs flow through the Actor model and observability chain: `CronScheduler` 
 
 ### Background jobs
 
-`Session::can_host_background_jobs` determines whether the session can host detached `Bash` commands and subagents. The supervisor keeps Worker command lines and task descriptions available to the parent's `JobList` and clears them in the cross-session dashboard snapshot. How the result returns depends on the parent.
+`Session::can_host_background_jobs` determines whether the session can host detached `Bash` commands and subagents. How the result returns depends on the parent.
 
 - A [Worker root](#native-worker) can start jobs when Work permissions allow. The Worker reviews results in its current Turn before reporting.
 - A top-level `TriggerSource::User` session receives results through its actor in a notification turn.

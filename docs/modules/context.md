@@ -125,6 +125,10 @@ bound to their own session. With a material or read-only ceiling,
 skill listings and deferred notices across seeding, hot reload and
 compaction. The Agent controls memory hooks and tool access separately.
 An unrestricted Work retains normal profile and memory behavior.
+`ensure_seeded_with_instructions` stores the root's fixed report instructions
+in the leading system row. Refreshing the persona after compaction replaces
+the first block and keeps these instructions. A restored row that already
+contains the instructions needs no change.
 `PromptShape::Worker` keeps the Chat persona and omits the Chat instruction
 to yield for a later notification Turn. [Worker jobs](agent.md#native-worker)
 return results before the next inference in the current Turn.

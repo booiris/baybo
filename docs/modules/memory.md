@@ -147,7 +147,7 @@ side effect.
    tool boundary is recalled against too, and folded into the turn's input.
 3. **Automatic write.** `memory_write` prepares a deferred `MemoryWrite`
    step for a final answer. Chat spawns it after successful Turn completion.
-   A Worker keeps the validated body private until Work settlement.
+   A Worker defers the memory write until Work settlement.
    Only the winner that commits Done may invoke `on_turn_complete`.
    A superseding input, stop or failed settlement leaves the draft out of
    shared memory. Recovery never repeats an automatic write. Explicit memory
