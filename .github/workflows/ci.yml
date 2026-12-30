@@ -89,8 +89,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The repo's .cargo/config.toml pins sccache as the rustc wrapper; stock
-  # GitHub runners don't have it, and the toolchain action handles caching.
+  # Stock runners lack the local compiler wrapper. The toolchain action caches target/.
   RUSTC_WRAPPER: ""
   # Also clears the `[target.x86_64-unknown-linux-gnu] rustflags` array in
   # .cargo/config.toml, because an empty-but-SET RUSTFLAGS still shadows it —

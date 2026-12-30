@@ -38,7 +38,7 @@ RUN --mount=type=cache,id=baybo-cargo-registry,target=/usr/local/cargo/registry 
     --mount=type=cache,id=baybo-target,target=/src/target \
     --mount=type=cache,id=baybo-pnpm-store,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile \
-    && BAYBO_REQUIRE_SIDECARS=1 cargo build --release --locked -p baybo \
+    && RUSTC_WRAPPER="" BAYBO_REQUIRE_SIDECARS=1 cargo build --release --locked -p baybo \
     && install -D -m 0755 target/release/baybo /out/baybo
 
 FROM node:${NODE_VERSION}-bookworm-slim AS runtime

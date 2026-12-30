@@ -2,10 +2,9 @@
 # The direct-carrier NAT matrix: real C, A and P processes, each in its own
 # network namespace behind a NAT profile (docs/modules/mobile/direct-carriers.md
 # § Testing). Builds the three binaries with `test-support`, then runs the
-# `#[ignore]`d test as root. Only the finished test binary runs as root: cargo
-# under sudo gets root's rustup and the repo's sccache `rustc-wrapper`, not this
-# shell's toolchain or a CI override of it. Needs `ip`, `iptables`, `ip6tables`,
-# `tc` (with `sch_netem` for the loss cell) and `sqlite3`.
+# `#[ignore]`d test as root. Keep Cargo outside sudo so the build uses this
+# shell's toolchain and compiler wrapper settings. Needs `ip`, `iptables`,
+# `ip6tables`, `tc` (with `sch_netem` for the loss cell) and `sqlite3`.
 #
 #   scripts/netns-matrix.sh                         # every cell, 5 runs each
 #   NETNS_CELLS="cone/cone open/symmetric" NETNS_RUNS=1 NETNS_IDLE_SECS=40 \
