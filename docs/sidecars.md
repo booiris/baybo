@@ -7,7 +7,14 @@ In-tree sidecars under `sidecars/channel/*` and `sidecars/tool/*` ship inside th
 
 Every sidecar self-declares an `baybo.domain` in its `package.json` (`channel`, `tool`, …). Domain identifies the family; the per-package name identifies an individual sidecar inside it. Constants live in `baybo_gateway::sidecar::domains`. **Build-time enforcement**: a missing or invalid domain (must match `[a-z0-9_]+`) is a hard `cargo build` error — new sidecars can't silently default into the wrong family.
 
-Adding a new sidecar:
+### Reusing builds across worktrees
+
+Cargo watches the channel and tool directories recursively so adding or removing a package triggers discovery. This includes the launchers under each package's `node_modules/.bin`. The workspace `.npmrc` sets `extend-node-path=false` so pnpm keeps absolute checkout paths out of those launchers. The build script fingerprints that setting and runs `pnpm install` again when it changes.
+
+The sidecar bundle cache tracks package sources, bundler configuration, static assets and the workspace lockfile. Generated `dist/`, installed dependencies and tests stay out of that fingerprint. The build script copies the compressed files from the shared bundle cache into Cargo's `OUT_DIR` and lists them in a stable order. Both generated Rust tables use filenames relative to their own directory, including when `CARGO_TARGET_DIR` is outside the checkout.
+
+### Adding a new sidecar
+
 1. Pick a directory (`sidecars/channel/<name>/` or `sidecars/tool/<name>/`) — the `sidecars/*/*` glob in `pnpm-workspace.yaml` picks it up automatically.
 2. `package.json` declares `"baybo": { "domain": "channel" | "tool" | ..., "kind": "mcp_server"? }`.
 3. For a new family, add a `domains::YOUR_DOMAIN` constant in `crates/gateway/src/sidecar/assets.rs` and iterate it from whichever supervisor / route / CLI dispatches that family.

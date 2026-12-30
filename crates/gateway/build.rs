@@ -4,7 +4,7 @@
 //! Three pipelines share this file. The first prepares the TS toolchain;
 //! the other two consume it:
 //!
-//! * **pnpm install** — fingerprints `pnpm-lock.yaml`, the root
+//! * **pnpm install** — fingerprints `.npmrc`, `pnpm-lock.yaml`, the root
 //!   `package.json`/`pnpm-workspace.yaml`, and every workspace
 //!   `package.json` under `app/web/`, `sidecars/sdk/*`,
 //!   `sidecars/channel/*`, and `sidecars/tool/*`. When the fingerprint
@@ -51,6 +51,9 @@ use std::process::Command;
 
 use sha2::Digest;
 
+const SIDECAR_POOLS: [&str; 2] = ["sidecars/channel", "sidecars/tool"];
+const CHANNEL_SDK_DIR: &str = "sidecars/sdk/channel-ts";
+
 fn main() {
     let manifest = PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo"),
@@ -77,7 +80,7 @@ fn main() {
 
 /// Sync the workspace's `node_modules` to `pnpm-lock.yaml` before
 /// either the WebUI or sidecar pipelines invoke pnpm scripts. The
-/// fingerprint covers the lockfile, the root `package.json` (whose
+/// fingerprint covers the pnpm settings, lockfile, root `package.json` (whose
 /// `pnpm.overrides` change install output), `pnpm-workspace.yaml`,
 /// and every workspace `package.json` under `app/web/`,
 /// `sidecars/sdk/*`, `sidecars/channel/*`, and `sidecars/tool/*`.
@@ -131,28 +134,28 @@ fn pnpm_install_fingerprint(ws_root: &Path) -> Result<String, String> {
     }
     let mut hasher = Sha256::new();
     for path in &inputs {
-        hash_path_state(&mut hasher, ws_root, path)?;
+        hash_path_state_filtered(&mut hasher, ws_root, path, &|_| false)?;
     }
     Ok(hex_short(&hasher.finalize(), 64))
 }
 
+fn pnpm_workspace_inputs(ws_root: &Path) -> Vec<PathBuf> {
+    [
+        ".npmrc",
+        "package.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+    ]
+    .map(|name| ws_root.join(name))
+    .into()
+}
+
 fn pnpm_install_inputs(ws_root: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![
-        ws_root.join("pnpm-lock.yaml"),
-        ws_root.join("pnpm-workspace.yaml"),
-        ws_root.join("package.json"),
-        ws_root.join("app/web/package.json"),
-    ];
-    for dir_root in ["sidecars/sdk", "sidecars/channel", "sidecars/tool"] {
-        let root = ws_root.join(dir_root);
-        let Ok(reader) = fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in reader.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                paths.push(p.join("package.json"));
-            }
+    let mut paths = pnpm_workspace_inputs(ws_root);
+    paths.push(ws_root.join("app/web/package.json"));
+    for pool in SIDECAR_POOLS.into_iter().chain(["sidecars/sdk"]) {
+        for dir in list_sidecar_dirs(&ws_root.join(pool)) {
+            paths.push(dir.join("package.json"));
         }
     }
     paths.sort();
@@ -246,11 +249,11 @@ fn embed_webui(ws_root: &Path) {
     writeln!(out, "pub(super) const ASSETS: &[WebAsset] = &[").expect("write array open");
     for (idx, (rel, abs)) in files.iter().enumerate() {
         let mime = mime_for(rel);
-        let zst_path = out_dir.join(web_asset_zst_name(idx, rel));
-        compress_file(abs, &zst_path).expect("compress web asset");
+        let zst_name = web_asset_zst_name(idx, rel);
+        compress_file(abs, &out_dir.join(&zst_name)).unwrap_or_else(|e| panic!("{e}"));
         writeln!(
             out,
-            "    WebAsset {{ path: {rel:?}, mime: {mime:?}, content_zst: include_bytes!({zst_path:?}) }},",
+            "    WebAsset {{ path: {rel:?}, mime: {mime:?}, content_zst: include_bytes!({zst_name:?}) }},",
         )
         .expect("write asset");
     }
@@ -311,9 +314,7 @@ fn web_asset_zst_name(index: usize, rel: &str) -> String {
 fn webui_source_fingerprint(ws_root: &Path, web_root: &Path) -> Result<String, String> {
     let input_roots = webui_input_roots(ws_root, web_root);
     for path in &input_roots {
-        emit_rerun_if_changed_filtered(path, &|candidate| {
-            is_webui_generated_source(web_root, candidate)
-        });
+        emit_rerun_if_changed(path);
     }
 
     use sha2::{Digest, Sha256};
@@ -327,9 +328,8 @@ fn webui_source_fingerprint(ws_root: &Path, web_root: &Path) -> Result<String, S
 }
 
 fn webui_input_roots(ws_root: &Path, web_root: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![
-        ws_root.join("pnpm-lock.yaml"),
-        ws_root.join("pnpm-workspace.yaml"),
+    let mut paths = pnpm_workspace_inputs(ws_root);
+    paths.extend([
         ws_root.join("docs/openapi.json"),
         web_root.join("index.html"),
         web_root.join("package.json"),
@@ -339,7 +339,7 @@ fn webui_input_roots(ws_root: &Path, web_root: &Path) -> Vec<PathBuf> {
         web_root.join("vite.config.ts"),
         web_root.join("src"),
         web_root.join("public"),
-    ];
+    ]);
     paths.sort();
     paths.dedup();
     paths
@@ -401,19 +401,11 @@ fn build_webui(ws_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn emit_rerun_if_changed_filtered<F>(path: &Path, skip: &F)
-where
-    F: Fn(&Path) -> bool,
-{
-    if !path.exists() || skip(path) {
-        return;
-    }
-    println!("cargo:rerun-if-changed={}", path.display());
-    if !path.is_dir() {
-        return;
-    }
-    for entry in list_dir_entries(path) {
-        emit_rerun_if_changed_filtered(&entry, skip);
+fn emit_rerun_if_changed(path: &Path) {
+    // Cargo watches directories recursively. Listing every child also makes
+    // compiler caches read the same files once per watched ancestor.
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 }
 
@@ -478,7 +470,7 @@ fn list_dir_entries(dir: &Path) -> Vec<PathBuf> {
 /// output is cached for unchanged sidecar inputs and the binary ships
 /// to every user, paying the build-time cost is the right tradeoff.
 const ZSTD_LEVEL: i32 = 19;
-const SIDECAR_CACHE_SCHEMA_VERSION: &str = "6";
+const SIDECAR_CACHE_SCHEMA_VERSION: &str = "7";
 
 /// The pnpm package that channel sidecars import (`@baybo/channel-sdk`).
 /// Sidecar `bundle` scripts shell out to `bun build`, which resolves
@@ -544,10 +536,12 @@ fn embed_sidecars(ws_root: &Path) {
     // organisation. Adding a new domain pool is one line here. The
     // shared `@baybo/channel-sdk` library lives at `sidecars/sdk/` and
     // is deliberately NOT scanned — it has no `baybo.domain`.
-    let mut sidecar_dirs: Vec<PathBuf> = Vec::new();
-    sidecar_dirs.extend(list_sidecar_dirs(&ws_root.join("sidecars/channel")));
-    sidecar_dirs.extend(list_sidecar_dirs(&ws_root.join("sidecars/tool")));
-    sidecar_dirs.sort();
+    let mut sidecar_dirs = Vec::new();
+    for pool in SIDECAR_POOLS {
+        let root = ws_root.join(pool);
+        emit_rerun_if_changed(&root);
+        sidecar_dirs.extend(list_sidecar_dirs(&root));
+    }
     if let Some(dup) = first_duplicate_dir_name(&sidecar_dirs) {
         let msg = format!(
             "duplicate sidecar directory name `{dup}` across sidecar source dirs; \
@@ -737,6 +731,9 @@ fn embed_sidecars(ws_root: &Path) {
         });
     }
 
+    // Match the name order used by load_sidecar_cache.
+    emitted.sort_by(|a, b| a.name.cmp(&b.name));
+
     // Only cache when *every* sidecar bundled + emitted cleanly. A
     // partial-success cache poisons subsequent builds: the input
     // fingerprint matches but the cached manifest is missing whichever
@@ -814,118 +811,27 @@ fn first_duplicate_dir_name(dirs: &[PathBuf]) -> Option<String> {
 }
 
 fn sidecar_input_fingerprint(ws_root: &Path, sidecar_dirs: &[PathBuf]) -> Result<String, String> {
-    let input_roots = sidecar_input_roots(ws_root, sidecar_dirs);
-    println!(
-        "cargo:rerun-if-changed={}",
-        ws_root.join("sidecars/channel").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        ws_root.join("sidecars/tool").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        ws_root.join("sidecars/sdk/channel-ts").display()
-    );
-    for dir in sidecar_dirs {
-        println!("cargo:rerun-if-changed={}", dir.display());
-    }
-    for path in &input_roots {
-        emit_rerun_if_changed(path);
-    }
-
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(SIDECAR_CACHE_SCHEMA_VERSION.as_bytes());
     hasher.update([0]);
-    for path in &input_roots {
-        hash_path_state(&mut hasher, ws_root, path)?;
+    for path in pnpm_workspace_inputs(ws_root) {
+        hash_path_state_filtered(&mut hasher, ws_root, &path, &|_| false)?;
+    }
+    let sdk = ws_root.join(CHANNEL_SDK_DIR);
+    emit_rerun_if_changed(&sdk);
+    for package in sidecar_dirs.iter().chain([&sdk]) {
+        // Include bundler config and static auxiliary assets. The lockfile
+        // covers installed dependencies, and bundling itself writes dist/.
+        hash_path_state_filtered(&mut hasher, ws_root, package, &|path| {
+            path.parent() == Some(package)
+                && matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("node_modules" | "dist" | "test")
+                )
+        })?;
     }
     Ok(hex_short(&hasher.finalize(), 64))
-}
-
-fn sidecar_input_roots(ws_root: &Path, sidecar_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut paths = vec![
-        ws_root.join("pnpm-lock.yaml"),
-        ws_root.join("pnpm-workspace.yaml"),
-        // Fingerprint the SDK *source*, not the compiled `dist/`. The
-        // build script compiles `dist/` on the cache-miss path, so
-        // including `dist/` here would mean the fingerprint changes
-        // every time we (re)build the SDK, and the cache could never
-        // be reused on the next cargo invocation.
-        ws_root.join("sidecars/sdk/channel-ts/src"),
-        ws_root.join("sidecars/sdk/channel-ts/package.json"),
-        ws_root.join("sidecars/sdk/channel-ts/tsconfig.json"),
-    ];
-    for dir in sidecar_dirs {
-        paths.push(dir.join("src"));
-        paths.push(dir.join("package.json"));
-        paths.push(dir.join("tsconfig.json"));
-    }
-    paths.sort();
-    paths.dedup();
-    paths
-}
-
-fn emit_rerun_if_changed(path: &Path) {
-    if !path.exists() {
-        return;
-    }
-    println!("cargo:rerun-if-changed={}", path.display());
-    if !path.is_dir() {
-        return;
-    }
-    let mut files = Vec::new();
-    collect_files(path, &mut files);
-    for file in files {
-        println!("cargo:rerun-if-changed={}", file.display());
-    }
-}
-
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(reader) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in reader.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
-    out.sort();
-}
-
-fn hash_path_state(hasher: &mut sha2::Sha256, ws_root: &Path, path: &Path) -> Result<(), String> {
-    let rel = path
-        .strip_prefix(ws_root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    hasher.update(rel.as_bytes());
-    hasher.update([0]);
-    if !path.exists() {
-        hasher.update(b"missing");
-        hasher.update([0]);
-        return Ok(());
-    }
-    if path.is_dir() {
-        hasher.update(b"dir");
-        hasher.update([0]);
-        let mut files = Vec::new();
-        collect_files(path, &mut files);
-        for file in files {
-            hash_path_state(hasher, ws_root, &file)?;
-        }
-        return Ok(());
-    }
-    hasher.update(b"file");
-    hasher.update([0]);
-    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    hasher.update(&bytes);
-    hasher.update([0]);
-    Ok(())
 }
 
 /// Read both the npm package name and the Baybo `domain` field from
@@ -1100,6 +1006,7 @@ fn sidecar_aux_assets(dir: &Path) -> Result<Vec<AuxAsset>, String> {
             });
         }
     }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
 
@@ -1193,16 +1100,34 @@ fn hex_short(bytes: &[u8], len: usize) -> String {
 }
 
 fn emit_sidecar_assets(generated: &Path, sidecars: &[EmittedSidecar]) {
-    let mut out = fs::File::create(generated).expect("create sidecar_assets.rs");
-    writeln!(out, "// @generated by build.rs — do not edit.").unwrap();
+    if let Err(error) = write_sidecar_assets(generated, sidecars) {
+        panic!("write {}: {error}", generated.display());
+    }
+}
+
+// Keep the generated module self-contained even when CARGO_TARGET_DIR
+// places OUT_DIR on a different filesystem from the shared sidecar cache.
+fn stage_sidecar_asset<'a>(
+    generated: &Path,
+    src: &'a Path,
+) -> std::io::Result<&'a std::ffi::OsStr> {
+    let name = src
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("missing sidecar filename"))?;
+    fs::copy(src, generated.with_file_name(name))?;
+    Ok(name)
+}
+
+fn write_sidecar_assets(generated: &Path, sidecars: &[EmittedSidecar]) -> std::io::Result<()> {
+    let mut out = fs::File::create(generated)?;
+    writeln!(out, "// @generated by build.rs — do not edit.")?;
     writeln!(
         out,
         "pub(crate) struct SidecarAuxAsset {{ \
          pub name: &'static str, \
          pub content_zst: &'static [u8] \
          }}",
-    )
-    .unwrap();
+    )?;
     writeln!(
         out,
         "pub(crate) struct SidecarAsset {{ \
@@ -1212,27 +1137,26 @@ fn emit_sidecar_assets(generated: &Path, sidecars: &[EmittedSidecar]) {
          pub content_hash: &'static str, \
          pub aux_assets: &'static [SidecarAuxAsset] \
          }}",
-    )
-    .unwrap();
-    writeln!(out, "pub(crate) const SIDECARS: &[SidecarAsset] = &[").unwrap();
+    )?;
+    writeln!(out, "pub(crate) const SIDECARS: &[SidecarAsset] = &[")?;
     for sidecar in sidecars {
+        let bundle = stage_sidecar_asset(generated, &sidecar.bundle_zst)?;
         writeln!(
             out,
-            "    SidecarAsset {{ name: {:?}, domain: {:?}, bundle_zst: include_bytes!({:?}), content_hash: {:?}, aux_assets: &[",
-            sidecar.name, sidecar.domain, sidecar.bundle_zst, sidecar.content_hash,
-        )
-        .unwrap();
+            "    SidecarAsset {{ name: {:?}, domain: {:?}, bundle_zst: include_bytes!({bundle:?}), content_hash: {:?}, aux_assets: &[",
+            sidecar.name, sidecar.domain, sidecar.content_hash,
+        )?;
         for aux in &sidecar.aux_assets {
+            let asset = stage_sidecar_asset(generated, &aux.zst_path)?;
             writeln!(
                 out,
-                "        SidecarAuxAsset {{ name: {:?}, content_zst: include_bytes!({:?}) }},",
-                aux.name, aux.zst_path,
-            )
-            .unwrap();
+                "        SidecarAuxAsset {{ name: {:?}, content_zst: include_bytes!({asset:?}) }},",
+                aux.name,
+            )?;
         }
-        writeln!(out, "    ] }},").unwrap();
+        writeln!(out, "    ] }},")?;
     }
-    writeln!(out, "];").unwrap();
+    writeln!(out, "];")
 }
 
 fn write_empty_sidecar_assets(generated: &Path) {
