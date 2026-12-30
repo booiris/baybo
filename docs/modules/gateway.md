@@ -351,6 +351,9 @@ subscription use [`SessionManager::lookup_for_chat`](session.md#worker-sessions)
 before checking the channel. The TurnState projector requires a resolved
 session, so a preallocated Turn with no session row emits no Chat frame.
 Worker roots and their native children remain private, including on push.
+The cross-session `/v1/background-jobs` response includes live Worker job
+handles and kinds with an empty `summary` to keep commands and task
+descriptions private.
 The default list, attachment, badge count and both push paths share
 `TriggerSource::is_chat_conversation`. The operator list can additionally
 show private Cron workspaces. Subagent detail, sync and listing go through

@@ -32,7 +32,7 @@ use baybo_tools::{
     builtin::{DefaultToolsConfig, LivePermissionMode, PermissionMode},
 };
 use baybo_trace::SpanRecorder;
-use baybo_turn::{TurnError, TurnIdle, TurnInputKind, TurnOutput};
+use baybo_turn::{TurnError, TurnIdle, TurnInputKind, TurnOutput, TurnStatus};
 use baybo_workspace::WorkspacePaths;
 use chrono::Utc;
 use parking_lot::RwLock;
@@ -117,14 +117,22 @@ impl Fixture {
     }
 
     fn config(&self, read: MaterialReader) -> WorkerConfig {
-        self.config_with_tools(read, |_| {})
+        self.config_with_tools(read, |_| {}).0
+    }
+
+    fn query(&self) -> baybo_query::QueryApi {
+        baybo_query::QueryApi::without_costs(
+            self.store.session.clone(),
+            self.turns.clone(),
+            self.store.trace.clone(),
+        )
     }
 
     fn config_with_tools(
         &self,
         read: MaterialReader,
         configure: impl FnOnce(&mut ToolRegistry),
-    ) -> WorkerConfig {
+    ) -> (WorkerConfig, AgentSupervisor) {
         let policy = self.policy.clone();
         let trace = self.store.trace.clone();
         let security = Arc::new(SecurityGateway::new(
@@ -260,6 +268,7 @@ impl Fixture {
         let turns = self.turns.clone();
         let workspace = Arc::new(self.paths.clone());
         let ledger = baybo_cron::CronDeliveryLedger::new(self.store.cron.clone());
+        let actors = supervisor.clone();
         let children = ActorSubagentSpawner::from_config(SubagentSpawnerConfig {
             session_manager: sessions.clone(),
             dispatch_limiter: limiter,
@@ -282,11 +291,11 @@ impl Fixture {
                     workspace: workspace.clone(),
                 };
                 let actor = AgentActor::from_parts(DurableActorState::new(session), resources);
-                supervisor.spawn_actor(actor, 16)
+                actors.spawn_actor(actor, 16)
             }),
         });
         assert!(slot.set(Arc::new(children)).is_ok());
-        config
+        (config, supervisor)
     }
 
     fn worker_with(&self, read: MaterialReader) -> Worker {
@@ -489,6 +498,19 @@ async fn stop_fences_late_delivery_and_keeps_the_slot_while_a_scope_is_live() {
         panic!()
     };
     assert_eq!(worker.deliver(&req).await.unwrap(), Delivery::Active);
+    db.turns.stuck(&req.attempt.turn_id, PRIVATE).await.unwrap();
+    let api = db.query();
+    let visible = api.find_recoverable_turns().await.unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, req.attempt.turn_id);
+    assert!(!visible[0].matches_spec(&req.turn_spec()));
+    assert!(
+        matches!(&visible[0].status, TurnStatus::Stuck(reason) if !reason.reason.contains(PRIVATE))
+    );
+    let original = db.turns.list_recoverable().await.unwrap();
+    assert!(original[0].matches_spec(&req.turn_spec()));
+    assert!(matches!(&original[0].status, TurnStatus::Stuck(reason) if reason.reason == PRIVATE));
+    db.authorize(WorkAccess::Deny);
     assert_eq!(
         worker
             .stop(req.work_id, Duration::from_millis(10))
@@ -1095,10 +1117,11 @@ async fn replacing_read_by_name_does_not_grant_the_adapter_scoped_access() {
     let replacement = Arc::new(baybo_tools::test_support::RecordingTool::new(
         baybo_tools::READ_TOOL_NAME,
     ));
-    let worker = Worker::from_config(db.config_with_tools(
+    let (config, _) = db.config_with_tools(
         Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })),
         |registry| registry.register(replacement.clone(), replacement.manifest()),
-    ));
+    );
+    let worker = Worker::from_config(config);
     for access in [WorkAccess::ReadOnly, WorkAccess::Inherit] {
         db.authorize(access);
         let req = db.claim().await;
@@ -1266,10 +1289,15 @@ async fn stop_and_revocation_reap_a_detached_command_before_releasing_the_slot()
         let dir = tempdir().unwrap();
         let db = Fixture::open(&dir.path().join("db")).await;
         db.authorize(WorkAccess::Inherit);
-        let worker = db.worker();
+        let (config, supervisor) = db.config_with_tools(
+            Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })),
+            |_| {},
+        );
+        let worker = Worker::from_config(config);
         let req = db.claim().await;
         let pid_file = db.paths.work_dir().join("pid");
-        db.tool("Bash",json!({"command":format!("echo $$ > '{}'; exec sleep 30",pid_file.display()),"timeout_ms":40}));
+        let command = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        db.tool("Bash", json!({"command":command, "timeout_ms":40}));
         db.stub.push_response(reply(ready()));
         let stop = async {
             while !pid_file.exists()
@@ -1284,6 +1312,13 @@ async fn stop_and_revocation_reap_a_detached_command_before_releasing_the_slot()
             {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            let own = supervisor.list_in_flight_background(&req.session_id);
+            assert_eq!(own.len(), 1);
+            assert_eq!(own[0].task_summary, command);
+            let dashboard = supervisor.list_all_in_flight_background();
+            assert_eq!(dashboard.len(), 1);
+            assert_eq!(dashboard[0].1.handle, own[0].handle);
+            assert!(dashboard[0].1.task_summary.is_empty());
             if revoke {
                 db.policy.write().revision += 1;
             } else {
@@ -1595,11 +1630,7 @@ async fn transcript_recovery_read_is_limited_to_the_calling_worker_even_for_the_
             .unwrap();
     }
     // The transcript may already exist when there is no Turn to infer privacy from.
-    let api = baybo_query::QueryApi::without_costs(
-        db.store.session.clone(),
-        db.turns.clone(),
-        db.store.trace.clone(),
-    );
+    let api = db.query();
     for since in [None, Some(0)] {
         let overview = api.load_trace_overview(&session.id, since).await.unwrap();
         assert!(overview.turns.is_empty());
@@ -1698,6 +1729,8 @@ async fn another_principal_cannot_consume_the_claim_or_retrieve_the_product() {
     config.owner = "someone-else".into();
     let other = Worker::from_config(config);
     assert!(other.deliver(&req).await.is_err());
+    assert!(other.stop(req.work_id, WAIT).await.is_err());
+    assert_eq!(db.manager.running_request(req.work_id).await.unwrap(), req);
     assert!(db.turns.get(&req.attempt.turn_id).await.unwrap().is_none());
     let worker = db.worker();
     db.stub.push_response(reply(ready()));
@@ -1709,6 +1742,63 @@ async fn another_principal_cannot_consume_the_claim_or_retrieve_the_product() {
     );
     assert!(other.result(req.work_id).await.is_err());
     assert_eq!(worker.result(req.work_id).await.unwrap(), PRIVATE);
+}
+
+#[tokio::test]
+async fn worker_child_failure_keeps_provider_details_out_of_trace() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    db.authorize(WorkAccess::Inherit);
+    let worker = db.worker();
+    let req = db.claim().await;
+    db.tool(
+        baybo_model::SPAWN_SUBAGENT_TOOL_NAME,
+        json!({"subagent_type":"explorer", "description":"review", "prompt":"child-only"}),
+    );
+    db.stub
+        .push_stream_results(vec![Err(baybo_llm::LlmError::Auth(PRIVATE.into()))]);
+    db.stub.push_response(reply(ready()));
+    tokio::time::timeout(WAIT, worker.deliver(&req))
+        .await
+        .unwrap()
+        .unwrap();
+    let api = db.query();
+    let children = db.turns.list_children(&req.attempt.turn_id).await.unwrap();
+    let [child] = children.as_slice() else {
+        panic!("expected one child turn")
+    };
+    let detail = api.load_turn(&child.id).await.unwrap();
+    let turns = api
+        .list_turns(&child.session_id, Default::default())
+        .await
+        .unwrap();
+    let page = api
+        .list_session_summaries(
+            Default::default(),
+            baybo_query::SessionSummaryPage {
+                offset: 0,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    for status in [
+        &child.status,
+        &detail.turn.status,
+        &turns[0].status,
+        page.items
+            .iter()
+            .find(|s| s.session_id == child.session_id)
+            .unwrap()
+            .latest_turn_status
+            .as_ref()
+            .unwrap(),
+    ] {
+        let TurnStatus::Failed(reason) = status else {
+            panic!()
+        };
+        assert!(!reason.reason.contains(PRIVATE), "{reason:?}");
+    }
 }
 
 #[tokio::test]
@@ -1731,11 +1821,7 @@ async fn worker_child_titles_and_prompts_are_private_in_trace_search() {
         .await
         .unwrap()
         .unwrap();
-    let api = baybo_query::QueryApi::without_costs(
-        db.store.session.clone(),
-        db.turns.clone(),
-        db.store.trace.clone(),
-    );
+    let api = db.query();
     let page = api
         .list_session_summaries(
             Default::default(),

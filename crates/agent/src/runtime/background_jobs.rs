@@ -42,12 +42,15 @@ impl BackgroundJobManager {
 impl BackgroundJobSink for BackgroundJobManager {
     async fn adopt(&self, job: DetachedJob) {
         let sup = self.supervisor.clone();
+        let execution = ExecutionContext::caller();
+        let owner = execution.job_owner();
         sup.note_background_job_started(
             &job.parent,
             InFlightJob {
                 handle: job.handle.clone(),
                 kind: job.kind.clone(),
                 task_summary: job.summary.clone(),
+                private_summary: owner.is_some(),
                 session: job.session.clone(),
                 cancel_token: job.cancel.clone(),
             },
@@ -55,8 +58,6 @@ impl BackgroundJobSink for BackgroundJobManager {
         // Registering and spawning the escort happen with no await between
         // them: `adopt` runs inside a tool call the agent loop may drop at any
         // await, and a registered job with no escort would never clear.
-        let execution = ExecutionContext::caller();
-        let owner = execution.job_owner();
         let sessions = self.session_manager.clone();
         execution.spawn(async move {
             if owner.is_none()

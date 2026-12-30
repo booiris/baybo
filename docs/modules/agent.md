@@ -173,7 +173,9 @@ ongoing work. The additional LLM guard follows the bound client into tool
 tasks. Native children enter the same scope. Every provider call still
 passes the ordinary CostManager gate, including retries and compression.
 Trace keeps timing, identifiers and usage while omitting prompts, arguments,
-results, reasoning and raw failure details.
+results, reasoning and raw failure details. The loop keeps the typed model
+error for retry decisions and uses a generic message for logs and Turn
+failures, including those of native children.
 
 - **Inherit** uses the supplied Agent's registry, skills, memory, channel,
   approval policy and sandbox. Only a winning settlement can send the
@@ -317,7 +319,7 @@ Cron jobs flow through the Actor model and observability chain: `CronScheduler` 
 
 ### Background jobs
 
-`Session::can_host_background_jobs` determines whether the session can host detached `Bash` commands and subagents. How the result returns depends on the parent.
+`Session::can_host_background_jobs` determines whether the session can host detached `Bash` commands and subagents. The supervisor keeps Worker command lines and task descriptions available to the parent's `JobList` and clears them in the cross-session dashboard snapshot. How the result returns depends on the parent.
 
 - A [Worker root](#native-worker) can start jobs when Work permissions allow. The Worker reviews results in its current Turn before reporting.
 - A top-level `TriggerSource::User` session receives results through its actor in a notification turn.

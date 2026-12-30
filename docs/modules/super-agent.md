@@ -42,8 +42,10 @@ from the runtime. A model cannot set them or classify its own retry safety.
   one local attempt and reserves one concurrent slot. Redelivery spends no
   additional attempts. Root, children and tool-side model calls share
   `calls_per_attempt`, including on free models.
-- **Stopping** uses `stop` and `confirm_exit`. The returned request from
-  `stop` is for reconstructing the original cancellation target only.
+- **Stopping** uses `SuperAgentManager::stop(id, owner, now)` and `confirm_exit`.
+  The manager checks the authenticated owner against the stored grant before
+  changing state or returning a cancellation target. An expired or revoked
+  grant still permits its owner to stop the Work.
 
 ## Authority at acceptance
 
@@ -109,7 +111,8 @@ and the **same** process-wide Turn lifecycle, including the cancellation registr
 4. Call `result(id)` only for the winning Done result. It checks the current
    grant, decision, original claim, full spec and product again. No read calls
    the model. Home must independently verify the recipient and delivery version.
-5. Call `stop(id, timeout)` for both initial stop and Stopping recovery. It
+5. Call `Worker::stop(id, timeout)` for both initial stop and Stopping recovery.
+   It passes the authenticated owner from `WorkerConfig` and
    commits the stop before fencing even an undelivered Turn. `None` means
    no targeted execution. Only `Some(Exited)` confirms exit for a target.
    Retry unconfirmed stops on the original lifecycle. This includes the

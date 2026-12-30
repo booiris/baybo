@@ -124,6 +124,16 @@ impl ExecutionContext {
         self.claim.as_ref().map(|owner| owner.cancel.clone())
     }
 
+    pub(super) fn model_error(&self, error: baybo_llm::LlmError) -> anyhow::Error {
+        let error = anyhow::Error::new(error);
+        if self.claim.is_some() {
+            // Retain the typed cause for retry classification without quoting it in logs or Turns.
+            error.context("private model request failed")
+        } else {
+            error
+        }
+    }
+
     pub(super) async fn check(&self) -> Result<()> {
         if let Some(owner) = &self.claim {
             owner.check().await?;

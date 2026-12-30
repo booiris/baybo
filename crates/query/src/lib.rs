@@ -94,7 +94,7 @@ impl TurnSummary {
             session_id: j.session_id.clone(),
             input_kind: j.input_kind(),
             origin: j.origin,
-            status: j.status.clone(),
+            status: j.public_status(),
             created_at: j.created_at,
             started_at: j.started_at,
             ended_at: j.ended_at,
@@ -797,7 +797,13 @@ impl QueryApi {
     // ── 5. find_recoverable_turns ───────────────────────────────
 
     pub async fn find_recoverable_turns(&self) -> Result<Vec<Turn>> {
-        Ok(self.turns.list_recoverable().await?)
+        Ok(self
+            .turns
+            .list_recoverable()
+            .await?
+            .into_iter()
+            .map(Turn::into_public)
+            .collect())
     }
 
     // ── 6. list_active_subagents ───────────────────────────────
@@ -1113,7 +1119,7 @@ impl QueryApi {
                         title: session_summary_title(&session, &turns),
                         created_at: session.created_at,
                         last_active: session.last_active,
-                        latest_turn_status: latest.map(|j| j.status.clone()),
+                        latest_turn_status: latest.map(Turn::public_status),
                         kind: derive_session_kind(&session),
                         turn_count: turns.len(),
                         span_count,

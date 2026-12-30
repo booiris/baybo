@@ -54,8 +54,10 @@ Worker sessions appear as `super_agent_work` in administrative traces.
 The root and its descendants remain addressable by session ID. Their trigger
 excludes stored titles from direct lookup, listing and search, including
 titles saved by older builds. Untitled entries never fall back to a prompt.
-Turn detail, turn trace and replay (including CLI export) project Turns
-through `Turn::into_public` so private Worker results stay in storage.
+Turn detail, turn trace, replay (including CLI export) and the recoverable
+Turn list use `Turn::into_public`. Summaries and details use
+`Turn::public_status` to hide failure and stall text for the whole Work tree.
+Startup recovery reads the original requests from `TurnLifecycle` directly.
 The overview omits Worker transcript rows even before the first Turn exists.
 
 ### Trace trees assemble from batched reads

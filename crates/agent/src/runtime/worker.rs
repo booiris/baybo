@@ -445,7 +445,12 @@ impl Worker {
     }
 
     pub async fn stop(&self, id: WorkId, timeout: Duration) -> Result<Option<TurnIdle>> {
-        let Some(request) = self.config.manager.stop(id, Utc::now()).await? else {
+        let Some(request) = self
+            .config
+            .manager
+            .stop(id, &self.config.owner, Utc::now())
+            .await?
+        else {
             return Ok(None);
         };
         let turn = request.attempt.turn_id;

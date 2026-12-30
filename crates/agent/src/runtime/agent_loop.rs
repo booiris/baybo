@@ -2040,7 +2040,7 @@ impl AgentLoop {
                             cached_input_tokens: partial_usage.cached_input_tokens,
                             cache_creation_input_tokens: partial_usage.cache_creation_input_tokens,
                         };
-                        (finalize, Err(anyhow::Error::new(e)))
+                        (finalize, Err(self.execution.model_error(e)))
                     }
                 };
 

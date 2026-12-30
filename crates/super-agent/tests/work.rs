@@ -19,6 +19,7 @@ use rusqlite::Connection;
 use tempfile::tempdir;
 
 const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
+const OWNER: &str = "owner";
 
 fn scope() -> EventScope {
     EventScope("instance/owner".into())
@@ -27,7 +28,7 @@ fn scope() -> EventScope {
 fn grant() -> Grant {
     Grant {
         agent: baybo_store::work::AgentGrant {
-            owner: "owner".into(),
+            owner: OWNER.into(),
             profile: baybo_model::AgentProfileId::builtin(),
             channel: baybo_model::ChannelType::tui(),
             workspace: "/workspace".into(),
@@ -199,7 +200,7 @@ async fn later_source_first_follow_up_survives_restart_and_supersedes_result() {
     );
     assert_eq!(final_state.consumed_seq, 2);
     assert!(m.assign(id, db.source("12").await, NOW).await.is_err());
-    m.stop(id, NOW).await.unwrap();
+    m.stop(id, OWNER, NOW).await.unwrap();
     assert_eq!(m.snapshot(id).await.unwrap(), final_state);
     let history = db.history(id).await;
     assert_eq!(facts::<WorkInputAssigned>(&history).len(), 2);
@@ -373,12 +374,21 @@ async fn stop_wins_and_retains_capacity_until_exact_exit() {
     let db = Fixture::open(&path).await;
     let id = db.create("1").await;
     let other = db.create("2").await;
+    let queued = db.manager.snapshot(other).await.unwrap();
+    assert!(matches!(
+        db.manager.stop(other, "another owner", NOW).await,
+        Err(SuperAgentError::Denied)
+    ));
+    assert_eq!(db.manager.snapshot(other).await.unwrap(), queued);
     let req = db.claim(id).await;
-    assert_eq!(db.manager.stop(id, NOW).await.unwrap(), Some(req.clone()));
+    assert_eq!(
+        db.manager.stop(id, OWNER, NOW).await.unwrap(),
+        Some(req.clone())
+    );
     drop(db);
     let db = Fixture::open(&path).await;
     let m = &db.manager;
-    assert_eq!(m.stop(id, NOW).await.unwrap(), Some(req.clone()));
+    assert_eq!(m.stop(id, OWNER, NOW).await.unwrap(), Some(req.clone()));
     assert!(m.redeliver(id, req.attempt, &grant(), NOW).await.is_err());
     assert_eq!(
         m.settle(id, req.attempt, ready(&req), &grant(), NOW)
@@ -546,7 +556,7 @@ async fn stop_and_completion_commit_in_exactly_one_order() {
     let req = a.claim(id).await;
     let policy = grant();
     let (stop, settled) = tokio::join!(
-        a.manager.stop(id, NOW),
+        a.manager.stop(id, OWNER, NOW),
         b.manager.settle(id, req.attempt, ready(&req), &policy, NOW)
     );
     let expected = match stop.unwrap() {
@@ -592,7 +602,7 @@ async fn upgrade_preserves_existing_log_and_reopens_with_active_and_due_work() {
     let req = db.claim(id).await;
     let due = db.create("2").await;
     let stopped = db.create("3").await;
-    db.manager.stop(stopped, NOW).await.unwrap();
+    db.manager.stop(stopped, OWNER, NOW).await.unwrap();
     drop(db);
     let db = Fixture::open(&path).await;
     let mut expected = [id, due];
@@ -665,7 +675,7 @@ async fn failed_assignment_and_claim_preserve_the_previous_version_and_capacity(
     .unwrap();
     assert!(m.assign(id, source, NOW).await.is_err());
     assert!(m.claim(id, &grant(), NOW).await.is_err());
-    assert!(m.stop(id, NOW).await.is_err());
+    assert!(m.stop(id, OWNER, NOW).await.is_err());
     assert_eq!(m.snapshot(id).await.unwrap(), before);
     conn.execute_batch("DROP TRIGGER reject").unwrap();
     let (x, y) = tokio::join!(m.assign(id, source, NOW), m.assign(id, source, NOW));
@@ -719,7 +729,7 @@ async fn additions_only_update_input_position_and_version() {
     let next = db.claim(id).await;
     assert_eq!(next.attempt.after_seq, 2);
     assert_eq!(next.attempt.through_seq, 3);
-    manager.stop(id, NOW).await.unwrap();
+    manager.stop(id, OWNER, NOW).await.unwrap();
     manager
         .confirm_exit(id, next.attempt, TurnIdle::Exited, NOW)
         .await
@@ -913,8 +923,11 @@ async fn newest_verification_supersedes_old_answer_and_survives_safe_retry_and_s
     let later = NOW + Duration::seconds(1);
     let retry = m.claim(id, &grant(), later).await.unwrap().unwrap();
     assert_eq!(retry.verification, third.verification);
-    assert_eq!(m.stop(id, later).await.unwrap(), Some(retry.clone()));
+    assert_eq!(m.stop(id, OWNER, later).await.unwrap(), Some(retry.clone()));
     drop(db);
     let db = Fixture::open(&path).await;
-    assert_eq!(db.manager.stop(id, later).await.unwrap(), Some(retry));
+    assert_eq!(
+        db.manager.stop(id, OWNER, later).await.unwrap(),
+        Some(retry)
+    );
 }

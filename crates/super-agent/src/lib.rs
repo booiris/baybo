@@ -317,9 +317,18 @@ impl SuperAgentManager {
     }
 
     /// Return the original request so the runtime can fence even an undelivered Turn.
-    pub async fn stop(&self, id: WorkId, now: DateTime<Utc>) -> Result<Option<ExecutionRequest>> {
+    pub async fn stop(
+        &self,
+        id: WorkId,
+        owner: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ExecutionRequest>> {
         for _ in 0..MAX_CONFLICTS {
             let mut row = self.row(id).await?;
+            // Revoking execution authority must not prevent the owner from stopping work.
+            if row.spec.grant.agent.owner != owner {
+                return Err(Error::Denied);
+            }
             let (state, decision) = match row.state {
                 WorkState::Done { .. } | WorkState::Cancelled | WorkState::Failed { .. } => {
                     return Ok(None);
