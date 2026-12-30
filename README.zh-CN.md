@@ -101,11 +101,17 @@ release,`--uninstall` 卸载。Intel Mac 请从源码构建。
 
 ## 从源码构建
 
+Cargo 默认通过 [Kache](https://github.com/kunobi-ninja/kache) 在多个工作树之间复用编译产物。
+如果 shell 中的 `RUSTC_WRAPPER` 指向其他工具，执行 `unset RUSTC_WRAPPER` 即可使用仓库默认配置。
+
 ```bash
+RUSTC_WRAPPER="" cargo install kache --locked  # 每台机器只需安装一次
 git clone https://github.com/booiris/baybo && cd baybo
 pnpm install
 cargo build --release       # 产出 target/release/baybo
 ```
+
+如需跳过 Kache，可省略安装步骤，改用 `RUSTC_WRAPPER="" cargo build --release` 构建。
 
 缺少 bun 时 sidecar 包会被嵌入为空(Telegram/微信无法启动)——
 `BAYBO_REQUIRE_SIDECARS=1` 可让这种情况直接构建失败。缺少 pnpm 时面板构建会硬失败;

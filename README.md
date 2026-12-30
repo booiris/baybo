@@ -108,11 +108,18 @@ from source.
 
 ## Build from source
 
+Cargo uses [Kache](https://github.com/kunobi-ninja/kache) to reuse compiled
+dependencies across worktrees. If your shell sets `RUSTC_WRAPPER` to another
+tool, unset it to use the repository default.
+
 ```bash
+RUSTC_WRAPPER="" cargo install kache --locked  # once per machine
 git clone https://github.com/booiris/baybo && cd baybo
 pnpm install
 cargo build --release       # produces target/release/baybo
 ```
+
+To skip Kache, omit the install step and run `RUSTC_WRAPPER="" cargo build --release`.
 
 Without bun the sidecar bundles are embedded empty (Telegram/WeChat won't start) —
 `BAYBO_REQUIRE_SIDECARS=1` turns that into a hard build error. Without pnpm the

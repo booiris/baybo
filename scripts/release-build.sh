@@ -80,11 +80,7 @@ log() { echo "==> $*"; }
 
 log "target ${RUST_TARGET}, node ${NODE_VERSION}, bun ${BUN_VERSION}, pnpm ${PNPM_VERSION}"
 
-# The tracked .cargo/config.toml pins sccache as the rustc wrapper for local
-# development. It is absent on a build host, and cargo hard-fails when its
-# configured wrapper is not executable, so clear it — an empty value overrides
-# the config file. (deploy/docker/Dockerfile has the same hazard and no such
-# line, which is why that image does not build on a clean machine.)
+# Release hosts lack the compiler wrapper configured in .cargo/config.toml.
 export RUSTC_WRAPPER=""
 
 # Every runner sets this, but a maintainer rehearsing the build locally does
