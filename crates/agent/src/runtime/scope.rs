@@ -415,6 +415,7 @@ mod tests {
     use baybo_turn::{ContentInput, TurnInput};
     use std::sync::Arc;
     use std::time::Duration;
+    use tokio::sync::oneshot;
 
     fn spec() -> TurnSpec {
         TurnSpec {
@@ -453,7 +454,7 @@ mod tests {
         let id = TurnId::new();
         let token = CancellationToken::new();
         let duplicate = CancellationToken::new();
-        let (release, hold) = tokio::sync::oneshot::channel();
+        let (release, hold) = oneshot::channel();
         let owner = with_turn_id(&lifecycle, id, token.clone(), spec(), |actual| async move {
             assert_eq!(actual, id);
             hold.await?;

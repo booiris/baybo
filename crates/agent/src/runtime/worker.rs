@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::runtime::agent_loop::PendingMemoryWrite;
 use crate::runtime::scope::{self, TurnRun};
+use crate::runtime::virtual_read::{SessionTranscript, SessionTranscriptReader};
 use crate::{AgentLoop, SecurityGateway, SessionManager};
 
 const POLICY_POLL: Duration = Duration::from_millis(100);
@@ -124,7 +125,7 @@ struct PrivateTranscript {
 }
 
 #[async_trait::async_trait]
-impl super::virtual_read::SessionTranscript for PrivateTranscript {
+impl SessionTranscript for PrivateTranscript {
     async fn transcript_from(
         &self,
         session_id: &SessionId,
@@ -167,7 +168,7 @@ impl WorkClaim {
         if agent.access != WorkAccess::Inherit {
             return None;
         }
-        Some(Arc::new(super::virtual_read::SessionTranscriptReader::new(
+        Some(Arc::new(SessionTranscriptReader::new(
             Arc::new(PrivateTranscript {
                 claim: self.clone(),
                 session: session.clone(),

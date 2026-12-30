@@ -7,12 +7,13 @@ use tracing::warn;
 use crate::actor::mailbox::MailboxReceiver;
 use crate::actor::{AgentActor, AgentMessage};
 use crate::recovery::TurnRecovery;
+use crate::runtime::execution::ExecutionContext;
 
 pub(super) async fn run_actor(
     mut actor: AgentActor,
     mailbox: MailboxReceiver<AgentMessage>,
     recovery: TurnRecovery,
-    execution: crate::runtime::execution::ExecutionContext,
+    execution: ExecutionContext,
 ) {
     let session_id = actor.durable.session.id.clone();
     let user_id = actor.durable.session.user.id.clone();

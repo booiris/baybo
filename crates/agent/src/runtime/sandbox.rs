@@ -269,6 +269,7 @@ mod tests {
     use super::*;
     use baybo_sandbox::{Backend, SandboxError, SandboxOutput};
     use parking_lot::Mutex;
+    use std::os::unix::fs::symlink;
     use std::time::Duration;
 
     struct PanicRunner;
@@ -467,7 +468,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         let real_state = tempfile::tempdir().expect("state tempdir");
         let link = workspace.path().join("state-link");
-        std::os::unix::fs::symlink(real_state.path(), &link).expect("symlink");
+        symlink(real_state.path(), &link).expect("symlink");
         let runner = Arc::new(RecordingRunner::default());
         let adapter = SandboxAdapter::new(
             Arc::clone(&runner) as Arc<dyn SandboxRunner>,

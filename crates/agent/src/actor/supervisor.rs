@@ -13,8 +13,11 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
 use crate::actor::mailbox::{self, MailboxSender, TrySendError};
+use crate::actor::router::ActorSpawner;
+use crate::actor::runner::run_actor;
 use crate::actor::{AgentActor, AgentMessage};
 use crate::recovery::TurnRecovery;
+use crate::runtime::execution::ExecutionContext;
 use crate::runtime::running_calls::RunningCalls;
 use baybo_session::SessionManager;
 
@@ -122,8 +125,8 @@ impl AgentSupervisor {
         let (sender, mailbox) = mailbox::channel(capacity);
         // Count the task before checking admission so shutdown also waits for
         // a spawn that has passed the check but has not started running yet.
-        let execution = crate::runtime::execution::ExecutionContext::caller();
-        let task = self.tasks.track_future(crate::actor::runner::run_actor(
+        let execution = ExecutionContext::caller();
+        let task = self.tasks.track_future(run_actor(
             actor,
             mailbox,
             self.recovery.clone(),
@@ -346,7 +349,7 @@ impl AgentSupervisor {
         &self,
         session: &baybo_model::Session,
         message: AgentMessage,
-        spawn: &crate::actor::router::ActorSpawner,
+        spawn: &ActorSpawner,
         pins: impl Future<Output = baybo_model::LlmPin>,
     ) -> bool {
         if self.root.is_cancelled() {
@@ -703,6 +706,8 @@ mod tests {
     use baybo_model::{ChannelType, SessionId, User};
     use baybo_session::SessionStore;
     use baybo_session::test_support::{MemorySessionFolderStore, MemorySessionStore};
+    use baybo_turn::test_support::MemoryTurnStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_supervisor() -> AgentSupervisor {
         let (tx, _rx) = mpsc::channel::<AgentOutput>(8);
@@ -720,9 +725,7 @@ mod tests {
             Arc::new(MemorySessionStore::new()),
             Arc::new(MemorySessionFolderStore::new()),
         );
-        let turns = baybo_turn::TurnLifecycle::new(Arc::new(
-            baybo_turn::test_support::MemoryTurnStore::new(),
-        ));
+        let turns = baybo_turn::TurnLifecycle::new(Arc::new(MemoryTurnStore::new()));
         let (tx, mut rx) = mpsc::channel(8);
         let id = SessionId::from("legacy-root");
         project_turn_state(&turns, &sessions, &tx, &id).await;
@@ -830,18 +833,18 @@ mod tests {
         let session_id = SessionId::from("s-spawn");
 
         let (tx, mut rx) = mailbox::channel(8);
-        let spawn_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_calls = Arc::new(AtomicUsize::new(0));
         let spawn_calls_for_closure = Arc::clone(&spawn_calls);
 
         let routed = supervisor
             .route_or_spawn(&session_id, AgentMessage::ActorStop, move || {
-                spawn_calls_for_closure.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                spawn_calls_for_closure.fetch_add(1, Ordering::SeqCst);
                 tx
             })
             .await;
 
         assert!(routed);
-        assert_eq!(spawn_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(spawn_calls.load(Ordering::SeqCst), 1);
         assert_eq!(supervisor.len(), 1, "spawned actor must be registered");
         assert!(matches!(rx.try_recv(), Ok(AgentMessage::ActorStop)));
     }
@@ -856,12 +859,12 @@ mod tests {
             .register_if_absent(session_id.clone(), first)
             .expect("seed an existing actor");
 
-        let spawn_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_calls = Arc::new(AtomicUsize::new(0));
         let spawn_calls_for_closure = Arc::clone(&spawn_calls);
 
         let routed = supervisor
             .route_or_spawn(&session_id, AgentMessage::ActorStop, move || {
-                spawn_calls_for_closure.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                spawn_calls_for_closure.fetch_add(1, Ordering::SeqCst);
                 let (rogue, _) = mailbox::channel(1);
                 rogue
             })
@@ -869,7 +872,7 @@ mod tests {
 
         assert!(routed);
         assert_eq!(
-            spawn_calls.load(std::sync::atomic::Ordering::SeqCst),
+            spawn_calls.load(Ordering::SeqCst),
             0,
             "spawn closure must not run when an actor is already registered"
         );

@@ -2,6 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use baybo_channels::{AgentEvent, AgentOutput, OutgoingMessage, StatusPhase, ToolStatus};
 use baybo_context::ContextManager;
+use baybo_context::prompts::cancelled_turn;
 use baybo_llm::{
     Attribution, BillableLlm, BoundBilledLlm, ChatRequest, LlmResponse, StreamEvent, TokenUsage,
     ToolDefinitionForLlm,
@@ -16,6 +17,7 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 
 use baybo_model::{ControlEventKind, Session};
+use baybo_tools::builtin::tool_search::TOOL_INVOKE_NAME;
 use baybo_tools::{
     ApprovalDecision, CancelOrigin, ReadTracker, ToolOutput, ToolRegistry, TurnTokens,
 };
@@ -26,13 +28,18 @@ use baybo_trace::{
 use tracing::{debug, info, warn};
 
 use crate::runtime::compression::CompressionRunner;
+use crate::runtime::cron_report_turn::CronReportTurn;
 use crate::runtime::error_recovery::ErrorHandler;
 use crate::runtime::execution::ExecutionContext;
+use crate::runtime::llm_pool::LlmPoolHandle;
 use crate::runtime::progress_ledger::{ProgressVerdict, TurnProgressMonitor, tool_call_succeeded};
 use crate::runtime::progress_observer::{
     ObserverState, ProgressObserverRunner, build_observer_prompt, channel_wants_progress,
     should_fire_observer,
 };
+use crate::runtime::running_calls::RunningCalls;
+use crate::runtime::scope;
+use crate::runtime::title::{SessionTitleSink, TitleRunner, TitleSeed};
 use crate::runtime::tool_executor::{ExecutedTool, PreExecuteGate, ToolExecutor};
 use crate::security::SecurityGateway;
 use tokio_util::sync::CancellationToken;
@@ -188,7 +195,7 @@ struct ToolMedia<'a> {
 
 impl DispatchedToolCall {
     fn resolve(tc: &baybo_llm::ToolCallInfo, registry: &baybo_tools::ToolRegistry) -> Self {
-        if tc.name == baybo_tools::builtin::tool_search::TOOL_INVOKE_NAME
+        if tc.name == TOOL_INVOKE_NAME
             && let Some(raw) = tc
                 .arguments
                 .get("name")
@@ -356,10 +363,8 @@ fn salvage_partial_blocks(resp: &LlmResponse) -> Vec<ContentBlock> {
     // Fold the marker into the trailing text rather than emitting a second
     // adjacent text block; a thinking-only salvage gets its own marker block.
     match blocks.last_mut() {
-        Some(ContentBlock::Text(t)) => t.push_str(baybo_context::prompts::cancelled_turn::SUFFIX),
-        _ => blocks.push(ContentBlock::Text(
-            baybo_context::prompts::cancelled_turn::marker_block_text(),
-        )),
+        Some(ContentBlock::Text(t)) => t.push_str(cancelled_turn::SUFFIX),
+        _ => blocks.push(ContentBlock::Text(cancelled_turn::marker_block_text())),
     }
     blocks
 }
@@ -421,7 +426,7 @@ impl std::error::Error for CancelledLlmCall {}
 /// is sync, so blocking the tool path on backpressure would be worse
 /// than losing the line.
 struct DeltaTxNotifier {
-    tx: tokio::sync::mpsc::Sender<AgentOutput>,
+    tx: mpsc::Sender<AgentOutput>,
     session_id: baybo_model::SessionId,
     user_id: String,
     channel: baybo_model::ChannelType,
@@ -565,7 +570,7 @@ pub struct AgentLoop {
     /// cold full-transcript read.
     lite_client: Arc<BillableLlm>,
     /// Hot-swappable pool handle this loop re-resolves against per turn.
-    llm_pool: crate::runtime::llm_pool::LlmPoolHandle,
+    llm_pool: LlmPoolHandle,
     /// The pin this loop resolves: `None` ⇒ pool default (user / cron
     /// actors); `Some` ⇒ a subagent's pinned entry name.
     initial_llm: Option<LlmEntryName>,
@@ -614,7 +619,7 @@ pub struct AgentLoop {
     /// prevents repeats after rehydration.
     title_generation: Option<tokio::task::JoinHandle<()>>,
     /// Live-title broadcaster. `None` disables title generation.
-    title_sink: Option<Arc<dyn crate::runtime::title::SessionTitleSink>>,
+    title_sink: Option<Arc<dyn SessionTitleSink>>,
     /// Read-before-write tracker for this session's `Edit`/`Write` tools.
     /// Lives for the actor's lifetime so a `Read` in one turn satisfies an
     /// `Edit` in a later turn, and is threaded into every tool call via
@@ -634,7 +639,7 @@ pub struct AgentLoop {
     /// How many tool calls are executing right now. The supervisor reads it
     /// before releasing a turn parked on asks: see
     /// [`crate::runtime::running_calls`].
-    running_calls: crate::runtime::running_calls::RunningCalls,
+    running_calls: RunningCalls,
 }
 
 /// Construction bundle for [`AgentLoop`]. Every field maps 1:1 to a
@@ -644,7 +649,7 @@ pub struct AgentLoop {
 /// post-construction mutability.
 pub struct AgentLoopConfig {
     /// Process-wide pool of guarded LLM clients keyed by entry name.
-    pub llm_pool: crate::runtime::llm_pool::LlmPoolHandle,
+    pub llm_pool: LlmPoolHandle,
     /// Initial pick for the active LLM. `None` ⇒ pool default.
     pub initial_llm: Option<LlmEntryName>,
     /// Model within `initial_llm`'s entry (`None` ⇒ the entry's default).
@@ -666,7 +671,7 @@ pub struct AgentLoopConfig {
     /// and the per-turn reminder.
     pub task_store: Arc<dyn baybo_store::TaskStore>,
     /// Live-title broadcaster. `None` disables title generation.
-    pub title_sink: Option<Arc<dyn crate::runtime::title::SessionTitleSink>>,
+    pub title_sink: Option<Arc<dyn SessionTitleSink>>,
     /// The human-ask verbs (see [`AgentLoop::asks`]).
     pub asks: Arc<baybo_human_ask::HumanAskManager>,
 }
@@ -779,12 +784,12 @@ impl AgentLoop {
             read_tracker: ReadTracker::default(),
             progress_monitor: TurnProgressMonitor::default(),
             asks,
-            running_calls: crate::runtime::running_calls::RunningCalls::default(),
+            running_calls: RunningCalls::default(),
         }
     }
 
     /// A handle on this loop's running-call count, for the supervisor.
-    pub fn running_calls(&self) -> crate::runtime::running_calls::RunningCalls {
+    pub fn running_calls(&self) -> RunningCalls {
         self.running_calls.clone()
     }
 
@@ -953,7 +958,7 @@ impl AgentLoop {
         // its `CronReportTurn` here: `report_nothing` silences it, and every job the
         // turn hands to the background is recorded on it. `None` for every
         // other turn (see `AgentActor::dispatch_cron_prompt`).
-        cron_report: Option<crate::runtime::cron_report_turn::CronReportTurn>,
+        cron_report: Option<CronReportTurn>,
     ) -> anyhow::Result<OutgoingMessage> {
         self.execution.admit_turn(session, &turn_input)?;
         self.refresh_active_llm();
@@ -971,7 +976,7 @@ impl AgentLoop {
             tokens,
             observed: OnceLock::new(),
         };
-        let (outgoing, pending_write) = crate::runtime::scope::with_turn_reporting_cancel(
+        let (outgoing, pending_write) = scope::with_turn_reporting_cancel(
             turn_lifecycle,
             cancellation.tokens.turn.clone(),
             spec,
@@ -1054,7 +1059,7 @@ impl AgentLoop {
         mut interjections: Option<&mut dyn InterjectionSource>,
         memory_query: Option<Vec<ContentBlock>>,
         turn_kind: TurnInputKind,
-        cron_report: Option<crate::runtime::cron_report_turn::CronReportTurn>,
+        cron_report: Option<CronReportTurn>,
     ) -> anyhow::Result<Option<LoopAnswer>> {
         let cancel_token = cancellation.tokens.turn.clone();
         // Title generation stays `UserChat`-only: a `Resume` turn's session
@@ -1215,7 +1220,7 @@ impl AgentLoop {
             )
             .await?;
 
-            let outcome = crate::runtime::scope::with_step(
+            let outcome = scope::with_step(
                 span_recorder.as_ref(),
                 turn_id,
                 StepKind::LlmIteration,
@@ -1516,7 +1521,7 @@ impl AgentLoop {
         turn_id: TurnId,
         finished: FinishedCall<'_>,
         media: ToolMedia<'_>,
-        cron_report: Option<&crate::runtime::cron_report_turn::CronReportTurn>,
+        cron_report: Option<&CronReportTurn>,
     ) -> anyhow::Result<()> {
         let FinishedCall {
             elapsed_ms,
@@ -1896,7 +1901,7 @@ impl AgentLoop {
             }
         };
 
-        crate::runtime::scope::with_llm_span(
+        scope::with_llm_span(
             span_recorder.as_ref(),
             step,
             step.turn_id,
@@ -2131,7 +2136,7 @@ impl AgentLoop {
         let agent_id = session.state.agent_id_or_builtin();
         let query = query.to_vec();
         let recorder = Arc::clone(span_recorder);
-        let recalled = crate::runtime::scope::with_step(
+        let recalled = scope::with_step(
             span_recorder.as_ref(),
             turn_id,
             StepKind::MemoryRecall,
@@ -2241,7 +2246,7 @@ impl AgentLoop {
     ) {
         let ctx_recorder = Arc::clone(&recorder);
         let turn_id = scope.turn_id;
-        let result = crate::runtime::scope::with_step(
+        let result = scope::with_step(
             recorder.as_ref(),
             turn_id,
             StepKind::MemoryWrite,
@@ -3053,10 +3058,9 @@ impl AgentLoop {
             return;
         };
         let lite = &self.lite_client;
-        let Some(seed) = crate::runtime::title::TitleSeed::from_transcript(
-            self.context_manager.messages(),
-            |image| lite.delivers_image_block(image),
-        ) else {
+        let Some(seed) = TitleSeed::from_transcript(self.context_manager.messages(), |image| {
+            lite.delivers_image_block(image)
+        }) else {
             return;
         };
 
@@ -3069,7 +3073,7 @@ impl AgentLoop {
         let cancel_token = cancel_token.clone();
 
         let handle = tokio::spawn(async move {
-            let runner = crate::runtime::title::TitleRunner {
+            let runner = TitleRunner {
                 llm_client,
                 recorder,
                 security_gateway,
@@ -3221,8 +3225,8 @@ mod notifier_bridge_tests {
     use baybo_channels::{AgentEvent, AgentOutput};
     use baybo_tools::{NoticeLevel as ToolsNoticeLevel, SessionNotifier};
 
-    fn mk_notifier() -> (DeltaTxNotifier, tokio::sync::mpsc::Receiver<AgentOutput>) {
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
+    fn mk_notifier() -> (DeltaTxNotifier, mpsc::Receiver<AgentOutput>) {
+        let (tx, rx) = mpsc::channel(4);
         let n = DeltaTxNotifier {
             tx,
             session_id: "s".into(),
@@ -3292,7 +3296,7 @@ mod notifier_bridge_tests {
 
     #[test]
     fn full_channel_drops_silently() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(1);
         let n = DeltaTxNotifier {
             tx,
             session_id: "s".into(),

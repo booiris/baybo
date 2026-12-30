@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use baybo_channels::AgentOutput;
+use baybo_context::prompts::{cron, issue};
 use baybo_model::{ChatMessage, ContentBlock, Session};
 use baybo_session::SessionMessageAppendOutcome;
 use baybo_tools::TurnTokens;
@@ -11,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::{AgentLoop, BatchTurn, CompactionNotice, TurnCancellation, compaction_failed_text};
+use crate::runtime::scope;
 
 /// Exclusive access to a loop's transcript after its outstanding asks have been settled.
 pub(crate) struct SettledTranscript<'a> {
@@ -51,7 +53,7 @@ impl AgentLoop {
             tokens,
             observed: Default::default(),
         };
-        crate::runtime::scope::with_turn_reporting_cancel(
+        scope::with_turn_reporting_cancel(
             turn_lifecycle,
             cancellation.tokens.turn.clone(),
             spec,
@@ -113,7 +115,7 @@ impl SettledTranscript<'_> {
         brief: &str,
         files: &[baybo_model::MediaBlock],
     ) -> anyhow::Result<()> {
-        let framed = baybo_context::prompts::issue::frame_issue_brief(number, checkout, brief);
+        let framed = issue::frame_issue_brief(number, checkout, brief);
         let msg = ChatMessage::issue_brief(baybo_model::prose_with_media(framed, files));
         self.append(msg, None).await?;
         Ok(())
@@ -131,8 +133,7 @@ impl SettledTranscript<'_> {
         prompt: &str,
         context: Option<&str>,
     ) -> anyhow::Result<()> {
-        let framed =
-            baybo_context::prompts::cron::frame_cron_prompt_with_context(job_id, prompt, context);
+        let framed = cron::frame_cron_prompt_with_context(job_id, prompt, context);
         let msg = ChatMessage::cron_fire(vec![ContentBlock::Text(framed)]);
         self.append(msg, None).await?;
         Ok(())
@@ -213,7 +214,7 @@ impl SettledTranscript<'_> {
             parent_turn_id: None,
         };
 
-        crate::runtime::scope::with_turn(
+        scope::with_turn(
             turn_lifecycle,
             cancel_token.clone(),
             spec,

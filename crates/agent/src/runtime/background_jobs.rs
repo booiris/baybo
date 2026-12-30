@@ -18,9 +18,10 @@ use baybo_tools::{BackgroundJobControl, BackgroundJobInfo};
 use futures::FutureExt;
 use tracing::warn;
 
-use super::worker::WorkClaim;
 use crate::actor::AgentMessage;
 use crate::actor::supervisor::{AgentSupervisor, InFlightJob};
+use crate::runtime::execution::ExecutionContext;
+use crate::runtime::worker::WorkClaim;
 
 /// Implements [`BackgroundJobSink`] and [`BackgroundJobControl`].
 pub struct BackgroundJobManager {
@@ -54,7 +55,7 @@ impl BackgroundJobSink for BackgroundJobManager {
         // Registering and spawning the escort happen with no await between
         // them: `adopt` runs inside a tool call the agent loop may drop at any
         // await, and a registered job with no escort would never clear.
-        let execution = super::execution::ExecutionContext::caller();
+        let execution = ExecutionContext::caller();
         let owner = execution.job_owner();
         let sessions = self.session_manager.clone();
         execution.spawn(async move {

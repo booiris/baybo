@@ -1,10 +1,19 @@
+use std::os::unix::fs::symlink;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{num::NonZeroU32, path::Path, sync::Arc, time::Duration};
 
+use baybo_agent::actor::AgentActor;
+use baybo_agent::agent_loop::AgentLoopConfig;
+use baybo_agent::external_agent::ExternalAgentRegistry;
+use baybo_agent::recovery::TurnRecovery;
+use baybo_agent::runtime::subagent_spawner::{ActorSubagentSpawner, SubagentSpawnerConfig};
 use baybo_agent::runtime::worker::{Delivery, Material, MaterialReader, Worker, WorkerConfig};
+use baybo_agent::state::{DurableActorState, VolatileResources};
 use baybo_agent::{
-    AgentLoop, AgentSupervisor, BackgroundJobManager, ToolExecutor, agent_loop::AgentLoopConfig,
+    AgentLoop, AgentSupervisor, BackgroundJobManager, LlmClientPool, LlmPoolHandle,
+    SecurityGateway, SessionManager, SessionTranscriptReader, ToolExecutor,
 };
-use baybo_agent::{LlmClientPool, LlmPoolHandle, SecurityGateway, SessionManager};
+use baybo_context::prompts::soul::PromptShape;
 use baybo_context::{ContextManager, ContextManagerConfig, HeuristicTokenizer};
 use baybo_cost::{CostManager, cost_hooks};
 use baybo_human_ask::{AskCore, AskQueues, HumanAskManager, HumanAskManagerConfig, PolicyDenyGate};
@@ -29,6 +38,7 @@ use chrono::Utc;
 use parking_lot::RwLock;
 use serde_json::json;
 use tempfile::tempdir;
+use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(2);
 const OWNER: &str = "owner";
@@ -164,10 +174,10 @@ impl Fixture {
             resume_sink: Arc::new(baybo_human_ask::test_support::NoResume),
         }));
         let supervisor = AgentSupervisor::new(
-            tokio::sync::mpsc::channel(16).0,
+            mpsc::channel(16).0,
             asks.clone(),
             Default::default(),
-            baybo_agent::recovery::TurnRecovery::new(trace.clone(), self.turns.clone()),
+            TurnRecovery::new(trace.clone(), self.turns.clone()),
         );
         let jobs = Arc::new(BackgroundJobManager::new(
             supervisor.clone(),
@@ -181,7 +191,7 @@ impl Fixture {
             self.paths.clone(),
             None,
             None,
-            Some(Arc::new(baybo_agent::SessionTranscriptReader::new(
+            Some(Arc::new(SessionTranscriptReader::new(
                 self.sessions.clone(),
                 self.paths.clone(),
             ))),
@@ -218,9 +228,7 @@ impl Fixture {
                         max_active_tokens: 0,
                         skill_registry: skills.clone(),
                         channel: session.channel.clone(),
-                        shape: baybo_context::prompts::soul::PromptShape::for_trigger(
-                            &session.trigger,
-                        ),
+                        shape: PromptShape::for_trigger(&session.trigger),
                         session_id: session.id.clone(),
                         sessions: sessions.clone(),
                         subagent_profile: session
@@ -252,36 +260,31 @@ impl Fixture {
         let turns = self.turns.clone();
         let workspace = Arc::new(self.paths.clone());
         let ledger = baybo_cron::CronDeliveryLedger::new(self.store.cron.clone());
-        let children = baybo_agent::runtime::subagent_spawner::ActorSubagentSpawner::from_config(
-            baybo_agent::runtime::subagent_spawner::SubagentSpawnerConfig {
-                session_manager: sessions.clone(),
-                dispatch_limiter: limiter,
-                cost_manager: self.cost.clone(),
-                turn_lifecycle: turns.clone(),
-                actor_root_token: supervisor.root_token(),
-                external_agents: Arc::new(baybo_agent::external_agent::ExternalAgentRegistry::new()),
-                llm_pool: self.models.clone(),
-                workspace_paths: workspace.clone(),
-                actor_spawner: Arc::new(move |session, _, registry, response_tx, actor_token| {
-                    let resources = baybo_agent::state::VolatileResources {
-                        agent_loop: build.upgrade().unwrap()(&session),
-                        response_tx,
-                        turn_lifecycle: turns.clone(),
-                        span_recorder: Arc::new(recorder(&session.id)),
-                        actor_token,
-                        supervisor: registry,
-                        session_manager: sessions.clone(),
-                        cron_ledger: ledger.clone(),
-                        workspace: workspace.clone(),
-                    };
-                    let actor = baybo_agent::actor::AgentActor::from_parts(
-                        baybo_agent::state::DurableActorState::new(session),
-                        resources,
-                    );
-                    supervisor.spawn_actor(actor, 16)
-                }),
-            },
-        );
+        let children = ActorSubagentSpawner::from_config(SubagentSpawnerConfig {
+            session_manager: sessions.clone(),
+            dispatch_limiter: limiter,
+            cost_manager: self.cost.clone(),
+            turn_lifecycle: turns.clone(),
+            actor_root_token: supervisor.root_token(),
+            external_agents: Arc::new(ExternalAgentRegistry::new()),
+            llm_pool: self.models.clone(),
+            workspace_paths: workspace.clone(),
+            actor_spawner: Arc::new(move |session, _, registry, response_tx, actor_token| {
+                let resources = VolatileResources {
+                    agent_loop: build.upgrade().unwrap()(&session),
+                    response_tx,
+                    turn_lifecycle: turns.clone(),
+                    span_recorder: Arc::new(recorder(&session.id)),
+                    actor_token,
+                    supervisor: registry,
+                    session_manager: sessions.clone(),
+                    cron_ledger: ledger.clone(),
+                    workspace: workspace.clone(),
+                };
+                let actor = AgentActor::from_parts(DurableActorState::new(session), resources);
+                supervisor.spawn_actor(actor, 16)
+            }),
+        });
         assert!(slot.set(Arc::new(children)).is_ok());
         config
     }
@@ -848,10 +851,10 @@ async fn verification_precedes_the_batch_even_beyond_its_upper_bound() {
         );
 
         let worker = db.worker_with(Arc::new({
-            let seen = std::sync::atomic::AtomicBool::new(false);
+            let seen = AtomicBool::new(false);
             move |work, object| {
                 assert_eq!(work, id);
-                let response = if !seen.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let response = if !seen.swap(true, Ordering::SeqCst) {
                     assert_eq!(object, Material::Verification(verification.clone()));
                     evidence
                 } else {
@@ -1025,7 +1028,7 @@ async fn scoped_read_pins_the_file_and_denies_other_adapters_even_with_free_perm
     let link = db.paths.work_dir().join("link");
     std::fs::write(&path, "allowed-contents").unwrap();
     std::fs::write(&outside, "forbidden-contents").unwrap();
-    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    symlink(&outside, &link).unwrap();
     let worker = db.worker();
     let req = db.claim().await;
     db.tool("Read", json!({"file_path":path}));
@@ -1523,8 +1526,7 @@ async fn startup_recovery_never_replays_an_orphan_after_a_real_write() {
     };
     let db = Fixture::open(&path).await;
     *db.policy.write() = req.grant.clone();
-    let recovery =
-        baybo_agent::recovery::TurnRecovery::new(db.store.trace.clone(), db.turns.clone());
+    let recovery = TurnRecovery::new(db.store.trace.clone(), db.turns.clone());
     assert_eq!(recovery.on_startup().await.turns_cancelled, 1);
     // An orphan with an open row and a drained task registry is Unconfirmed.
     // Check exit on the original lifecycle once recovery has closed the row.

@@ -26,6 +26,7 @@ use crate::external_agent::{
     EXTERNAL_SUBAGENT_TIMEOUT, ExternalAgent, ExternalAgentEvent, ExternalAgentRegistry,
     ExternalAgentRequest,
 };
+use crate::runtime::execution::ExecutionContext;
 use crate::runtime::llm_pool::LlmPoolHandle;
 
 /// `output_tx` buffer for a subagent's actor. Intentionally smaller than
@@ -118,7 +119,7 @@ impl baybo_subagent::SubagentSpawner for ActorSubagentSpawner {
             Err(e) => return self.failed(&fan_out_root, format!("load parent session: {e}")),
         };
 
-        let scope = super::execution::ExecutionContext::caller();
+        let scope = ExecutionContext::caller();
         if let Err(error) = scope.admit_child(&parent, &request.backend).await {
             return self.failed(&fan_out_root, error.to_string());
         }
