@@ -909,7 +909,7 @@ async fn a_turn_parked_on_two_asks_resumes_on_the_last_answer() {
     let session = owner_session(TriggerSource::User);
     let runs = Arc::new(AtomicUsize::new(0));
 
-    let (first, second) = {
+    let (first, second, ledger) = {
         let store = Store::open(&db).await.expect("open the database");
         store
             .session
@@ -959,7 +959,8 @@ async fn a_turn_parked_on_two_asks_resumes_on_the_last_answer() {
                 .ask_id
                 .clone()
         };
-        (id_of(CALL_ID), id_of(SECOND_CALL))
+        // Concurrent calls can park in either order. Resume follows the ledger.
+        (id_of(CALL_ID), id_of(SECOND_CALL), rows)
     };
 
     let mut node = boot(&db, &session, &runs, true, |_| {}).await;
@@ -992,7 +993,33 @@ async fn a_turn_parked_on_two_asks_resumes_on_the_last_answer() {
 
     assert_eq!(resume_turns(&node.harness).await, 1, "resumed once");
     assert_eq!(runs.load(Ordering::SeqCst), 1, "only the approved call ran");
-    assert!(adjacent_result(&node.harness).await.contains(WRITTEN));
+    let rows = transcript(&node.harness).await;
+    let start = tool_use_at(&rows).expect("the tool_use row is kept") + 1;
+    assert_eq!(ledger.len(), 2);
+    let results = rows
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter(|b| matches!(b, ContentBlock::ToolResult { .. }));
+    assert_eq!(results.count(), ledger.len(), "one result per call");
+    for (offset, ask) in ledger.iter().enumerate() {
+        let [
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            },
+        ] = rows[start + offset].content.as_slice()
+        else {
+            panic!("the result batch must be adjacent to the calls: {rows:#?}");
+        };
+        assert_eq!(tool_use_id, &ask.tool_call_id);
+        let expected = if tool_use_id == CALL_ID {
+            WRITTEN
+        } else {
+            baybo_model::TOOL_DENIED_PREFIX
+        };
+        assert!(content.contains(expected), "{content}");
+    }
     for ask_id in [&first, &second] {
         assert!(row(&node.harness, ask_id).await.applied_at.is_some());
     }
