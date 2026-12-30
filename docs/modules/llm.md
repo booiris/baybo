@@ -297,6 +297,14 @@ Rate-limit retries are not handled in `llm`. They are managed by `AgentLoop` thr
 
 `llm` only classifies: `LlmError::is_retriable` is true for `Transient` and `RateLimited` alone. `status_to_error` maps a status to a variant — 408 and 5xx → `Transient`, 429 → `RateLimited`, 401/403 → `Auth`, any other 4xx → `BadRequest`. `rig_completion_to_error` routes rig's statused HTTP errors through it. rig's `ProviderError` carries no status: Gemini (and other rig converters) put a non-2xx body there on a unary call, and rig's stream adapters wrap the `Invalid status code …` error there when a stream fails to open — bare from the Gemini adapter, behind an `SSE Error: ` prefix from the Anthropic one (Anthropic, MiniMax, OpenCode Messages models). `provider_error_status` reads the status back from either shape — rig's status display (with or without that prefix), or a JSON body whose `error.code` is an HTTP status (Google's `{"error":{"code":400,"status":"INVALID_ARGUMENT"}}`, bare or in a one-element array) — and routes it through `status_to_error`, so a Gemini 400 surfaces at once instead of being retried ten times. A `ProviderError` with no readable status stays `Transient`, so an unrecognised 5xx still retries.
 
+### Attempt budgets
+
+`guard::with_call_guard` adds an execution-local limit to the normal billing
+guard. A client bound inside this scope retains the additional check when
+a tool moves it into another task. Each chat and stream opening draws from
+the same allowance. [Workers](agent.md#native-worker) explicitly propagate
+the scope into native child actors. A rejected call never reaches a provider.
+
 ## Constraints
 
 - Depends on `model` and `baybo-security` (the latter for the `openai-subscription` OAuth token vault), plus external crates `rig-core`, `reqwest`, `futures`, `serde`, `tokio`, `chrono`, `url`, and similar HTTP/serialization utilities

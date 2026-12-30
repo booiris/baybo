@@ -9,9 +9,11 @@
 //!   asserted against the payload: a maintenance turn runs inside a
 //!   `User`-trigger session and records `origin = User` honestly.
 
-use baybo_model::{ContentBlock, TurnId};
+use baybo_model::{AttemptId, ContentBlock, EventId, SessionId, TurnId, WorkId};
+use baybo_store::work::{Attempt, Deliverable, Grant, WorkInputAssigned};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::num::NonZeroU32;
 
 /// What payload fed this turn, projected from [`TurnInput`] for display
 /// and kind-level predicates.
@@ -26,6 +28,7 @@ pub enum TurnInputKind {
     SubagentNotification,
     /// One execution of a board issue by its assignee.
     IssueRun,
+    SuperAgentRun,
     /// Continuation of a turn whose ask was answered after the asking actor
     /// was gone: the chat Resume door. Applies the answers, then carries on
     /// with the conversation and ends in a reply.
@@ -58,7 +61,7 @@ impl TurnInputKind {
             | Self::Resume
             | Self::AskSettlement
             | Self::IssueRun => true,
-            Self::Cron | Self::CronNotification | Self::Spawned => false,
+            Self::Cron | Self::CronNotification | Self::Spawned | Self::SuperAgentRun => false,
         }
     }
 
@@ -102,6 +105,40 @@ pub struct ResumeInput {
     pub resumed_turn_id: TurnId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Verification {
+    pub question_id: AttemptId,
+    pub answer: WorkInputAssigned,
+}
+
+/// Complete frozen claim. Only references travel with the Turn input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuperAgentRunInput {
+    pub work_id: WorkId,
+    pub session_id: SessionId,
+    pub attempt: Attempt,
+    pub goal: EventId,
+    pub required: Deliverable,
+    pub grant: Grant,
+    pub call_limit: NonZeroU32,
+    /// Resolve before acting on the batch. This grants no permission to retry.
+    pub verification: Option<Verification>,
+    pub inputs: Vec<WorkInputAssigned>,
+}
+
+impl SuperAgentRunInput {
+    pub fn turn_spec(&self) -> crate::TurnSpec {
+        crate::TurnSpec {
+            session_id: self.session_id.clone(),
+            origin: baybo_model::TriggerKind::SuperAgentWork,
+            input: TurnInput::SuperAgentRun(Box::new(self.clone())),
+            parent_turn_id: None,
+        }
+    }
+}
+
 /// What initially fed this turn.
 ///
 /// `CronInput::action_payload` is an opaque trace blob written by the cron
@@ -133,6 +170,7 @@ pub enum TurnInput {
     /// a session hosting several runs can still say which turn belongs to
     /// which — the reconcile path has no other way to tell them apart.
     IssueRun(IssueRunInput),
+    SuperAgentRun(Box<SuperAgentRunInput>),
     /// Continuation of `resumed_turn_id`, the turn that parked on asks,
     /// after they were answered with no live actor to receive the answers.
     /// Which asks it applied is the ledger's to say (every unapplied ask of
@@ -153,6 +191,7 @@ impl TurnInput {
             TurnInput::Spawned(_) => TurnInputKind::Spawned,
             TurnInput::SubagentNotification(_) => TurnInputKind::SubagentNotification,
             TurnInput::IssueRun(_) => TurnInputKind::IssueRun,
+            TurnInput::SuperAgentRun(_) => TurnInputKind::SuperAgentRun,
             TurnInput::Resume(_) => TurnInputKind::Resume,
             TurnInput::AskSettlement => TurnInputKind::AskSettlement,
         }
@@ -229,6 +268,7 @@ mod tests {
             (SubagentNotification, true, false, true),
             (Compact, true, false, false),
             (IssueRun, true, false, true),
+            (SuperAgentRun, false, false, true),
             (Cron, false, false, true),
             (CronNotification, false, false, false),
             (Spawned, false, false, true),

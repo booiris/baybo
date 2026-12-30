@@ -306,6 +306,7 @@ fn web_trace_types_cover_the_turn_input_kinds() {
         TurnInputKind::Spawned,
         TurnInputKind::SubagentNotification,
         TurnInputKind::IssueRun,
+        TurnInputKind::SuperAgentRun,
         TurnInputKind::Resume,
         TurnInputKind::AskSettlement,
     ];
@@ -319,6 +320,7 @@ fn web_trace_types_cover_the_turn_input_kinds() {
             | TurnInputKind::Spawned
             | TurnInputKind::SubagentNotification
             | TurnInputKind::IssueRun
+            | TurnInputKind::SuperAgentRun
             | TurnInputKind::Resume
             | TurnInputKind::AskSettlement => {}
         }

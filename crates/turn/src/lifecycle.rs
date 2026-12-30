@@ -135,6 +135,12 @@ impl TurnLifecycle {
         }
     }
 
+    /// Keep the parent registration live while owned tasks finish cleanup.
+    /// Call only from inside the admitted Turn scope.
+    pub fn retain_execution(&self, id: TurnId) -> TurnCancellationGuard {
+        self.cancellation.track(id)
+    }
+
     /// Only the insert winner may enter execution. Keep its guard until
     /// the body and terminal write have both unwound.
     pub async fn begin_turn(
@@ -191,11 +197,12 @@ impl TurnLifecycle {
             Ok(()) => Ok(None),
             Err(StorageError::Conflict(_)) => {
                 let existing = self.load_turn(&turn.id).await?;
-                if existing.session_id != turn.session_id
-                    || existing.parent_turn_id != turn.parent_turn_id
-                    || existing.origin != turn.origin
-                    || existing.input != turn.input
-                {
+                if !existing.matches_identity(
+                    &turn.session_id,
+                    turn.origin,
+                    turn.parent_turn_id,
+                    &turn.input,
+                ) {
                     return Err(TurnError::IdentityConflict(turn.id));
                 }
                 Ok(Some(existing))

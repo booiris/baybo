@@ -9,8 +9,8 @@ use baybo_storage::Store;
 use baybo_store::event_log::{Event, LoggedEvent};
 use baybo_store::project::{IssueRunOutcome, IssueRunSettled};
 use baybo_store::work::{
-    AttemptClaimed, AttemptEnded, NotificationRequested, WorkCompleted, WorkInputAssigned,
-    work_subject,
+    AttemptClaimed, AttemptEnded, Commit, NotificationRequested, WorkChange, WorkCompleted,
+    WorkInputAssigned, work_subject,
 };
 use baybo_super_agent::*;
 use baybo_turn::TurnIdle;
@@ -19,6 +19,7 @@ use rusqlite::Connection;
 use tempfile::tempdir;
 
 const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
+const OWNER: &str = "owner";
 
 fn scope() -> EventScope {
     EventScope("instance/owner".into())
@@ -26,6 +27,14 @@ fn scope() -> EventScope {
 
 fn grant() -> Grant {
     Grant {
+        agent: baybo_store::work::AgentGrant {
+            owner: OWNER.into(),
+            profile: baybo_model::AgentProfileId::builtin(),
+            channel: baybo_model::ChannelType::tui(),
+            workspace: "/workspace".into(),
+            basis: "profile-policy-v1".into(),
+            access: Default::default(),
+        },
         revision: 1,
         expires_at: NOW + Duration::days(1),
         project_run: Some(IssueRunId::from("watched")),
@@ -191,7 +200,7 @@ async fn later_source_first_follow_up_survives_restart_and_supersedes_result() {
     );
     assert_eq!(final_state.consumed_seq, 2);
     assert!(m.assign(id, db.source("12").await, NOW).await.is_err());
-    m.stop(id, NOW).await.unwrap();
+    m.stop(id, OWNER, NOW).await.unwrap();
     assert_eq!(m.snapshot(id).await.unwrap(), final_state);
     let history = db.history(id).await;
     assert_eq!(facts::<WorkInputAssigned>(&history).len(), 2);
@@ -234,6 +243,72 @@ async fn two_pools_one_claim_and_one_settlement() {
     assert_eq!(facts::<WorkCompleted>(&history).len(), 1);
     assert_eq!(facts::<NotificationRequested>(&history).len(), 1);
     assert_eq!(a.manager.snapshot(id).await.unwrap().remaining, 4);
+}
+
+#[tokio::test]
+async fn first_effect_invalidates_an_in_flight_retry_decision() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let executor = Fixture::open(&path).await;
+    let id = WorkId::new();
+    let mut work = spec(db.source("goal").await);
+    work.grant.agent.workspace = dir.path().to_owned();
+    let policy = work.grant.clone();
+    db.manager.create(id, work, NOW).await.unwrap();
+    let request = db.manager.claim(id, &policy, NOW).await.unwrap().unwrap();
+    let attempt = request.attempt;
+    // Pause a retry between reading the Running row and its conditional write.
+    let mut stale = db.store.work.load(&scope(), id).await.unwrap().unwrap();
+    stale.version += 1;
+    stale.retries += 1;
+    stale.state = WorkState::Queued {
+        retry_at: NOW + Duration::seconds(1),
+    };
+    let end = WorkChange::End {
+        attempt,
+        decision: Decision::Queued,
+        notify: false,
+    };
+    executor.manager.begin_effect(&request).await.unwrap();
+    let before = db.history(id).await;
+    assert_eq!(
+        db.store.work.commit(stale, end, NOW).await.unwrap(),
+        Commit::Stale
+    );
+    assert_eq!(db.history(id).await.len(), before.len());
+    assert_eq!(
+        db.manager
+            .settle(id, attempt, Execution::RetrySafe, &policy, NOW)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::WaitingUser)
+    );
+    assert_eq!(
+        db.manager.snapshot(id).await.unwrap().state,
+        WorkState::WaitingUser {
+            question_id: attempt.attempt_id,
+            question: Question::VerifyEffects
+        }
+    );
+    assert!(matches!(
+        executor.manager.begin_effect(&request).await,
+        Err(SuperAgentError::StaleAttempt)
+    ));
+
+    db.manager
+        .answer(id, attempt.attempt_id, db.source("verified").await, NOW)
+        .await
+        .unwrap();
+    let next = db.manager.claim(id, &policy, NOW).await.unwrap().unwrap();
+    assert_eq!(
+        db.manager
+            .settle(id, next.attempt, Execution::RetrySafe, &policy, NOW)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::Queued),
+        "the previous Turn's effect does not apply to a new attempt"
+    );
 }
 
 #[tokio::test]
@@ -299,12 +374,21 @@ async fn stop_wins_and_retains_capacity_until_exact_exit() {
     let db = Fixture::open(&path).await;
     let id = db.create("1").await;
     let other = db.create("2").await;
+    let queued = db.manager.snapshot(other).await.unwrap();
+    assert!(matches!(
+        db.manager.stop(other, "another owner", NOW).await,
+        Err(SuperAgentError::Denied)
+    ));
+    assert_eq!(db.manager.snapshot(other).await.unwrap(), queued);
     let req = db.claim(id).await;
-    assert_eq!(db.manager.stop(id, NOW).await.unwrap(), Some(req.clone()));
+    assert_eq!(
+        db.manager.stop(id, OWNER, NOW).await.unwrap(),
+        Some(req.clone())
+    );
     drop(db);
     let db = Fixture::open(&path).await;
     let m = &db.manager;
-    assert_eq!(m.stop(id, NOW).await.unwrap(), Some(req.clone()));
+    assert_eq!(m.stop(id, OWNER, NOW).await.unwrap(), Some(req.clone()));
     assert!(m.redeliver(id, req.attempt, &grant(), NOW).await.is_err());
     assert_eq!(
         m.settle(id, req.attempt, ready(&req), &grant(), NOW)
@@ -472,7 +556,7 @@ async fn stop_and_completion_commit_in_exactly_one_order() {
     let req = a.claim(id).await;
     let policy = grant();
     let (stop, settled) = tokio::join!(
-        a.manager.stop(id, NOW),
+        a.manager.stop(id, OWNER, NOW),
         b.manager.settle(id, req.attempt, ready(&req), &policy, NOW)
     );
     let expected = match stop.unwrap() {
@@ -518,7 +602,7 @@ async fn upgrade_preserves_existing_log_and_reopens_with_active_and_due_work() {
     let req = db.claim(id).await;
     let due = db.create("2").await;
     let stopped = db.create("3").await;
-    db.manager.stop(stopped, NOW).await.unwrap();
+    db.manager.stop(stopped, OWNER, NOW).await.unwrap();
     drop(db);
     let db = Fixture::open(&path).await;
     let mut expected = [id, due];
@@ -591,7 +675,7 @@ async fn failed_assignment_and_claim_preserve_the_previous_version_and_capacity(
     .unwrap();
     assert!(m.assign(id, source, NOW).await.is_err());
     assert!(m.claim(id, &grant(), NOW).await.is_err());
-    assert!(m.stop(id, NOW).await.is_err());
+    assert!(m.stop(id, OWNER, NOW).await.is_err());
     assert_eq!(m.snapshot(id).await.unwrap(), before);
     conn.execute_batch("DROP TRIGGER reject").unwrap();
     let (x, y) = tokio::join!(m.assign(id, source, NOW), m.assign(id, source, NOW));
@@ -645,7 +729,7 @@ async fn additions_only_update_input_position_and_version() {
     let next = db.claim(id).await;
     assert_eq!(next.attempt.after_seq, 2);
     assert_eq!(next.attempt.through_seq, 3);
-    manager.stop(id, NOW).await.unwrap();
+    manager.stop(id, OWNER, NOW).await.unwrap();
     manager
         .confirm_exit(id, next.attempt, TurnIdle::Exited, NOW)
         .await
@@ -839,8 +923,11 @@ async fn newest_verification_supersedes_old_answer_and_survives_safe_retry_and_s
     let later = NOW + Duration::seconds(1);
     let retry = m.claim(id, &grant(), later).await.unwrap().unwrap();
     assert_eq!(retry.verification, third.verification);
-    assert_eq!(m.stop(id, later).await.unwrap(), Some(retry.clone()));
+    assert_eq!(m.stop(id, OWNER, later).await.unwrap(), Some(retry.clone()));
     drop(db);
     let db = Fixture::open(&path).await;
-    assert_eq!(db.manager.stop(id, later).await.unwrap(), Some(retry));
+    assert_eq!(
+        db.manager.stop(id, OWNER, later).await.unwrap(),
+        Some(retry)
+    );
 }

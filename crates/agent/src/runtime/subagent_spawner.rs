@@ -26,6 +26,7 @@ use crate::external_agent::{
     EXTERNAL_SUBAGENT_TIMEOUT, ExternalAgent, ExternalAgentEvent, ExternalAgentRegistry,
     ExternalAgentRequest,
 };
+use crate::runtime::execution::ExecutionContext;
 use crate::runtime::llm_pool::LlmPoolHandle;
 
 /// `output_tx` buffer for a subagent's actor. Intentionally smaller than
@@ -118,10 +119,20 @@ impl baybo_subagent::SubagentSpawner for ActorSubagentSpawner {
             Err(e) => return self.failed(&fan_out_root, format!("load parent session: {e}")),
         };
 
+        let anchor = match ExecutionContext::caller()
+            .admit_child(&parent, &request.backend, || self.anchor(&parent_ctx))
+            .await
+        {
+            Ok(anchor) => anchor,
+            Err(error) => return self.failed(&fan_out_root, error.to_string()),
+        };
         let spawned = match request.backend.clone() {
-            SubagentBackend::Baybo => self.spawn_baybo_subagent(parent, parent_ctx, request).await,
+            SubagentBackend::Baybo => {
+                self.spawn_baybo_subagent(parent, parent_ctx, request, anchor)
+                    .await
+            }
             SubagentBackend::External { external_kind } => {
-                self.spawn_external_subagent(parent, parent_ctx, request, external_kind)
+                self.spawn_external_subagent(parent, parent_ctx, request, external_kind, anchor)
                     .await
             }
         };
@@ -166,6 +177,7 @@ impl ActorSubagentSpawner {
         parent: Session,
         parent_ctx: SubagentParentContext,
         request: SubagentSpawnRequest,
+        effective_parent_token: CancellationToken,
     ) -> SpawnedSubagent {
         let pin = match self.llm_pool.read().subagent_pin(
             request.llm.as_ref(),
@@ -176,7 +188,6 @@ impl ActorSubagentSpawner {
             Ok(pin) => pin,
             Err(reason) => return SpawnedSubagent::Failed(SubagentResult::failed(reason)),
         };
-        let effective_parent_token = self.anchor(&parent_ctx);
         let SubagentParentContext {
             turn_id: parent_turn_id,
             span_id: parent_span_id,
@@ -270,8 +281,8 @@ impl ActorSubagentSpawner {
         parent_ctx: SubagentParentContext,
         request: SubagentSpawnRequest,
         kind: ExternalAgentKind,
+        anchor: CancellationToken,
     ) -> SpawnedSubagent {
-        let anchor = self.anchor(&parent_ctx);
         let SubagentParentContext {
             turn_id: parent_turn_id,
             span_id: parent_span_id,
@@ -426,31 +437,17 @@ impl ActorSubagentSpawner {
                     child.id,
                 )));
             }
-            // The only place the task text reaches the session row: it exists
-            // otherwise solely inside the spawn request and the trace span
-            // label, so the surface that lists a parent's children
-            // (`/v1/chat/sessions/{id}/subagents`) would have nothing to name
-            // them by.
-            //
-            // Through the SETTER, not the struct field: `save`'s DO UPDATE
-            // deliberately omits `title` (it belongs to the targeted setters so
-            // a stale in-memory `Session` cannot clobber a rename), and
-            // `create_spawned_session` has already inserted the row — so
-            // assigning `child.title` here would be silently dropped.
-            // Best-effort: a child with no title still lists under its profile
-            // name, which is not worth failing a spawn over.
-            child.title = Some(request.task_summary.clone());
-            if let Err(e) = self
+            // The row already exists and save() deliberately preserves its title.
+            match self
                 .session_manager
-                .store()
                 .set_title_if_absent(&child.id, &request.task_summary)
                 .await
             {
-                warn!(
-                    session_id = %child.id,
-                    error = %e,
-                    "failed to stamp subagent task title",
-                );
+                Ok(true) => child.title = Some(request.task_summary.clone()),
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(session_id = %child.id, %error, "failed to stamp subagent task title")
+                }
             }
             Ok(child)
         }
@@ -508,7 +505,7 @@ fn validate_resume_session(
             "resume_session_id {resume_id:?} is not a subagent session"
         ));
     };
-    if lineage.parent_session_id != parent.id {
+    if !child.is_direct_child_of(parent) {
         return Err(format!(
             "resume_session_id {resume_id:?} belongs to a different parent session"
         ));
@@ -1096,6 +1093,23 @@ mod resume_validation_tests {
 
     fn claude_request() -> baybo_model::SubagentBackendKind {
         baybo_model::SubagentBackendKind::External(ExternalAgentKind::Claude)
+    }
+
+    #[test]
+    fn resume_requires_the_same_work_even_with_a_matching_parent_id() {
+        let mut parent = mk_parent("p");
+        let mut child = mk_child("c", "p", LineageKind::Subagent, Some(baybo_tag()));
+        parent.trigger = TriggerSource::SuperAgentWork {
+            work_id: baybo_model::WorkId::new(),
+        };
+        child.trigger = TriggerSource::SuperAgentWork {
+            work_id: baybo_model::WorkId::new(),
+        };
+        assert!(
+            validate_resume_session(&child, &parent, baybo_request(), "general-purpose").is_err()
+        );
+        child.trigger = parent.trigger.clone();
+        validate_resume_session(&child, &parent, baybo_request(), "general-purpose").unwrap();
     }
 
     #[test]

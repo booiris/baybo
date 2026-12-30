@@ -266,17 +266,24 @@ phrase-of-unigrams *is* substring.
 
 ### Scope
 
-Because every session is indexed, the caller must say which ones it means. `SearchScope`'s default
-is the narrow answer — the same set the chat list renders:
+Every session is indexed. `SearchScope::default()` leaves the channel and session
+unrestricted and sets all inclusion flags to false. Each caller selects its scope.
 
 ```rust
 pub struct SearchScope {
-    pub channel: Option<ChannelType>,   // None reaches every channel, subagent runs included
-    pub include_hidden: bool,           // default false
+    pub channel: Option<ChannelType>,
+    pub session: Option<SessionId>,
+    pub include_hidden: bool,
     pub include_archived: bool,
-    pub include_cron_workspaces: bool,  // default false
+    pub include_cron_workspaces: bool,
+    pub include_workers: bool,
 }
 ```
+
+`include_workers` covers Worker roots and their descendants through the inherited
+`SuperAgentWork` trigger. A root can share the owner's channel. Spawned sessions
+use the `subagent` channel regardless of the parent's trigger. A session ID narrows
+the search and leaves every other filter in force.
 
 `hidden` is the user saying *remove this from my list*, and a search box that ignores it resurfaces
 exactly what they asked to lose. On the live database, one query:
@@ -292,19 +299,15 @@ owner, 排除 hidden  (default)   128   {"owner": 128}
 whole index sits in hidden sessions. That is why `hidden` is joined rather than stored: hiding a
 conversation takes effect on the next query, with no reindex and no fingerprint bump.
 
-`include_cron_workspaces` is the axis the other three do not cover, and it exists because the corpus
-is wider than any client's list. A cron fire that is **not a conversation of its own** — a one-shot's
-private workspace, or any fire from before recurring fires became conversations — is dropped by
-`/v1/chat/sessions` (`TriggerSource::is_private_cron_session`) and 404s on the REST attach path. Its prose is still
-indexed (`MessageSource::Cron` is searchable), so without this flag search returns conversations no
-client can list, and the phone can then subscribe to and even post into them — the read path
-(`load_scoped_chat_session`) and the device channel's `Subscribe` both scope by channel **only**.
-A *recurring* fire is a real conversation and is never affected.
+`include_cron_workspaces` covers private one-shot workspaces and historical fires
+from before recurring fires became conversations. These sessions have indexed
+prose but no entry in the ordinary Chat list. Recurring fires that have their
+own conversation remain searchable with the flag off.
 
 The predicate mirrors `TriggerSource::is_private_cron_session` in SQL:
 
 ```sql
-AND (?6 OR NOT (COALESCE(s.trigger_kind, '') = 'cron'
+AND (:include_cron_workspaces OR NOT (COALESCE(s.trigger_kind, '') = :cron_kind
      AND json_extract(s.data, '$.trigger.conversation') = 0))
 ```
 
@@ -318,18 +321,22 @@ This is query-side: **it does not bump `SEGMENTER_FINGERPRINT` and triggers no r
 
 ### Callers
 
-Both callers go through `baybo_session::search::SessionSearch`, which owns the scan windows, the
-title/message merge, the newest-first order, the grouping-by-session rule and the title batch, so neither surface
-re-implements them. Both surface `title_match` per group:
+Both callers use `baybo_session::search::SessionSearch` for scan windows, merging
+title and message hits, grouping by session, sorting newest first and loading
+titles in a batch. Both return `title_match` per group.
 
-- `GET /v1/chat/search` pins `channel = owner`, every flag false, and never exposes
-  `include_cron_workspaces`. It answers "find a conversation I can open"; a title-only group opens
-  the conversation without a jump.
-- `baybo session search` defaults to `channel = None` — the same universe `baybo session list`
-  renders, bot channels and subagent runs included — with the same three flags false, and exposes
-  all of them (`--include-hidden` / `--include-archived` / `--include-cron-workspaces`, or `--all`)
-  plus `--scan`, because a `truncated` result with no widening knob is a dead end at a shell.
-  Title-matched groups print a `[title match]` marker; a title-only group prints no hit lines.
+- `GET /v1/chat/search` pins `channel = owner`, which excludes spawned sessions.
+  It keeps `include_workers` and `include_cron_workspaces` off even when a client
+  supplies a session ID. Clients can opt into hidden and archived conversations.
+  A title-only match opens the conversation without a jump.
+- `baybo session search` searches all channels and enables `include_workers` by
+  default. This includes Worker roots, their children and ordinary subagents.
+  Agents invoking the command through the built-in `baybo-cli` skill get the same
+  scope, including when searching their own session with `--session <id>`.
+  `--include-hidden`, `--include-archived` and `--include-cron-workspaces` widen
+  the scope independently. `--all` enables all three. `--scan` widens the scan
+  window. Title matches print a `[title match]` marker and a title-only group
+  has no hit lines.
 
 **The CLI's channel default is an operator choice and must not be copied into a user-facing
 surface**: a chat client that searched every channel would return rows it cannot open.
@@ -390,10 +397,10 @@ lost to a user rename must not index the name it failed to write. Deleting by `s
 table, alongside the message rescan. A database that had titles before this table existed gets them
 indexed by the `v3` bump, with no backfill code.
 
-**Scope parity.** `search_titles` takes the same `SearchScope` as `search_messages`, and the
-hidden / archived / cron-workspace conditions are one shared SQL fragment (`SESSION_FLAGS_PREDICATE`)
-that both queries splice in. A title must never reach a session a message hit could not — otherwise
-a hidden conversation comes back through its name.
+**Scope parity.** `search_titles` and `search_messages` share the SQL predicate
+(`SEARCH_SCOPE_PREDICATE`) and parameter bindings (`search_rows`). Both apply
+the same `SearchScope` before the scan limit so a title cannot expose a
+conversation that a message search would exclude.
 
 ### Merging titles with messages
 

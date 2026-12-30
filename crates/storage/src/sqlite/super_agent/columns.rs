@@ -1,7 +1,8 @@
 use baybo_model::event_log::EventScope;
 use baybo_model::{AttemptId, IssueRunId, SessionId, TurnId};
 use baybo_store::work::{
-    Attempt, Deliverable, Failure, Grant, Question, WorkRow, WorkSpec, WorkState,
+    AgentGrant, Attempt, Deliverable, Failure, Grant, Question, WorkAccess, WorkRow, WorkSpec,
+    WorkState,
 };
 use rusqlite::{Row, Transaction, named_params};
 use serde::de::{DeserializeOwned, value::StrDeserializer};
@@ -23,6 +24,16 @@ pub(super) const WORK: RowDecoder<WorkRow> = RowDecoder {
             calls_per_attempt: row.get::<_, u32>("calls_per_attempt")?.try_into()?,
             retry_limit: row.get("retry_limit")?,
             grant: Grant {
+                agent: AgentGrant {
+                    owner: row.get("grant_owner")?,
+                    profile: baybo_model::AgentProfileId::parse(
+                        row.get::<_, String>("grant_profile")?,
+                    )?,
+                    channel: baybo_model::ChannelType::from(row.get::<_, String>("grant_channel")?),
+                    workspace: row.get::<_, String>("grant_workspace")?.into(),
+                    basis: row.get("grant_basis")?,
+                    access: tag(row, "grant_access")?,
+                },
                 revision: row.get_ref("grant_revision")?.as_str()?.parse()?,
                 expires_at: from_parts(
                     row.get("grant_expires_at")?,
@@ -44,6 +55,10 @@ pub(super) const WORK: RowDecoder<WorkRow> = RowDecoder {
             session_id: SessionId::from(row.get_ref("session_id")?.as_str()?),
             remaining: row.get("remaining")?,
             retries: row.get("retries")?,
+            effect_turn: row
+                .get::<_, Option<String>>("effect_turn")?
+                .map(|id| id.parse())
+                .transpose()?,
             state: read_state(row, consumed_seq)?,
         })
     },
@@ -168,15 +183,24 @@ pub(super) fn insert(tx: &Transaction<'_>, row: &WorkRow) -> anyhow::Result<usiz
         Deliverable::Summary => "Summary",
         Deliverable::PrivateDraft => "PrivateDraft",
     };
-    Ok(tx.execute(
+    let agent = &grant.agent;
+    let access = match agent.access {
+        WorkAccess::Inherit => "Inherit",
+        WorkAccess::ReadOnly => "ReadOnly",
+        WorkAccess::MaterialsOnly => "MaterialsOnly",
+        WorkAccess::Deny => "Deny",
+    };
+    let changed = tx.execute(
         r#"INSERT INTO work_items (
             scope,work_id,version,input_seq,consumed_seq,goal_event_id,required,home_session_id,
+            grant_owner,grant_profile,grant_channel,grant_workspace,grant_basis,grant_access,effect_turn,
             session_id,notify,grant_revision,grant_expires_at,grant_expires_subus_ns,
             grant_project_run,grant_private_draft,attempt_limit,calls_per_attempt,retry_limit,
             remaining,retries,state,retry_at,attempt_id,turn_id,through_seq,wait_run_id,
             question_id,question,result_turn_id,failure_reason
         ) VALUES (
             :scope,:id,:version,:input,:consumed,:goal,:required,:home,
+            :owner,:profile,:channel,:workspace,:basis,:access,:effect_turn,
             :session,:notify,:revision,:expires,:ns,:run,:draft,:attempts,:calls,:retry_limit,
             :remaining,:retries,:state,:retry_at,:attempt,:turn,:through,:wait_run,
             :question_id,:question,:result,:failure
@@ -190,6 +214,13 @@ pub(super) fn insert(tx: &Transaction<'_>, row: &WorkRow) -> anyhow::Result<usiz
             ":goal": spec.goal.to_string(),
             ":required": required,
             ":home": spec.home.as_str(),
+            ":owner": agent.owner,
+            ":profile": agent.profile.as_str(),
+            ":channel": agent.channel.as_str(),
+            ":workspace": agent.workspace.to_str().ok_or_else(|| anyhow::anyhow!("invalid workspace"))?,
+            ":basis": agent.basis,
+            ":access": access,
+            ":effect_turn": row.effect_turn.map(|id| id.to_string()),
             ":session": row.session_id.as_str(),
             ":notify": spec.notify,
             ":revision": grant.revision.to_string(),
@@ -213,7 +244,8 @@ pub(super) fn insert(tx: &Transaction<'_>, row: &WorkRow) -> anyhow::Result<usiz
             ":result": state.result.map(|id| id.to_string()),
             ":failure": state.failure,
         },
-    )?)
+    )?;
+    Ok(changed)
 }
 
 pub(super) fn end_attempt(
@@ -230,6 +262,7 @@ pub(super) fn end_attempt(
            WHERE scope=:scope AND work_id=:id AND version=:version-1
              AND attempt_id=:attempt AND turn_id=:turn
              AND consumed_seq=:after_seq AND through_seq=:through
+             AND effect_turn IS :effect_turn
              AND (state='Stopping')=(:state='Cancelled')"#,
         named_params! {
             ":scope": row.scope.0,
@@ -246,6 +279,7 @@ pub(super) fn end_attempt(
             ":failure": state.failure,
             ":attempt": attempt.attempt_id.to_string(),
             ":turn": attempt.turn_id.to_string(),
+            ":effect_turn": row.effect_turn.map(|id| id.to_string()),
             ":after_seq": i64::try_from(attempt.after_seq)?,
             ":through": i64::try_from(attempt.through_seq)?,
         },

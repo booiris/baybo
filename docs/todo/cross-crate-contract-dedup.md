@@ -1,6 +1,6 @@
 # Cross-crate contract and rule duplication
 
-> **Status:** not started. Recorded 2026-08-28 after the provider-neutral mobile
+> **Status** — In progress. Recorded 2026-08-28 after the provider-neutral mobile
 > push refactor exposed several similarly named push types across the iOS app,
 > gateway, and remote-host workspaces.
 
@@ -106,8 +106,8 @@ owning crates. Reusing those types would require schema support there.
   mirrors. Account for the additional Swift attachment-size mirror.
 - Move `x-baybo-channel-token` to a dependency-neutral wire owner rather than
   mirroring it in gateway and TUI.
-- Give `MAX_LINEAGE_WALK_HOPS` one owner; gateway authorization and subagent spawn
-  currently repeat the same value and invariant.
+- [x] [SessionManager](../modules/session.md#root-session-ancestry) owns
+  `MAX_LINEAGE_WALK_HOPS` and the walk used by Gateway and subagent spawn.
 
 ### Repeated parsers and policy helpers
 

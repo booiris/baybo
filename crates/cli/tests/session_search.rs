@@ -9,7 +9,8 @@ use baybo_cli::{
 };
 use baybo_config::BayboConfig;
 use baybo_model::{
-    ChannelType, ChatMessage, ContentBlock, CronTrigger, SessionId, TriggerSource, User,
+    AgentProfileId, ChannelType, ChatMessage, ContentBlock, CronTrigger, Lineage, LineageKind,
+    SUBAGENT_CHANNEL_TAG, SessionId, TriggerSource, TurnId, User, WorkId,
 };
 use baybo_session::SessionManager;
 use baybo_session::search::{
@@ -207,6 +208,68 @@ async fn default_scope_reaches_every_channel_but_only_listed_conversations() {
 }
 
 #[tokio::test]
+async fn default_search_finds_worker_messages_and_spawned_session_titles() {
+    let fx = seeded().await;
+    let worker = fx
+        .manager
+        .get_or_create_worker_root(
+            &SessionId::new_worker(),
+            WorkId::new(),
+            "u",
+            ChannelType::owner(),
+            AgentProfileId::builtin(),
+        )
+        .await
+        .unwrap();
+    let channel = ChannelType::from(SUBAGENT_CHANNEL_TAG);
+    let child = fx
+        .manager
+        .create_spawned_session(
+            user(&channel),
+            channel,
+            &worker,
+            Lineage {
+                parent_session_id: worker.id.clone(),
+                parent_turn_id: TurnId::new(),
+                parent_span_id: None,
+                kind: LineageKind::Subagent,
+            },
+        )
+        .await
+        .unwrap();
+    fx.manager
+        .append_session_message(
+            &worker.id,
+            &ChatMessage::assistant(vec![ContentBlock::Text("draft itinerary".into())]),
+        )
+        .await
+        .unwrap();
+    fx.manager
+        .set_title(&child.id, Some("check itinerary"))
+        .await
+        .unwrap();
+
+    let data = search(&fx.ctx, args(&["itinerary"])).await;
+    assert_eq!(
+        sorted(session_ids(&data)),
+        sorted(vec![worker.id.as_str(), child.id.as_str()]),
+        "{data}"
+    );
+    assert_eq!(data["scope"]["include_workers"], true);
+    let mut scoped = args(&["itinerary"]);
+    scoped.session = Some(worker.id.to_string());
+    let data = search(&fx.ctx, scoped).await;
+    assert_eq!(session_ids(&data), [worker.id.as_str()]);
+    assert_eq!(data["groups"][0]["total_hits"], 1);
+
+    let mut spawned = args(&["itinerary"]);
+    spawned.channel = Some(SUBAGENT_CHANNEL_TAG.into());
+    let data = search(&fx.ctx, spawned).await;
+    assert_eq!(session_ids(&data), [child.id.as_str()]);
+    assert_eq!(data["groups"][0]["title_match"], true);
+}
+
+#[tokio::test]
 async fn each_include_flag_opens_exactly_its_own_axis() {
     let fx = seeded().await;
     for (flag, extra) in [
@@ -250,6 +313,7 @@ async fn each_include_flag_opens_exactly_its_own_axis() {
     assert_eq!(data["scope"]["include_hidden"], true);
     assert_eq!(data["scope"]["include_archived"], true);
     assert_eq!(data["scope"]["include_cron_workspaces"], true);
+    assert_eq!(data["scope"]["include_workers"], true);
 }
 
 #[tokio::test]

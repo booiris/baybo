@@ -151,7 +151,7 @@ pub struct ToolSchemaContext<'a> {
 
 /// Tool trait — the unified interface for all tool implementations.
 #[async_trait]
-pub trait Tool: Send + Sync {
+pub trait Tool: Send + Sync + std::any::Any {
     fn name(&self) -> &str;
     /// LLM-facing description. Owned `String`: every consumer
     /// materialises it into a `ToolDefinition` / `ToolManifest` anyway,
@@ -416,6 +416,24 @@ impl NotifySilence {
     }
 }
 
+/// How the native `Read` tool resolves a path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadPolicy {
+    /// Consult the configured virtual resolver before reading from disk.
+    #[default]
+    Standard,
+    /// Only regular files beneath [`WorkspacePaths::work_dir`], without following symlinks.
+    WorkDirOnly,
+}
+
+impl dyn Tool {
+    /// Only the native adapter enforces descriptor-relative reads. A tool
+    /// registered under the same name cannot assert this property.
+    pub fn is_native_read(&self) -> bool {
+        (self as &dyn std::any::Any).is::<builtin::ReadTool>()
+    }
+}
+
 /// Context injected into tool execution by the agent layer.
 pub struct ToolContext {
     pub session_id: SessionId,
@@ -513,12 +531,11 @@ pub struct ToolContext {
     /// check. `None` when not wired (argv-mode boots, tests that don't
     /// exercise secrets); consumers must fail-closed.
     pub secrets: Option<Arc<dyn SecretAccess>>,
-    /// Optional resolver for **virtual** reads (paths with no on-disk backing,
-    /// e.g. the session transcript). [`builtin::read::ReadTool`] consults it
-    /// before the filesystem; `None` (most call sites) means every `Read` hits
-    /// the real filesystem. The resolver self-enforces access control via
-    /// [`VirtualReadAccess`].
+    /// Optional resolver for virtual paths such as the session transcript.
+    /// [`builtin::read::ReadTool`] consults it only under [`ReadPolicy::Standard`].
+    /// The resolver enforces access control via [`VirtualReadAccess`].
     pub virtual_reads: Option<Arc<dyn VirtualReadResolver>>,
+    pub read_policy: ReadPolicy,
     /// Read-before-write tracker enforcing the `Read`→`Edit`/`Write`
     /// contract. `Read` records each file's fingerprint here; `Edit`
     /// (always) and `Write` (when overwriting an existing file) refuse to
@@ -644,6 +661,7 @@ impl ToolContext {
             lite_llm: None,
             secrets: None,
             virtual_reads: None,
+            read_policy: ReadPolicy::default(),
             read_tracker: None,
             // Inert on its own — nothing backgrounds until a test also wires
             // `background_jobs`, so defaulting to eligible keeps a fixture

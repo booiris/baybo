@@ -28,6 +28,16 @@ use crate::{ChatRequest, LlmCompletion, LlmError, LlmResponse, LlmStream, ModelI
 /// reject the call before the provider is contacted.
 pub type LlmCallGuard = Arc<dyn Fn() -> Result<(), LlmError> + Send + Sync>;
 
+tokio::task_local! {
+    static ATTEMPT_GUARD: LlmCallGuard;
+}
+
+/// Apply an additional shared call budget to all billed clients in this
+/// execution, including fallback, compression and tool-side calls.
+pub async fn with_call_guard<F: Future>(guard: LlmCallGuard, future: F) -> F::Output {
+    ATTEMPT_GUARD.scope(guard, future).await
+}
+
 /// Sealed LLM client handle. Holding one is type-level proof that an
 /// [`LlmCallGuard`] runs before every call and a cost recorder runs
 /// after it. The handle itself is attribution-free and shared across all
@@ -70,7 +80,23 @@ impl BillableLlm {
     /// (an `Arc` clone); bind once per context (per turn, per tool call,
     /// or once at startup for a system component).
     pub fn bind(self: &Arc<Self>, attribution: Attribution) -> BoundBilledLlm {
-        BoundBilledLlm::new(Arc::clone(self), attribution)
+        // A tool may move its bound client into a new Tokio task. Keep the
+        // attempt ceiling on that client even after it leaves this scope.
+        let client = match ATTEMPT_GUARD.try_with(Arc::clone) {
+            Ok(attempt) => {
+                let cost = self.guard.clone();
+                Arc::new(Self {
+                    inner: self.inner.clone(),
+                    guard: Arc::new(move || {
+                        cost()?;
+                        attempt()
+                    }),
+                    recorder: self.recorder.clone(),
+                })
+            }
+            Err(_) => Arc::clone(self),
+        };
+        BoundBilledLlm::new(client, attribution)
     }
 
     /// Run the injected cost recorder. `pub(crate)` so only

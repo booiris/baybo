@@ -73,7 +73,70 @@ pub enum Failure {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AgentGrant {
+    pub owner: String,
+    pub profile: baybo_model::AgentProfileId,
+    pub channel: baybo_model::ChannelType,
+    pub workspace: std::path::PathBuf,
+    /// Identifies the immutable Agent policy at the grant revision.
+    pub basis: String,
+    #[serde(default)]
+    pub access: WorkAccess,
+}
+
+impl AgentGrant {
+    /// Public Turn projections must neither disclose nor carry usable authority.
+    pub fn redacted() -> Self {
+        Self {
+            owner: String::new(),
+            profile: baybo_model::AgentProfileId::builtin(),
+            channel: baybo_model::ChannelType::from(""),
+            workspace: std::path::PathBuf::new(),
+            basis: String::new(),
+            access: WorkAccess::Deny,
+        }
+    }
+
+    fn is_redacted(&self) -> bool {
+        self.owner.is_empty()
+    }
+
+    pub fn valid(&self) -> bool {
+        !self.owner.trim().is_empty()
+            && !self.basis.trim().is_empty()
+            && self.workspace.is_absolute()
+            && !self.channel.as_str().trim().is_empty()
+    }
+}
+
+/// The optional Work-specific ceiling, applied on top of ordinary policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkAccess {
+    #[default]
+    Inherit,
+    /// Native Read of regular files under the workspace work directory.
+    ReadOnly,
+    /// Only the brief, its authorized sources and the Work's own history.
+    MaterialsOnly,
+    Deny,
+}
+
+impl WorkAccess {
+    pub fn permits(self, requested: Self) -> bool {
+        match requested {
+            Self::Deny => false,
+            Self::MaterialsOnly => self != Self::Deny,
+            Self::ReadOnly => matches!(self, Self::Inherit | Self::ReadOnly),
+            Self::Inherit => self == Self::Inherit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Grant {
+    #[serde(skip_serializing_if = "AgentGrant::is_redacted")]
+    pub agent: AgentGrant,
     pub revision: u64,
     pub expires_at: DateTime<Utc>,
     pub project_run: Option<IssueRunId>,
@@ -155,6 +218,8 @@ pub struct WorkRow {
     pub session_id: SessionId,
     pub remaining: u32,
     pub retries: u8,
+    /// Last effectful Turn observed at load. End must compare it along with the version.
+    pub effect_turn: Option<TurnId>,
     pub state: WorkState,
 }
 
@@ -184,6 +249,12 @@ pub enum Commit {
 /// records all corresponding facts or has no effect.
 #[async_trait]
 pub trait WorkStore: Send + Sync {
+    async fn begin_effect(
+        &self,
+        scope: &EventScope,
+        id: WorkId,
+        turn: TurnId,
+    ) -> Result<bool, StorageError>;
     async fn candidates(
         &self,
         scope: &EventScope,

@@ -417,43 +417,31 @@ pub(super) async fn run_inbound_loop<R: super::adapter::FrameSource>(
                     );
                     continue;
                 };
-                // Channel boundary: a session on another channel is invisible
-                // here — the WS layer enforces the same scoping the REST layer
-                // does (`load_scoped_chat_session`). Web and device both
-                // register as `owner`, so a phone subscribes to a web-origin
-                // session as an ordinary same-channel subscribe; `tui` and
-                // every `Multiplexed` channel stay isolated. A session with no
-                // row yet passes (a client-minted id before its first message
-                // creates the row); a storage error fails open, which never
-                // checked at all.
-                match state.session_manager.get(&session_id).await {
-                    Ok(Some(session)) if session.channel != *channel_type => {
-                        tracing::warn!(
-                            %channel_type,
-                            %session_id,
-                            session_channel = %session.channel,
-                            "Subscribe for session outside this connection's channel; rejecting",
-                        );
-                        if let Err(e) = sidecar
-                            .send_frame(Frame::Notice {
-                                session_id: session_id.clone(),
-                                user_id: String::new(),
-                                level: "error".to_string(),
-                                text: "session does not belong to this channel".to_string(),
-                                transient: false,
-                                mid_turn: Some(false),
-                                durable_id: None,
-                            })
-                            .await
-                        {
-                            tracing::debug!(error = %e, "send subscribe rejection notice failed");
-                        }
-                        continue;
-                    }
-                    Ok(_) => {}
+                let admitted = match state.session_manager.lookup_for_chat(&session_id).await {
+                    Ok(Some(session)) => session.channel == *channel_type,
+                    Ok(None) => true,
+                    Err(baybo_session::SessionError::NotFound(_)) => false,
                     Err(e) => {
-                        tracing::warn!(error = %e, %session_id, "subscribe channel check failed; proceeding");
+                        tracing::warn!(error = %e, %session_id, "subscribe channel check failed");
+                        false
                     }
+                };
+                if !admitted {
+                    if let Err(e) = sidecar
+                        .send_frame(Frame::Notice {
+                            session_id: session_id.clone(),
+                            user_id: String::new(),
+                            level: "error".to_string(),
+                            text: "session does not belong to this channel".to_string(),
+                            transient: false,
+                            mid_turn: Some(false),
+                            durable_id: None,
+                        })
+                        .await
+                    {
+                        tracing::debug!(error = %e, "send subscribe rejection notice failed");
+                    }
+                    continue;
                 }
                 // TUI clients get a one-shot input-history ring
                 // from the gateway-owned vault when they

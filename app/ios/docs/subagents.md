@@ -41,33 +41,17 @@ path.
 
 ## The readability predicate
 
-```rust
-// walk up, capped; the root must be a session the client could already open
-let mut s = child;
-for _ in 0..MAX_LINEAGE_WALK_HOPS {
-    let Some(l) = s.lineage.as_ref() else { break };
-    s = load(&l.parent_session_id)?;
-}
-s.channel == ChannelType::owner() && !is_private_cron_session(&s)
-```
+The Gateway delegates the three reads to
+[SessionManager](../../../docs/modules/session.md#root-session-ancestry).
+Listing accepts an eligible parent or descendant. Detail and sync require
+a child. The manager follows stored parent links to a root on the owner
+channel. Each link must agree on the root ID and inherited trigger. The
+same bounded walk determines depth and fan-out for subagent dispatch.
 
-Two things this deliberately does **not** do:
-
-- **It does not use `root_session_id`.** That column is denormalized, write-only,
-  and read by no query anywhere — `idx_sessions_root` was dropped in the 2026-07
-  audit precisely because "it indexed a column no query filters on". Promoting a
-  field nothing validates into a permission decision means one bad write is one
-  silent authorization bug. The lineage walk uses `idx_sessions_parent`, is
-  bounded by the same hop cap `spawn_subagent`'s own depth check uses, and is at
-  most three hops in practice.
-- **It does not stop at `channel == owner`.** A cron fire session is minted on
-  the cron job's own channel, so a job scheduled from an owner conversation
-  produces an owner-channel fire session — and a **one-shot** fire is a private
-  workspace the chat list drops (`is_private_cron_session`) and the attach path
-  404s unconditionally. Without the second clause, a subagent spawned inside one
-  becomes a side door into a conversation no client is supposed to reach. The
-  rule is "the root must be a session you could already open", not "the root must
-  be on the owner channel".
+A missing parent, inconsistent link, cycle, private one-shot Cron workspace
+or Worker at any depth yields the same 404 as an unknown session.
+Workers can use the owner channel for tools while their transcripts and
+child titles remain private. Recurring Cron conversations remain readable.
 
 ## The transcript opens on the errand — by provenance, never by guessing
 
@@ -312,7 +296,8 @@ which no job does.
 The predicate is the part worth real tests, gateway-side, and those exist in
 `crates/gateway/tests/chat_api.rs`: a non-`owner` root, a hidden one-shot cron
 root, a RECURRING cron root (readable — the guard is not a blanket "no cron"), a
-depth-2 grandchild, a child whose parent row is missing, and an ordinary session
+depth-2 grandchild, a private Worker tree on the owner channel, a child whose
+parent row is missing, and an ordinary session
 refused through the subagent route.
 
 Note one asymmetry the tests pin: `GET /v1/chat/sessions/{id}` still serves a

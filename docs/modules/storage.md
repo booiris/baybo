@@ -438,7 +438,7 @@ Update both inline and payload-backed inputs, preserving sub-microsecond
 precision. Old readers reject the added field.
 
 `init_db` applies `ADD_COLUMNS` before installing views, indexes and triggers.
-The list starts empty at this baseline. Add future columns to both the
+Add future columns to both the
 table definition and the list. `AddColumn::apply` uses `pragma_table_xinfo`
 so repeated opens also recognize generated columns.
 
@@ -481,6 +481,35 @@ complete at insertion and store 1.
 
 ### Super Agent work
 
+Worker roots use the existing session trigger discriminator and a typed
+`work_id` in the trigger payload. A Worker upsert can update state only for the
+same owner, trigger, channel, agent, root and lineage. This lets a spawned
+child persist its backend and profile without opening a Chat takeover path.
+Both dream candidate scans exclude the whole Worker tree. Title and message
+[search](../search.md#scope) apply `SearchScope::include_workers` to the inherited
+trigger before limiting each result set. Turns use existing input and result
+storage, including payload offloading.
+
+Each `work_items` row requires `grant_owner`, `grant_profile`, `grant_channel`,
+`grant_workspace`, `grant_basis` and `grant_access`. The row holds both
+the accepted authority and the current attempt's retry evidence.
+The nullable `effect_turn` marks the latest attempt to cross an effectful
+adapter boundary. A conditional write requires that exact Running Turn.
+A crash after marking and before execution therefore requires verification
+too. Ending an attempt compares both the Work version and this marker,
+using `effect_turn IS :effect_turn` so the initial null also participates.
+An intervening first effect makes the settlement stale and leaves the event
+log untouched. This field holds current retry evidence and adds no attempt history.
+
+Version 0.2.1 shipped without this table. For development databases with
+an empty earlier table, `ADD_COLUMNS` adds these seven columns on open.
+Required authority has no default. A populated experimental table missing
+these bindings cannot open automatically. Stop writers and back up the
+database before converting it offline. Preserve the exact accepted binding,
+effect marker and frozen Turn inputs, including offloaded payloads. Check
+private results against the [report format](super-agent.md#native-execution-and-step-06-handoff).
+If the original binding cannot be recovered, require fresh owner authorization.
+
 [`SqliteWorkStore`](../../crates/storage/src/sqlite/super_agent.rs) implements
 [`WorkStore`](../../crates/store/src/work.rs) for [Super Agent](super-agent.md).
 `work_items` is a strict table keyed by `(scope, work_id)`. All current
@@ -492,9 +521,10 @@ the typed spec and state without parsing JSON.
 | --- | --- |
 | Concurrency and progress | `version`, `input_seq`, `consumed_seq` |
 | Commitment and delivery | `goal_event_id`, `required`, `home_session_id`, `session_id`, `notify` |
+| Agent binding | `grant_owner`, `grant_profile`, `grant_channel`, `grant_workspace`, `grant_basis`, `grant_access` |
 | Grant | `grant_revision`, `grant_expires_at`, `grant_expires_subus_ns`, `grant_project_run`, `grant_private_draft` |
 | Limits and usage | `attempt_limit`, `calls_per_attempt`, `retry_limit`, `remaining`, `retries` |
-| Scheduling and active claim | `state`, `retry_at`, `attempt_id`, `turn_id`, `through_seq` |
+| Scheduling and active claim | `state`, `retry_at`, `attempt_id`, `turn_id`, `through_seq`, `effect_turn` |
 | Waiting and settlement | `wait_run_id`, `question_id`, `question`, `result_turn_id`, `failure_reason` |
 
 The grant revision is a decimal string to preserve the full unsigned 64-bit

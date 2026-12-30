@@ -75,6 +75,25 @@ fn load_claim(
 
 #[async_trait]
 impl WorkStore for SqliteWorkStore {
+    async fn begin_effect(
+        &self,
+        scope: &EventScope,
+        id: WorkId,
+        turn: baybo_model::TurnId,
+    ) -> Result<bool, StorageError> {
+        let scope = scope.clone();
+        self.pool
+            .interact_write("work.begin_effect", move |conn| {
+                Ok(conn.execute(
+                    "UPDATE work_items SET effect_turn=?3
+                   WHERE scope=?1 AND work_id=?2 AND grant_access='Inherit'
+                     AND state='Running' AND turn_id=?3",
+                    params![scope.0, id.to_string(), turn.to_string()],
+                )? == 1)
+            })
+            .await
+    }
+
     async fn candidates(
         &self,
         scope: &EventScope,

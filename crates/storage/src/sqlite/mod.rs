@@ -192,12 +192,45 @@ fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> anyhow:
     .map_err(|e| anyhow::anyhow!("failed to inspect {table}.{column}: {e}"))
 }
 
-/// Columns introduced after the current schema baseline ships.
-///
-/// Keep the migration runner even when the list is empty. A future additive
-/// change belongs both in the table's `CREATE` statement (fresh databases) and
-/// here (databases created from this baseline).
-const ADD_COLUMNS: &[AddColumn] = &[];
+// Development builds created an empty work_items before Worker dispatch existed.
+// No default can safely supply authority to an existing experimental Work.
+const ADD_COLUMNS: &[AddColumn] = &[
+    AddColumn {
+        table: "work_items",
+        column: "grant_owner",
+        definition: "TEXT NOT NULL",
+    },
+    AddColumn {
+        table: "work_items",
+        column: "grant_profile",
+        definition: "TEXT NOT NULL",
+    },
+    AddColumn {
+        table: "work_items",
+        column: "grant_channel",
+        definition: "TEXT NOT NULL",
+    },
+    AddColumn {
+        table: "work_items",
+        column: "grant_workspace",
+        definition: "TEXT NOT NULL",
+    },
+    AddColumn {
+        table: "work_items",
+        column: "grant_basis",
+        definition: "TEXT NOT NULL",
+    },
+    AddColumn {
+        table: "work_items",
+        column: "grant_access",
+        definition: "TEXT NOT NULL CHECK (grant_access IN ('Inherit','ReadOnly','MaterialsOnly','Deny'))",
+    },
+    AddColumn {
+        table: "work_items",
+        column: "effect_turn",
+        definition: "TEXT",
+    },
+];
 
 /// Pool of sqlite connections.
 ///
@@ -1419,6 +1452,13 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     home_session_id TEXT NOT NULL,
                     session_id TEXT NOT NULL,
                     notify INTEGER NOT NULL CHECK (notify IN (0,1)),
+                    grant_owner TEXT NOT NULL,
+                    grant_profile TEXT NOT NULL,
+                    grant_channel TEXT NOT NULL,
+                    grant_workspace TEXT NOT NULL,
+                    grant_basis TEXT NOT NULL,
+                    grant_access TEXT NOT NULL CHECK (grant_access IN ('Inherit','ReadOnly','MaterialsOnly','Deny')),
+                    effect_turn TEXT,
                     grant_revision TEXT NOT NULL CHECK (grant_revision GLOB '[1-9]*' AND grant_revision NOT GLOB '*[^0-9]*'),
                     grant_expires_at INTEGER NOT NULL,
                     grant_expires_subus_ns INTEGER NOT NULL CHECK (grant_expires_subus_ns BETWEEN 0 AND 999),

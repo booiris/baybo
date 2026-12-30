@@ -39,6 +39,7 @@ const KIND_OPTIONS: { value: 'all' | SessionKind; label: string }[] = [
   { value: 'subagent', label: 'Subagent' },
   { value: 'cron', label: 'Cron' },
   { value: 'issue', label: 'Issue' },
+  { value: 'super_agent_work', label: 'Worker' },
 ];
 
 // Only genuinely in-flight kinds keep the list poll alive. `stuck` is

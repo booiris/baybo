@@ -31,6 +31,7 @@ const KIND_BADGE_CLASS: Record<components['schemas']['SessionKind'], string> = {
   cron: 'bg-warn/15 text-warn',
   subagent: 'bg-brand/10 text-accent',
   issue: 'bg-info/15 text-info',
+  super_agent_work: 'bg-info/15 text-info',
 };
 
 function formatNumber(n: number): string {

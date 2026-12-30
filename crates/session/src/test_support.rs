@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use baybo_model::{
     ChannelType, ChatMessage, ControlEvent, ControlEventKind, FolderId, LineageKind, Session,
-    SessionId,
+    SessionId, TriggerKind,
 };
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -117,6 +117,17 @@ impl SessionStore for MemorySessionStore {
         // Flat columns are owned by targeted setters; preserve them across
         // stale actor saves.
         if let Some(existing) = data.get(&session.id) {
+            if (existing.trigger.is_worker() || session.trigger.is_worker())
+                && (existing.trigger != session.trigger
+                    || existing.user.id != session.user.id
+                    || existing.channel != session.channel
+                    || existing.root_session_id != session.root_session_id
+                    || existing.lineage != session.lineage
+                    || existing.state.agent_id != session.state.agent_id
+                    || existing.state.agent_framework != session.state.agent_framework)
+            {
+                return Ok(());
+            }
             to_store.hidden = existing.hidden;
             to_store.pinned = existing.pinned;
             to_store.archived = existing.archived;
@@ -571,6 +582,9 @@ impl SessionStore for MemorySessionStore {
             .iter()
             .filter_map(|(id, log)| {
                 let session = sessions.get(id);
+                if session.is_some_and(|s| s.trigger.is_worker() || s.trigger.is_issue_session()) {
+                    return None;
+                }
                 let watermark = cursors.get(id).copied();
                 let live = log.iter().filter(|m| !m.compaction_inserted);
                 // Mirrors the sqlite arms: an ordinal cursor once the
@@ -704,16 +718,16 @@ impl SessionStore for MemorySessionStore {
             .collect())
     }
 
-    async fn session_channels(
+    async fn session_routes(
         &self,
         session_ids: &[SessionId],
-    ) -> Result<Vec<(SessionId, String)>> {
+    ) -> Result<Vec<(SessionId, ChannelType, TriggerKind)>> {
         let data = self.data.lock();
         Ok(session_ids
             .iter()
             .filter_map(|id| {
                 data.get(id)
-                    .map(|s| (id.clone(), s.channel.as_str().to_string()))
+                    .map(|s| (id.clone(), s.channel.clone(), s.trigger.kind()))
             })
             .collect())
     }

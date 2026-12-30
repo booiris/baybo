@@ -20,6 +20,14 @@ fn insert_item(conn: &mut Connection, state: WorkState) -> WorkRow {
             home: SessionId::new(),
             notify: false,
             grant: Grant {
+                agent: baybo_store::work::AgentGrant {
+                    owner: "owner".into(),
+                    profile: baybo_model::AgentProfileId::builtin(),
+                    channel: baybo_model::ChannelType::tui(),
+                    workspace: "/workspace".into(),
+                    basis: "profile-policy-v1".into(),
+                    access: Default::default(),
+                },
                 revision: u64::MAX,
                 expires_at: DateTime::from_timestamp(1_900_000_000, 123_456_789).unwrap(),
                 project_run: Some(IssueRunId::from("watched")),
@@ -32,6 +40,7 @@ fn insert_item(conn: &mut Connection, state: WorkState) -> WorkRow {
         session_id: SessionId::new(),
         remaining: 6,
         retries: 2,
+        effect_turn: None,
         state,
     };
     let tx = conn.transaction().unwrap();
@@ -110,11 +119,53 @@ async fn work_columns_preserve_all_states_and_full_precision_across_reopens() {
 }
 
 #[test]
+fn empty_pre_dispatch_table_accepts_new_work_without_grant_defaults() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    init_db(&mut conn).unwrap();
+    for column in [
+        "grant_owner",
+        "grant_profile",
+        "grant_channel",
+        "grant_workspace",
+        "grant_basis",
+        "grant_access",
+        "effect_turn",
+    ] {
+        conn.execute(&format!("ALTER TABLE work_items DROP COLUMN {column}"), [])
+            .unwrap();
+    }
+    init_db(&mut conn).unwrap();
+    init_db(&mut conn).unwrap();
+    insert_item(&mut conn, WorkState::Running { active: attempt() });
+    assert!(!has_column(&conn, "work_agent_scopes", "work_id").unwrap());
+    assert!(
+        conn.execute("UPDATE work_items SET grant_owner = NULL", [])
+            .is_err()
+    );
+}
+
+#[test]
+fn existing_work_without_an_owner_is_preserved_without_granting_access() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    init_db(&mut conn).unwrap();
+    let row = insert_item(&mut conn, WorkState::Running { active: attempt() });
+    conn.execute("ALTER TABLE work_items DROP COLUMN grant_owner", [])
+        .unwrap();
+    assert!(init_db(&mut conn).is_err());
+    assert!(!has_column(&conn, "work_items", "grant_owner").unwrap());
+    let id: String = conn
+        .query_row("SELECT work_id FROM work_items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(id, row.id.to_string());
+}
+
+#[test]
 fn inconsistent_state_columns_and_budgets_are_rejected() {
     let mut conn = Connection::open_in_memory().unwrap();
     init_db(&mut conn).unwrap();
     insert_item(&mut conn, WorkState::Running { active: attempt() });
     for patch in [
+        "grant_access='Unknown'",
         "state='Done'",
         "turn_id=NULL",
         "attempt_id=NULL",

@@ -414,6 +414,7 @@ export type TurnInputKind =
   | 'spawned'
   | 'subagent_notification'
   | 'issue_run'
+  | 'super_agent_run'
   | 'resume'
   | 'ask_settlement';
 
