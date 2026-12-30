@@ -4,6 +4,8 @@
 mod admin_has_no_channels;
 #[path = "agents_api.rs"]
 mod agents_api;
+#[path = "asset_tables.rs"]
+mod asset_tables;
 #[path = "auth.rs"]
 mod auth;
 #[path = "channel_ws.rs"]
