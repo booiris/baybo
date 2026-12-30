@@ -3282,6 +3282,42 @@ async fn owner_worker(tg: &baybo_gateway::test_support::TestGateway) -> baybo_mo
 }
 
 #[tokio::test]
+async fn chat_search_excludes_workers_and_spawned_sessions_even_by_id() {
+    let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
+    let router = build_router(build_admin_state(&tg));
+    let chat = seed_root(&tg, ChannelType::owner(), baybo_model::TriggerSource::User).await;
+    let worker = owner_worker(&tg).await;
+    let child = seed_child(&tg, &chat, "check itinerary").await;
+    let worker_child = seed_child(&tg, &worker, "check itinerary").await;
+    for root in [&chat, &worker] {
+        let sessions = &tg.deps.session_manager;
+        sessions
+            .set_title(&root.id, Some("trip itinerary"))
+            .await
+            .unwrap();
+        sessions
+            .append_session_message(
+                &root.id,
+                &ChatMessage::assistant(vec![ContentBlock::Text("draft itinerary".into())]),
+            )
+            .await
+            .unwrap();
+    }
+
+    let query = "/v1/chat/search?q=itinerary&include_hidden=true&include_archived=true&include_workers=true";
+    let result = get(&router, query, StatusCode::OK).await;
+    let groups = result["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{result}");
+    assert_eq!(groups[0]["session_id"], chat.id.as_str());
+    assert_eq!(groups[0]["title_match"], true);
+    assert_eq!(groups[0]["total_hits"], 1);
+    for id in [&worker.id, &child.id, &worker_child.id] {
+        let result = get(&router, &format!("{query}&session_id={id}"), StatusCode::OK).await;
+        assert_eq!(result["groups"], json!([]), "{id}");
+    }
+}
+
+#[tokio::test]
 async fn owner_worker_lineage_is_private_on_every_chat_read() {
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let router = build_router(build_admin_state(&tg));

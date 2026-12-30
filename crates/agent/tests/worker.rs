@@ -25,6 +25,7 @@ use baybo_model::{
 };
 use baybo_security::{EncryptionKey, LeakDetector, SecretVault, test_support::MemorySecretStore};
 use baybo_storage::Store;
+use baybo_store::SearchScope;
 use baybo_store::project::{IssueRunOutcome, IssueRunSettled};
 use baybo_super_agent::*;
 use baybo_tools::{
@@ -659,24 +660,25 @@ async fn need_input_ends_execution_and_material_only_reentry_cannot_run_tools() 
             .unwrap()
             .is_empty()
     );
+    let mut scope = SearchScope {
+        session: Some(root.id.clone()),
+        include_hidden: true,
+        include_archived: true,
+        include_cron_workspaces: true,
+        ..Default::default()
+    };
+    let search = &db.store.message_search;
     assert!(
-        db.store
-            .message_search
-            .search_messages(
-                MATERIAL,
-                &baybo_store::SearchScope {
-                    session: Some(root.id.clone()),
-                    include_hidden: true,
-                    include_archived: true,
-                    include_cron_workspaces: true,
-                    ..Default::default()
-                },
-                10
-            )
+        search
+            .search_messages(MATERIAL, &scope, 10)
             .await
             .unwrap()
             .is_empty()
     );
+    scope.include_workers = true;
+    let hits = search.search_messages(MATERIAL, &scope, 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, root.id);
     assert!(
         db.sessions
             .get_or_create_worker_root(

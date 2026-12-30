@@ -1001,13 +1001,9 @@ async fn search_messages(
         session: query.session_id.clone().map(SessionId::from),
         include_hidden: query.include_hidden,
         include_archived: query.include_archived,
-        // Policy, not a knob: this route answers "find a conversation I can
-        // open", and a cron workspace is precisely the session that cannot be
-        // opened — `/v1/chat/sessions` drops it and the attach path 404s it. No
-        // query param exposes this; the operator view that turns it on is
-        // `baybo session search --include-cron-workspaces`, and doing so is a
-        // query-side change with no reindex.
+        // Neither kind of session can be opened in Chat, even on the owner channel.
         include_cron_workspaces: false,
+        include_workers: false,
     };
     let limits = SearchLimits {
         sessions: query.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),

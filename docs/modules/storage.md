@@ -485,8 +485,10 @@ Worker roots use the existing session trigger discriminator and a typed
 `work_id` in the trigger payload. A Worker upsert can update state only for the
 same owner, trigger, channel, agent, root and lineage. This lets a spawned
 child persist its backend and profile without opening a Chat takeover path.
-Search and both dream candidate scans exclude the whole Worker tree. Turns
-use existing input and result storage, including payload offloading.
+Both dream candidate scans exclude the whole Worker tree. Title and message
+[search](../search.md#scope) apply `SearchScope::include_workers` to the inherited
+trigger before limiting each result set. Turns use existing input and result
+storage, including payload offloading.
 
 Each `work_items` row requires `grant_owner`, `grant_profile`, `grant_channel`,
 `grant_workspace`, `grant_basis` and `grant_access`. The row holds both

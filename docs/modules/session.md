@@ -61,8 +61,11 @@ channel and any surface-specific rules. Chat `/stop` and model changes use
 and the caller's channel. `SessionStore::session_routes` supplies IDs,
 channels and trigger kinds in one query without decoding session blobs.
 Only a matching execution scope can run that child. Normal model switches,
-chat history, search, dream collection and cross-session transcript reads
-exclude Worker conversations. The [executor](agent.md#native-worker)
+Chat history and search, dream collection and cross-session transcript reads
+exclude Worker conversations. [Session search](../search.md#callers) includes
+Worker roots and children when the caller sets `SearchScope::include_workers`.
+The CLI sets it by default, including for an agent running `baybo session search`.
+The [executor](agent.md#native-worker)
 uses the private active transcript for cold hydration. Under the default
 grant the virtual Read adapter can also recover superseded details from
 that same session. It checks the calling session, Work, root and owner.

@@ -8,7 +8,9 @@
 //! of character-unigrams *is* a contiguous-substring match, which is why there is
 //! nothing to get wrong and no dictionary to load.
 
-use rusqlite::OptionalExtension;
+use baybo_model::TriggerKind;
+use baybo_store::SearchScope;
+use rusqlite::{OptionalExtension, Rows, Statement, named_params};
 use unicode_normalization::UnicodeNormalization;
 
 /// Identity of the index-side pipeline: `segment`'s output shape,
@@ -245,27 +247,37 @@ pub(crate) fn index_title(
     Ok(())
 }
 
-/// The session-flag half of [`SearchScope`](baybo_store::SearchScope), shared by
-/// both search queries so a title can never reach a session a message hit could
-/// not. Binds `?4` include_hidden, `?5` include_archived, `?6`
-/// include_cron_workspaces, against a `sessions` row aliased `s`.
-///
-/// The cron predicate mirrors the gateway's `is_private_cron_session`: a fire
-/// that is not a conversation of its own is unlistable and unattachable, so a
-/// hit there names something no client can open. `trigger_kind` is flat and is
-/// tested first so only cron rows need to inspect the trigger JSON.
-///
-/// `COALESCE(s.trigger_kind, '')` is load-bearing, not defensive: the message
-/// query's join is LEFT, so a row whose session is missing yields NULL here, and
-/// a bare `s.trigger_kind = 'cron'` would make the whole predicate NULL —
-/// dropping exactly the rows the LEFT JOIN exists to keep findable.
-const SESSION_FLAGS_PREDICATE: &str = r#"
-    AND COALESCE(s.trigger_kind, '') != ?8
-    AND (?4 OR COALESCE(s.hidden, 0) = 0)
-    AND (?5 OR COALESCE(s.archived, 0) = 0)
-    AND (?6 OR NOT (COALESCE(s.trigger_kind, '') = 'cron'
+/// Both FTS windows apply the same [`SearchScope`] before LIMIT. COALESCE
+/// preserves messages with a missing session row on the LEFT JOIN.
+const SEARCH_SCOPE_PREDICATE: &str = r#"
+    AND (:channel IS NULL OR s.channel = :channel)
+    AND (:session IS NULL OR x.session_id = :session)
+    AND (:include_hidden OR COALESCE(s.hidden, 0) = 0)
+    AND (:include_archived OR COALESCE(s.archived, 0) = 0)
+    AND (:include_workers OR COALESCE(s.trigger_kind, '') != :worker_kind)
+    AND (:include_cron_workspaces OR NOT (COALESCE(s.trigger_kind, '') = :cron_kind
          AND json_extract(s.data, '$.trigger.conversation') = 0))
 "#;
+
+fn search_rows<'stmt>(
+    stmt: &'stmt mut Statement<'_>,
+    expr: &str,
+    scope: &SearchScope,
+    limit: u32,
+) -> rusqlite::Result<Rows<'stmt>> {
+    stmt.query(named_params! {
+        ":expr": expr,
+        ":channel": scope.channel.as_ref().map(|channel| channel.as_str()),
+        ":session": scope.session.as_ref().map(|id| id.as_str()),
+        ":include_hidden": scope.include_hidden,
+        ":include_archived": scope.include_archived,
+        ":include_workers": scope.include_workers,
+        ":worker_kind": TriggerKind::SuperAgentWork.as_str(),
+        ":include_cron_workspaces": scope.include_cron_workspaces,
+        ":cron_kind": TriggerKind::Cron.as_str(),
+        ":limit": limit,
+    })
+}
 
 /// Drop, recreate and refill the index whenever the pipeline that built it is
 /// not the one running now. Called from `init_db`, so it completes before the
@@ -413,24 +425,17 @@ const TITLE_HIT: super::row::RowDecoder<baybo_store::TitleHit> = super::row::Row
 };
 
 #[async_trait::async_trait]
-
 impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
     async fn search_messages(
         &self,
         query: &str,
-        scope: &baybo_store::SearchScope,
+        scope: &SearchScope,
         limit: u32,
     ) -> Result<Vec<baybo_store::SearchHit>, baybo_store::StorageError> {
         let Some(expr) = build_match(query) else {
             return Ok(Vec::new());
         };
-        // `None` means unrestricted. Binding NULL and testing it in SQL keeps
-        // one prepared statement instead of four spellings of the same query.
-        let channel = scope.channel.as_ref().map(|c| c.0.clone());
-        let session = scope.session.as_ref().map(|s| s.as_str().to_owned());
-        let include_hidden = scope.include_hidden;
-        let include_archived = scope.include_archived;
-        let include_cron_workspaces = scope.include_cron_workspaces;
+        let scope = scope.clone();
         self.pool
             .interact("search.search_messages", move |conn| {
                 // Newest first: results are chronological, so the window keeps
@@ -453,9 +458,6 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
                 // filters must stay INSIDE, or the limit would be applied before
                 // them and return short.
                 //
-                // The hidden / archived / cron-workspace axes are
-                // `SESSION_FLAGS_PREDICATE`, shared with the title query.
-                //
                 // `compaction_inserted = 0` INSIDE the window: a compaction
                 // re-inserts the recent slice it keeps as fresh rows and indexes
                 // those too, so without it every kept message answers a search
@@ -476,29 +478,17 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
                          JOIN session_messages r \
                            ON r.session_id = x.session_id AND r.ordinal = x.ordinal \
                          LEFT JOIN sessions s ON s.id = x.session_id \
-                         WHERE message_fts MATCH ?1 \
+                         WHERE message_fts MATCH :expr \
                            AND r.compaction_inserted = 0 \
-                           AND (?2 IS NULL OR s.channel = ?2) \
-                           AND (?3 IS NULL OR x.session_id = ?3) \
-                           {SESSION_FLAGS_PREDICATE} \
+                           {SEARCH_SCOPE_PREDICATE} \
                          ORDER BY r.created_at DESC, x.session_id, x.ordinal DESC \
-                         LIMIT ?7 \
+                         LIMIT :limit \
                      ) f \
                      JOIN session_messages_read m \
                        ON m.session_id = f.session_id AND m.ordinal = f.ordinal \
                      ORDER BY f.created_at DESC, f.session_id, f.ordinal DESC",
                 ))?;
-                let params = rusqlite::params![
-                    expr,
-                    channel,
-                    session,
-                    include_hidden,
-                    include_archived,
-                    include_cron_workspaces,
-                    limit,
-                    baybo_model::TriggerKind::SuperAgentWork.as_str()
-                ];
-                MESSAGE_HIT.complete(stmt.query(params)?)
+                MESSAGE_HIT.complete(search_rows(&mut stmt, &expr, &scope, limit)?)
             })
             .await
     }
@@ -506,17 +496,13 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
     async fn search_titles(
         &self,
         query: &str,
-        scope: &baybo_store::SearchScope,
+        scope: &SearchScope,
         limit: u32,
     ) -> Result<Vec<baybo_store::TitleHit>, baybo_store::StorageError> {
         let Some(expr) = build_match(query) else {
             return Ok(Vec::new());
         };
-        let channel = scope.channel.as_ref().map(|c| c.0.clone());
-        let session = scope.session.as_ref().map(|s| s.as_str().to_owned());
-        let include_hidden = scope.include_hidden;
-        let include_archived = scope.include_archived;
-        let include_cron_workspaces = scope.include_cron_workspaces;
+        let scope = scope.clone();
         self.pool
             .interact("search.search_titles", move |conn| {
                 // An inner join: the title IS a `sessions` column, so a title row
@@ -527,25 +513,13 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
                             bm25(session_title_fts) AS score \
                      FROM session_title_fts x \
                      JOIN sessions s ON s.id = x.session_id \
-                     WHERE session_title_fts MATCH ?1 \
+                     WHERE session_title_fts MATCH :expr \
                        AND s.title IS NOT NULL \
-                       AND (?2 IS NULL OR s.channel = ?2) \
-                       AND (?3 IS NULL OR x.session_id = ?3) \
-                       {SESSION_FLAGS_PREDICATE} \
+                       {SEARCH_SCOPE_PREDICATE} \
                      ORDER BY s.last_active DESC, x.session_id \
-                     LIMIT ?7",
+                     LIMIT :limit",
                 ))?;
-                let params = rusqlite::params![
-                    expr,
-                    channel,
-                    session,
-                    include_hidden,
-                    include_archived,
-                    include_cron_workspaces,
-                    limit,
-                    baybo_model::TriggerKind::SuperAgentWork.as_str()
-                ];
-                TITLE_HIT.complete(stmt.query(params)?)
+                TITLE_HIT.complete(search_rows(&mut stmt, &expr, &scope, limit)?)
             })
             .await
     }
@@ -555,7 +529,7 @@ impl baybo_store::MessageSearchStore for SqliteMessageSearchStore {
 mod tests {
     use super::*;
     use baybo_model::{ChatMessage, ContentBlock, SessionId};
-    use baybo_store::{MessageSearchStore, SearchScope, SessionStore};
+    use baybo_store::{MessageSearchStore, SessionStore};
 
     const TEST_SESSION: &str = "search-test";
 
@@ -1743,7 +1717,7 @@ mod tests {
     /// resurfaces what the user hid or a conversation no client can open.
     #[tokio::test]
     async fn title_search_honours_every_scope_axis() {
-        use baybo_model::{ChannelType, CronTrigger, TriggerSource};
+        use baybo_model::{ChannelType, CronTrigger, TriggerSource, WorkId};
 
         let (_dir, pool, sessions) = title_fixture().await;
         let cron = |conversation: bool| {
@@ -1766,6 +1740,13 @@ mod tests {
             ),
             ("workspace", "owner", cron(false)),
             ("recurring", "owner", cron(true)),
+            (
+                "worker",
+                "owner",
+                TriggerSource::SuperAgentWork {
+                    work_id: WorkId::new(),
+                },
+            ),
         ] {
             let s = titled_session(id, channel, trigger);
             sessions.save(&s).await.unwrap();
@@ -1785,6 +1766,14 @@ mod tests {
         assert_eq!(
             title_ids(&store, "标题", &SearchScope::default()).await,
             ids(&["plain", "recurring", "sub"])
+        );
+        let with_workers = SearchScope {
+            include_workers: true,
+            ..SearchScope::default()
+        };
+        assert_eq!(
+            title_ids(&store, "标题", &with_workers).await,
+            ids(&["plain", "recurring", "sub", "worker"])
         );
         assert_eq!(
             title_ids(
