@@ -22,6 +22,7 @@ use baybo_trace::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::runtime::scope;
 use crate::security::SecurityGateway;
 
 /// How many summarizer attempts one compaction gets. The second exists
@@ -91,7 +92,7 @@ impl CompressionRunner {
         let cancel = cancel_token.clone();
         let cancel_ctx = Some((&cancel_token, baybo_turn::CancelReason::ParentCancelled));
         let recorder_inner = Arc::clone(&recorder);
-        crate::runtime::scope::with_step(
+        scope::with_step(
             recorder.as_ref(),
             turn_id,
             StepKind::Compression {
@@ -140,7 +141,7 @@ impl CompressionRunner {
                     // call. Decided on the TYPED error inside the span body,
                     // where it still exists — one layer up it is a string.
                     let retriable = Arc::new(parking_lot::Mutex::new(false));
-                    let result = crate::runtime::scope::with_llm_span(
+                    let result = scope::with_llm_span(
                         recorder_inner.as_ref(),
                         &step,
                         turn_id,

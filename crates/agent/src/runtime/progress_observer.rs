@@ -17,6 +17,7 @@ use baybo_trace::{
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use crate::runtime::scope;
 use crate::security::SecurityGateway;
 
 /// How long a UserChat turn must run (with >1 iteration) before the
@@ -183,13 +184,13 @@ impl ProgressObserverRunner {
         };
 
         let recorder_inner = Arc::clone(&recorder);
-        crate::runtime::scope::with_step(
+        scope::with_step(
             recorder.as_ref(),
             turn_id,
             StepKind::ProgressObserver,
             cancel_ctx,
             |step| async move {
-                let text = crate::runtime::scope::with_llm_span(
+                let text = scope::with_llm_span(
                     recorder_inner.as_ref(),
                     &step,
                     turn_id,

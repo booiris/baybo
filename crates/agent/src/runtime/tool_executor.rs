@@ -28,7 +28,9 @@ use tracing::{debug, info};
 use baybo_project::worktree::{self, Checkout, ProjectRepo};
 use baybo_store::agent_profile::AgentProfileStore;
 
+use crate::runtime::billed_chat::BilledChatRunner;
 use crate::runtime::sandbox::SandboxAdapter;
+use crate::runtime::scope::with_span;
 use crate::security::SecurityGateway;
 
 fn admits_worktree(resolved: &Path, work_dir: &Path) -> Result<(), String> {
@@ -971,7 +973,7 @@ impl ToolExecutor {
         // this call's begin-time `tool_use_id`, or an inline copy when that is
         // smaller. The pointer is resolved on read against the transcript row
         // `AgentLoop` appends after this returns.
-        let output = crate::runtime::scope::with_span(
+        let output = with_span(
             recorder,
             step,
             turn_id,
@@ -1135,7 +1137,7 @@ impl ToolExecutor {
                         span_id: span_handle.span_id,
                         reason: baybo_llm::CallReason::Tool(tool_name_owned.clone()),
                     });
-                    Arc::new(crate::runtime::billed_chat::BilledChatRunner::new(
+                    Arc::new(BilledChatRunner::new(
                         bound,
                         Arc::clone(&self.security_gateway),
                     )) as Arc<dyn BilledChat>
@@ -1693,6 +1695,7 @@ mod tests {
     use baybo_human_ask::{AskCore, PolicyDenyGate};
     use baybo_model::human_ask::{AskKind, AskPhase, AskResolution};
     use baybo_tools::{ParkGauge, TurnTokens};
+    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1961,7 +1964,7 @@ mod tests {
         std::fs::create_dir(&workspace).expect("workspace dir");
         let home = tempfile::tempdir().expect("tempdir");
         let link = home.path().join(".baybo");
-        std::os::unix::fs::symlink(&workspace, &link).expect("symlink");
+        symlink(&workspace, &link).expect("symlink");
         let repo = real.path().canonicalize().expect("canonical repo");
 
         assert!(
@@ -2129,7 +2132,7 @@ mod tests {
         std::fs::create_dir(&workspace).expect("workspace dir");
         let home = tempfile::tempdir().expect("tempdir");
         let link = home.path().join(".baybo");
-        std::os::unix::fs::symlink(&workspace, &link).expect("symlink");
+        symlink(&workspace, &link).expect("symlink");
 
         let paths = baybo_workspace::WorkspacePaths::new(link.clone());
         let paths_for_board = paths.clone();

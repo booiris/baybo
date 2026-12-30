@@ -15,9 +15,12 @@ pub mod supervisor;
 use std::sync::Arc;
 
 use crate::runtime::agent_loop::{InterjectionSource, TurnCancelled, UserInterjectionInput};
+use crate::runtime::cron_report_turn::CronReportTurn;
+use crate::runtime::scope;
 use baybo_channels::{
     AgentEvent, AgentOutput, COMPACT_COMMAND, IncomingMessage, NoticeLevel, OutgoingMessage,
 };
+use baybo_context::prompts::cron;
 use baybo_model::{
     ContentBlock, ControlEventKind, ExecutionOutcome, LlmEntryName, PendingBackgroundResult,
     PendingCronResult,
@@ -276,7 +279,7 @@ struct MailboxInterjections<'a> {
     rx: &'a mut mailbox::MailboxReceiver<AgentMessage>,
 }
 
-impl crate::runtime::agent_loop::InterjectionSource for MailboxInterjections<'_> {
+impl InterjectionSource for MailboxInterjections<'_> {
     fn drain_injectable(&mut self) -> Vec<UserInterjectionInput> {
         let mut out = Vec::new();
         while let Some(AgentMessage::UserInput(inc)) =
@@ -665,11 +668,11 @@ impl AgentActor {
         turn_input: TurnInput,
         parent_turn_id: Option<baybo_model::TurnId>,
         delta_tx: Option<mpsc::Sender<AgentOutput>>,
-        interjections: Option<&mut dyn crate::runtime::agent_loop::InterjectionSource>,
+        interjections: Option<&mut dyn InterjectionSource>,
         // A recurring cron fire's turn (its own, or its report's): the
         // `report_nothing` silence and the record of what it hands to the
         // background. `None` for every other turn. See `dispatch_cron_prompt`.
-        cron_report: Option<crate::runtime::cron_report_turn::CronReportTurn>,
+        cron_report: Option<CronReportTurn>,
     ) -> anyhow::Result<OutgoingMessage> {
         let is_user_turn = turn_input.input_kind().is_user_facing();
         // The actor emits no `TurnState`: both edges are projected from the
@@ -788,8 +791,7 @@ impl AgentActor {
         // silenced by `report_nothing` or leave work in the background; a
         // one-shot always reports back and its workspace hosts no background
         // work, so it gets no `CronReportTurn`.
-        let cron_report = matches!(delivery, CronDelivery::Channel)
-            .then(crate::runtime::cron_report_turn::CronReportTurn::new);
+        let cron_report = matches!(delivery, CronDelivery::Channel).then(CronReportTurn::new);
         let ran = self
             .run_agent_loop(turn_input, None, None, None, cron_report.clone())
             .await;
@@ -826,7 +828,7 @@ impl AgentActor {
                 // background work has not produced nothing: its follow-up is
                 // on the way.
                 let detail = if started_background {
-                    baybo_context::prompts::cron::NOTIFICATION_BACKGROUND_PENDING_BODY
+                    cron::NOTIFICATION_BACKGROUND_PENDING_BODY
                 } else {
                     ""
                 };
@@ -867,7 +869,7 @@ impl AgentActor {
     /// acts on; background notification turns themselves never push, because
     /// outside a fire's report they are machinery.
     async fn push_cron_follow_up(&mut self, content: Vec<ContentBlock>, ordinal: i64) {
-        let pushed = crate::runtime::scope::with_turn(
+        let pushed = scope::with_turn(
             &self.volatile.turn_lifecycle,
             // Nothing to interrupt: the turn only names an existing row.
             CancellationToken::new(),
@@ -940,9 +942,9 @@ impl AgentActor {
     /// Returns whether the row reached the store, for a caller holding a
     /// ledger it may only clear once the user has actually been told.
     async fn report_cron_outcome(&mut self, title: &str, failed: bool, detail: &str) -> bool {
-        let content = vec![ContentBlock::Text(
-            baybo_context::prompts::cron::frame_cron_notification(title, failed, detail),
-        )];
+        let content = vec![ContentBlock::Text(cron::frame_cron_notification(
+            title, failed, detail,
+        ))];
         match self.publish_cron_notification(content, None).await {
             Ok(_) => true,
             Err(e) => {
@@ -994,7 +996,7 @@ impl AgentActor {
             .volatile
             .settle_unapplied_asks(&mut self.durable.session)
             .await?;
-        let append_outcome = crate::runtime::scope::with_turn(
+        let append_outcome = scope::with_turn(
             &turn_lifecycle,
             // Not a cancellable turn: the append is one store write with
             // nothing to interrupt. The token is never tripped.
@@ -1148,11 +1150,7 @@ impl AgentActor {
             ExecutionOutcome::Blank => (String::new(), Vec::new()),
             ExecutionOutcome::Success => self.read_fire_reply(pending).await,
         };
-        let header = baybo_context::prompts::cron::frame_cron_notification(
-            &pending.job_title,
-            failed,
-            &body,
-        );
+        let header = cron::frame_cron_notification(&pending.job_title, failed, &body);
         let mut content = vec![ContentBlock::Text(header)];
         content.extend(attachments);
         content
