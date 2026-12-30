@@ -26,7 +26,7 @@ pub(super) async fn run_actor(
             return;
         }
         actor.volatile.agent_loop.execution = execution.clone();
-        execution.run(actor.run(mailbox)).await;
+        execution.with_call_guard(actor.run(mailbox)).await;
     })
     .await;
     if let Some(supervisor) = supervisor {

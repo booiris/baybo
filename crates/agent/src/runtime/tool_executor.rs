@@ -11,7 +11,6 @@ use baybo_model::human_ask::{AskPhase, QuestionOutcomeKind};
 use baybo_model::{ContentBlock, ParallelGroup, SessionId, SpanId, TurnId, User};
 
 use baybo_sandbox::{NetworkPolicy, SandboxRunner, default_sensitive_denylist};
-use baybo_tools::background::DispatchRecord;
 use baybo_tools::{
     ApprovalDecision, ApprovalGate, ApprovalHandle, ApprovalOutcome, ApprovalRequest,
     ApprovalResolution, ApprovedResource, AskCancel, AskSite, ChannelGates, ExecSandbox, ParkGauge,
@@ -1183,7 +1182,7 @@ impl ToolExecutor {
                     overrun_to_background: background.overrun_to_background,
                     background_jobs: self.background_jobs.clone(),
                     background_control: self.background_control.clone(),
-                    background_dispatch: DispatchRecord::new(scope.task_tracker()),
+                    background_dispatch: scope.background_dispatch(),
                     notify_silence,
                     checkout_root: checkout.as_ref().map(|c| c.root.clone()),
                     agent_handle,

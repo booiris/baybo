@@ -2,16 +2,17 @@ use super::*;
 use crate::runtime::worker::WorkClaim;
 
 impl AgentLoop {
-    pub(crate) async fn run_worker(
+    pub(in crate::runtime) async fn run_worker(
         &mut self,
         session: &mut Session,
-        claim: Arc<WorkClaim>,
+        claim: &WorkClaim<'_>,
         recorder: Arc<SpanRecorder>,
         brief: Vec<ContentBlock>,
     ) -> anyhow::Result<(TurnOutput, Option<PendingMemoryWrite>)> {
-        let request = &claim.request;
+        let request = claim.request;
+        let cancel = claim.execution.admit_worker(session)?;
         anyhow::ensure!(
-            self.context_manager.session_id() == &request.session_id && claim.owns(session),
+            self.context_manager.session_id() == &request.session_id,
             "worker context mismatch"
         );
         let agent = &request.grant.agent;
@@ -20,15 +21,15 @@ impl AgentLoop {
                 .matches_binding(&agent.workspace, &agent.profile, &agent.channel),
             "worker context binding mismatch"
         );
-        self.execution = ExecutionContext::from_claim(claim.clone());
+        self.execution = claim.execution.clone();
         let inherits_access = self.execution.inherits_agent_access();
-        claim.check().await?;
+        self.execution.check().await?;
         if !inherits_access {
             self.context_manager.restrict_to_materials();
         }
         self.restore_transcript_from_store().await;
         self.refresh_active_llm();
-        claim.check().await?;
+        self.execution.check().await?;
         self.context_manager
             .ensure_seeded_with_instructions(Some(claim.instructions()))
             .await?;
@@ -38,7 +39,7 @@ impl AgentLoop {
         let turn_id = request.attempt.turn_id;
         let cancellation = TurnCancellation {
             tokens: TurnTokens {
-                turn: claim.cancel.clone(),
+                turn: cancel,
                 release: CancellationToken::new(),
             },
             observed: OnceLock::new(),
@@ -59,7 +60,7 @@ impl AgentLoop {
         let (content, memory_input) = match result {
             Ok(Some(answer)) => (answer.content, answer.memory_input),
             Ok(None) => (Vec::new(), None),
-            Err(_) if claim.blocked() => (Vec::new(), None),
+            Err(_) if self.execution.blocked() => (Vec::new(), None),
             Err(error) => return Err(error),
         };
         let output = claim.validate_proposal(&content).await?;
@@ -70,7 +71,7 @@ impl AgentLoop {
                 None => serde_json::to_string(&output.report.outcome)?,
             };
             let answer = vec![ContentBlock::Text(text)];
-            claim.check().await?;
+            self.execution.check().await?;
             self.context_manager
                 .append(&ChatMessage::assistant(answer.clone()))
                 .await?;

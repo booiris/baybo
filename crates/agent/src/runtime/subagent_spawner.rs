@@ -119,13 +119,13 @@ impl baybo_subagent::SubagentSpawner for ActorSubagentSpawner {
             Err(e) => return self.failed(&fan_out_root, format!("load parent session: {e}")),
         };
 
-        let scope = ExecutionContext::caller();
-        if let Err(error) = scope.admit_child(&parent, &request.backend).await {
-            return self.failed(&fan_out_root, error.to_string());
-        }
-        let anchor = scope
-            .cancel_token()
-            .unwrap_or_else(|| self.anchor(&parent_ctx));
+        let anchor = match ExecutionContext::caller()
+            .admit_child(&parent, &request.backend, || self.anchor(&parent_ctx))
+            .await
+        {
+            Ok(anchor) => anchor,
+            Err(error) => return self.failed(&fan_out_root, error.to_string()),
+        };
         let spawned = match request.backend.clone() {
             SubagentBackend::Baybo => {
                 self.spawn_baybo_subagent(parent, parent_ctx, request, anchor)

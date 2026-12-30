@@ -1,32 +1,116 @@
 //! Authority and task ownership shared by a turn and its native children.
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use baybo_model::{ContentBlock, Session, SessionId, SubagentBackend, TriggerSource};
-use baybo_super_agent::WorkAccess;
-use baybo_tools::{ApprovalDecision, ReadPolicy, Tool, ToolContext, ToolError};
-use baybo_turn::TurnInput;
+use baybo_llm::{LlmCallGuard, LlmError};
+use baybo_model::{
+    ContentBlock, PendingBackgroundResult, Session, SessionId, SubagentBackend, TriggerSource,
+    WorkId,
+};
+use baybo_store::StoredMessage;
+use baybo_super_agent::{ExecutionRequest, Grant, SuperAgentManager, WorkAccess, authorized};
+use baybo_tools::background::DispatchRecord;
+use baybo_tools::{
+    ApprovalDecision, READ_TOOL_NAME, ReadPolicy, Tool, ToolContext, ToolError, ToolRegistry,
+    VirtualReadResolver,
+};
+use baybo_turn::{TurnCancellationGuard, TurnInput};
+use baybo_workspace::WorkspacePaths;
+use chrono::Utc;
+use parking_lot::Mutex;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use super::worker::WorkClaim;
+use super::background_jobs::job_result_blocks;
+use super::virtual_read::{SessionTranscript, SessionTranscriptReader};
+use super::worker::WorkerConfig;
+use crate::{SecurityGateway, SessionManager};
 
-/// Ordinary turns use the default context. Only an admitted claim can supply
-/// additional authority checks, a shared budget and task tracking.
+const POLICY_POLL: Duration = Duration::from_millis(100);
+
+/// Ordinary turns have no additional constraints. A Worker and its native
+/// descendants share the same cancellation, call budget and task tracker.
 #[derive(Clone, Default)]
 pub struct ExecutionContext {
-    claim: Option<Arc<WorkClaim>>,
+    work: Option<Arc<WorkExecution>>,
 }
 
-// Tool adapters call back through process-wide ports (subagent spawn and
-// job adoption). Only the invocation can lend its claim to those callbacks.
-// Spawned tasks capture it explicitly before crossing the task boundary.
+struct WorkExecution {
+    request: ExecutionRequest,
+    manager: SuperAgentManager,
+    current_grant: Arc<dyn Fn(WorkId) -> Grant + Send + Sync>,
+    sessions: Arc<SessionManager>,
+    security: Arc<SecurityGateway>,
+    cancel: CancellationToken,
+    tasks: TaskTracker,
+    job_results: Mutex<Vec<PendingBackgroundResult>>,
+    remaining_calls: AtomicU32,
+    blocked: AtomicBool,
+}
+
+impl WorkExecution {
+    fn authorized(&self) -> bool {
+        !self.cancel.is_cancelled()
+            && authorized(
+                &self.request.grant,
+                &(self.current_grant)(self.request.work_id),
+                Utc::now(),
+            )
+    }
+
+    async fn check(&self) -> Result<()> {
+        ensure!(self.authorized(), "worker access denied");
+        self.manager.check_running(&self.request).await?;
+        ensure!(self.authorized(), "worker access denied");
+        Ok(())
+    }
+
+    fn block(&self) {
+        self.blocked.store(true, Ordering::Release);
+    }
+
+    fn reserve_call(&self) -> Result<(), LlmError> {
+        if !self.authorized() {
+            self.cancel.cancel();
+            return Err(LlmError::GuardRejected("Work revoked".into()));
+        }
+        self.remaining_calls
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .map(|_| ())
+            .map_err(|_| {
+                self.block();
+                LlmError::GuardRejected("Work call budget exhausted".into())
+            })
+    }
+}
+
+// The process-wide subagent and job ports capture the caller during tool
+// invocation. Tokio task locals do not automatically follow a spawn.
 tokio::task_local! {
     static INVOCATION: ExecutionContext;
 }
 
 impl ExecutionContext {
-    pub(super) fn from_claim(claim: Arc<WorkClaim>) -> Self {
-        Self { claim: Some(claim) }
+    pub(super) fn for_worker(
+        config: &WorkerConfig,
+        request: &ExecutionRequest,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            work: Some(Arc::new(WorkExecution {
+                request: request.clone(),
+                manager: config.manager.clone(),
+                current_grant: config.current_grant.clone(),
+                sessions: config.sessions.clone(),
+                security: config.security.clone(),
+                cancel,
+                tasks: TaskTracker::new(),
+                job_results: Mutex::default(),
+                remaining_calls: AtomicU32::new(request.call_limit.get()),
+                blocked: AtomicBool::new(false),
+            })),
+        }
     }
 
     pub(crate) fn caller() -> Self {
@@ -45,33 +129,86 @@ impl ExecutionContext {
         result
     }
 
-    pub(super) fn task_tracker(&self) -> Option<TaskTracker> {
-        self.claim.as_ref().map(|claim| claim.tasks.clone())
+    pub(super) fn background_dispatch(&self) -> DispatchRecord {
+        DispatchRecord::new(self.work.as_ref().map(|work| work.tasks.clone()))
     }
 
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        match self.task_tracker() {
-            Some(tracker) => tracker.spawn(task),
+        match &self.work {
+            Some(work) => work.tasks.spawn(task),
             None => tokio::spawn(task),
         };
     }
 
-    pub(crate) async fn run<F: Future>(&self, future: F) -> F::Output {
-        match &self.claim {
-            Some(claim) => claim.with_call_guard(future).await,
-            None => future.await,
+    // The owning Turn must stay live until even cancelled children have exited.
+    pub(super) fn release_after_tasks(&self, reservation: TurnCancellationGuard) {
+        let Some(work) = &self.work else { return };
+        work.tasks.close();
+        if !work.tasks.is_empty() {
+            work.cancel.cancel();
+            let tasks = work.tasks.clone();
+            tokio::spawn(async move {
+                tasks.wait().await;
+                drop(reservation);
+            });
         }
+    }
+
+    pub(crate) async fn with_call_guard<F: Future>(&self, future: F) -> F::Output {
+        let Some(work) = self.work.clone() else {
+            return future.await;
+        };
+        let guard: LlmCallGuard = Arc::new(move || work.reserve_call());
+        baybo_llm::guard::with_call_guard(guard, future).await
+    }
+
+    pub(super) async fn while_authorized<F: Future>(&self, future: F) -> Result<F::Output> {
+        let Some(work) = &self.work else {
+            return Ok(future.await);
+        };
+        // A deferred memory write runs after Work settlement, so it needs the
+        // live grant without requiring the attempt to still be Running.
+        ensure!(work.authorized(), "worker access denied");
+        let body = self.with_call_guard(future);
+        tokio::pin!(body);
+        let mut tick = tokio::time::interval(POLICY_POLL);
+        loop {
+            tokio::select! {
+                biased;
+                _ = work.cancel.cancelled() => anyhow::bail!("worker cancelled"),
+                result = &mut body => return Ok(result),
+                _ = tick.tick() => if !work.authorized() { work.cancel.cancel(); }
+            }
+        }
+    }
+
+    fn matches_trigger(&self, trigger: &TriggerSource) -> bool {
+        trigger.work_id() == self.work.as_ref().map(|work| work.request.work_id)
     }
 
     fn owns(&self, session: &Session) -> bool {
-        match &self.claim {
-            Some(claim) => claim.owns(session),
-            None => !session.trigger.is_worker(),
-        }
+        self.matches_trigger(&session.trigger)
+            && self.work.as_ref().is_none_or(|work| {
+                session.root_session_id == work.request.session_id
+                    && session.user.id == work.request.grant.agent.owner
+            })
+    }
+
+    pub(super) fn admit_worker(&self, session: &Session) -> Result<CancellationToken> {
+        let Some(work) = &self.work else {
+            anyhow::bail!("missing worker execution");
+        };
+        ensure!(
+            self.owns(session)
+                && session.lineage.is_none()
+                && session.id == work.request.session_id,
+            "worker context mismatch"
+        );
+        Ok(work.cancel.clone())
     }
 
     fn owns_actor(&self, session: &Session) -> bool {
-        self.owns(session) && (self.claim.is_none() || session.lineage.is_some())
+        self.owns(session) && (self.work.is_none() || session.lineage.is_some())
     }
 
     pub(crate) async fn admit_actor(&self, session: &Session) -> Result<()> {
@@ -83,7 +220,7 @@ impl ExecutionContext {
         ensure!(
             self.owns_actor(session)
                 && !matches!(input, TurnInput::SuperAgentRun(_))
-                && (self.claim.is_none() || matches!(input, TurnInput::Spawned(_))),
+                && (self.work.is_none() || matches!(input, TurnInput::Spawned(_))),
             "turn requires a matching execution scope"
         );
         Ok(())
@@ -93,46 +230,37 @@ impl ExecutionContext {
         &self,
         parent: &Session,
         backend: &SubagentBackend,
-    ) -> Result<()> {
+        default_anchor: impl FnOnce() -> CancellationToken,
+    ) -> Result<CancellationToken> {
         ensure!(self.owns(parent), "parent execution scope mismatch");
-        if let Some(claim) = &self.claim {
-            claim.check().await?;
-            if !matches!(backend, SubagentBackend::Baybo) {
-                claim.block();
-                anyhow::bail!("child cannot enforce execution policy and call budget");
-            }
+        let Some(work) = &self.work else {
+            return Ok(default_anchor());
+        };
+        work.check().await?;
+        if !matches!(backend, SubagentBackend::Baybo) {
+            work.block();
+            anyhow::bail!("child cannot enforce execution policy and call budget");
         }
-        Ok(())
-    }
-
-    pub(super) fn worker_claim(&self) -> Option<Arc<WorkClaim>> {
-        self.claim.clone()
-    }
-
-    pub(super) fn cancel_token(&self) -> Option<CancellationToken> {
-        self.claim.as_ref().map(|claim| claim.cancel.clone())
+        Ok(work.cancel.clone())
     }
 
     pub(super) async fn check(&self) -> Result<()> {
-        if let Some(claim) = &self.claim {
-            claim.check().await?;
+        if let Some(work) = &self.work {
+            work.check().await?;
         }
         Ok(())
     }
 
     pub(super) async fn before_iteration(&self) -> Result<()> {
         self.check().await?;
-        ensure!(
-            !self.claim.as_ref().is_some_and(|claim| claim.blocked()),
-            "action blocked"
-        );
+        ensure!(!self.blocked(), "action blocked");
         Ok(())
     }
 
     fn access(&self) -> WorkAccess {
-        self.claim.as_ref().map_or(WorkAccess::Inherit, |claim| {
-            claim.request.grant.agent.access
-        })
+        self.work
+            .as_ref()
+            .map_or(WorkAccess::Inherit, |work| work.request.grant.agent.access)
     }
 
     pub(super) fn inherits_agent_access(&self) -> bool {
@@ -142,12 +270,12 @@ impl ExecutionContext {
     fn permits_tool(&self, name: &str, native_read: impl FnOnce() -> bool) -> bool {
         match self.access() {
             WorkAccess::Inherit => true,
-            WorkAccess::ReadOnly => name == baybo_tools::READ_TOOL_NAME && native_read(),
+            WorkAccess::ReadOnly => name == READ_TOOL_NAME && native_read(),
             WorkAccess::MaterialsOnly | WorkAccess::Deny => false,
         }
     }
 
-    pub(super) fn offers_tool(&self, name: &str, registry: &baybo_tools::ToolRegistry) -> bool {
+    pub(super) fn offers_tool(&self, name: &str, registry: &ToolRegistry) -> bool {
         self.permits_tool(name, || {
             registry.get(name).is_some_and(|tool| tool.is_native_read())
         })
@@ -159,23 +287,24 @@ impl ExecutionContext {
         name: &str,
         tool: Option<&dyn Tool>,
     ) -> Result<(), ToolError> {
-        let allowed = match &self.claim {
-            Some(claim) => {
-                claim.matches_trigger(trigger)
-                    && self.permits_tool(name, || tool.is_some_and(|t| t.is_native_read()))
-                    && self.before_iteration().await.is_ok()
-            }
-            None => !trigger.is_worker(),
-        };
-        if !allowed {
+        if !self.matches_trigger(trigger)
+            || !self.permits_tool(name, || tool.is_some_and(|t| t.is_native_read()))
+            || self.before_iteration().await.is_err()
+        {
             return Err(self.deny(name));
         }
         Ok(())
     }
 
+    pub(super) fn blocked(&self) -> bool {
+        self.work
+            .as_ref()
+            .is_some_and(|work| work.blocked.load(Ordering::Acquire))
+    }
+
     fn block(&self) {
-        if let Some(claim) = &self.claim {
-            claim.block();
+        if let Some(work) = &self.work {
+            work.block();
         }
     }
 
@@ -192,24 +321,40 @@ impl ExecutionContext {
         tool: &dyn Tool,
         ctx: &ToolContext,
     ) -> Result<(), ToolError> {
-        if let Some(claim) = &self.claim {
-            claim
-                .before_tool(tool, ctx.workspace_paths.root())
+        let Some(work) = &self.work else {
+            return Ok(());
+        };
+        let deny = |_| self.deny(tool.name());
+        if work.request.grant.agent.workspace != ctx.workspace_paths.root() {
+            return Err(self.deny(tool.name()));
+        }
+        work.check().await.map_err(deny)?;
+        if !tool.is_native_read() {
+            work.manager
+                .begin_effect(&work.request)
                 .await
                 .map_err(|_| self.deny(tool.name()))?;
+            work.check().await.map_err(deny)?;
         }
         Ok(())
     }
 
     pub(super) fn virtual_reads(
         &self,
-        reads: Option<Arc<dyn baybo_tools::VirtualReadResolver>>,
+        reads: Option<Arc<dyn VirtualReadResolver>>,
         session: &SessionId,
-    ) -> Option<Arc<dyn baybo_tools::VirtualReadResolver>> {
-        match &self.claim {
-            Some(claim) => reads.and_then(|_| claim.transcript_reader(session)),
-            None => reads,
+    ) -> Option<Arc<dyn VirtualReadResolver>> {
+        let Some(work) = &self.work else { return reads };
+        if reads.is_none() || !self.inherits_agent_access() {
+            return None;
         }
+        Some(Arc::new(SessionTranscriptReader::new(
+            Arc::new(WorkerTranscript {
+                work: work.clone(),
+                session: session.clone(),
+            }),
+            WorkspacePaths::new(&work.request.grant.agent.workspace),
+        )))
     }
 
     pub(super) fn read_policy(&self) -> ReadPolicy {
@@ -226,15 +371,76 @@ impl ExecutionContext {
         }
     }
 
+    pub(super) fn collects_job_results(&self) -> bool {
+        self.work.is_some()
+    }
+
+    pub(super) async fn wait_for_job_stop(&self, shutdown: &CancellationToken) {
+        match &self.work {
+            Some(work) => tokio::select! {
+                _ = work.cancel.cancelled() => {},
+                _ = shutdown.cancelled() => {},
+            },
+            None => shutdown.cancelled().await,
+        }
+    }
+
+    pub(super) fn finish_job(&self, result: Option<PendingBackgroundResult>) {
+        if let Some(work) = &self.work {
+            match result {
+                Some(result) => work.job_results.lock().push(result),
+                None => work.block(),
+            }
+        }
+    }
+
     pub(super) async fn wait_for_job_results(
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<ContentBlock>> {
-        match &self.claim {
-            Some(claim) if claim.request.session_id == *session_id => {
-                claim.wait_for_job_results().await
-            }
-            _ => Ok(Vec::new()),
+        let Some(work) = &self.work else {
+            return Ok(Vec::new());
+        };
+        // A child is itself counted by the tracker and must never join it.
+        if work.request.session_id != *session_id
+            || (work.tasks.is_empty() && work.job_results.lock().is_empty())
+        {
+            return Ok(Vec::new());
         }
+        work.tasks.close();
+        work.tasks.wait().await;
+        work.tasks.reopen();
+        work.check().await?;
+        let results = std::mem::take(&mut *work.job_results.lock());
+        job_result_blocks(&work.security, results).await
+    }
+}
+
+struct WorkerTranscript {
+    work: Arc<WorkExecution>,
+    session: SessionId,
+}
+
+#[async_trait::async_trait]
+impl SessionTranscript for WorkerTranscript {
+    async fn transcript_from(
+        &self,
+        session_id: &SessionId,
+        from_ordinal: i64,
+    ) -> Result<Vec<StoredMessage>> {
+        ensure!(*session_id == self.session, "no such session transcript");
+        self.work.check().await?;
+        let request = &self.work.request;
+        Ok(self
+            .work
+            .sessions
+            .worker_transcript_from(
+                session_id,
+                &request.session_id,
+                request.work_id,
+                &request.grant.agent.owner,
+                from_ordinal,
+            )
+            .await?)
     }
 }

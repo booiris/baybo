@@ -12,16 +12,17 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use baybo_model::{BackgroundJobKind, ContentBlock, PendingBackgroundResult, SubagentExitStatus};
 use baybo_session::SessionManager;
 use baybo_tools::background::{BackgroundJobSink, DetachedJob};
 use baybo_tools::{BackgroundJobControl, BackgroundJobInfo};
 use futures::FutureExt;
 use tracing::warn;
 
+use crate::SecurityGateway;
 use crate::actor::AgentMessage;
 use crate::actor::supervisor::{AgentSupervisor, InFlightJob};
 use crate::runtime::execution::ExecutionContext;
-use crate::runtime::worker::WorkClaim;
 
 /// Implements [`BackgroundJobSink`] and [`BackgroundJobControl`].
 pub struct BackgroundJobManager {
@@ -56,16 +57,12 @@ impl BackgroundJobSink for BackgroundJobManager {
         // them: `adopt` runs inside a tool call the agent loop may drop at any
         // await, and a registered job with no escort would never clear.
         let execution = ExecutionContext::caller();
-        let claim = execution.worker_claim();
-        let sessions = self.session_manager.clone();
-        execution.spawn(async move {
-            if claim.is_none()
-                && let Err(error) = sessions.touch(&job.parent).await
-            {
-                warn!(parent_session_id = %job.parent, %error, "background job: failed to touch parent session");
-            }
-            escort(sup, job, claim).await;
-        });
+        execution.spawn(escort(
+            sup,
+            self.session_manager.clone(),
+            job,
+            execution.clone(),
+        ));
     }
 }
 
@@ -95,7 +92,16 @@ impl BackgroundJobControl for BackgroundJobManager {
 /// shutting down. The entry is cleared only AFTER delivery, so the reaper
 /// cannot tear the parent down between the job ending and its result
 /// reaching the mailbox.
-async fn escort(supervisor: AgentSupervisor, job: DetachedJob, claim: Option<Arc<WorkClaim>>) {
+async fn escort(
+    supervisor: AgentSupervisor,
+    sessions: Arc<SessionManager>,
+    job: DetachedJob,
+    execution: ExecutionContext,
+) {
+    let same_turn = execution.collects_job_results();
+    if !same_turn && let Err(error) = sessions.touch(&job.parent).await {
+        warn!(parent_session_id = %job.parent, %error, "background job: failed to touch parent session");
+    }
     let shutdown = supervisor.root_token();
     let DetachedJob {
         handle,
@@ -108,18 +114,9 @@ async fn escort(supervisor: AgentSupervisor, job: DetachedJob, claim: Option<Arc
     // A job that panics still has to leave the registry, or its parent stays
     // pinned against the reaper and listed in `JobList` forever.
     let mut result = std::panic::AssertUnwindSafe(result).catch_unwind();
-    let stopped = async {
-        match &claim {
-            Some(claim) => tokio::select! {
-                _ = claim.cancel.cancelled() => {},
-                _ = shutdown.cancelled() => {},
-            },
-            None => shutdown.cancelled().await,
-        }
-    };
     let outcome = tokio::select! {
         biased;
-        _ = stopped => {
+        _ = execution.wait_for_job_stop(&shutdown) => {
             cancel.cancel();
             let _ = result.await;
             None
@@ -128,34 +125,59 @@ async fn escort(supervisor: AgentSupervisor, job: DetachedJob, claim: Option<Arc
     }
     .filter(|_| !shutdown.is_cancelled());
     let active = supervisor.is_background_job_in_flight(&parent, &handle);
-    match claim {
-        Some(claim) => {
-            if active {
-                claim.finish_job(outcome.and_then(Result::ok));
-            }
+    if same_turn {
+        if active {
+            execution.finish_job(outcome.and_then(Result::ok));
         }
-        None => {
-            let message = match outcome {
-                None => None,
-                Some(Err(_)) => {
-                    warn!(%parent, %handle, "background job panicked");
-                    Some(AgentMessage::BackgroundJobLost(handle.clone()))
-                }
-                // A recurring fire may be waiting for the job's report.
-                Some(Ok(_)) if !active => Some(AgentMessage::BackgroundJobStopped(handle.clone())),
-                Some(Ok(mut pending)) => {
-                    pending.group = cohort;
-                    Some(AgentMessage::BackgroundJobFinished(Box::new(pending)))
-                }
-            };
-            if let Some(message) = message
-                && !supervisor.route(&parent, message).await
-            {
-                warn!(%parent, %handle, "background job parent actor not registered");
+    } else {
+        let message = match outcome {
+            None => None,
+            Some(Err(_)) => {
+                warn!(%parent, %handle, "background job panicked");
+                Some(AgentMessage::BackgroundJobLost(handle.clone()))
             }
+            // A recurring fire may be waiting for the job's report.
+            Some(Ok(_)) if !active => Some(AgentMessage::BackgroundJobStopped(handle.clone())),
+            Some(Ok(mut pending)) => {
+                pending.group = cohort;
+                Some(AgentMessage::BackgroundJobFinished(Box::new(pending)))
+            }
+        };
+        if let Some(message) = message
+            && !supervisor.route(&parent, message).await
+        {
+            warn!(%parent, %handle, "background job parent actor not registered");
         }
     }
     supervisor.note_background_job_finished(&parent, &handle);
+}
+
+pub(super) async fn job_result_blocks(
+    security: &SecurityGateway,
+    results: Vec<PendingBackgroundResult>,
+) -> anyhow::Result<Vec<ContentBlock>> {
+    let mut blocks = Vec::with_capacity(results.len());
+    for result in results {
+        let summary = security.sanitize_answer_text(&result.summary_text).await?;
+        let code = match result.kind {
+            BackgroundJobKind::Command { exit_code, .. } => Some(exit_code),
+            BackgroundJobKind::Subagent { .. } => None,
+        };
+        let status = match result.status {
+            SubagentExitStatus::Completed => "completed",
+            SubagentExitStatus::Failed { .. } => "failed",
+            SubagentExitStatus::Cancelled => "cancelled",
+            SubagentExitStatus::Timeout | SubagentExitStatus::ForegroundWaitElapsed => "timeout",
+        };
+        let report = serde_json::json!({
+            "job": result.handle_id,
+            "status": status,
+            "exit_code": code,
+            "summary": summary,
+        });
+        blocks.push(ContentBlock::Text(report.to_string()));
+    }
+    Ok(blocks)
 }
 
 #[cfg(test)]
@@ -163,7 +185,7 @@ mod tests {
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
-    use baybo_model::{PendingBackgroundResult, SessionId, SubagentExitStatus};
+    use baybo_model::SessionId;
     use baybo_session::test_support::{MemorySessionFolderStore, MemorySessionStore};
     use futures::FutureExt;
     use tokio::sync::{mpsc, oneshot};

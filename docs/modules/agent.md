@@ -110,22 +110,22 @@ and retains its bounded best-effort control-event anchoring behavior.
 ### Execution context
 
 Each `AgentLoop` holds an [`ExecutionContext`](../../crates/agent/src/runtime/execution.rs).
-The default preserves the session's existing policy. An admitted Work adds
-a shared `WorkClaim` with the frozen request, live authorization checks,
-call budget and task ownership. The context checks actor
-and Turn admission, filters offered tools, checks the resolved adapter and
-supplies the call's [read policy](tools.md#work-restrictions), transcript
-reader and task tracker.
+The default preserves the session's existing policy. A Work root and its
+native children share one execution context. Clones share the frozen
+request, live authorization checks, call budget, denial state, cancellation
+and task tracker. The context checks entry to the root, actor and Turn,
+filters offered tools, and checks the resolved adapter before execution.
+It supplies the [read policy](tools.md#work-restrictions), transcript
+reader and background dispatch record for each tool call.
 `ToolExecutor::execute` takes the context explicitly. Direct ordinary callers
 can pass `&ExecutionContext::default()`. That context cannot run a Work session.
 
 The subagent spawner and background job sink are shared across sessions.
 Their callbacks capture the calling context during the tool invocation.
-The supervisor passes it to the child runner before hydration. Spawned
-tasks receive the claim explicitly because a Tokio task-local value
-does not follow `spawn`. The child shares cancellation and the call budget.
-Only the Work root receives the output instructions. Its call to
-`wait_for_job_results` waits for the current batch and drains its results.
+The supervisor passes it to the child runner before hydration because a
+Tokio task-local value does not follow `spawn`. A child actor is itself
+tracked. Only the root can wait for the batch and drain its job results,
+so a child can run its own tool loop without waiting for itself.
 
 `run_inner` returns answer blocks and optional memory input. The caller
 commits the assistant row, using the ordinary reply for Chat and the
@@ -136,11 +136,15 @@ Work holds it until the corresponding Work reaches Done.
 
 ### Native Worker
 
-[Worker](../../crates/agent/src/runtime/worker.rs) admits a [frozen claim](super-agent.md#native-execution-and-step-06-handoff)
-through `with_turn_id`. Only the insert winner creates the task tracker,
-call counter and execution reservation or opens the Work session. The `WorkerTaskGuard`
-outlives Turn settlement so cleanup cannot reclassify a provider failure as
-cancellation. The [Worker entry point](../../crates/agent/src/runtime/agent_loop/worker.rs) calls
+[Worker](../../crates/agent/src/runtime/worker.rs) admits a [frozen request](super-agent.md#native-execution-and-step-06-handoff)
+through `with_turn_id`. Only the insert winner creates a `WorkClaim`.
+The claim borrows the dispatch configuration and request, opens the root
+session, resolves materials, supplies the root instructions and validates the
+proposal. It owns the Turn reservation through the terminal write so cleanup
+cannot reclassify a provider failure as cancellation. Dropping the claim
+hands the reservation to the execution context until any remaining tasks
+have exited. Children, jobs and the deferred memory hook receive only the
+execution context. The [Worker entry point](../../crates/agent/src/runtime/agent_loop/worker.rs) calls
 the same `AgentLoop::run_inner` as Chat. This preserves model resolution,
 recovery, iteration limits, compaction and the ordinary ToolExecutor.
 The root has no Chat mailbox. Chat cannot open it or submit a Worker input.
@@ -167,8 +171,7 @@ claim. The final assistant row contains the validated, sanitized answer
 or typed outcome. NeedInput ends this Turn.
 Home delivery, titles, push and progress narration stay separate.
 
-The execution scope carries the frozen authority, live policy lookup,
-cancellation token, shared call counter and owned tasks. Recheck authority at
+The [execution context](#execution-context) rechecks authority at
 material and context boundaries, model binding and invocation, execution of
 the resolved tool, result persistence and retrieval. During execution,
 `check_running` checks the current Work row against the admitted claim.

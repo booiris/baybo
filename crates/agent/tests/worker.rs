@@ -17,7 +17,9 @@ use baybo_context::prompts::soul::PromptShape;
 use baybo_context::{ContextManager, ContextManagerConfig, HeuristicTokenizer};
 use baybo_cost::{CostManager, cost_hooks};
 use baybo_human_ask::{AskCore, AskQueues, HumanAskManager, HumanAskManagerConfig, PolicyDenyGate};
-use baybo_llm::{BillableLlm, LlmCompletion, LlmResponse, ToolCallInfo, test_support::StubLlm};
+use baybo_llm::{
+    BillableLlm, LlmCompletion, LlmResponse, StreamEvent, ToolCallInfo, test_support::StubLlm,
+};
 use baybo_model::event_log::{EventFact, EventScope};
 use baybo_model::{
     ChatMessage, ContentBlock, EventId, IssueEventId, IssueId, IssueRunId, LlmEntryName, ProjectId,
@@ -1334,7 +1336,7 @@ async fn native_child_contributes_to_the_same_budget_and_returns_only_to_parent(
             }),
         );
         db.stub
-            .push_stream(vec![baybo_llm::StreamEvent::Text("child-evidence".into())]);
+            .push_stream(vec![StreamEvent::Text("child-evidence".into())]);
         db.stub.push_response(reply(ready()));
         tokio::time::timeout(WAIT, worker.deliver(&req))
             .await
@@ -1371,8 +1373,59 @@ async fn native_child_contributes_to_the_same_budget_and_returns_only_to_parent(
 }
 
 #[tokio::test]
-async fn stop_and_revocation_reap_a_detached_command_before_releasing_the_slot() {
-    for revoke in [false, true] {
+async fn background_child_can_use_a_tool_without_waiting_for_its_own_actor() {
+    let dir = tempdir().unwrap();
+    let mut db = Fixture::open(&dir.path().join("db")).await;
+    db.calls = 4;
+    db.authorize(WorkAccess::Inherit);
+    let worker = db.worker();
+    let req = db.claim().await;
+    let path = db.paths.work_dir().join("evidence.txt");
+    std::fs::write(&path, "child-read-evidence").unwrap();
+    db.tool(
+        baybo_model::SPAWN_SUBAGENT_TOOL_NAME,
+        json!({
+            "subagent_type": "explorer", "description": "inspect evidence",
+            "prompt": "read evidence.txt", "background": true
+        }),
+    );
+    db.stub
+        .push_stream(vec![StreamEvent::ToolCall(ToolCallInfo {
+            id: "child-read".into(),
+            name: "Read".into(),
+            arguments: json!({"file_path":path}),
+            signature: None,
+        })]);
+    db.stub
+        .push_stream(vec![StreamEvent::Text("child-report".into())]);
+    db.stub.push_response(reply(ready()));
+
+    tokio::time::timeout(WAIT, worker.deliver(&req))
+        .await
+        .expect("only the root should join the task tracker")
+        .unwrap();
+    let calls = db.stub.captured_requests();
+    assert_eq!(calls.len(), 4);
+    let child = serde_json::to_string(&calls[2].messages).unwrap();
+    let parent = serde_json::to_string(&calls[3].messages).unwrap();
+    assert!(child.contains("child-read-evidence"));
+    assert!(parent.contains("child-report"));
+    assert!(!parent.contains("child-read-evidence"));
+    assert_eq!(
+        worker.settle(&req, WAIT).await.unwrap(),
+        Some(Settlement::Applied(Decision::Completed))
+    );
+}
+
+#[tokio::test]
+async fn interrupting_a_worker_reaps_its_detached_command_before_releasing_the_slot() {
+    enum Interrupt {
+        Stop,
+        Revoke,
+        DropDelivery,
+    }
+
+    for interrupt in [Interrupt::Stop, Interrupt::Revoke, Interrupt::DropDelivery] {
         let dir = tempdir().unwrap();
         let db = Fixture::open(&dir.path().join("db")).await;
         db.authorize(WorkAccess::Inherit);
@@ -1386,7 +1439,7 @@ async fn stop_and_revocation_reap_a_detached_command_before_releasing_the_slot()
         let command = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
         db.tool("Bash", json!({"command":command, "timeout_ms":40}));
         db.stub.push_response(reply(ready()));
-        let stop = async {
+        let started = async {
             while !pid_file.exists()
                 || !db
                     .store
@@ -1406,26 +1459,50 @@ async fn stop_and_revocation_reap_a_detached_command_before_releasing_the_slot()
             assert_eq!(dashboard.len(), 1);
             assert_eq!(dashboard[0].1.handle, own[0].handle);
             assert_eq!(dashboard[0].1.task_summary, command);
-            if revoke {
-                db.policy.write().revision += 1;
-            } else {
-                assert_eq!(
-                    worker.stop(req.work_id, WAIT).await.unwrap(),
-                    Some(TurnIdle::Exited)
-                );
-            }
         };
-        let (delivery, ()) =
-            tokio::time::timeout(WAIT * 2, async { tokio::join!(worker.deliver(&req), stop) })
-                .await
-                .unwrap();
-        assert!(delivery.is_err());
-        if revoke {
-            assert_eq!(
-                worker.settle(&req, WAIT).await.unwrap(),
-                Some(Settlement::Applied(Decision::Failed(Failure::Permission)))
-            );
-        }
+        tokio::time::timeout(WAIT * 2, async {
+            let mut delivery = Box::pin(worker.deliver(&req));
+            tokio::select! {
+                result = &mut delivery => panic!("command ended before interruption: {result:?}"),
+                () = started => {}
+            }
+            match interrupt {
+                Interrupt::Stop => {
+                    let (result, stopped) = tokio::join!(delivery, worker.stop(req.work_id, WAIT));
+                    assert!(result.is_err());
+                    assert_eq!(stopped.unwrap(), Some(TurnIdle::Exited));
+                }
+                Interrupt::Revoke => {
+                    db.policy.write().revision += 1;
+                    assert!(delivery.await.is_err());
+                    assert_eq!(
+                        worker.settle(&req, WAIT).await.unwrap(),
+                        Some(Settlement::Applied(Decision::Failed(Failure::Permission)))
+                    );
+                }
+                Interrupt::DropDelivery => {
+                    drop(delivery);
+                    // The claim alone must stop the job before recovery closes the open Turn.
+                    while !supervisor
+                        .list_in_flight_background(&req.session_id)
+                        .is_empty()
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(
+                        worker.stop(req.work_id, WAIT).await.unwrap(),
+                        Some(TurnIdle::Exited)
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            supervisor
+                .list_in_flight_background(&req.session_id)
+                .is_empty()
+        );
         let pid = std::fs::read_to_string(pid_file).unwrap();
         let status = std::process::Command::new("kill")
             .arg("-0")
@@ -1920,7 +1997,7 @@ async fn worker_child_has_a_searchable_title_and_a_replayable_trace() {
         json!({"subagent_type":"explorer", "description":description, "prompt":prompt}),
     );
     db.stub
-        .push_stream(vec![baybo_llm::StreamEvent::Text("child-evidence".into())]);
+        .push_stream(vec![StreamEvent::Text("child-evidence".into())]);
     db.stub.push_response(reply(ready()));
     tokio::time::timeout(WAIT, worker.deliver(&req))
         .await
