@@ -12,6 +12,7 @@ use baybo_trace::{
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use crate::runtime::scope;
 use crate::security::SecurityGateway;
 
 /// Cap on the opening message handed to title generation. Naming a
@@ -113,7 +114,7 @@ impl TitleRunner {
     pub(crate) async fn run(self, seed: TitleSeed) -> anyhow::Result<Option<String>> {
         let TitleSeed { text, images } = seed;
         let this = &self;
-        crate::runtime::scope::with_step(
+        scope::with_step(
             self.recorder.as_ref(),
             self.turn_id,
             StepKind::TitleGeneration,
@@ -138,7 +139,7 @@ impl TitleRunner {
         .await
     }
 
-    fn cancel_context(&self) -> crate::runtime::scope::CancelContext<'_> {
+    fn cancel_context(&self) -> scope::CancelContext<'_> {
         Some((
             &self.cancel_token,
             baybo_turn::CancelReason::ParentCancelled,
@@ -176,7 +177,7 @@ impl TitleRunner {
             tools: None,
         };
 
-        crate::runtime::scope::with_llm_span(
+        scope::with_llm_span(
             self.recorder.as_ref(),
             step,
             self.turn_id,

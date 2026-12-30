@@ -197,7 +197,7 @@ mod tests {
 
     struct Harness {
         turn_lifecycle: Arc<TurnLifecycle>,
-        terminal_rx: tokio::sync::broadcast::Receiver<TurnLifecycleEvent>,
+        terminal_rx: broadcast::Receiver<TurnLifecycleEvent>,
         output_tx: mpsc::Sender<AgentOutput>,
         output_rx: mpsc::Receiver<AgentOutput>,
         mailbox_tx: MailboxSender<AgentMessage>,

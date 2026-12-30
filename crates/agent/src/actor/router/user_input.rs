@@ -13,6 +13,7 @@ use tracing::{debug, warn};
 
 use crate::actor::AgentMessage;
 use crate::actor::supervisor::InFlightJob;
+use crate::runtime::asks::resume_message;
 
 use super::Router;
 
@@ -340,7 +341,7 @@ impl Router {
                 return;
             }
         };
-        let Some(message) = crate::runtime::asks::resume_message(&session, &req) else {
+        let Some(message) = resume_message(&session, &req) else {
             return;
         };
         // An answer is activity like a message is: without the stamp the

@@ -6,6 +6,9 @@ edition.workspace = true
 [lib]
 doctest = false
 
+[lints.clippy]
+absolute_paths = "warn"
+
 [features]
 test-support = []
 

@@ -374,8 +374,10 @@ mod tests {
     };
     use baybo_turn::{CancelReason, IssueRunInput, TurnInput, TurnStatus};
     use baybo_workspace::WorkspacePaths;
+    use tokio::sync::mpsc;
 
     use super::*;
+    use crate::actor::mailbox;
     use crate::actor::router::{ActorSpawner, LiveRateLimit, RouterConfig};
     use crate::actor::supervisor::AgentSupervisor;
     use crate::security::SecurityGateway;
@@ -531,22 +533,20 @@ mod tests {
     struct RouterHarness {
         router: Router,
         sessions: Arc<baybo_session::SessionManager>,
-        _response_rx: tokio::sync::mpsc::Receiver<baybo_channels::AgentOutput>,
+        _response_rx: mpsc::Receiver<baybo_channels::AgentOutput>,
     }
 
     fn router_for(board: &Board) -> RouterHarness {
-        let (response_tx, response_rx) = tokio::sync::mpsc::channel(8);
+        let (response_tx, response_rx) = mpsc::channel(8);
         let sessions = Arc::new(baybo_session::SessionManager::new(
             Arc::new(baybo_session::test_support::MemorySessionStore::new()),
             Arc::new(baybo_session::test_support::MemorySessionFolderStore::new()),
         ));
         let actor_spawner: ActorSpawner =
-            Arc::new(move |_session, _pins, _registry, _tx, _token| {
-                crate::actor::mailbox::channel(1).0
-            });
+            Arc::new(move |_session, _pins, _registry, _tx, _token| mailbox::channel(1).0);
         let key = baybo_security::EncryptionKey::new(b"test-master-key-32-bytes-long!!!".to_vec())
             .expect("key");
-        let (_trigger_tx, cron_trigger_rx) = tokio::sync::mpsc::channel(1);
+        let (_trigger_tx, cron_trigger_rx) = mpsc::channel(1);
         let turn_lifecycle = Arc::new(baybo_turn::TurnLifecycle::new(Arc::new(
             baybo_turn::test_support::MemoryTurnStore::new(),
         )));

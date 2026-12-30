@@ -2,3 +2,5 @@ cognitive-complexity-threshold = 15
 too-many-lines-threshold = 100
 too-many-arguments-threshold = 7
 type-complexity-threshold = 250
+# Only packages opting into clippy::absolute_paths enforce this limit.
+absolute-paths-max-segments = 3

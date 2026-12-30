@@ -13,6 +13,7 @@
 
 use anyhow::Context as _;
 use baybo_channels::{AgentEvent, AgentOutput, NoticeLevel};
+use baybo_context::prompts::{background_notification, cron};
 use baybo_model::{
     BackgroundNotificationDelivery, ContentBlock, ControlEventKind, PendingBackgroundResult,
 };
@@ -22,6 +23,7 @@ use tracing::{debug, error, info, warn};
 
 use super::{AgentActor, AgentMessage, is_blank_reply, is_turn_cancelled, mailbox};
 use crate::runtime::agent_loop::settled_transcript::SettledTranscript;
+use crate::runtime::cron_report_turn::CronReportTurn;
 
 /// Maximum terminal results waiting to be committed to a notification prompt.
 /// Dropped results remain recoverable from their child transcript or command
@@ -299,14 +301,10 @@ impl AgentActor {
             .session
             .trigger
             .cron_job_title()
-            .unwrap_or(baybo_context::prompts::cron::UNTITLED_JOB)
+            .unwrap_or(cron::UNTITLED_JOB)
             .to_string();
         if !self
-            .report_cron_outcome(
-                &title,
-                true,
-                baybo_context::prompts::cron::NOTIFICATION_BACKGROUND_INTERRUPTED_BODY,
-            )
+            .report_cron_outcome(&title, true, cron::NOTIFICATION_BACKGROUND_INTERRUPTED_BODY)
             .await
         {
             return;
@@ -483,9 +481,7 @@ impl AgentActor {
                 .iter()
                 .map(|result| (result.handle_id.clone(), result.label.clone()))
                 .unzip();
-        let content = baybo_context::prompts::background_notification::build_notification_content(
-            &pending, &workspace,
-        );
+        let content = background_notification::build_notification_content(&pending, &workspace);
         let source_event_id = background_prompt_source_event_id(&handle_ids);
 
         // The prompt row and its batch idempotency key land atomically. Raw
@@ -587,7 +583,7 @@ impl AgentActor {
         pending: &[PendingBackgroundResult],
         prompt_ordinal: i64,
     ) {
-        let text = baybo_context::prompts::background_notification::build_completion_reply(pending);
+        let text = background_notification::build_completion_reply(pending);
         let durable_id = self
             .persist_control_event(
                 prompt_ordinal,
@@ -722,14 +718,10 @@ impl AgentActor {
                     .session
                     .trigger
                     .cron_job_title()
-                    .unwrap_or(baybo_context::prompts::cron::UNTITLED_JOB)
+                    .unwrap_or(cron::UNTITLED_JOB)
                     .to_string();
-                self.report_cron_outcome(
-                    &title,
-                    true,
-                    baybo_context::prompts::cron::NOTIFICATION_FOLLOW_UP_FAILED_BODY,
-                )
-                .await;
+                self.report_cron_outcome(&title, true, cron::NOTIFICATION_FOLLOW_UP_FAILED_BODY)
+                    .await;
             }
         }
         self.persist_session_state_with_activity("background_notification_failed")
@@ -768,8 +760,7 @@ impl AgentActor {
         // This single arm covers every entry (fresh drain, timer retry, crash
         // replay), so no caller has to reason about the tail.
         self.volatile.agent_loop.set_notification_cue(true);
-        let cron_report =
-            is_cron_report.then(crate::runtime::cron_report_turn::CronReportTurn::new);
+        let cron_report = is_cron_report.then(CronReportTurn::new);
         let result = self
             .run_agent_loop(
                 TurnInput::SubagentNotification(ContentInput { content }),
@@ -915,7 +906,7 @@ impl AgentActor {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let indices = baybo_context::prompts::background_notification::unreported_result_indices(
+        let indices = background_notification::unreported_result_indices(
             &delivery.result_labels,
             &reply_text,
         );

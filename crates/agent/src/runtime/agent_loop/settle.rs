@@ -14,6 +14,7 @@ use baybo_trace::{LifecycleOutcome, StepKind};
 use tracing::{debug, warn};
 
 use super::{AgentLoop, BatchCall, BatchTurn, CallWork, DispatchedToolCall};
+use crate::runtime::scope;
 use crate::runtime::tool_executor::{ExecutedTool, PreExecuteGate};
 
 impl AgentLoop {
@@ -92,7 +93,7 @@ impl AgentLoop {
                 .finish_calls(session, turn, calls, None, turn_attachments)
                 .await;
         }
-        crate::runtime::scope::with_step(
+        scope::with_step(
             turn.span_recorder,
             turn.turn_id,
             StepKind::LlmIteration,

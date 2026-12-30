@@ -30,6 +30,9 @@ use std::sync::{Arc, Weak};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::actor::supervisor::AgentSupervisor;
+use crate::runtime::agent_loop::AgentLoop;
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -79,11 +82,11 @@ impl<T: Volatile> Volatile for Option<T> {}
 // point: if you can't justify why losing the value is harmless when
 // the actor dies, it doesn't belong in the volatile half.
 
-impl sealed::Sealed for crate::runtime::agent_loop::AgentLoop {}
-impl Volatile for crate::runtime::agent_loop::AgentLoop {}
+impl sealed::Sealed for AgentLoop {}
+impl Volatile for AgentLoop {}
 
-impl sealed::Sealed for crate::actor::supervisor::AgentSupervisor {}
-impl Volatile for crate::actor::supervisor::AgentSupervisor {}
+impl sealed::Sealed for AgentSupervisor {}
+impl Volatile for AgentSupervisor {}
 
 impl sealed::Sealed for baybo_cron::CronDeliveryLedger {}
 impl Volatile for baybo_cron::CronDeliveryLedger {}

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use baybo_channels::{AgentOutput, ToolStatus};
+use baybo_context::prompts::cancelled_turn;
 use baybo_model::human_ask::AskId;
 use baybo_model::{ChatMessage, ContentBlock, Session, SpanId, TurnId};
 use baybo_tools::{CancelOrigin, SessionNotifier, ToolConcurrency, TurnTokens};
@@ -242,7 +243,7 @@ impl AgentLoop {
             } else {
                 let wrapped = baybo_model::wrap_tool_output(
                     &dispatch.name,
-                    baybo_context::prompts::cancelled_turn::TOOL_RESULT_BODY,
+                    cancelled_turn::TOOL_RESULT_BODY,
                     &[],
                 );
                 let ordinal = self
