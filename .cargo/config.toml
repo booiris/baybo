@@ -6,4 +6,4 @@ rustflags = [
 ]
 
 [build]
-rustc-wrapper = "sccache"
+rustc-wrapper = "kache"
