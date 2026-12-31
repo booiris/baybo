@@ -59,9 +59,11 @@ pub struct TitleHit {
 
 /// Which sessions a search may reach.
 ///
-/// Every session's prose is indexed. Chat pins the owner channel and keeps
-/// Worker trees and private cron workspaces out of its results. Operator
-/// search can span channels and include those sessions independently.
+/// Every session's prose is indexed — a chat, a cron fire, a subagent's own run —
+/// so scope is the caller's to state, and the default states the narrow one. A
+/// user-facing search box wants `channel: Some(owner)` and every flag false;
+/// that is the same scope the chat list renders, and anything wider returns rows
+/// the box cannot open or the user asked to lose.
 #[derive(Debug, Clone, Default)]
 pub struct SearchScope {
     /// `None` reaches every channel, including a subagent's own run
@@ -91,9 +93,6 @@ pub struct SearchScope {
     /// can list. A recurring fire IS a conversation and is never affected by
     /// this flag.
     pub include_cron_workspaces: bool,
-    /// Include Worker roots and their descendants. Roots can share a chat
-    /// channel, while children inherit the Work trigger on the subagent channel.
-    pub include_workers: bool,
 }
 
 /// Read-only search over transcript prose and session titles.

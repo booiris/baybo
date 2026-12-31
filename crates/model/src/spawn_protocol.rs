@@ -33,9 +33,13 @@ pub const SUBAGENT_CHANNEL_TAG: &str = "subagent";
 /// in-flight handles.
 pub const BACKGROUND_SUBAGENT_HANDLE_PREFIX: &str = "bg-";
 
-/// Guidance for jobs delivered through a new notification Turn. Yielding
-/// prevents the model from polling `JobList` while its own Turn holds up
-/// delivery. A Worker receives separate guidance for same-turn results.
+/// Shared tail of every "moved to the background" answer
+/// (`baybo_tools::background::ack`, for every tool and both ways work gets
+/// there). Tells the parent LLM the one thing it needs to hear when its work
+/// is now detached: yield the turn instead of busy-waiting — the observed
+/// failure was a model that, having backgrounded its only task, looped on
+/// `sleep` + `JobList` for minutes because the ack merely described the
+/// handoff instead of directing it.
 pub const BACKGROUND_DISPATCH_YIELD_GUIDANCE: &str = "It runs in the background now. END YOUR TURN unless you have other independent work to do right now — do NOT sleep and do NOT poll JobList to wait for it. The runtime re-invokes you with its result prepended to a fresh turn once it finishes; that result can ONLY arrive after this turn ends, so waiting here cannot surface it and only delays it.";
 
 /// What a background-capable tool does with a call still running when its
@@ -45,7 +49,8 @@ pub const BACKGROUND_DISPATCH_YIELD_GUIDANCE: &str = "It runs in the background 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnTimeout {
-    /// Detach and keep running. The session receives the result automatically.
+    /// Detach and keep running; deliver the result via a notification
+    /// turn when it finishes. The default.
     #[default]
     Background,
     /// Cancel the child and surface a timeout to the parent.

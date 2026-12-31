@@ -612,7 +612,6 @@ pub enum TurnInputKind {
     Spawned,
     SubagentNotification,
     IssueRun,
-    SuperAgentRun,
     Resume,
     AskSettlement,
 }
@@ -627,7 +626,6 @@ impl From<baybo_turn::TurnInputKind> for TurnInputKind {
             baybo_turn::TurnInputKind::Spawned => Self::Spawned,
             baybo_turn::TurnInputKind::SubagentNotification => Self::SubagentNotification,
             baybo_turn::TurnInputKind::IssueRun => Self::IssueRun,
-            baybo_turn::TurnInputKind::SuperAgentRun => Self::SuperAgentRun,
             baybo_turn::TurnInputKind::Resume => Self::Resume,
             baybo_turn::TurnInputKind::AskSettlement => Self::AskSettlement,
         }
@@ -643,7 +641,6 @@ pub enum TurnOrigin {
     Cron,
     Spawned,
     Issue,
-    SuperAgentWork,
 }
 
 impl From<baybo_model::TriggerKind> for TurnOrigin {
@@ -653,7 +650,6 @@ impl From<baybo_model::TriggerKind> for TurnOrigin {
             baybo_model::TriggerKind::Cron => Self::Cron,
             baybo_model::TriggerKind::Spawned => Self::Spawned,
             baybo_model::TriggerKind::Issue => Self::Issue,
-            baybo_model::TriggerKind::SuperAgentWork => Self::SuperAgentWork,
         }
     }
 }
@@ -687,8 +683,10 @@ impl From<baybo_turn::Turn> for Turn {
             parent_turn_id: v.parent_turn_id.map(|p| p.to_string()),
             input_kind: v.input_kind().into(),
             origin: v.origin.into(),
-            final_result: v.final_result.and_then(|o| serde_json::to_value(o).ok()),
             status: v.status.into(),
+            final_result: v
+                .final_result
+                .map(|o| serde_json::to_value(&o).unwrap_or(serde_json::Value::Null)),
             emitted_span_ids: v
                 .emitted_span_ids
                 .into_iter()
@@ -940,7 +938,6 @@ pub enum SessionKind {
     Cron,
     Subagent,
     Issue,
-    SuperAgentWork,
 }
 
 impl From<baybo_query::SessionKind> for SessionKind {
@@ -950,7 +947,6 @@ impl From<baybo_query::SessionKind> for SessionKind {
             baybo_query::SessionKind::Cron => Self::Cron,
             baybo_query::SessionKind::Subagent => Self::Subagent,
             baybo_query::SessionKind::Issue => Self::Issue,
-            baybo_query::SessionKind::SuperAgentWork => Self::SuperAgentWork,
         }
     }
 }
@@ -962,7 +958,6 @@ impl From<SessionKind> for baybo_query::SessionKind {
             SessionKind::Cron => Self::Cron,
             SessionKind::Subagent => Self::Subagent,
             SessionKind::Issue => Self::Issue,
-            SessionKind::SuperAgentWork => Self::SuperAgentWork,
         }
     }
 }

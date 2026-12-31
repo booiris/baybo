@@ -6,12 +6,11 @@ use std::sync::Arc;
 use baybo_model::{
     AgentBinding, AgentProfileId, IssueTrigger, Session, SessionId, TriggerSource, TurnId, User,
 };
-use baybo_project::{
-    IssueRunEvent, ProjectManager, RunOutcome, RunRecovery, retry_settlement,
-    session_run_to_continue,
-};
+use baybo_project::{IssueRunEvent, ProjectManager, RunOutcome, session_run_to_continue};
 use baybo_store::project::{IssueRunRow, RunStatus};
-use baybo_turn::{TurnInputKind, TurnLifecycle, TurnLifecycleEvent};
+use baybo_turn::{
+    CancelReason, TurnInputKind, TurnLifecycle, TurnLifecycleEvent, TurnStatus, TurnStatusKind,
+};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -21,36 +20,28 @@ use crate::actor::AgentMessage;
 use super::Router;
 
 impl Router {
-    pub(super) async fn handle_issue_run(&mut self, mut event: IssueRunEvent) {
+    pub(super) async fn handle_issue_run(&mut self, event: IssueRunEvent) {
         let run_id = event.run.id.clone();
         let Some(board) = self.board.clone() else {
             warn!(%run_id, "issue run arrived with no board; cannot execute");
             return;
         };
 
-        if let Some(session) = &event.run.session_id {
-            match RunRecovery::lookup(&self.turn_lifecycle, session, &event.run.id).await {
-                Ok(RunRecovery::Finished {
-                    briefed_at,
-                    outcome,
-                }) => {
-                    event.briefed_at = briefed_at;
-                    self.settle_queued(board, event, outcome).await;
-                    return;
-                }
-                Ok(RunRecovery::Active) | Err(_) => {
-                    warn!(%run_id, "prior turn is active or unreadable; leaving run queued");
-                    return;
-                }
-                Ok(RunRecovery::Resume) => {}
-            }
-        }
-
         let session = match self.issue_session(&board, &event).await {
             Ok(session) => session,
             Err(e) => {
                 warn!(%run_id, error = %e, "could not open the issue's session");
-                self.settle_queued(board, event, RunOutcome::failed(e.to_string()))
+                board
+                    .finish_run(
+                        &event.run,
+                        &event.checkout,
+                        event.briefed_at,
+                        RunOutcome {
+                            status: RunStatus::Failed,
+                            error: Some(e.to_string()),
+                            stopped_by_a_human: false,
+                        },
+                    )
                     .await;
                 return;
             }
@@ -90,7 +81,6 @@ impl Router {
             self.spawn_oneshot_actor(session, pins, response_tx, &self.supervisor.root_token());
 
         let trigger = AgentMessage::IssueRun {
-            briefed_at: event.briefed_at,
             run_id: run_id.clone(),
             number: event.run.number,
             brief: event.brief.clone(),
@@ -115,23 +105,6 @@ impl Router {
         }
 
         tokio::spawn(waiter.run(actor_token));
-    }
-
-    async fn settle_queued(
-        &self,
-        board: Arc<ProjectManager>,
-        event: IssueRunEvent,
-        outcome: RunOutcome,
-    ) {
-        if let Err(error) = board.finish_before_claim(&event, outcome.clone()).await {
-            let shutdown = self.supervisor.root_token();
-            tokio::spawn(async move {
-                retry_settlement(&event.run, shutdown.cancelled(), error, || {
-                    board.finish_before_claim(&event, outcome.clone())
-                })
-                .await;
-            });
-        }
     }
 
     async fn issue_session(
@@ -199,11 +172,19 @@ impl Router {
 }
 
 struct IssueRunWaiter {
-    /// This snapshot predates the claim and can lack the actual session.
+    /// The run as it was **enqueued** — the row the dispatcher handed over,
+    /// cloned before the claim stamped it. Its `status` therefore reads
+    /// `Queued` and its `started_at` is empty for the whole life of the
+    /// turn, however long that is. Only what never changes is read from it
+    /// here — the ids, the number, `created_at` — and the board re-reads
+    /// the row for anything the claim wrote.
     enqueued: IssueRunRow,
     /// The worktree this run worked in. Handed to the board when the run is
     /// over, which is when the branch it left behind can be named.
     checkout: PathBuf,
+    /// When the brief this run was handed was read off the card. Carried
+    /// rather than re-derived because it is the only record of it — the
+    /// ledger row's two instants both fall on the wrong side of the brief.
     briefed_at: chrono::DateTime<chrono::Utc>,
     session_id: SessionId,
     lifecycle: Arc<TurnLifecycle>,
@@ -226,39 +207,27 @@ impl IssueRunWaiter {
         let Some(outcome) = self.await_run(actor_token).await else {
             info!(
                 run_id = %self.enqueued.id,
-                "issue run left for the boot resume sweep"
+                "issue run interrupted by shutdown; leaving it for the boot resume sweep"
             );
             return;
         };
-        let settle = || {
-            self.board.finish_run(
-                &self.enqueued,
-                &self.checkout,
-                self.briefed_at,
-                outcome.clone(),
-            )
-        };
-        match settle().await {
-            Ok(true) => {
-                info!(run_id = %self.enqueued.id, status = ?outcome.status, "issue run settled")
-            }
-            Ok(false) => {}
-            Err(error) => {
-                retry_settlement(&self.enqueued, self.shutdown.cancelled(), error, settle).await
-            }
-        }
+        info!(run_id = %self.enqueued.id, status = ?outcome.status, "issue run settled");
+        self.board
+            .finish_run(&self.enqueued, &self.checkout, self.briefed_at, outcome)
+            .await;
     }
 
-    /// Shutdown or unreadable execution evidence leaves the run for recovery.
+    /// `None` is not an outcome: it says the process shut down under the run
+    /// and the row is the boot sweep's to requeue, so nothing gets settled.
     async fn await_run(&mut self, actor_token: CancellationToken) -> Option<RunOutcome> {
         loop {
             tokio::select! {
                 event = self.terminal_rx.recv() => match event {
                     Ok(ev) if self.is_our_run(&ev) => {
-                        if ev.phase.terminal_status().is_none() {
+                        let Some(kind) = ev.phase.terminal_status() else {
                             continue;
                         };
-                        let Some(outcome) = self.outcome_of_edge(&ev.turn_id).await else { continue };
+                        let outcome = self.outcome_of_edge(&ev.turn_id, kind).await;
                         return self.unless_shutdown_interrupted_it(outcome);
                     }
                     Ok(_) => continue,
@@ -268,7 +237,7 @@ impl IssueRunWaiter {
                             skipped = n,
                             "issue waiter lagged on the lifecycle bus; reconciling via store"
                         );
-                        if let Ok(Some(outcome)) = self.reconcile().await {
+                        if let Some(outcome) = self.reconcile().await {
                             return self.unless_shutdown_interrupted_it(outcome);
                         }
                         continue;
@@ -277,20 +246,15 @@ impl IssueRunWaiter {
                         if self.shutdown.is_cancelled() {
                             return None;
                         }
-                        return Some(RunOutcome::failed("lifecycle bus closed before the run finished"));
+                        return Some(failed_outcome("lifecycle bus closed before the run finished"));
                     }
                 },
                 _ = actor_token.cancelled() => {
                     // The actor is gone: it either finished and we have not
                     // drained its event, or it died before opening a turn.
                     // The store says which.
-                    match self.reconcile().await {
-                        Ok(Some(outcome)) => return self.unless_shutdown_interrupted_it(outcome),
-                        Ok(None) => {}
-                        Err(_) => {
-                            warn!(run_id = %self.enqueued.id, "turn unreadable after actor exit; leaving run for recovery");
-                            return None;
-                        }
+                    if let Some(outcome) = self.reconcile().await {
+                        return self.unless_shutdown_interrupted_it(outcome);
                     }
                     if self.shutdown.is_cancelled() {
                         return None;
@@ -300,7 +264,7 @@ impl IssueRunWaiter {
                         .board
                         .run_left_a_mark(&self.enqueued, self.briefed_at)
                         .await;
-                    return Some(RunOutcome::failed(if left_a_mark {
+                    return Some(failed_outcome(if left_a_mark {
                         RUN_ENDED_MID_FLIGHT
                     } else {
                         RUN_LEFT_NOTHING_ON_THE_CARD
@@ -328,27 +292,31 @@ impl IssueRunWaiter {
     }
 
     /// Preserve failure and system-cancellation reasons on the card.
-    async fn outcome_of_edge(&self, id: &TurnId) -> Option<RunOutcome> {
-        match self.lifecycle.get(id).await {
-            Ok(Some(turn)) if turn.session_id == self.session_id => turn
-                .issue_run_briefed_at(&self.enqueued.id)
-                .and_then(|_| RunOutcome::from_status(&turn.status)),
-            Ok(_) => None,
-            Err(_) => {
-                warn!(run_id = %self.enqueued.id, "could not read how the run's turn ended");
-                None
+    async fn outcome_of_edge(&self, turn: &TurnId, kind: TurnStatusKind) -> RunOutcome {
+        match self.lifecycle.get(turn).await {
+            Ok(Some(turn)) => outcome_of_status(&turn.status),
+            Ok(None) => outcome_of(kind),
+            Err(e) => {
+                warn!(run_id = %self.enqueued.id, error = %e, "could not read how the run's turn ended");
+                outcome_of(kind)
             }
         }
     }
 
-    async fn reconcile(&self) -> Result<Option<RunOutcome>, baybo_turn::TurnError> {
-        let turn = self
-            .lifecycle
-            .latest_issue_run(&self.session_id, &self.enqueued.id)
-            .await?;
-        Ok(turn
-            .filter(|(turn, _)| turn.created_at >= self.briefed_at)
-            .and_then(|(turn, _)| RunOutcome::from_status(&turn.status)))
+    async fn reconcile(&self) -> Option<RunOutcome> {
+        let turns = match self.lifecycle.list_by_session(&self.session_id, None).await {
+            Ok(turns) => turns,
+            Err(e) => {
+                warn!(run_id = %self.enqueued.id, error = %e, "could not reconcile run via store");
+                return None;
+            }
+        };
+        turns
+            .into_iter()
+            .filter(|t| t.input_kind() == TurnInputKind::IssueRun && t.is_terminal())
+            .filter(|t| t.created_at >= self.enqueued.created_at)
+            .max_by_key(|t| t.created_at)
+            .map(|t| outcome_of_status(&t.status))
     }
 }
 
@@ -357,6 +325,79 @@ const RUN_LEFT_NOTHING_ON_THE_CARD: &str = r#"the run stopped before it finished
 
 /// Used when the card already records run activity.
 const RUN_ENDED_MID_FLIGHT: &str = r#"the run stopped before it finished, after it had already worked the card — what it did is above"#;
+
+/// Maximum provider error length stored on a card.
+const MAX_RUN_ERROR_CHARS: usize = 400;
+
+fn clip(reason: &str) -> String {
+    let mut clipped: String = reason.chars().take(MAX_RUN_ERROR_CHARS).collect();
+    if reason.chars().nth(MAX_RUN_ERROR_CHARS).is_some() {
+        clipped.push('…');
+    }
+    clipped
+}
+
+/// Map the stored terminal status to the card's run outcome.
+fn outcome_of_status(status: &TurnStatus) -> RunOutcome {
+    match status {
+        TurnStatus::Failed(detail) => failed_outcome(clip(&detail.reason)),
+        TurnStatus::Cancelled(detail) => RunOutcome {
+            status: RunStatus::Cancelled,
+            error: cancel_note(detail.reason).map(str::to_owned),
+            stopped_by_a_human: matches!(
+                detail.reason,
+                CancelReason::OperatorCancel | CancelReason::UserStopped
+            ),
+        },
+        other => outcome_of(other.kind()),
+    }
+}
+
+/// Explain system cancellations; user-requested stops need no note.
+fn cancel_note(reason: CancelReason) -> Option<&'static str> {
+    match reason {
+        CancelReason::OperatorCancel | CancelReason::UserStopped => None,
+        CancelReason::SystemCrash => Some("the process running this turn went down under it"),
+        CancelReason::SubagentTimeout => Some("a subagent it was waiting on hit its idle timeout"),
+        CancelReason::ParentCancelled => Some("the session it ran under was cancelled"),
+        CancelReason::ParentDeleted => Some("the session it ran under was deleted"),
+        CancelReason::BudgetExhausted => {
+            Some("the board spent its money ceiling while this run was working")
+        }
+        CancelReason::UserPreempt => {
+            Some("something else was sent into its session while it was working")
+        }
+    }
+}
+
+/// How a turn ending maps onto how a run ended. The only half of a
+/// [`RunOutcome`] this crate is entitled to decide: it is the one that
+/// watched the turn, and the board is the one that decides what the answer
+/// costs the card.
+fn outcome_of(kind: TurnStatusKind) -> RunOutcome {
+    match kind {
+        TurnStatusKind::Completed => RunOutcome {
+            status: RunStatus::Done,
+            error: None,
+            stopped_by_a_human: false,
+        },
+        TurnStatusKind::Cancelled => RunOutcome {
+            status: RunStatus::Cancelled,
+            error: None,
+            stopped_by_a_human: false,
+        },
+        TurnStatusKind::Failed => failed_outcome("the run failed; its transcript has the detail"),
+        other => failed_outcome(format!("the run ended as {other:?}")),
+    }
+}
+
+fn failed_outcome(error: impl Into<String>) -> RunOutcome {
+    RunOutcome {
+        status: RunStatus::Failed,
+        error: Some(error.into()),
+        stopped_by_a_human: false,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -372,7 +413,7 @@ mod tests {
         DEFAULT_MAX_PARALLEL_ISSUE_RUNS, IssueActor, IssuePriority, IssueStatus, IssueUpdate,
         ProjectRow, ProjectStore, ProjectUpdate, RunTrigger,
     };
-    use baybo_turn::{CancelReason, IssueRunInput, TurnInput, TurnStatus};
+    use baybo_turn::{CancellationDetails, IssueRunInput, TurnInput, TurnReason};
     use baybo_workspace::WorkspacePaths;
     use tokio::sync::mpsc;
 
@@ -465,7 +506,7 @@ mod tests {
                 let seen = Arc::clone(&dispatched);
                 Arc::new(move |run| seen.lock().push(run))
             },
-            baybo_project::turn_run_stopper(Arc::new(TurnLifecycle::new(store.turn.clone()))),
+            baybo_project::no_stopper(),
         ));
         let project = projects
             .create_project(NewProject {
@@ -619,8 +660,7 @@ mod tests {
                 run.created_at,
                 outcome,
             )
-            .await
-            .expect("settle");
+            .await;
     }
 
     async fn comment_mid_run(board: &Board) {
@@ -655,12 +695,7 @@ mod tests {
     async fn a_comment_left_mid_run_starts_a_follow_up_the_dispatcher_actually_gets() {
         let (board, first) = mid_run().await;
         comment_mid_run(&board).await;
-        finish(
-            &board,
-            &first,
-            RunOutcome::from_status(&TurnStatus::Completed).unwrap(),
-        )
-        .await;
+        finish(&board, &first, outcome_of(TurnStatusKind::Completed)).await;
 
         let dispatched = board.dispatched.lock().clone();
         assert_eq!(dispatched.len(), 2, "the follow-up was handed to somebody");
@@ -695,12 +730,7 @@ mod tests {
             .await
             .expect("budget");
 
-        finish(
-            &board,
-            &first,
-            RunOutcome::from_status(&TurnStatus::Completed).unwrap(),
-        )
-        .await;
+        finish(&board, &first, outcome_of(TurnStatusKind::Completed)).await;
 
         assert_eq!(
             board.dispatched.lock().len(),
@@ -731,7 +761,6 @@ mod tests {
                 baybo_model::TriggerKind::Issue,
                 TurnInput::IssueRun(IssueRunInput {
                     run_id: run.id.clone(),
-                    briefed_at: run.created_at,
                     brief: Vec::new(),
                 }),
                 None,
@@ -754,14 +783,12 @@ mod tests {
             board: Arc::clone(&board.projects),
             shutdown: CancellationToken::new(),
         };
-        let reconciled = waiter
-            .reconcile()
-            .await
-            .unwrap()
-            .expect("the turn is terminal");
+        let reconciled = waiter.reconcile().await.expect("the turn is terminal");
         assert_eq!(
-            waiter.outcome_of_edge(&turn.id).await,
-            Some(reconciled.clone()),
+            waiter
+                .outcome_of_edge(&turn.id, TurnStatusKind::Cancelled)
+                .await,
+            reconciled,
             "the bus edge and the store must read the same cancel the same way"
         );
         reconciled
@@ -846,12 +873,11 @@ mod tests {
             .claim_run(&first.id, &first_session.id)
             .await
             .expect("claim");
-        finish(
-            &board,
-            &first,
-            RunOutcome::from_status(&TurnStatus::Completed).unwrap(),
-        )
-        .await;
+        board
+            .store
+            .settle_run(&first.id, RunStatus::Done, None)
+            .await
+            .expect("settle");
 
         board.reassign(&dev_2).await;
         let handover = board.nth_dispatched(1);
@@ -876,12 +902,11 @@ mod tests {
             .claim_run(&handover.id, &handover_session.id)
             .await
             .expect("claim");
-        finish(
-            &board,
-            &handover,
-            RunOutcome::from_status(&TurnStatus::Completed).unwrap(),
-        )
-        .await;
+        board
+            .store
+            .settle_run(&handover.id, RunStatus::Done, None)
+            .await
+            .expect("settle");
         board.reassign(&dev_1).await;
         let back = board.nth_dispatched(2);
         assert_eq!(back.agent_id, dev_1);
@@ -989,7 +1014,6 @@ mod tests {
                 baybo_model::TriggerKind::Issue,
                 TurnInput::IssueRun(IssueRunInput {
                     run_id: first.id.clone(),
-                    briefed_at: first.created_at,
                     brief: Vec::new(),
                 }),
                 None,
@@ -1001,16 +1025,11 @@ mod tests {
             .cancel(&stopped.id, CancelReason::OperatorCancel, Vec::new())
             .await
             .expect("cancel");
-        finish(
-            &board,
-            &first,
-            RunOutcome {
-                status: RunStatus::Cancelled,
-                error: None,
-                stopped_by_a_human: false,
-            },
-        )
-        .await;
+        board
+            .store
+            .settle_run(&first.id, RunStatus::Cancelled, None)
+            .await
+            .expect("settle");
 
         board
             .projects
@@ -1056,7 +1075,7 @@ mod tests {
             shutdown: CancellationToken::new(),
         };
         assert_eq!(
-            waiter.reconcile().await.unwrap(),
+            waiter.reconcile().await,
             None,
             "run #1's ending is not run #2's outcome"
         );
@@ -1100,7 +1119,6 @@ mod tests {
                 baybo_model::TriggerKind::Issue,
                 TurnInput::IssueRun(IssueRunInput {
                     run_id: run.id.clone(),
-                    briefed_at: run.created_at,
                     brief: Vec::new(),
                 }),
                 None,
@@ -1209,343 +1227,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retrying_a_settlement_stops_on_a_lost_race_or_shutdown() {
-        let (board, run) = mid_run().await;
-        tokio::time::pause();
-        let calls = std::cell::Cell::new(0);
-        let transient = || {
-            baybo_project::ProjectError::Storage(baybo_store::StorageError::Storage(
-                "unavailable".into(),
-            ))
-        };
-        let retry = || {
-            calls.set(calls.get() + 1);
-            std::future::ready(match calls.get() {
-                1 => Err(transient()),
-                2 => Ok(false),
-                _ => panic!("must stop after losing the race"),
-            })
-        };
-        retry_settlement(
-            &run,
-            CancellationToken::new().cancelled(),
-            transient(),
-            retry,
-        )
-        .await;
-        assert_eq!(calls.get(), 2);
-        retry_settlement(&run, cancelled_token().cancelled(), transient(), retry).await;
-        assert_eq!(board.dispatched.lock().len(), 1);
-    }
-
-    async fn assert_settlement(
-        board: &Board,
-        run: &IssueRunRow,
-        status: RunStatus,
-        error: Option<&str>,
-    ) {
-        use baybo_store::project::{
-            IssueEventBody, IssueRunSettled, issue_run_subject, project_event_scope,
-        };
-        let row = board.store.get_run(&run.id).await.unwrap().unwrap();
-        assert_eq!(row.status, status);
-        assert_eq!(row.error.as_deref(), error);
-        assert_eq!(row.session_id, Some(SessionId::from("sess-issue-1")));
-        let timeline = board
-            .projects
-            .timeline(&run.project_id, run.number)
-            .await
-            .unwrap();
-        let mut entries = timeline.iter().filter(
-            |e| matches!(&e.body, IssueEventBody::RunSettled{ run_id, .. } if run_id == &run.id),
-        );
-        let entry = entries.next().unwrap();
-        assert!(entries.next().is_none());
-        assert_eq!(
-            entry.body,
-            IssueEventBody::RunSettled {
-                run_id: run.id.clone(),
-                attempt: run.attempt,
-                status,
-                error: error.map(str::to_owned),
-            }
-        );
-        assert_eq!(Some(entry.created_at), row.settled_at);
-        let history = board.db.events.replay(project_event_scope(&run.project_id));
-        let events = history
-            .read(
-                Default::default(),
-                history.head().await.unwrap(),
-                Some(&issue_run_subject(&run.id)),
-                2,
-            )
-            .await
-            .unwrap();
-        assert_eq!(events.len(), 1);
-        let fact = events[0].decode::<IssueRunSettled>().unwrap().unwrap();
-        assert_eq!(fact.run_id, run.id);
-        assert_eq!(fact.timeline_id, entry.id);
-        assert_eq!(fact.outcome, status.outcome().unwrap());
-    }
-
-    #[tokio::test]
-    async fn acceptance_terminal_turn_survives_restart_on_finished_card() {
-        let (board, run) = mid_run().await;
-        let lifecycle = TurnLifecycle::new(board.db.turn.clone());
-        let id = open_turn(&lifecycle, &run, &SessionId::from("sess-issue-1")).await;
-        board
-            .projects
-            .move_issue(
-                &board.project.id,
-                1,
-                IssueActor::User,
-                IssueStatus::Done,
-                &[1],
-            )
-            .await
-            .unwrap();
-        lifecycle.fail(&id, "original failure").await.unwrap();
-        drop(lifecycle);
-        assert_eq!(
-            board.store.get_run(&run.id).await.unwrap().unwrap().status,
-            RunStatus::Running
-        );
-        assert_eq!(board.projects.resume_unsettled_runs().await.unwrap(), 0);
-        assert_eq!(board.dispatched.lock().len(), 1);
-        assert_settlement(&board, &run, RunStatus::Failed, Some("original failure")).await;
-    }
-
-    #[tokio::test]
-    async fn recovery_uses_original_brief_before_checkout_and_ignores_other_runs() {
-        let (board, run) = mid_run().await;
-        let lifecycle = TurnLifecycle::new(board.db.turn.clone());
-        let session = SessionId::from("sess-issue-1");
-        let id = open_turn(&lifecycle, &run, &session).await;
-        comment_mid_run(&board).await;
-        lifecycle
-            .complete(
-                &id,
-                baybo_turn::TurnOutput::Message {
-                    content: vec![],
-                    ordinal: None,
-                },
-            )
-            .await
-            .unwrap();
-        let other = IssueRunRow {
-            id: baybo_model::IssueRunId::generate(),
-            ..run.clone()
-        };
-        let different_run = open_turn(&lifecycle, &other, &session).await;
-        lifecycle
-            .fail(&different_run, "unrelated failure")
-            .await
-            .unwrap();
-        let different_session = open_turn(&lifecycle, &run, &SessionId::from("other")).await;
-        lifecycle
-            .fail(&different_session, "unrelated session")
-            .await
-            .unwrap();
-        tokio::fs::remove_dir_all(&board.project.workdir)
-            .await
-            .unwrap();
-
-        assert_eq!(board.projects.resume_unsettled_runs().await.unwrap(), 0);
-        assert_settlement(&board, &run, RunStatus::Done, None).await;
-        assert_eq!(board.dispatched.lock().len(), 2);
-        assert_eq!(board.nth_dispatched(1).trigger, RunTrigger::Comment);
-        assert_ne!(board.nth_dispatched(1).id, run.id);
-        assert!(
-            !board
-                .projects
-                .finish_before_claim(&run_event(&run), RunOutcome::failed("lost race"))
-                .await
-                .unwrap()
-        );
-        assert_eq!(board.dispatched.lock().len(), 2);
-        assert_settlement(&board, &run, RunStatus::Done, None).await;
-    }
-
-    #[tokio::test]
-    async fn active_turn_waits_and_an_operator_stop_survives_recovery_without_a_wake() {
-        let (board, run) = mid_run().await;
-        let lifecycle = TurnLifecycle::new(board.db.turn.clone());
-        let id = open_turn(&lifecycle, &run, &SessionId::from("sess-issue-1")).await;
-        comment_mid_run(&board).await;
-        assert_eq!(board.projects.resume_unsettled_runs().await.unwrap(), 0);
-        assert_eq!(
-            board.store.get_run(&run.id).await.unwrap().unwrap().status,
-            RunStatus::Queued
-        );
-        lifecycle
-            .cancel(&id, CancelReason::OperatorCancel, vec![])
-            .await
-            .unwrap();
-        board.projects.drive(&run.project_id).await;
-        assert_settlement(&board, &run, RunStatus::Cancelled, None).await;
-        assert_eq!(board.dispatched.lock().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn interrupted_turns_still_resume_on_runnable_cards() {
-        for reason in [CancelReason::SystemCrash, CancelReason::ParentCancelled] {
-            let (board, run) = mid_run().await;
-            let lifecycle = TurnLifecycle::new(board.db.turn.clone());
-            let id = open_turn(&lifecycle, &run, &SessionId::from("sess-issue-1")).await;
-            lifecycle.cancel(&id, reason, vec![]).await.unwrap();
-            assert_eq!(board.projects.resume_unsettled_runs().await.unwrap(), 1);
-            assert_eq!(board.nth_dispatched(1).id, run.id);
-        }
-    }
-
-    #[tokio::test]
-    async fn archived_board_recovers_a_budget_stop_on_a_blocked_card_only_after_restore() {
-        let (board, run) = mid_run().await;
-        let lifecycle = TurnLifecycle::new(board.db.turn.clone());
-        let id = open_turn(&lifecycle, &run, &SessionId::from("sess-issue-1")).await;
-        board
-            .projects
-            .update_issue(
-                &run.project_id,
-                run.number,
-                IssueActor::User,
-                IssueUpdate {
-                    blocked_reason: Some(Some("waiting".into())),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        lifecycle
-            .cancel(&id, CancelReason::BudgetExhausted, vec![])
-            .await
-            .unwrap();
-        board
-            .projects
-            .set_project_archived(&run.project_id, true)
-            .await
-            .unwrap();
-        assert_eq!(board.projects.resume_unsettled_runs().await.unwrap(), 0);
-        assert_eq!(
-            board.store.get_run(&run.id).await.unwrap().unwrap().status,
-            RunStatus::Queued
-        );
-        board
-            .projects
-            .set_project_archived(&run.project_id, false)
-            .await
-            .unwrap();
-        assert_settlement(
-            &board,
-            &run,
-            RunStatus::Cancelled,
-            Some("the board spent its money ceiling while this run was working"),
-        )
-        .await;
-        assert_eq!(board.dispatched.lock().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn unreadable_turn_never_authorizes_a_worker_or_a_card_call_off() {
-        let (board, run) = mid_run().await;
-        let mut damaged = baybo_turn::Turn::new(
-            SessionId::from("sess-issue-1"),
-            baybo_model::TriggerKind::Issue,
-            TurnInput::IssueRun(IssueRunInput {
-                run_id: run.id.clone(),
-                briefed_at: run.created_at,
-                brief: vec![],
-            }),
-            None,
-        )
-        .to_row()
-        .unwrap();
-        damaged.input = "{".into();
-        board.db.turn.create(&damaged).await.unwrap();
-        assert_eq!(board.projects.resume_unsettled_runs().await.unwrap(), 0);
-        board
-            .projects
-            .move_issue(
-                &run.project_id,
-                run.number,
-                IssueActor::User,
-                IssueStatus::Done,
-                &[1],
-            )
-            .await
-            .unwrap();
-        board.projects.drive(&run.project_id).await;
-        let row = board.store.get_run(&run.id).await.unwrap().unwrap();
-        assert_eq!(row.status, RunStatus::Queued);
-        assert!(row.settled_at.is_none());
-        assert_eq!(board.dispatched.lock().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn redelivery_settles_the_exact_terminal_turn_without_another_worker() {
-        let (board, run) = mid_run().await;
-        let mut harness = router_for(&board);
-        let lifecycle = harness.router.turn_lifecycle.clone();
-        let session = SessionId::from("sess-issue-1");
-        comment_mid_run(&board).await;
-        let id = open_turn(&lifecycle, &run, &session).await;
-        lifecycle.fail(&id, "original failure").await.unwrap();
-        let unrelated = IssueRunRow {
-            id: baybo_model::IssueRunId::generate(),
-            ..run.clone()
-        };
-        let other = open_turn(&lifecycle, &unrelated, &session).await;
-        lifecycle
-            .cancel(&other, CancelReason::OperatorCancel, vec![])
-            .await
-            .unwrap();
-
-        assert_eq!(board.projects.resume_unsettled_runs().await.unwrap(), 1);
-        let resumed = board.nth_dispatched(1);
-        let mut event = run_event(&resumed);
-        event.briefed_at = chrono::Utc::now();
-        harness.router.handle_issue_run(event).await;
-        assert_eq!(board.nth_dispatched(2).trigger, RunTrigger::Comment);
-        let settled = board.store.get_run(&run.id).await.unwrap().unwrap();
-        assert_eq!(settled.status, RunStatus::Failed);
-        assert_eq!(settled.error.as_deref(), Some("original failure"));
-        assert_eq!(settled.session_id.as_ref(), Some(&session));
-        assert_eq!(
-            lifecycle
-                .list_by_session(&session, None)
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn a_budget_stop_is_still_a_stop_on_redelivery() {
-        let (board, run) = mid_run().await;
-        let mut harness = router_for(&board);
-        let lifecycle = &harness.router.turn_lifecycle;
-        let session = SessionId::from("sess-issue-1");
-        let id = open_turn(lifecycle, &run, &session).await;
-        lifecycle
-            .cancel(&id, CancelReason::BudgetExhausted, vec![])
-            .await
-            .unwrap();
-        board.projects.resume_unsettled_runs().await.unwrap();
-        harness
-            .router
-            .handle_issue_run(run_event(&board.nth_dispatched(1)))
-            .await;
-        let row = board.store.get_run(&run.id).await.unwrap().unwrap();
-        assert_eq!(row.status, RunStatus::Cancelled);
-        assert_eq!(
-            row.error.as_deref(),
-            Some("the board spent its money ceiling while this run was working")
-        );
-    }
-
-    #[tokio::test]
     async fn a_resumed_run_continues_in_the_session_it_was_already_in() {
         let (board, first) = board_with_in_progress_card().await;
         let harness = router_for(&board);
@@ -1626,6 +1307,49 @@ mod tests {
                 .all(|row| row.session_id.is_none()),
             "no session was minted for it"
         );
+    }
+
+    #[test]
+    fn every_cancel_reason_a_person_did_not_ask_for_says_why() {
+        for reason in [
+            CancelReason::UserPreempt,
+            CancelReason::SystemCrash,
+            CancelReason::SubagentTimeout,
+            CancelReason::ParentCancelled,
+            CancelReason::ParentDeleted,
+            CancelReason::OperatorCancel,
+            CancelReason::UserStopped,
+        ] {
+            let outcome = outcome_of_status(&TurnStatus::Cancelled(CancellationDetails {
+                reason,
+                partial_artifacts: Vec::new(),
+            }));
+            assert_eq!(outcome.status, RunStatus::Cancelled);
+            assert_eq!(
+                outcome.error.is_some(),
+                !outcome.stopped_by_a_human,
+                "a person who pressed stop knows why; everything else used to reach the card as a \
+                 bare `cancelled`, which is the blank a lead fills in with a guess: {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_providers_failure_text_reaches_the_card_clipped() {
+        let outcome = outcome_of_status(&TurnStatus::Failed(TurnReason {
+            reason: "x".repeat(5_000),
+        }));
+        assert_eq!(outcome.status, RunStatus::Failed);
+        let said = outcome
+            .error
+            .expect("the card is told what the provider said");
+        assert_eq!(said.chars().count(), MAX_RUN_ERROR_CHARS + 1);
+        assert!(said.ends_with('\u{2026}'), "and it is visibly cut");
+
+        let short = outcome_of_status(&TurnStatus::Failed(TurnReason {
+            reason: "the model refused".to_owned(),
+        }));
+        assert_eq!(short.error.as_deref(), Some("the model refused"));
     }
 
     #[tokio::test]

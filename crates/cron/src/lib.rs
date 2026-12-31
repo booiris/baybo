@@ -7,7 +7,7 @@ pub mod test_support;
 pub mod tools;
 
 pub use baybo_model::{
-    CronExecution, CronJob, CronJobPatch, CronSchedule, CronStatus, CronTarget, ExecutionOutcome,
+    CronExecution, CronJob, CronJobPatch, CronSchedule, CronStatus, ExecutionOutcome,
     ExecutionStatus, PendingCronResult,
 };
 pub use baybo_store::{CronFire, CronStore, ExecutionCompletion};

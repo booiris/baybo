@@ -7,7 +7,6 @@ mod cost;
 mod cron;
 mod deck;
 mod device;
-mod event_log;
 mod human_ask;
 mod payload;
 mod project;
@@ -17,7 +16,6 @@ mod secret;
 mod session;
 mod session_folder;
 mod skill_risk;
-mod super_agent;
 mod task;
 mod time;
 mod trace;
@@ -32,7 +30,6 @@ pub use cost::SqliteCostStore;
 pub use cron::SqliteCronStore;
 pub use deck::SqliteDeckCardStore;
 pub use device::SqliteDeviceStore;
-pub use event_log::SqliteEventLog;
 pub use human_ask::SqliteHumanAskStore;
 pub use project::SqliteProjectStore;
 pub use search::SqliteMessageSearchStore;
@@ -40,7 +37,6 @@ pub use secret::SqliteSecretStore;
 pub use session::SqliteSessionStore;
 pub use session_folder::SqliteSessionFolderStore;
 pub use skill_risk::SqliteSkillRiskStore;
-pub use super_agent::SqliteWorkStore;
 pub use task::SqliteTaskStore;
 pub use trace::SqliteTraceStore;
 pub use turn::SqliteTurnStore;
@@ -192,45 +188,12 @@ fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> anyhow:
     .map_err(|e| anyhow::anyhow!("failed to inspect {table}.{column}: {e}"))
 }
 
-// Development builds created an empty work_items before Worker dispatch existed.
-// No default can safely supply authority to an existing experimental Work.
-const ADD_COLUMNS: &[AddColumn] = &[
-    AddColumn {
-        table: "work_items",
-        column: "grant_owner",
-        definition: "TEXT NOT NULL",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "grant_profile",
-        definition: "TEXT NOT NULL",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "grant_channel",
-        definition: "TEXT NOT NULL",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "grant_workspace",
-        definition: "TEXT NOT NULL",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "grant_basis",
-        definition: "TEXT NOT NULL",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "grant_access",
-        definition: "TEXT NOT NULL CHECK (grant_access IN ('Inherit','ReadOnly','MaterialsOnly','Deny'))",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "effect_turn",
-        definition: "TEXT",
-    },
-];
+/// Columns introduced after the current schema baseline ships.
+///
+/// Keep the migration runner even when the list is empty. A future additive
+/// change belongs both in the table's `CREATE` statement (fresh databases) and
+/// here (databases created from this baseline).
+const ADD_COLUMNS: &[AddColumn] = &[];
 
 /// Pool of sqlite connections.
 ///
@@ -940,14 +903,6 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                     created_at               INTEGER NOT NULL,
                     started_at               INTEGER,
                     ended_at                 INTEGER,
-                    created_subus_ns         INTEGER NOT NULL DEFAULT 0,
-                    started_subus_ns         INTEGER NOT NULL DEFAULT 0,
-                    ended_subus_ns           INTEGER NOT NULL DEFAULT 0,
-                    origin                   TEXT NOT NULL,
-                    status_detail            TEXT,
-                    final_result             TEXT,
-                    result_payload_hash      BLOB,
-                    emitted_span_ids         TEXT,
                     data                     TEXT NOT NULL,
                     data_payload_hash        BLOB
                 );
@@ -1438,88 +1393,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 -- The project-wide activity feed, derived from this same
                 -- table rather than stored a second time.
                 CREATE INDEX IF NOT EXISTS idx_issue_events_feed
-                    ON issue_events(project_id, created_at DESC);
-
-                CREATE TABLE IF NOT EXISTS work_items (
-                    scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
-                    work_id TEXT NOT NULL,
-                    version INTEGER NOT NULL CHECK (version > 0),
-                    input_seq INTEGER NOT NULL CHECK (input_seq > 0),
-                    consumed_seq INTEGER NOT NULL CHECK (consumed_seq BETWEEN 0 AND input_seq),
-
-                    goal_event_id TEXT NOT NULL,
-                    required TEXT NOT NULL CHECK (required IN ('Summary','PrivateDraft')),
-                    home_session_id TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    notify INTEGER NOT NULL CHECK (notify IN (0,1)),
-                    grant_owner TEXT NOT NULL,
-                    grant_profile TEXT NOT NULL,
-                    grant_channel TEXT NOT NULL,
-                    grant_workspace TEXT NOT NULL,
-                    grant_basis TEXT NOT NULL,
-                    grant_access TEXT NOT NULL CHECK (grant_access IN ('Inherit','ReadOnly','MaterialsOnly','Deny')),
-                    effect_turn TEXT,
-                    grant_revision TEXT NOT NULL CHECK (grant_revision GLOB '[1-9]*' AND grant_revision NOT GLOB '*[^0-9]*'),
-                    grant_expires_at INTEGER NOT NULL,
-                    grant_expires_subus_ns INTEGER NOT NULL CHECK (grant_expires_subus_ns BETWEEN 0 AND 999),
-                    grant_project_run TEXT,
-                    grant_private_draft INTEGER NOT NULL CHECK (grant_private_draft IN (0,1)),
-
-                    attempt_limit INTEGER NOT NULL CHECK (attempt_limit > 0),
-                    calls_per_attempt INTEGER NOT NULL CHECK (calls_per_attempt > 0),
-                    retry_limit INTEGER NOT NULL CHECK (retry_limit >= 0),
-                    remaining INTEGER NOT NULL CHECK (remaining BETWEEN 0 AND attempt_limit),
-                    retries INTEGER NOT NULL CHECK (retries BETWEEN 0 AND retry_limit),
-
-                    state TEXT NOT NULL CHECK (state IN (
-                        'Queued','Running','WaitingEvent','WaitingUser','Stopping','Done','Failed','Cancelled'
-                    )),
-                    retry_at INTEGER,
-                    attempt_id TEXT,
-                    turn_id TEXT,
-                    through_seq INTEGER CHECK (through_seq > consumed_seq AND through_seq <= input_seq),
-                    wait_run_id TEXT,
-                    question_id TEXT,
-                    question TEXT CHECK (question IN ('Material','Clarification','VerifyEffects')),
-                    result_turn_id TEXT,
-                    failure_reason TEXT CHECK (failure_reason IN (
-                        'InvalidReport','Permission','Budget','Blocked','RetryLimit'
-                    )),
-
-                    PRIMARY KEY (scope, work_id),
-                    CHECK ((state = 'Queued') = (retry_at IS NOT NULL)),
-                    CHECK ((state IN ('Running','Stopping')) = (attempt_id IS NOT NULL)),
-                    CHECK ((attempt_id IS NULL) = (turn_id IS NULL)),
-                    CHECK ((attempt_id IS NULL) = (through_seq IS NULL)),
-                    CHECK ((state = 'WaitingEvent') = (wait_run_id IS NOT NULL)),
-                    CHECK ((state = 'WaitingUser') = (question_id IS NOT NULL)),
-                    CHECK ((question_id IS NULL) = (question IS NULL)),
-                    CHECK ((state = 'Done') = (result_turn_id IS NOT NULL)),
-                    CHECK ((state = 'Failed') = (failure_reason IS NOT NULL))
-                ) STRICT;
-
-                CREATE TABLE IF NOT EXISTS event_log (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    event_id TEXT NOT NULL UNIQUE,
-                    scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
-                    producer TEXT NOT NULL CHECK (length(trim(producer)) > 0),
-                    dedup_key TEXT NOT NULL CHECK (length(trim(dedup_key)) > 0),
-                    kind TEXT NOT NULL CHECK (length(trim(kind)) > 0),
-                    schema_version INTEGER NOT NULL CHECK (schema_version > 0),
-                    subject_kind TEXT NOT NULL CHECK (length(trim(subject_kind)) > 0),
-                    subject_id TEXT NOT NULL CHECK (length(trim(subject_id)) > 0),
-                    cause_id TEXT,
-                    occurred_at INTEGER NOT NULL,
-                    payload TEXT NOT NULL CHECK (json_valid(payload)),
-                    UNIQUE (scope, producer, dedup_key)
-                );
-                CREATE TABLE IF NOT EXISTS event_checkpoints (
-                    scope TEXT NOT NULL,
-                    consumer TEXT NOT NULL CHECK (length(trim(consumer)) > 0),
-                    subscription_version INTEGER NOT NULL CHECK (subscription_version > 0),
-                    position INTEGER NOT NULL CHECK (position > 0),
-                    PRIMARY KEY (scope, consumer, subscription_version)
-                );",
+                    ON issue_events(project_id, created_at DESC);",
     )
     .map_err(|e| anyhow::anyhow!("failed to initialize sqlite schema: {e}"))?;
 
@@ -1558,17 +1432,11 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
          CREATE VIEW IF NOT EXISTS turns_read AS
          SELECT t.id, t.session_id, t.parent_turn_id, t.kind, t.status_kind,
                 t.created_at, t.started_at, t.ended_at,
-                t.created_subus_ns, t.started_subus_ns, t.ended_subus_ns,
-                t.origin, t.status_detail, t.emitted_span_ids,
-                CASE WHEN t.result_payload_hash IS NULL
-                     THEN t.final_result ELSE result.data END AS final_result,
-                t.result_payload_hash,
                 CASE WHEN t.data_payload_hash IS NULL
                      THEN t.data ELSE cp.data END AS data,
                 t.data_payload_hash
            FROM turns t
-           LEFT JOIN content_payloads cp ON cp.hash = t.data_payload_hash
-           LEFT JOIN content_payloads result ON result.hash = t.result_payload_hash;
+           LEFT JOIN content_payloads cp ON cp.hash = t.data_payload_hash;
 
          CREATE VIEW IF NOT EXISTS steps_read AS
          SELECT s.id,
@@ -1601,19 +1469,6 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
                 s.data_payload_hash
            FROM llm_tool_sets s
            LEFT JOIN content_payloads cp ON cp.hash = s.data_payload_hash;
-
-         CREATE INDEX IF NOT EXISTS idx_work_due ON work_items(scope, state, retry_at);
-         CREATE UNIQUE INDEX IF NOT EXISTS idx_work_active
-             ON work_items(scope, attempt_id) WHERE attempt_id IS NOT NULL;
-
-         CREATE INDEX IF NOT EXISTS idx_event_log_scope
-             ON event_log(scope, seq);
-         CREATE INDEX IF NOT EXISTS idx_event_log_subject
-             ON event_log(scope, subject_kind, subject_id, seq);
-         CREATE TRIGGER IF NOT EXISTS event_log_no_update BEFORE UPDATE ON event_log
-             BEGIN SELECT RAISE(ABORT, 'event_log is append-only'); END;
-         CREATE TRIGGER IF NOT EXISTS event_log_no_delete BEFORE DELETE ON event_log
-             BEGIN SELECT RAISE(ABORT, 'event_log is append-only'); END;
 
          CREATE INDEX IF NOT EXISTS idx_sessions_folder
              ON sessions(folder_id) WHERE folder_id IS NOT NULL;

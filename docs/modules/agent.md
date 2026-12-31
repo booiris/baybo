@@ -14,7 +14,7 @@ Core responsibilities:
 - **Cost management**: `CostManager` (in `baybo-cost`) records LLM-call cost and gates spend; agent constructs it and threads it through the loop
 - **Runtime logic**: error recovery, timeout control
 
-It does not own low-level storage or backend implementation — it consumes every `*Store` trait from the `baybo-store` ports crate through dependency injection, and the sqlite impls (`baybo-storage`) are wired in at assembly time. Domain managers and rich types come from their respective crates (`session`, `model`, `trace`, `security`, `turn`, `cron`); the agent calls `TurnLifecycle` for Turn operations. Activity projection and interruption use lightweight Turn queries. Only `baybo-turn` interprets Turn storage payloads. Each manager defines its own error type for business-level failures (e.g. `TurnLifecycle` defines errors for invalid state transitions).
+It does not own low-level storage or backend implementation — it consumes every `*Store` trait from the `baybo-store` ports crate through dependency injection, and the sqlite impls (`baybo-storage`) are wired in at assembly time. Domain managers and rich types come from their respective crates (`session`, `model`, `trace`, `security`, `turn`, `cron`); the `TurnStore` / `TraceStore` it calls trade in row DTOs that `baybo-turn` / `baybo-trace` convert to and from. Each manager defines its own error type for business-level failures (e.g. `TurnLifecycle` defines errors for invalid state transitions).
 
 ## Source Layout
 
@@ -29,8 +29,6 @@ agent/src/
 ├── external_agent/           # claude / codex CLI subagents + version probe
 ├── runtime/                  # per-turn execution core
 │   ├── agent_loop.rs         # AgentLoop, AgentLoopConfig
-│   ├── execution.rs          # execution context shared with native children and Jobs
-│   ├── worker.rs             # claim delivery, owned tasks and result recovery
 │   ├── tool_executor.rs      # ToolExecutor + approval gate; wires virtual-file providers into ToolContext
 │   ├── virtual_read.rs       # SessionTranscriptReader: VirtualReadResolver serving the transcript (ReadTool consults it)
 │   ├── compression.rs        # compaction LLM call: step/span, cost, retry
@@ -38,7 +36,7 @@ agent/src/
 │   ├── error_recovery.rs     # retry / degrade policy
 │   ├── progress_ledger.rs    # per-turn progress monitor; file churn + repeated tool failures
 │   ├── sandbox.rs            # SandboxAdapter glue for tool exec
-│   ├── scope.rs              # with_turn / with_turn_id / with_step / with_span / LLM span guards
+│   ├── scope.rs              # with_turn / with_step / with_span / LLM span guards
 │   ├── llm_pool.rs           # per-provider LlmClient pool
 │   ├── background_jobs.rs    # backgrounded-Bash sink + detached escort
 │   ├── progress_observer.rs  # out-of-band status emitter for long turns
@@ -74,141 +72,6 @@ One Actor per session: natural serialization within a session (no context races)
 3. Skill selection (`ContextManager::invocable_skill_summaries()`): `SkillRegistry::summaries_for(skill_scope())` — the compiled-in builtins that scope may see (all of them for the built-in and for an unbound session, only `UNIVERSAL_SKILLS` for any other agent) layered with the bound agent's own `personas/<id>/skills/`, so per-agent scoping is the *first* filter — then `agent_invocable && trust_level != Untrusted && allows_channel(session.channel)`. This set backs the seed-time skill reminder and the post-compaction trailer; the per-turn `/command` candidate list is deliberately a *different* set (`slash_skill_summaries`: `command.is_some() && !Untrusted && channel-admitted`, independent of `agent_invocable`) so slash-only skills stay user-invocable without being advertised to the model. Skills may appear in both sets: the builtin `deck` is model-invocable for ordinary-language card requests and retains `/deck` as an explicit shortcut. Risk assessment fires later, inside `SkillTool` at invocation time (see `crates/skills/src/tools.rs`), not during selection — except an explicit user `/command`, which `ContextManager::expand_slash_command` treats as authorized and injects directly. The skill reminder is seeded once by `ensure_seeded` (and re-inserted after each compaction), not rebroadcast per turn.
 4. Loop: `reconcile_system_prompt()` → `maybe_compress()` → build `ChatRequest` → call `LlmClient` → parse response → dispatch tool execution. The reconcile sits ahead of the compression gate for the same reason the task-checklist refresh does: whatever it appends rides this request, so the gate has to see its tokens.
 5. Emit `OutgoingMessage` and persist Turn, Trace, and Cost state
-
-### Turn execution and redelivery
-
-Ordinary chat, cron and native subagent turns use `runtime::scope::with_turn`
-or `with_turn_reporting_cancel`, which allocate fresh IDs. An external
-subagent uses the same `TurnLifecycle::begin_fresh` admission path and
-retains its own timeout and parent cancellation reasons.
-
-For a preallocated ID, call
-`baybo_agent::runtime::scope::with_turn_id(&lifecycle, id, token, spec, body)`.
-Supply a `baybo_turn::TurnSpec` and keep all execution side effects inside
-`body`. It receives the ID and returns `anyhow::Result<(TurnOutput, T)>`.
-The ordinary and explicit paths share cancellation checks and settlement.
-The guard stays live until the body and terminal write have unwound.
-
-- `TurnRun::Executed(value)` returns the local value only after the
-  completion write wins.
-- `TurnRun::Active(turn)` returns an existing `Pending`, `InProgress` or
-  `Stuck` row. The owner may already have crashed. Reconcile by ID.
-- `TurnRun::Terminal(turn)` returns an existing completion, failure or
-  cancellation. Only a completed turn carries a final output.
-- Identity conflicts, admission errors, cancelled executions and body
-  failures return errors. A caller can downcast to `TurnError` for an
-  identity conflict. Check the exact ID before deciding what happened
-  after a lost response.
-
-Both redelivery outcomes skip the closure, leave the owner's token intact
-and emit no lifecycle events. The dispatcher owns authorization and the
-durable stop decision.
-Use [cancellation and exit confirmation](turn.md#cancellation-and-exit-confirmation)
-before releasing an execution slot. Chat `/stop` logs an unconfirmed exit
-and retains its bounded best-effort control-event anchoring behavior.
-
-### Execution context
-
-Each `AgentLoop` holds an [`ExecutionContext`](../../crates/agent/src/runtime/execution.rs).
-The default preserves the session's existing policy. A Work root and its
-native children share one execution context. Clones share the frozen
-request, live authorization checks, call budget, denial state, cancellation
-and task tracker. The context checks entry to the root, actor and Turn,
-filters offered tools, and checks the resolved adapter before execution.
-It supplies the [read policy](tools.md#work-restrictions), transcript
-reader and background dispatch record for each tool call.
-`ToolExecutor::execute` takes the context explicitly. Direct ordinary callers
-can pass `&ExecutionContext::default()`. That context cannot run a Work session.
-
-The subagent spawner and background job sink are shared across sessions.
-Their callbacks capture the calling context during the tool invocation.
-The supervisor passes it to the child runner before hydration because a
-Tokio task-local value does not follow `spawn`. A child actor is itself
-tracked. Only the root can wait for the batch and drain its job results,
-so a child can run its own tool loop without waiting for itself.
-
-`run_inner` returns answer blocks and optional memory input. The caller
-commits the assistant row, using the ordinary reply for Chat and the
-validated report content for Work. Exhausting iterations produces no
-assistant row. Both paths prepare the same deferred memory write.
-Chat starts it after Turn completion wins the cancellation race.
-Work holds it until the corresponding Work reaches Done.
-
-### Native Worker
-
-[Worker](../../crates/agent/src/runtime/worker.rs) admits a [frozen request](super-agent.md#native-execution-and-step-06-handoff)
-through `with_turn_id`. Only the insert winner creates a `WorkClaim`.
-The claim borrows the dispatch configuration and request, opens the root
-session, resolves materials, supplies the root instructions and validates the
-proposal. It owns the Turn reservation through the terminal write so cleanup
-cannot reclassify a provider failure as cancellation. Dropping the claim
-hands the reservation to the execution context until any remaining tasks
-have exited. Children, jobs and the deferred memory hook receive only the
-execution context. The [Worker entry point](../../crates/agent/src/runtime/agent_loop/worker.rs) calls
-the same `AgentLoop::run_inner` as Chat. This preserves model resolution,
-recovery, iteration limits, compaction and the ordinary ToolExecutor.
-The root has no Chat mailbox. Chat cannot open it or submit a Worker input.
-The TurnState projector checks the stored session through
-[`lookup_for_chat`](session.md#worker-sessions) before broadcasting. This
-also covers native children whose Turn kind is `Spawned`. The projector
-skips unbound Turns and failed lookups because it cannot verify a destination.
-Chat `/stop` bypasses ordinary session creation and can reach active Turns
-and background jobs directly. The router checks [`ensure_chat_control`](session.md#worker-sessions) before
-touching either or writing control events. For a running Work,
-[`Worker::stop`](super-agent.md#native-execution-and-step-06-handoff)
-records `Stopping` before cancellation and waits for confirmed exit before
-releasing the execution slot.
-
-The brief contains verification evidence first, then the goal, ordered
-inputs and any granted project summary. Read the verification answer once
-even if it also belongs to the batch. The Agent's context window and
-compaction policy apply to the brief. Restore the Work's own history and
-read tracker for each new claim. Seed the requested deliverable and
-[proposal format](super-agent.md#native-execution-and-step-06-handoff)
-in the root system message so trace replay and the model see the same
-instructions across compaction. The runtime binds identifiers from the
-claim. The final assistant row contains the validated, sanitized answer
-or typed outcome. NeedInput ends this Turn.
-Home delivery, titles, push and progress narration stay separate.
-
-The [execution context](#execution-context) rechecks authority at
-material and context boundaries, model binding and invocation, execution of
-the resolved tool, result persistence and retrieval. During execution,
-`check_running` checks the current Work row against the admitted claim.
-The immutable input batch stays in memory through these checks. Revocation interrupts
-ongoing work. The additional LLM guard follows the bound client into tool
-tasks. Native children enter the same scope. Every provider call still
-passes the ordinary CostManager gate, including retries and compression.
-The root and its native children use the ordinary [Trace](trace.md)
-recorder, including model inputs, outputs, tool calls, errors and usage.
-Operators can inspect attempts before settlement. Home delivery and
-automatic memory writes still require a winning result.
-
-- **Inherit** uses the supplied Agent's registry, skills, memory, channel,
-  approval policy and sandbox. Only a winning settlement can send the
-  validated answer to the automatic memory hook. The unattended Human Ask policy denies required approvals.
-  A denied approval or Work operation blocks the attempt. A model cannot
-  turn that denial into a successful report.
-- **ReadOnly** offers the native Read adapter alone. After ToolInvoke
-  resolution the executor checks the concrete adapter. It opens regular
-  files relative to the workspace work directory with descriptor-relative
-  traversal and no symlink following. Virtual reads, Bash, MCP, writes and
-  delegation are unavailable under this ceiling.
-- **MaterialsOnly** allows the authorized brief and private history.
-  Both restricted modes omit persona files, skills, shared memory and
-  deferred discovery during seed, reload and compaction. **Deny** prevents admission.
-
-Native subagents retain their normal profiles, lineage and fan-out limits.
-An opaque external CLI cannot enforce the shared model budget and is refused.
-Jobs stay in the supervisor registry for JobList and JobStop. The root waits
-for the batch's jobs and children after tool execution. It adds sanitized
-outcomes to the same Turn before the next model call. A slow job delays
-that call. The batch can run in parallel and the model sees the results
-before spending its remaining budget on a final proposal.
-Cancellation reaches the child actor and detached command. A retained Turn
-guard keeps exit unconfirmed through cleanup even when the root future is
-dropped. A failed write, child or command also affects
-[retry eligibility](super-agent.md#decisions-and-recovery).
 
 ### SpanRecorder lock strategy
 
@@ -326,20 +189,19 @@ Cron jobs flow through the Actor model and observability chain: `CronScheduler` 
 
 ### Background jobs
 
-`Session::can_host_background_jobs` determines whether the session can host detached `Bash` commands and subagents. How the result returns depends on the parent.
+Whether a turn may **create** background work — a `Bash` command that converts to background on timeout, or a subagent that converts (or is dispatched with `background=true`) instead of blocking — is `Session::can_host_background_jobs`, fixed for the session's life. A background result is delivered by an autonomous notification turn, so the session has to be a live, registered conversation the user can open:
 
-- A [Worker root](#native-worker) can start jobs when Work permissions allow. The Worker reviews results in its current Turn before reporting.
-- A top-level `TriggerSource::User` session receives results through its actor in a notification turn.
+- Top-level `TriggerSource::User` sessions qualify.
 - So does a **recurring cron fire's own conversation** (`TriggerSource::is_cron_conversation`): it is listed, replyable, pushable, and its actor is registered with the supervisor exactly so a reply reaches it (see [`cron.md`](cron.md)). The fire's own turn may start work in the background on purpose (`background` / `group`): it reports what it has, ends, and the analysed result arrives as a follow-up. A call in that turn that merely overruns its `timeout_ms` is killed instead (`ToolContext::overrun_to_background` is `false` for a `TurnInputKind::Cron` turn), so a fire never pushes "results will follow" for work it did not choose to background. The actor hands the fire's turn (and its report's) a `runtime::cron_report_turn::CronReportTurn` — the `report_nothing` silence handle plus a record the agent loop appends every hand-over to as it happens, so a turn that then fails still accounts for its work; no other turn gets one. After the fire turn the actor stores the recorded handles as `BackgroundNotificationState::cron_report_handles` (see [`cron.md`](cron.md) for the full rules). A batch carrying only those handles is the fire's report: it may be silenced with `report_nothing`, does not stream, un-hides the conversation, pushes through a zero-inference `CronNotification` turn completed on the reply row (background notification turns themselves never push), and, if its review keeps failing, ends in a framed failure notice rather than silence. A batch with work a user started by replying reports like any chat's. A fire whose reply is blank but that started background work reports "results will follow" instead of "produced no output".
 - A **one-shot** fire's workspace is invisible and deliberately unregistered, a **subagent** session's turn ends with the child, and a card's run has nowhere to notify; all three are out and keep kill-on-timeout.
 
-The session's eligibility stays fixed across turns. `ToolSchemaContext::background_eligible` keeps the background options in the tool schemas stable for prompt caching. A notification turn stays eligible, so the agent reacting to one job may dispatch the next.
+Because the bit is session-fixed, so are the parameter schemas offered to the model (`ToolSchemaContext::background_eligible`), which keeps the prompt-cache prefix stable across a session's turns. A background result's own notification turn stays eligible, so the agent reacting to one job may dispatch the next.
 
-[`baybo_tools::background::run`](tools.md#background-jobs-as-a-capability) reads `ToolContext::background_eligible`. `spawn_subagent` forwards the same bit on `SubagentParentContext`. `runtime::background_jobs::BackgroundJobManager` registers each job by handle in the supervisor. The escort routes `BackgroundJobFinished` to a parent actor or queues the result in the Work execution scope. `JobList` and `JobStop` use the shared registry to manage existing jobs.
+The bit reaches the work through `ToolContext::background_eligible`, which `baybo_tools::background::run` — the one foreground-window / hand-over lifecycle every background-capable tool goes through (see [`tools.md`](tools.md) → *Background jobs as a capability*) — reads; `spawn_subagent` also forwards it on `SubagentParentContext` so the spawner knows whether to anchor the child to the process-wide token. `runtime::background_jobs::BackgroundJobManager` is the one sink they hand work to: it registers each job in the supervisor's in-flight registry (keyed by handle), escorts it, and routes `BackgroundJobFinished`. `background_jobs` / `background_control` on the same context are *capability* handles, `None` only where no manager is wired — never a policy switch. Observing existing jobs is not creating work, so `JobList` / `JobStop` ignore the gate entirely.
 
 ### Background-result notifications
 
-For Chat and recurring cron conversations, detached subagents and detached `Bash` commands share the durable notification pipeline in `actor/background_notification.rs`. `SessionState::background_notifications` holds grouped results waiting on a barrier, completed results buffered before transcript commit, and one active transcript-backed delivery ledger. The active delivery and freshly buffered results may coexist. The older batch always settles first.
+Detached subagents and detached `Bash` commands share one durable notification pipeline, implemented in `actor/background_notification.rs`. `SessionState::background_notifications` owns three explicit stages: grouped results waiting on a barrier, completed results buffered before transcript commit, and one active transcript-backed delivery ledger. The active delivery and fresh buffered results may coexist; the older batch always settles first.
 
 Detached command escorts also select the process-wide shutdown token. Shutdown kills the child and clears its process registry and ledger without publishing `BackgroundJobFinished`; partial stdout/stderr remains available for inspection. A command terminated because Baybo is stopping is not reported as a task failure and never enters the durable notification aggregate.
 
@@ -486,21 +348,6 @@ door. A turn parked on a during-execute approval keeps its actor warm. See
 ### Router's upstream responsibilities
 
 Before a message enters an actor, Router completes: session identification/creation, user-level rate limiting, quota check via `CostManager::check`, select/create target `AgentActor`.
-
-The issue router hands [settlement](project.md#the-run-ledger) to Project.
-Project checks existing execution evidence before dispatch. The router
-repeats the same `RunRecovery::lookup` before opening a session on
-redelivery. Both use the newest Turn matching the stored session and exact
-run ID. A final result carries the original `briefed_at` into queued
-settlement. An active or unreadable Turn prevents another worker.
-`SystemCrash` and `ParentCancelled` allow normal resumption.
-
-Live lifecycle events identify a session and input kind. The waiter verifies
-the persisted run ID before accepting an edge. If the actor exits and the
-Turn cannot be read, the waiter leaves the row for boot recovery. A
-successful read with no matching execution still permits the existing
-actor-exit diagnosis. Failed settlement writes retain the result and brief
-time and use Project's retry loop outside the driver lock.
 
 ### Actor-side slash commands
 

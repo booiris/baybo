@@ -6,17 +6,25 @@
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
+use baybo_gateway::AdminToken;
 use baybo_gateway::api::admin::mobile::{DeviceLink, LinkCarrier, MOBILE_LINKS_PATH, MobileLinks};
 use baybo_gateway::config::admin_dial_addr;
+use baybo_security::SecretVault;
 use baybo_store::{DeviceRow, DeviceStatus};
 use chrono::{DateTime, SecondsFormat, Utc};
+use reqwest::StatusCode;
 use serde_json::json;
 
 use super::require_service;
 use crate::context::CommandContext;
 use crate::error::{CliError, Result};
 use crate::format::CommandOutput;
+
+/// How long the command waits for the running gateway's answer.
+const LINKS_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Shown where a device row has no time for a field, or a leg no carrier.
 const ABSENT: &str = "-";
@@ -38,8 +46,20 @@ enum GatewayLinks {
     },
     Unavailable {
         address: Option<SocketAddr>,
-        why: String,
+        why: Unavailable,
     },
+}
+
+enum Unavailable {
+    /// `gateway.bind_address` is not an address to dial.
+    Address(String),
+    /// The vault holds no admin token to present, or cannot be read.
+    NoToken(String),
+    /// Nothing answered at the admin address in time.
+    Unreachable(String),
+    /// The gateway answered, but not with its link table.
+    Refused(StatusCode),
+    Unreadable(String),
 }
 
 impl GatewayLinks {
@@ -49,13 +69,15 @@ impl GatewayLinks {
             Err(e) => {
                 return Self::Unavailable {
                     address: None,
-                    why: format!("gateway address unknown: {e}"),
+                    why: Unavailable::Address(e.to_string()),
                 };
             }
         };
-        match crate::commands::admin::request(ctx, address, reqwest::Method::GET, MOBILE_LINKS_PATH)
-            .await
-        {
+        let fetched = match admin_token(ctx.secret_vault.as_ref()).await {
+            Ok(token) => request(address, &token).await,
+            Err(why) => Err(why),
+        };
+        match fetched {
             Ok(links) => Self::Live { address, links },
             Err(why) => Self::Unavailable {
                 address: Some(address),
@@ -84,12 +106,73 @@ impl GatewayLinks {
     }
 
     /// Why the table is missing, as one line naming the address asked.
-    fn problem(&self) -> Option<&str> {
-        match self {
-            Self::Unavailable { why, .. } => Some(why),
-            Self::Live { .. } => None,
-        }
+    fn problem(&self) -> Option<String> {
+        let Self::Unavailable { address, why } = self else {
+            return None;
+        };
+        let at = address.map_or_else(|| ABSENT.to_owned(), |address| address.to_string());
+        Some(match why {
+            Unavailable::Address(reason) => format!("gateway address unknown: {reason}"),
+            Unavailable::NoToken(reason) => format!("cannot ask the gateway at {at}: {reason}"),
+            Unavailable::Unreachable(reason) => format!("gateway not reachable at {at}: {reason}"),
+            Unavailable::Refused(StatusCode::UNAUTHORIZED) => format!(
+                "the gateway at {at} refused the vault's admin token (does it serve another workspace?)"
+            ),
+            Unavailable::Refused(status) => format!("the gateway at {at} answered {status}"),
+            Unavailable::Unreadable(reason) => {
+                format!("the gateway at {at} sent an unreadable link table: {reason}")
+            }
+        })
     }
+}
+
+async fn admin_token(vault: Option<&Arc<SecretVault>>) -> std::result::Result<String, Unavailable> {
+    let Some(vault) = vault else {
+        return Err(Unavailable::NoToken(
+            "the workspace's secret vault is unavailable".to_owned(),
+        ));
+    };
+    match AdminToken::new(Arc::clone(vault)).get().await {
+        Ok(Some(token)) => Ok(token),
+        Ok(None) => Err(Unavailable::NoToken(
+            "the vault holds no admin token; the gateway has never started in this workspace"
+                .to_owned(),
+        )),
+        Err(e) => Err(Unavailable::NoToken(e.to_string())),
+    }
+}
+
+async fn request(
+    address: SocketAddr,
+    token: &str,
+) -> std::result::Result<MobileLinks, Unavailable> {
+    let client = reqwest::Client::builder()
+        .timeout(LINKS_REQUEST_TIMEOUT)
+        .no_proxy()
+        .build()
+        .map_err(|e| Unavailable::Unreachable(format!("build HTTP client: {e}")))?;
+    let response = client
+        .get(format!("http://{address}{MOBILE_LINKS_PATH}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| {
+            Unavailable::Unreachable(if e.is_timeout() {
+                format!("no answer within {LINKS_REQUEST_TIMEOUT:?}")
+            } else if e.is_connect() {
+                "nothing accepted the connection; start it with `baybo gateway start`".to_owned()
+            } else {
+                e.to_string()
+            })
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Unavailable::Refused(status));
+    }
+    response
+        .json::<MobileLinks>()
+        .await
+        .map_err(|e| Unavailable::Unreadable(e.to_string()))
 }
 
 fn render(rows: &[DeviceRow], gateway: &GatewayLinks) -> CommandOutput {

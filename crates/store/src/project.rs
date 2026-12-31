@@ -1,44 +1,14 @@
 //! Persistence interface for kanban projects and the issues on their board.
 
 use async_trait::async_trait;
-use baybo_model::event_log::{EventScope, EventSubject};
 use baybo_model::{AgentProfileId, IssueEventId, IssueId, IssueRunId, ProjectId, SessionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::StorageError;
-use crate::event_log::domain_events;
 
 pub type Result<T> = std::result::Result<T, StorageError>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IssueRunOutcome {
-    Done,
-    Failed,
-    Cancelled,
-}
-
-pub fn project_event_scope(project: &ProjectId) -> EventScope {
-    EventScope(format!("project/{project}"))
-}
-
-pub fn issue_run_subject(run_id: &IssueRunId) -> EventSubject {
-    EventSubject::new("issue_run", run_id)
-}
-
-domain_events! {
-    "project", issue_run_subject(run_id) {
-        IssueRunSettled(version = 1) {
-            project_id: ProjectId,
-            issue_id: IssueId,
-            run_id: IssueRunId,
-            timeline_id: IssueEventId,
-            outcome: IssueRunOutcome,
-        }
-    }
-}
 
 /// Which column an issue sits in. The set is fixed: entering
 /// [`IssueStatus::InProgress`] is the single execution trigger, so a
@@ -904,23 +874,14 @@ pub trait ProjectStore: Send + Sync {
 
     async fn get_run(&self, id: &IssueRunId) -> Result<Option<IssueRunRow>>;
 
-    /// Resolve the exact live board and card in the same snapshot as the run.
-    async fn run_on_active_board(
-        &self,
-        project: &ProjectId,
-        issue: &IssueId,
-        run: &IssueRunId,
-    ) -> Result<Option<IssueRunRow>>;
-
     async fn claim_run(&self, id: &IssueRunId, session: &SessionId) -> Result<bool>;
 
-    /// Commit the ledger, timeline and business event together. Only the
-    /// winner receives the settled row, including the session stamped by claim.
     async fn settle_run(
         &self,
         id: &IssueRunId,
-        settlement: &RunSettlement,
-    ) -> Result<Option<IssueRunRow>>;
+        status: RunStatus,
+        error: Option<&str>,
+    ) -> Result<bool>;
 
     /// Atomically requeue in-flight runs and return their incremented resume counts.
     async fn requeue_unsettled(&self) -> Result<Vec<IssueRunRow>>;
@@ -1095,16 +1056,10 @@ impl RunStatus {
     /// Whether this run is finished. Unsettled runs hold the per-issue
     /// dedupe slot and are what the boot sweep picks up.
     pub fn is_settled(self) -> bool {
-        self.outcome().is_some()
-    }
-
-    pub fn outcome(self) -> Option<IssueRunOutcome> {
-        match self {
-            Self::Held | Self::Queued | Self::Running => None,
-            Self::Done => Some(IssueRunOutcome::Done),
-            Self::Failed => Some(IssueRunOutcome::Failed),
-            Self::Cancelled => Some(IssueRunOutcome::Cancelled),
-        }
+        matches!(
+            self,
+            RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled
+        )
     }
 }
 
@@ -1257,14 +1212,6 @@ pub struct IssueRunRow {
     pub settled_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunSettlement {
-    pub expected: RunStatus,
-    pub actor: IssueActor,
-    pub status: RunStatus,
-    pub error: Option<String>,
-}
-
 impl IssueRunRow {
     /// Whether an executor ever picked this run up — which is the same
     /// question as "does the card already say this run started?".
@@ -1346,20 +1293,6 @@ pub struct NewIssueRun {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_terminal_runs_have_settlement_outcomes() {
-        for status in [RunStatus::Held, RunStatus::Queued, RunStatus::Running] {
-            assert_eq!(status.outcome(), None);
-        }
-        for (status, outcome) in [
-            (RunStatus::Done, IssueRunOutcome::Done),
-            (RunStatus::Failed, IssueRunOutcome::Failed),
-            (RunStatus::Cancelled, IssueRunOutcome::Cancelled),
-        ] {
-            assert_eq!(status.outcome(), Some(outcome));
-        }
-    }
 
     #[test]
     fn comment_without_attachments_round_trips() {

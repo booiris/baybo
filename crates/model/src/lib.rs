@@ -3,7 +3,6 @@ pub mod approval;
 mod control_event;
 mod cost;
 mod cron;
-pub mod event_log;
 mod external_agent;
 mod fingerprint;
 mod folder;
@@ -35,8 +34,7 @@ pub use control_event::{ControlEvent, ControlEventKind, control_event_row_id};
 pub use cost::{CallReason, CostRecord, CostSummary, TimeRange};
 pub use cron::{
     BuiltinCronJob, CronExecution, CronJob, CronJobPatch, CronPreflight, CronSchedule, CronStatus,
-    CronTarget, ExecutionOutcome, ExecutionStatus, PendingCronResult, PreflightDecision,
-    PreflightResult,
+    ExecutionOutcome, ExecutionStatus, PendingCronResult, PreflightDecision, PreflightResult,
 };
 pub use external_agent::{
     BAYBO_BACKEND_TAG, ExternalAgentKind, SubagentBackend, SubagentBackendKind, SubagentBackendTag,
@@ -45,9 +43,8 @@ pub use fingerprint::FileFingerprint;
 pub use folder::{FolderId, FolderSummary, MAX_FOLDER_NAME_LEN};
 pub use governance::{ArtifactSource, TrustLevel};
 pub use ids::{
-    AttemptId, BackgroundGroupName, BackgroundHandle, CohortKey, CostRecordId, EventId,
-    ParallelGroup, SessionId, SpanId, StepId, TaskId, ToolSetHash, ToolSetHashParseError, TurnId,
-    WorkId,
+    BackgroundGroupName, BackgroundHandle, CohortKey, CostRecordId, ParallelGroup, SessionId,
+    SpanId, StepId, TaskId, ToolSetHash, ToolSetHashParseError, TurnId,
 };
 pub use llm_entry_name::LlmEntryName;
 pub use llm_pin::LlmPin;

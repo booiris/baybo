@@ -1,4 +1,3 @@
-mod admin;
 pub mod channel;
 pub mod completion;
 pub mod config;
