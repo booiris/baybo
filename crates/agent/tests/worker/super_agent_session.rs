@@ -667,6 +667,41 @@ async fn unknown_versions_and_corrupt_payloads_block_only_the_delivery_consumer(
 }
 
 #[tokio::test]
+async fn a_delivery_misrouted_to_a_chat_actor_stays_pending_without_reading_input() {
+    let dir = tempdir().unwrap();
+    let read = Arc::new(AtomicBool::new(false));
+    let observed = read.clone();
+    let rt = Runtime::open_with_reader(
+        &dir.path().join("db"),
+        |config| {
+            let spawn = config.spawn.clone();
+            config.spawn = Arc::new(move |mut session, pins, supervisor, tx, token| {
+                session.trigger = TriggerSource::User;
+                spawn(session, pins, supervisor, tx, token)
+            });
+        },
+        Arc::new(move |_, _| {
+            observed.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(test_echo()) })
+        }),
+    )
+    .await;
+    let echo = rt.echo(OWNER, rt.db.source().await).await;
+    let result = tokio::time::timeout(WAIT, rt.delivery.process_page(LIMIT))
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    assert!(!read.load(Ordering::SeqCst));
+    assert_eq!(
+        rt.reader().pending(1).await.unwrap().events[0].reference,
+        echo
+    );
+    assert!(rt.rows().await.is_empty());
+    assert!(rt.db.stub.captured_requests().is_empty());
+    rt.supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn mailbox_acceptance_without_a_write_cannot_move_the_checkpoint() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");

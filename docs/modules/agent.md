@@ -505,14 +505,24 @@ time and use Project's retry loop outside the driver lock.
 
 ### SuperAgentSession Actor
 
-The [live delivery consumer](super-agent.md#ordered-superagentsession-delivery) routes
-one request at a time through the existing supervisor and priority mailbox.
-The Actor checks its own session and owner, resolves duplicates before
-reading material, and sends a one-shot response after persistence. Its
-dedicated loop accepts only SuperAgentSession deliveries and stop. It runs no Agent
-inference, tools, slash commands, ask prelude or background notifications.
-The ordinary loop rejects a misrouted delivery. Dropping the receiver also
-drops queued replies so a waiting consumer can retry.
+The [live delivery consumer](super-agent.md#ordered-superagentsession-delivery)
+routes one request at a time through the supervisor and priority mailbox.
+SuperAgentSession and ordinary Chat share
+[`AgentActor::run`](../../crates/agent/src/actor/mod.rs) for transcript
+restoration, mailbox reads, cancellation and shutdown. Both an explicit
+stop and a mailbox disconnect cancel the actor's child tokens on exit.
+`AgentMessage::allowed_for` checks the session trigger before input
+coalescing. A SuperAgentSession accepts only `SuperAgentSessionDelivery`
+and `ActorStop`. Other sessions reject misrouted deliveries.
+
+`dispatch_one` passes each admitted request to the
+[delivery handler](../../crates/agent/src/actor/super_agent_session.rs).
+It verifies the target and owner, resolves duplicates before reading material
+and confirms persistence through the one-shot reply. Closing the mailbox
+releases queued replies so the consumer can retry. Delivery runs no model,
+tools, slash commands or ask prelude. The actor skips background notification
+timers and follow-ups for this session. Natural language routing is planned
+for [step 09](../todo/work.md#implementation-plan).
 
 Each new row triggers an owner-channel activity hint. Echoes stay user rows
 even for command-like text and never re-enter routing. Only a newly inserted

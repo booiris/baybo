@@ -1119,22 +1119,40 @@ mod tests {
 
     fn spawn_oneshot(
         harness: &AgentTestHarness,
-    ) -> (MailboxSender<AgentMessage>, mpsc::Receiver<AgentOutput>) {
+    ) -> (
+        MailboxSender<AgentMessage>,
+        mpsc::Receiver<AgentOutput>,
+        tokio_util::sync::CancellationToken,
+    ) {
         let (tx, rx) = mpsc::channel(1);
+        let actor = harness.supervisor.root_token().child_token();
         let mailbox = (harness.actor_spawner)(
             harness.session.clone(),
             baybo_model::LlmPin::unpinned(),
             None,
             tx,
-            harness.supervisor.root_token().child_token(),
+            actor.clone(),
         );
-        (mailbox, rx)
+        (mailbox, rx, actor)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mailbox_disconnect_ends_the_actor_lifetime_without_stopping_its_supervisor() {
+        let harness = AgentTestHarness::builder().build();
+        let (mailbox, _outputs, actor) = spawn_oneshot(&harness);
+        let child = actor.child_token();
+        drop(mailbox);
+        tokio::time::timeout(Duration::from_secs(5), child.cancelled())
+            .await
+            .unwrap();
+        assert!(!harness.supervisor.root_token().is_cancelled());
+        harness.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn one_shot_exit_preserves_the_chat_mailbox_for_the_same_session() {
         let harness = AgentTestHarness::builder().build();
-        let (once, mut outputs) = spawn_oneshot(&harness);
+        let (once, mut outputs, _) = spawn_oneshot(&harness);
         once.send(AgentMessage::ActorStop).await.unwrap();
         // The panic observer holds the last output sender through exit cleanup.
         assert!(
@@ -1155,12 +1173,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_joins_open_mailboxes_and_rejects_a_racing_spawn() {
         let harness = AgentTestHarness::builder().build();
-        let (once, _outputs) = spawn_oneshot(&harness);
+        let (once, _outputs, _) = spawn_oneshot(&harness);
         let shutdown = harness.supervisor.root_token();
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(harness.supervisor.shutdown_all(), async {
                 shutdown.cancelled().await;
-                let (late, _) = spawn_oneshot(&harness);
+                let (late, ..) = spawn_oneshot(&harness);
                 assert!(matches!(
                     late.try_send(AgentMessage::ActorStop),
                     Err(TrySendError::Closed(_))

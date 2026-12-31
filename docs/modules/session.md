@@ -104,8 +104,10 @@ links before returning titles.
 
 The supervisor routes messages for a session through one `AgentActor`.
 Its mailbox serializes user input, cron triggers, subagent work, background
-completions, control messages and SuperAgentSession deliveries. The SuperAgentSession loop only accepts
-delivery and stop. SQLite assigns ordinals in the insert and enforces one
+completions, control messages and SuperAgentSession deliveries. The
+[shared actor loop](agent.md#superagentsession-actor) checks each message
+before batching Chat input. Only delivery and stop are admitted for
+SuperAgentSession. SQLite assigns ordinals in the insert and enforces one
 row per durable source key. It rechecks the binding and Work version inside
 the [SuperAgentSession write transaction](storage.md#superagentsession-delivery-evidence), since
 other domains can change while the Actor is awaiting storage.

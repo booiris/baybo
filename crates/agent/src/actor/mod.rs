@@ -178,6 +178,16 @@ pub enum AgentMessage {
     ActorStop,
 }
 
+impl AgentMessage {
+    fn allowed_for(&self, trigger: &baybo_model::TriggerSource) -> bool {
+        match self {
+            Self::ActorStop => true,
+            Self::SuperAgentSessionDelivery(_) => trigger.is_super_agent_session(),
+            _ => !trigger.is_super_agent_session(),
+        }
+    }
+}
+
 /// Where a cron fire's reply goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CronDelivery {
@@ -407,11 +417,7 @@ impl AgentActor {
             .restore_transcript_from_store()
             .await;
 
-        if self.durable.session.trigger.is_super_agent_session() {
-            self.run_super_agent_session(mailbox).await;
-            return;
-        }
-
+        let delivery_only = self.durable.session.trigger.is_super_agent_session();
         // Notification work uses a timer so a fire-and-forget result can be
         // reported while the session is otherwise idle. Inbound messages win
         // the biased race and reset the retry schedule.
@@ -422,7 +428,7 @@ impl AgentActor {
                 biased;
                 _ = self.volatile.actor_token.cancelled() => Some(AgentMessage::ActorStop),
                 msg = mailbox.recv() => msg,
-                _ = tokio::time::sleep(notification_retry.delay()), if self.has_background_notification_work() => {
+                _ = tokio::time::sleep(notification_retry.delay()), if !delivery_only && self.has_background_notification_work() => {
                     self.handle_background_notification_timer().await;
                     notification_retry.after_timer_attempt(self.has_background_notification_work());
                     continue;
@@ -440,6 +446,11 @@ impl AgentActor {
                 debug!(session_id = %session_id, "actor is shutting down; dropping a queued message");
                 continue;
             }
+            // Input coalescing runs before dispatch_one and must obey the same admission rule.
+            if !msg.allowed_for(&self.durable.session.trigger) {
+                warn!(%session_id, "rejected mailbox message for this session type");
+                continue;
+            }
             match msg {
                 AgentMessage::ActorStop => {
                     debug!(session_id = %session_id, "actor stopping");
@@ -451,14 +462,10 @@ impl AgentActor {
                     // a duplicate. This save heals that window. Activity is
                     // preserved: reaped-idle sessions must not jump to the top
                     // of the recency-ordered chat list.
-                    self.persist_session_state_preserving_activity("actor_stop")
-                        .await;
-                    // Cancelling our `actor_token` cascades into every
-                    // child we spawned — a subagent actor derives its
-                    // `actor_token` from ours via the parent context the
-                    // spawner threads through, so parent shutdown reaches
-                    // it with no explicit dispatch.
-                    self.volatile.actor_token.cancel();
+                    if !delivery_only {
+                        self.persist_session_state_preserving_activity("actor_stop")
+                            .await;
+                    }
                     break;
                 }
                 // Coalesce a leading run of NON-slash `UserInput`s already
@@ -521,6 +528,9 @@ impl AgentActor {
                     self.dispatch_one(other).await;
                 }
             }
+            if delivery_only {
+                continue;
+            }
             // The turn that just ran finished dispatching its grouped spawns,
             // so seal their cohorts: membership is now final and the barrier
             // (and its timeout) can fire.
@@ -531,6 +541,8 @@ impl AgentActor {
                 self.maybe_start_background_notification(&mailbox).await;
             }
         }
+        // The actor's children share its lifetime, including on mailbox disconnect.
+        self.volatile.actor_token.cancel();
         info!(session_id = %session_id, "agent actor stopped");
     }
 
@@ -541,8 +553,8 @@ impl AgentActor {
     async fn dispatch_one(&mut self, msg: AgentMessage) {
         let session_id = self.durable.session.id.clone();
         match msg {
-            AgentMessage::SuperAgentSessionDelivery(_) => {
-                warn!(%session_id, "rejected SuperAgentSession delivery to a non-SuperAgentSession actor")
+            AgentMessage::SuperAgentSessionDelivery(request) => {
+                self.handle_super_agent_session_delivery(*request).await;
             }
             AgentMessage::UserInput(incoming) => {
                 if let Err(e) = self.handle_user_input(*incoming).await {
@@ -1769,6 +1781,27 @@ mod tests {
 
     fn user_input(body: &str) -> AgentMessage {
         AgentMessage::UserInput(Box::new(incoming(body)))
+    }
+
+    #[test]
+    fn super_agent_session_rejects_chat_and_background_messages_before_coalescing() {
+        use baybo_model::TriggerSource;
+
+        for msg in [
+            user_input("hello"),
+            user_input("/compact"),
+            AgentMessage::UserInputBatch(vec![incoming("one"), incoming("two")]),
+            AgentMessage::SetModel {
+                llm: None,
+                model: Some("other".into()),
+                effort: None,
+            },
+            AgentMessage::BackgroundJobLost("bg-1".into()),
+        ] {
+            assert!(msg.allowed_for(&TriggerSource::User));
+            assert!(!msg.allowed_for(&TriggerSource::SuperAgentSession));
+        }
+        assert!(AgentMessage::ActorStop.allowed_for(&TriggerSource::SuperAgentSession));
     }
 
     /// `MailboxInterjections` drains the leading run of non-slash `UserInput`s

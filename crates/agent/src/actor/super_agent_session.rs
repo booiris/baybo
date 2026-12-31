@@ -19,7 +19,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::actor::{AgentActor, AgentMessage, mailbox::MailboxReceiver};
+use crate::actor::{AgentActor, AgentMessage};
 use crate::runtime::{scope, worker::Worker};
 use crate::{ActorSpawner, AgentSupervisor};
 
@@ -247,39 +247,23 @@ impl std::fmt::Debug for SuperAgentSessionRequest {
 }
 
 impl AgentActor {
-    pub(super) async fn run_super_agent_session(
+    pub(super) async fn handle_super_agent_session_delivery(
         &mut self,
-        mut mailbox: MailboxReceiver<AgentMessage>,
+        request: SuperAgentSessionRequest,
     ) {
-        loop {
-            let message = tokio::select! {
-                biased;
-                _ = self.volatile.actor_token.cancelled() => break,
-                message = mailbox.recv() => message,
-            };
-            match message {
-                None | Some(AgentMessage::ActorStop) => break,
-                Some(AgentMessage::SuperAgentSessionDelivery(request)) => {
-                    let SuperAgentSessionRequest {
-                        target,
-                        reference,
-                        intent,
-                        mut reply,
-                    } = *request;
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = self
-                        .deliver_to_super_agent_session(&target, reference, intent, &mut reply)
-                        .await;
-                    let _ = reply.send(result);
-                }
-                Some(_) => {
-                    warn!(session_id = %self.durable.session.id, "rejected non-delivery on SuperAgentSession")
-                }
-            }
+        let SuperAgentSessionRequest {
+            target,
+            reference,
+            intent,
+            mut reply,
+        } = request;
+        if reply.is_closed() {
+            return;
         }
-        self.volatile.actor_token.cancel();
+        let result = self
+            .deliver_to_super_agent_session(&target, reference, intent, &mut reply)
+            .await;
+        let _ = reply.send(result);
     }
 
     async fn deliver_to_super_agent_session(
