@@ -167,8 +167,9 @@ read tracker for each new claim. Seed the requested deliverable and
 [proposal format](super-agent.md#native-execution-and-step-06-handoff)
 in the root system message so trace replay and the model see the same
 instructions across compaction. The runtime binds identifiers from the
-claim. The final assistant row contains the validated, sanitized answer
-or typed outcome. NeedInput ends this Turn.
+claim. The final assistant row contains the validated, sanitized answer,
+specific question or typed outcome. NeedInput ends this Turn. Only a
+Ready proposal can prepare a memory write.
 SuperAgentSession delivery, titles, push and progress narration stay separate.
 
 The [execution context](#execution-context) rechecks authority at
@@ -520,8 +521,17 @@ to the Actor. It verifies the owner and destination, looks up the source
 event ID before reading material, and appends directly to the transcript.
 An accepted input becomes a user row, even when its text starts with a slash.
 A current Work notification becomes an assistant row. Neither append opens
-a Turn. [Step 09](../todo/work.md#implementation-plan) will route ambiguous
-input after the user row is durable and record its decision separately.
+a Turn. SessionManager owns binding, intake reads user material, and
+the Super Agent domain resolves notification eligibility and question text.
+The Actor holds an owner-scoped result reader bound to the running
+scheduler and uses its existing AgentLoop security gateway.
+
+This conversation can use the normal AgentLoop and context compaction.
+Ordinary `UserChat` turns cannot enter it. Only a Chat user turn expands
+slash skills, so previously recorded owner text cannot become a command
+when an internal turn starts. [Step 09](../todo/work.md#implementation-plan)
+will route ambiguous input on this Actor after the user row is durable.
+It needs separate decision progress keyed by receipt.
 
 Each new row triggers an owner-channel activity hint. Only new assistant
 rows publish their ordinal to the [push task](gateway.md#read-only-superagentsession).

@@ -75,7 +75,7 @@ impl MemorySessionStore {
             .is_some_and(|session| session.trigger.is_super_agent_session())
         {
             return Err(StorageError::Storage(
-                "SuperAgentSession requires a delivery request".into(),
+                "SuperAgentSession requires a committed source event".into(),
             ));
         }
         Ok(())
@@ -327,7 +327,9 @@ impl SessionStore for MemorySessionStore {
         session_id: &SessionId,
         message: &ChatMessage,
     ) -> Result<i64> {
-        self.deny_super_agent_session(session_id)?;
+        if message.from_user() {
+            self.deny_super_agent_session(session_id)?;
+        }
         if self.fail_appends.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(StorageError::Internal(anyhow::anyhow!(
                 "injected transcript append failure"
@@ -505,7 +507,6 @@ impl SessionStore for MemorySessionStore {
         session_id: &SessionId,
         new_active: &[ChatMessage],
     ) -> Result<i64> {
-        self.deny_super_agent_session(session_id)?;
         let mut guard = self.transcripts.lock();
         let log = guard.entry(session_id.clone()).or_default();
         let next_ordinal = log.last().map(|m| m.ordinal + 1).unwrap_or(0);

@@ -5,6 +5,7 @@ use baybo_store::work::{
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::{GrantDenial, GrantError};
 pub const REPORT_VERSION: u32 = 1;
 const MAX_BACKOFF_EXPONENT: u8 = 8;
 
@@ -78,9 +79,24 @@ impl Execution {
 }
 
 pub fn authorized(grant: &Grant, current: &Grant, now: DateTime<Utc>) -> bool {
+    check_grant(grant, Ok(current), now).is_ok()
+}
+
+pub fn check_grant(
+    grant: &Grant,
+    current: Result<&Grant, GrantError>,
+    now: DateTime<Utc>,
+) -> Result<(), GrantError> {
+    if grant.expires_at <= now {
+        return Err(GrantError::Denied(GrantDenial::Expired));
+    }
+    let current = current?;
+    if current.expires_at <= now {
+        return Err(GrantError::Denied(GrantDenial::Expired));
+    }
     let frozen = &grant.agent;
     let live = &current.agent;
-    frozen.valid()
+    if frozen.valid()
         && frozen.owner == live.owner
         && frozen.profile == live.profile
         && frozen.channel == live.channel
@@ -88,9 +104,13 @@ pub fn authorized(grant: &Grant, current: &Grant, now: DateTime<Utc>) -> bool {
         && frozen.basis == live.basis
         && live.access.permits(frozen.access)
         && grant.revision == current.revision
-        && grant.expires_at.min(current.expires_at) > now
         && (!grant.private_draft || current.private_draft)
         && (grant.project_run.is_none() || grant.project_run == current.project_run)
+    {
+        Ok(())
+    } else {
+        Err(GrantError::Denied(GrantDenial::Revoked))
+    }
 }
 
 fn evaluate(

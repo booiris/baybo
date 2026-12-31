@@ -75,7 +75,10 @@ impl AgentLoop {
             self.context_manager
                 .append(&ChatMessage::assistant(answer.clone()))
                 .await?;
-            if output.body.is_some() {
+            if matches!(
+                output.report.outcome,
+                baybo_super_agent::Outcome::Ready { .. }
+            ) {
                 write = self.memory_write(session, turn_id, &recorder, memory_input, &answer);
             }
         }

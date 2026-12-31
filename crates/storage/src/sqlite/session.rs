@@ -812,7 +812,9 @@ impl SessionStore for SqliteSessionStore {
                 // nothing downstream can detect the gap.
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                deny_super_agent_session(&tx, &sid)?;
+                if indexed.from_user() {
+                    deny_super_agent_session(&tx, &sid)?;
+                }
                 content.persist(&tx)?;
                 let ordinal: i64 = tx
                     .query_row(
@@ -1009,8 +1011,6 @@ impl SessionStore for SqliteSessionStore {
             .interact_write("sessions.apply_session_compaction", move |conn| {
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                deny_super_agent_session(&tx, &session_param)?;
-
                 // Next ordinal doubles as the supersede pointer: every
                 // existing active row points at it, and the first new active
                 // message lands there.

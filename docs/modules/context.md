@@ -141,11 +141,16 @@ It shares the in-memory mirror operation with `append_idempotent`. Only
 returns the stored ordinal. Hydration after reaping reads durable rows.
 Appending an accepted input or Work notice leaves the system prompt, model
 budget, memory and compaction untouched. The first visible message gets
-ordinal zero.
+ordinal zero. The same AgentLoop can later seed its prompt and compact
+the active window while the original ordinals remain available to sync.
 
 ### The system prompt's lifecycle
 
-`messages[0]` is written once, at `ensure_seeded`, and **persisted**. A session
+`messages[0]` is written once, at `ensure_seeded`, and **persisted**. If
+messages predate the first model call, the seed and original messages
+replace the active window together using the compaction transaction.
+This puts instructions first across restarts and preserves the original
+display rows and their source IDs. A session
 outlives the deploy that seeded it, so the row is a snapshot of whatever the
 persona files and the binary's framing text said that day. Three seams keep it
 honest, in ascending order of cost:

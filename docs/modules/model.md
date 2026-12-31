@@ -37,8 +37,9 @@ Contents:
 `TriggerSource::SuperAgentSession` maps to `super_agent_session`. The
 [SuperAgentSession binding](session.md#superagentsession-binding) is a root without a Work, project
 or cron identity. `Session::is_super_agent_session_for` requires the authenticated user,
-both owner-channel fields, a self root and no lineage. SuperAgentSession has no model
-pin, detached jobs or ordinary Chat listing.
+both owner-channel fields, a self root and no lineage. The main Agent uses
+its configured model. The trigger excludes ordinary Chat listing, Chat model
+overrides and detached jobs. Recording an inbox event does not start inference.
 
 ### Worker roots
 

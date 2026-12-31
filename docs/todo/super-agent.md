@@ -338,7 +338,9 @@ as independent root sessions. Bind native identity through
 [`AgentProfile`](../modules/agent-profiles.md) and retain model selection rules.
 Business IDs connect Work to SuperAgentSession. Each has its own context and
 uses [Session](../modules/session.md) for single-Actor writes and cold recovery.
-SuperAgentSession appends messages directly and keeps the full transcript.
+SuperAgentSession is the owner's long-lived main Agent conversation. It
+appends messages directly and keeps their original ordinals through context
+compaction. Use the same Actor and AgentLoop for routing in step 09.
 Workers and their children use ordinary context compaction and the Agent's
 [Trace](../modules/trace.md#worker-traces) recording, secret masking and
 replay. An operator can inspect drafts, failed attempts and tool calls
@@ -361,6 +363,8 @@ interpretation is needed, `SuperAgentRoute` then reads an ordered snapshot
 through that input and writes the decision to Turn output. The Actor appends
 approved replies and Work notifications directly. A transcript write
 creates no Turn. Only a new assistant row can trigger push.
+Keep decision progress independent of the inbox checkpoint. A crash after
+recording the message must leave any unfinished decision recoverable by receipt.
 Keep internal decision JSON out of the conversation. Review storage encoding,
 `is_chat_turn`, `is_attended`, `is_user_facing`, crash recovery, Trace types,
 visibility, chat sync and push together. Give SuperAgentSession inference its own short
@@ -410,8 +414,9 @@ overrides a Work restriction.
   limits to skills, memory, search, transcript reads and derived summaries on
   initial load, hot reload, compaction and cold recovery. Keep SuperAgentSession and other
   private transcripts separate. Recheck access before reusing cached material.
-- **Approvals.** `NeedInput` ends the Turn and records a question keyed by
-  `work_id + question_id`. An answer supplies data. Use [Human Ask](../modules/human-ask.md)
+- **Approvals.** `NeedInput` ends the Turn and records a specific, sanitized question keyed by
+  `work_id + question_id`. The domain alone requests verification of uncertain
+  external changes. An answer supplies data. Use [Human Ask](../modules/human-ask.md)
   for tool approval. When unattended execution cannot secure required approval,
   block the action, surface the reason and release the slot on exit. Reference
   the original `ask_id` only for an actual resumable approval. Recheck the exact

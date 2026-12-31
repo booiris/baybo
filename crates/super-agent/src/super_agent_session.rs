@@ -5,7 +5,10 @@ use baybo_model::{AttemptId, ChannelType, EventId, SessionId};
 use baybo_store::work::{NotificationRequested, SuppressionReason};
 use chrono::{DateTime, Utc};
 
-use crate::{Error, Failure, Grant, Question, Result, SuperAgentManager, WorkState, authorized};
+use crate::{
+    Error, Failure, Grant, GrantError, GrantResult, Question, Result, SuperAgentManager, WorkState,
+    check_grant,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuperAgentSessionNotice {
@@ -27,7 +30,7 @@ impl SuperAgentManager {
         request: &NotificationRequested,
         destination: &SessionId,
         owner: &str,
-        current: &Grant,
+        current: GrantResult<&Grant>,
         now: DateTime<Utc>,
     ) -> Result<Option<SuperAgentSessionNotice>> {
         if request.super_agent_session_id != *destination {
@@ -53,11 +56,11 @@ impl SuperAgentManager {
             SuppressionReason::Stopped
         } else if row.version > request.result_version {
             SuppressionReason::Superseded
-        } else if !current.agent.valid() {
-            // A missing live binding alone does not prove a permanent revocation.
-            return Err(Error::Denied);
-        } else if !authorized(grant, current, now) {
-            SuppressionReason::Unauthorized
+        } else if let Err(error) = check_grant(grant, current, now) {
+            match error {
+                GrantError::Unavailable => return Err(error.into()),
+                GrantError::Denied(_) => SuppressionReason::Unauthorized,
+            }
         } else {
             return Ok(Some(match row.state {
                 WorkState::Done { .. } if row.spec.notify => SuperAgentSessionNotice::Completed,

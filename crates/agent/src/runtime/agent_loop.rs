@@ -1080,7 +1080,9 @@ impl AgentLoop {
         // Expand an explicit `/command` skill invocation before the loop:
         // context reads the matching skill's body and appends it (persisted +
         // JSONL-logged) as a hidden agent-context row for the loop to act on.
-        self.context_manager.expand_slash_command().await?;
+        if is_user_turn {
+            self.context_manager.expand_slash_command().await?;
+        }
 
         // Recall relevant long-term memories for the triggering input and
         // inject them (framed) before the first LLM call. No-op without a

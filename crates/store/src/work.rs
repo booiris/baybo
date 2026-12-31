@@ -75,6 +75,12 @@ pub enum Decision {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GrantDenial {
+    Revoked,
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Failure {
     InvalidReport,
     Permission,
@@ -292,6 +298,12 @@ pub trait WorkStore: Send + Sync {
         limit: u32,
     ) -> Result<Vec<WorkId>, StorageError>;
     async fn load(&self, scope: &EventScope, id: WorkId) -> Result<Option<WorkRow>, StorageError>;
+    async fn load_claim(
+        &self,
+        scope: &EventScope,
+        id: WorkId,
+        attempt: AttemptId,
+    ) -> Result<AttemptClaimed, StorageError>;
     async fn source(
         &self,
         scope: &EventScope,

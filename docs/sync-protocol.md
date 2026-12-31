@@ -629,7 +629,7 @@ history endpoints under `/v1/chat/sessions/{id}`.
 | Owner WS `Subscribe` | Read the current subscription state. Use `SessionActivity` as a hint to sync. Refresh on open, reconnect, a gap and foreground recovery even if no hint arrived. |
 
 Each message keeps its usual `id` and `ordinal`. SuperAgentSession history
-rows also include a `super_agent_session` object.
+rows written by the inbox also include a `super_agent_session` object.
 
 | Field | How to use it |
 | --- | --- |
@@ -639,6 +639,10 @@ rows also include a `super_agent_session` object.
 
 For an echo, merge the optimistic input with the user row when
 `platform_msg_id == client_event_id`. Use that same key to find the receipt.
+Display the assistant row's sanitized question text. Use the current Work's
+question kind to distinguish material requests, clarification and verification
+of external changes. A receipt confirms acceptance. A user row confirms
+the transcript write. Decisions and assignments have independent progress.
 
 Recover the receipt, assignment, queue state, cancellation, current question,
 progress, verification and artifacts through the authenticated Super Agent

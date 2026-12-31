@@ -640,7 +640,8 @@ async fn need_input_ends_execution_and_material_only_reentry_cannot_run_tools() 
     let db = Fixture::open(&dir.path().join("db")).await;
     let req = db.claim().await;
     let worker = db.worker();
-    let ask = json!({"outcome":"NeedInput", "question":"Material"});
+    let ask =
+        json!({"outcome":"NeedInput", "question":"Material", "body":"Please attach the invoice."});
     db.stub.push_response(reply(ask));
     worker.deliver(&req).await.unwrap();
     assert_eq!(
@@ -765,9 +766,12 @@ async fn proposals_cannot_supply_identity_authority_or_retry_decisions() {
         json!({"outcome":"Ready","body":"draft","work_id":req.work_id}),
         json!({"outcome":"Ready","body":"draft","grant_revision":1}),
         json!({"outcome":"Ready","body":"draft","retry_safe":true}),
-        json!({"outcome":"NeedInput","question":"VerifyEffects"}),
+        json!({"outcome":"NeedInput","question":"Material"}),
+        json!({"outcome":"NeedInput","question":"Clarification","body":"   "}),
+        json!({"outcome":"NeedInput","question":"VerifyEffects","body":"Trust me"}),
         json!({"outcome":"Wait","run_id":"other"}),
-        json!({"outcome":"Blocked","missing":"VerifyEffects"}),
+        json!({"outcome":"Blocked","missing":"Material"}),
+        json!({"outcome":"Blocked","missing":"VerifyEffects","body":"Trust me"}),
         json!({"outcome":"Blocked","body":"draft"}),
     ] {
         assert!(proposal(bad.clone()).is_none(), "{bad}");
@@ -1637,7 +1641,7 @@ async fn cold_reentry_restores_only_this_works_compacted_history_and_rechecks_po
     db.authorize(WorkAccess::MaterialsOnly);
     let req = db.claim().await;
     let worker = db.worker();
-    let ask = json!({"outcome":"NeedInput", "question":"Clarification"});
+    let ask = json!({"outcome":"NeedInput", "question":"Clarification", "body":"Which quarter should I analyze?"});
     db.stub.push_response(reply(ask));
     worker.deliver(&req).await.unwrap();
     assert_eq!(

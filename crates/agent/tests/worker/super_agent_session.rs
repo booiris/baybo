@@ -31,10 +31,11 @@ impl Event for InputAccepted {
     }
 }
 
-fn test_input() -> SuperAgentSessionInput {
+fn test_input(receipt_id: EventId) -> SuperAgentSessionInput {
     SuperAgentSessionInput {
+        receipt_id,
         owner: OWNER.into(),
-        session_id: super_agent_session_id(),
+        super_agent_session_id: super_agent_session_id(),
         client_event_id: CLIENT.into(),
         text: ECHO.into(),
     }
@@ -65,11 +66,11 @@ impl Runtime {
         Self::open_with_reader(
             path,
             setup,
-            Arc::new(|_, input| {
+            Arc::new(|reference, input| {
                 Box::pin(async move {
                     Ok(SuperAgentSessionInput {
                         client_event_id: input.client_event_id,
-                        ..test_input()
+                        ..test_input(reference.id)
                     })
                 })
             }),
@@ -88,10 +89,25 @@ impl Runtime {
             Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })),
             |_| {},
         );
+        let current_grant = config.current_grant.clone();
         let worker = Arc::new(Worker::from_config(config));
+        let results = worker.clone();
         let mut config = SuperAgentSessionConfig {
-            session_id: super_agent_session_id(),
-            worker: worker.clone(),
+            super_agent_session_id: super_agent_session_id(),
+            owner: OWNER.to_owned(),
+            sessions: db.sessions.clone(),
+            manager: db.manager.clone(),
+            current_grant: Arc::new(move |id| Ok(current_grant(id))),
+            read_result: Arc::new(move |owner, id| {
+                assert_eq!(owner, OWNER);
+                let results = results.clone();
+                Box::pin(async move {
+                    results.result(id).await.map_err(|err| {
+                        err.downcast::<SuperAgentError>()
+                            .unwrap_or(SuperAgentError::NotFound)
+                    })
+                })
+            }),
             supervisor: supervisor.clone(),
             spawn,
             channel: Arc::new(Channel::new(
@@ -317,6 +333,15 @@ async fn accepted_input_survives_restart_before_and_after_append_without_any_wor
         .await
         .unwrap();
     assert_eq!(links[0].source, accepted.id);
+    let decisions =
+        rt.db
+            .store
+            .events
+            .subscribe(EventScope(OWNER.into()), "test-decisions".into(), 1);
+    assert_eq!(
+        decisions.pending(1).await.unwrap().events[0].reference,
+        accepted
+    );
     assert!(
         rt.db
             .turns
@@ -395,7 +420,7 @@ async fn distinct_question_and_failure_survive_idle_reaping() {
     let req = rt.db.claim().await;
     let question = req.attempt.attempt_id;
     assert_eq!(
-        rt.settle(&req, json!({"outcome":"NeedInput","question":"Material"}))
+        rt.settle(&req, json!({"outcome":"NeedInput","question":"Material","body":"Which invoice should I reconcile?"}))
             .await,
         Decision::WaitingUser
     );
@@ -444,7 +469,7 @@ async fn distinct_question_and_failure_survive_idle_reaping() {
     assert_eq!(
         rows[0].content,
         [ContentBlock::Text(
-            "Please provide the missing material for this work.".into()
+            "Which invoice should I reconcile?".into()
         )]
     );
     assert_eq!(
@@ -473,7 +498,7 @@ async fn stale_stopped_and_revoked_notices_are_durably_suppressed() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
     let rt = Runtime::open(&path).await;
-    let ask = json!({"outcome":"NeedInput","question":"Clarification"});
+    let ask = json!({"outcome":"NeedInput","question":"Clarification","body":"Which period should the report cover?"});
     let old = rt.db.claim().await;
     rt.settle(&old, ask.clone()).await;
     rt.db
@@ -557,7 +582,7 @@ async fn stale_stopped_and_revoked_notices_are_durably_suppressed() {
                 &notice,
                 &super_agent_session_id(),
                 OWNER,
-                &policy,
+                Ok(&policy),
                 Utc::now()
             )
             .await
@@ -571,12 +596,21 @@ async fn stale_stopped_and_revoked_notices_are_durably_suppressed() {
 #[tokio::test]
 async fn missing_policy_is_retryable_and_never_accepted_as_revocation() {
     let dir = tempdir().unwrap();
-    let rt = Runtime::open(&dir.path().join("db")).await;
+    let rt = Runtime::open_with(&dir.path().join("db"), |config| {
+        let policy = config.current_grant.clone();
+        let loading = AtomicBool::new(true);
+        config.current_grant = Arc::new(move |id| {
+            if loading.swap(false, Ordering::SeqCst) {
+                Err(GrantError::Unavailable)
+            } else {
+                policy(id)
+            }
+        });
+    })
+    .await;
     let req = rt.db.claim().await;
     rt.settle(&req, ready()).await;
     let log = rt.replay().await;
-    let grant = rt.db.policy.read().clone();
-    rt.db.policy.write().agent = AgentGrant::redacted();
     assert!(rt.inbox.process_page(LIMIT).await.is_err());
     assert_eq!(rt.replay().await, log);
     assert_eq!(
@@ -584,7 +618,6 @@ async fn missing_policy_is_retryable_and_never_accepted_as_revocation() {
         *log.last().unwrap()
     );
     assert!(rt.rows().await.is_empty());
-    *rt.db.policy.write() = grant;
     rt.process().await;
     assert_eq!(rt.rows().await.len(), 1);
     rt.supervisor.shutdown_all().await;
@@ -718,9 +751,9 @@ async fn an_event_misrouted_to_a_chat_actor_stays_pending_without_reading_input(
                 spawn(session, pins, supervisor, tx, token)
             });
         },
-        Arc::new(move |_, _| {
+        Arc::new(move |reference, _| {
             observed.store(true, Ordering::SeqCst);
-            Box::pin(async { Ok(test_input()) })
+            Box::pin(async move { Ok(test_input(reference.id)) })
         }),
     )
     .await;
@@ -785,7 +818,7 @@ async fn mailbox_acceptance_without_a_write_cannot_move_the_checkpoint() {
 async fn a_different_super_agent_session_never_consumes_another_destinations_request() {
     let dir = tempdir().unwrap();
     let rt = Runtime::open_with(&dir.path().join("db"), |config| {
-        config.session_id = SessionId::from("other")
+        config.super_agent_session_id = SessionId::from("other")
     })
     .await;
     let req = rt.db.claim().await;
@@ -853,16 +886,17 @@ async fn unreadable_and_misbound_inputs_block_until_verified_then_retry_without_
     let rt = Runtime::open_with_reader(
         &path,
         |_| {},
-        Arc::new(move |_, _| {
+        Arc::new(move |reference, _| {
             let index = count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
-                let mut input = test_input();
+                let mut input = test_input(reference.id);
                 match index {
                     0 => anyhow::bail!("material store temporarily unavailable"),
                     1 => input.owner = "other".into(),
-                    2 => input.session_id = SessionId::from("other-session"),
+                    2 => input.super_agent_session_id = SessionId::from("other-session"),
                     3 => input.client_event_id.clear(),
-                    4 => {}
+                    4 => input.receipt_id = EventId::new(),
+                    5 => {}
                     _ => panic!("material reread after commit"),
                 }
                 Ok(input)
@@ -871,7 +905,7 @@ async fn unreadable_and_misbound_inputs_block_until_verified_then_retry_without_
     )
     .await;
     let input = rt.accept(OWNER, CLIENT).await;
-    for _ in 0..4 {
+    for _ in 0..5 {
         assert!(rt.inbox.process_page(LIMIT).await.is_err());
         assert_eq!(
             rt.reader().pending(1).await.unwrap().events[0].reference,
@@ -885,7 +919,7 @@ async fn unreadable_and_misbound_inputs_block_until_verified_then_retry_without_
     assert_eq!(rt.rows().await.len(), 1);
     conn.execute_batch("DROP TRIGGER fail_ack").unwrap();
     rt.process().await;
-    assert_eq!(reads.load(Ordering::SeqCst), 5);
+    assert_eq!(reads.load(Ordering::SeqCst), 6);
     assert_eq!(rt.rows().await.len(), 1);
     assert!(
         rt.db
@@ -950,7 +984,7 @@ async fn pausing_an_unfinished_input_releases_the_actor_for_the_next_scan() {
     let rt = Runtime::open_with_reader(
         &dir.path().join("db"),
         |_| {},
-        Arc::new(move |_, _| {
+        Arc::new(move |reference, _| {
             let reading = reading.clone();
             let wait = pause_once.swap(false, Ordering::SeqCst);
             Box::pin(async move {
@@ -958,7 +992,7 @@ async fn pausing_an_unfinished_input_releases_the_actor_for_the_next_scan() {
                     reading.notify_one();
                     std::future::pending::<()>().await;
                 }
-                Ok(test_input())
+                Ok(test_input(reference.id))
             })
         }),
     )
@@ -981,6 +1015,333 @@ async fn pausing_an_unfinished_input_releases_the_actor_for_the_next_scan() {
     .await
     .unwrap();
     assert_eq!(rt.rows().await.len(), 1);
+    assert!(rt.db.stub.captured_requests().is_empty());
+    rt.supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn stored_question_is_specific_masked_and_bound_to_the_waiting_attempt() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let req = {
+        let rt = Runtime::open(&path).await;
+        let req = rt.db.claim().await;
+        assert_eq!(
+            rt.settle(
+                &req,
+                json!({
+                    "outcome": "Blocked",
+                    "missing": "Clarification",
+                    "body": "Which account should receive the refund for AKIAIOSFODNN7EXAMPLE?"
+                })
+            )
+            .await,
+            Decision::WaitingUser
+        );
+        assert!(rt.worker.result(req.work_id).await.is_err());
+        req
+    };
+    let rt = Runtime::open_with(&path, |config| {
+        config.read_result = Arc::new(|_, _| panic!("a question cannot read a final result"));
+    })
+    .await;
+    let id = req.attempt.attempt_id;
+    let grant = rt.db.policy.read().clone();
+    assert!(
+        rt.db
+            .manager
+            .question_body(
+                req.work_id,
+                baybo_model::AttemptId::new(),
+                &rt.db.turns,
+                &grant,
+                Utc::now()
+            )
+            .await
+            .is_err()
+    );
+    let text = rt
+        .db
+        .manager
+        .question_body(req.work_id, id, &rt.db.turns, &grant, Utc::now())
+        .await
+        .unwrap();
+    assert!(text.starts_with("Which account should receive the refund for [{REDACTED_SECRET_"));
+    assert!(!text.contains("AKIAIOSFODNN7EXAMPLE"));
+    rt.process().await;
+    assert_eq!(
+        rt.rows().await,
+        [ChatMessage::assistant(vec![ContentBlock::Text(text)])]
+    );
+    assert!(rt.db.stub.captured_requests().is_empty());
+    rt.db
+        .manager
+        .answer(req.work_id, id, rt.db.source().await, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        rt.db
+            .manager
+            .question_body(req.work_id, id, &rt.db.turns, &grant, Utc::now())
+            .await
+            .is_err()
+    );
+    let links = rt
+        .db
+        .sessions
+        .super_agent_session_message_links(&super_agent_session_id(), 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        (links[0].work, links[0].question),
+        (Some(req.work_id), Some(id))
+    );
+    rt.supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn uncertain_effects_ask_for_verification_without_reading_a_model_draft() {
+    let dir = tempdir().unwrap();
+    let rt = Runtime::open_with(&dir.path().join("db"), |config| {
+        config.read_result = Arc::new(|_, _| panic!("no result exists for an interrupted effect"));
+    })
+    .await;
+    let req = rt.db.claim().await;
+    assert_eq!(
+        rt.db
+            .manager
+            .settle(
+                req.work_id,
+                req.attempt,
+                Execution::UncertainEffects,
+                &req.grant,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::WaitingUser)
+    );
+    rt.process().await;
+    let messages = rt.rows().await;
+    let [ContentBlock::Text(body)] = messages[0].content.as_slice() else {
+        panic!("expected one verification question")
+    };
+    assert!(body.contains("external change"));
+    assert!(body.contains(&req.work_id.to_string()));
+    let links = rt
+        .db
+        .sessions
+        .super_agent_session_message_links(&super_agent_session_id(), 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(links[0].question, Some(req.attempt.attempt_id));
+    assert!(rt.db.stub.captured_requests().is_empty());
+    rt.supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn unavailable_result_blocks_without_suppressing() {
+    let dir = tempdir().unwrap();
+    let unavailable = Arc::new(AtomicBool::new(true));
+    let fail = unavailable.clone();
+    let rt = Runtime::open_with(&dir.path().join("db"), |config| {
+        let read = config.read_result.clone();
+        config.read_result = Arc::new(move |owner, id| {
+            if fail.swap(false, Ordering::SeqCst) {
+                Box::pin(async { Err(SuperAgentError::NotFound) })
+            } else {
+                read(owner, id)
+            }
+        });
+    })
+    .await;
+    let req = rt.db.claim().await;
+    rt.settle(&req, ready()).await;
+    let log = rt.replay().await;
+    let (_, mut replies) = rt.inbox.subscribe_replies();
+    assert!(unavailable.load(Ordering::SeqCst));
+    assert!(rt.inbox.process_page(LIMIT).await.is_err());
+    assert_eq!(rt.replay().await, log);
+    assert_eq!(
+        rt.reader().pending(1).await.unwrap().events[0],
+        *log.last().unwrap()
+    );
+    assert!(rt.rows().await.is_empty());
+    assert!(replies.try_recv().is_err());
+    rt.process().await;
+    assert_eq!(replies.try_recv().unwrap(), 0);
+    assert_eq!(rt.rows().await.len(), 1);
+    rt.supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn revocation_during_result_lookup_is_persisted_even_when_the_read_fails() {
+    for read_fails in [true, false] {
+        let dir = tempdir().unwrap();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let changed = revoked.clone();
+        let rt = Runtime::open_with(&dir.path().join("db"), |config| {
+            let policy = config.current_grant.clone();
+            config.current_grant = Arc::new(move |id| {
+                if changed.load(Ordering::SeqCst) {
+                    Err(GrantError::Denied(GrantDenial::Revoked))
+                } else {
+                    policy(id)
+                }
+            });
+            config.read_result = Arc::new(move |_, _| {
+                revoked.store(!read_fails, Ordering::SeqCst);
+                Box::pin(async move {
+                    if read_fails {
+                        Err(GrantError::Denied(GrantDenial::Revoked).into())
+                    } else {
+                        Ok(PRIVATE.to_owned())
+                    }
+                })
+            });
+        })
+        .await;
+        let req = rt.db.claim().await;
+        rt.settle(&req, ready()).await;
+        rt.process().await;
+        assert!(rt.rows().await.is_empty());
+        let log = rt.replay().await;
+        let last = log
+            .last()
+            .unwrap()
+            .decode::<NotificationSuppressed>()
+            .unwrap()
+            .unwrap();
+        assert_eq!(last.reason, SuppressionReason::Unauthorized);
+        rt.supervisor.shutdown_all().await;
+    }
+}
+
+#[tokio::test]
+async fn expired_frozen_grant_is_conclusive_even_before_live_policy_loads() {
+    let dir = tempdir().unwrap();
+    let rt = Runtime::open(&dir.path().join("db")).await;
+    let req = rt.db.claim().await;
+    rt.settle(&req, ready()).await;
+    let log = rt.replay().await;
+    let row = log.last().unwrap();
+    let request = row.decode::<NotificationRequested>().unwrap().unwrap();
+    assert!(
+        rt.db
+            .manager
+            .super_agent_session_notice(
+                row.reference.id,
+                &request,
+                &super_agent_session_id(),
+                OWNER,
+                Err(GrantError::Unavailable),
+                req.grant.expires_at
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    rt.process().await;
+    assert!(rt.rows().await.is_empty());
+    let log = rt.replay().await;
+    let last = log
+        .last()
+        .unwrap()
+        .decode::<NotificationSuppressed>()
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.reason, SuppressionReason::Unauthorized);
+    rt.supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn a_later_internal_agent_turn_can_seed_and_compact_without_replaying_input() {
+    use baybo_turn::{ContentInput, TurnInput};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let id = super_agent_session_id();
+    let accepted = {
+        let rt = Runtime::open(&path).await;
+        let accepted = rt.accept(OWNER, CLIENT).await;
+        let conn = Connection::open(&path).unwrap();
+        fail_ack(&conn, accepted.position);
+        assert!(rt.inbox.process_page(LIMIT).await.is_err());
+        assert_eq!(rt.rows().await.len(), 1);
+        assert!(rt.db.stub.captured_requests().is_empty());
+        rt.supervisor.shutdown_all().await;
+        conn.execute_batch("DROP TRIGGER fail_ack").unwrap();
+        accepted
+    };
+    {
+        let db = Fixture::open(&path).await;
+        let mut session = db.sessions.get(&id).await.unwrap().unwrap();
+        let config = db.config(Arc::new(|_, _| panic!("no Worker materials")));
+        let mut agent = (config.build_agent_loop)(&session);
+        agent.restore_transcript_from_store().await;
+        let recorder = Arc::new((config.build_span_recorder)(&id));
+        let input = ContentInput {
+            content: vec![ContentBlock::Text("input".to_owned())],
+        };
+        db.stub.push_response(LlmResponse {
+            content: "A normal reply".into(),
+            ..reply(ready())
+        });
+        // Exercise the regular loop with an existing internal turn kind. The inbox starts neither turn.
+        for (kind, allowed) in [
+            (TurnInput::UserChat(input.clone()), false),
+            (TurnInput::SubagentNotification(input), true),
+        ] {
+            let result = Box::pin(agent.run(
+                &mut session,
+                kind,
+                &db.turns,
+                &recorder,
+                None,
+                None,
+                baybo_tools::TurnTokens {
+                    turn: Default::default(),
+                    release: Default::default(),
+                },
+                None,
+                None,
+            ))
+            .await;
+            assert_eq!(result.is_ok(), allowed, "{result:?}");
+        }
+        let calls = db.stub.captured_requests();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].messages[0].role, Role::System);
+        assert_eq!(calls[0].messages.last().unwrap().role, Role::User);
+        let active = db.sessions.load_active_session_messages(&id).await.unwrap();
+        assert_eq!(active[0].role, Role::System);
+        assert_eq!(active.last().unwrap().role, Role::Assistant);
+        let summary = ChatMessage::system(vec![ContentBlock::Text("summarized".into())]);
+        db.sessions
+            .apply_session_compaction(&id, &[summary])
+            .await
+            .unwrap();
+    }
+    let rt =
+        Runtime::open_with_reader(&path, |_| {}, Arc::new(|_, _| panic!("already recorded"))).await;
+    let (_, mut replies) = rt.inbox.subscribe_replies();
+    rt.process().await;
+    assert!(replies.try_recv().is_err());
+    assert_eq!(rt.rows().await.len(), 1);
+    let visible = rt
+        .db
+        .sessions
+        .history_since(&id, Some(OWNER), -1, LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(visible.len(), 2);
+    assert_eq!(visible[0].0, 0);
+    assert_eq!(visible[0].2.platform_msg_id(), CLIENT);
+    assert_eq!(visible[1].2.role, Role::Assistant);
+    assert_eq!(
+        rt.reader().pending(1).await.unwrap().checkpoint,
+        accepted.position
+    );
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
 }

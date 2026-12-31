@@ -20,6 +20,13 @@ pub(crate) struct SettledTranscript<'a> {
 }
 
 impl AgentLoop {
+    pub(crate) async fn sanitize_session_text(&self, text: &str) -> anyhow::Result<String> {
+        self.security_gateway
+            .sanitize_answer_text(text)
+            .await
+            .map_err(|_| anyhow::anyhow!("SuperAgentSession text rejected"))
+    }
+
     /// Keep the first visible ordinal for the committed input or Work notice.
     /// Seeding a system prompt here would insert an unrelated row before it.
     pub(crate) async fn append_super_agent_session(

@@ -572,8 +572,10 @@ event ID for an assistant row. The unique per-session source key preserves
 the ordinal across retries. The [inbox](super-agent.md#superagentsession-inbox)
 uses an independent Event Log checkpoint. The session upsert
 cannot change the trigger of a SuperAgentSession or adopt a preexisting row.
-Ordinary transcript appends, control-event writes and compaction reject this
-session.
+Ordinary user and interjection appends, unverified idempotent writes and
+Chat control events are rejected. Internal AgentLoop rows and compaction
+use the regular store paths. A superseded original still owns its source
+key, so retries recover the same display ordinal after compaction.
 
 [The checked append](../../crates/storage/src/sqlite/session/super_agent_session.rs)
 runs inside the same immediate transaction as ordinal assignment. It
@@ -590,6 +592,10 @@ the same transaction. The reverse check happens before append. For history,
 one page query follows the source to the original state decision and
 `AttemptEnded` fact. The WaitingUser attempt ID remains the question
 reference even after an answer clears current state.
+For a current material or clarification question, the Work store resolves
+the original `AttemptClaimed` by scope, Work and question ID. The domain
+reads the sanitized body from the matching settled Turn. Question text
+stays out of the business log and Work columns.
 
 ### Business event log
 

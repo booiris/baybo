@@ -6,12 +6,18 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use baybo_channels::{Channel, wire::ActivityKind};
 use baybo_model::event_log::EventRef;
-use baybo_model::{ChannelType, ChatMessage, ContentBlock, LlmPin, Role, SessionId};
-use baybo_session::{SessionMessageAppendOutcome, SuperAgentSessionAppend};
+use baybo_model::{
+    ChannelType, ChatMessage, ContentBlock, EventId, LlmPin, Role, SessionId, WorkId,
+};
+use baybo_session::{SessionManager, SessionMessageAppendOutcome, SuperAgentSessionAppend};
 use baybo_storage::sqlite::SqliteEventLog;
 use baybo_store::event_log::{Event, EventSubscription, LoggedEvent, MAX_EVENT_PAGE};
 use baybo_store::session::SuperAgentSessionIntent;
 use baybo_store::work::NotificationRequested;
+use baybo_super_agent::super_agent_session::SuperAgentSessionNotice;
+use baybo_super_agent::{
+    CurrentGrant, Failure, Grant, GrantError, GrantResult, SuperAgentError, SuperAgentManager,
+};
 use chrono::Utc;
 use futures::future::BoxFuture;
 use tokio::sync::{Notify, broadcast, oneshot};
@@ -19,8 +25,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::actor::{AgentActor, AgentMessage};
-use crate::runtime::worker::Worker;
-use crate::{ActorSpawner, AgentSupervisor};
+use crate::{ActorSpawner, AgentLoop, AgentSupervisor};
 
 pub const SUPER_AGENT_SESSION_CONSUMER: &str = "super-agent-session";
 pub const SUPER_AGENT_SESSION_SUBSCRIPTION_VERSION: u32 = 1;
@@ -28,15 +33,20 @@ const PAGE_SIZE: usize = 64;
 
 /// Intake resolves the accepted input by its receipt event, under current owner permissions.
 pub struct SuperAgentSessionInput {
-    pub session_id: SessionId,
+    pub receipt_id: EventId,
+    pub super_agent_session_id: SessionId,
     pub owner: String,
     pub client_event_id: String,
     pub text: String,
 }
 
 pub struct SuperAgentSessionConfig {
-    pub session_id: SessionId,
-    pub worker: Arc<Worker>,
+    pub super_agent_session_id: SessionId,
+    pub owner: String,
+    pub sessions: Arc<SessionManager>,
+    pub manager: SuperAgentManager,
+    pub current_grant: CurrentGrant,
+    pub read_result: SuperAgentSessionResultReader,
     pub supervisor: AgentSupervisor,
     pub spawn: ActorSpawner,
     pub channel: Arc<Channel>,
@@ -45,15 +55,23 @@ pub struct SuperAgentSessionConfig {
 pub type SuperAgentSessionInputReader<E> =
     Arc<dyn Fn(EventRef, E) -> BoxFuture<'static, Result<SuperAgentSessionInput>> + Send + Sync>;
 
+/// Bind to the running scheduler's owner-checked result operation.
+pub type SuperAgentSessionResultReader =
+    Arc<dyn Fn(&str, WorkId) -> BoxFuture<'_, Result<String, SuperAgentError>> + Send + Sync>;
+
 struct SuperAgentSessionTarget {
     session_id: SessionId,
-    worker: Arc<Worker>,
+    owner: String,
+    manager: SuperAgentManager,
+    current_grant: CurrentGrant,
+    read_result: SuperAgentSessionResultReader,
     channel: Arc<Channel>,
     replies: broadcast::Sender<i64>,
 }
 
 pub struct SuperAgentSessionInbox<E> {
     target: Arc<SuperAgentSessionTarget>,
+    sessions: Arc<SessionManager>,
     supervisor: AgentSupervisor,
     spawn: ActorSpawner,
     subscription: Arc<dyn EventSubscription>,
@@ -79,11 +97,11 @@ impl<E: Event + Send + 'static> SuperAgentSessionInbox<E> {
                 && config.channel.as_subscribed().is_some(),
             "SuperAgentSession requires the owner channel"
         );
-        let scope = config.worker.delivery_scope();
+        let scope = config.manager.delivery_scope();
         ensure!(
             !scope.0.trim().is_empty()
-                && !config.session_id.as_str().trim().is_empty()
-                && !config.worker.owner().trim().is_empty(),
+                && !config.super_agent_session_id.as_str().trim().is_empty()
+                && !config.owner.trim().is_empty(),
             "missing SuperAgentSession identity"
         );
         let subscription = events.subscribe(
@@ -93,11 +111,15 @@ impl<E: Event + Send + 'static> SuperAgentSessionInbox<E> {
         );
         Ok(Self {
             target: Arc::new(SuperAgentSessionTarget {
-                session_id: config.session_id,
-                worker: config.worker,
+                session_id: config.super_agent_session_id,
+                owner: config.owner,
+                manager: config.manager,
+                current_grant: config.current_grant,
+                read_result: config.read_result,
                 channel: config.channel,
                 replies: broadcast::Sender::new(PAGE_SIZE),
             }),
+            sessions: config.sessions,
             supervisor: config.supervisor,
             spawn: config.spawn,
             subscription,
@@ -106,7 +128,8 @@ impl<E: Event + Send + 'static> SuperAgentSessionInbox<E> {
     }
 
     /// Bound the work per poll, including intentional skips. Losing a
-    /// checkpoint race invalidates the remainder of this snapshot.
+    /// checkpoint race invalidates the remainder of this snapshot. This
+    /// cursor acknowledges transcript writes only, never routing decisions.
     pub async fn process_page(&self, limit: usize) -> Result<usize> {
         ensure!(
             (1..=MAX_EVENT_PAGE).contains(&limit),
@@ -137,7 +160,7 @@ impl<E: Event + Send + 'static> SuperAgentSessionInbox<E> {
     async fn process(&self, row: LoggedEvent) -> Result<()> {
         let target = &self.target;
         ensure!(
-            &row.scope == target.worker.delivery_scope(),
+            &row.scope == target.manager.delivery_scope(),
             "SuperAgentSession scope mismatch"
         );
         let reference = row.reference;
@@ -160,9 +183,9 @@ impl<E: Event + Send + 'static> SuperAgentSessionInbox<E> {
         } else {
             return Ok(());
         };
-        let session = target
-            .worker
-            .open_super_agent_session(&target.session_id)
+        let session = self
+            .sessions
+            .get_or_create_super_agent_session(&target.session_id, &target.owner)
             .await?;
         let (reply, result) = oneshot::channel();
         let message = AgentMessage::SuperAgentSession(Box::new(SuperAgentSessionEvent {
@@ -235,6 +258,108 @@ enum Pending {
     },
 }
 
+impl SuperAgentSessionTarget {
+    async fn notice(
+        &self,
+        source: EventId,
+        request: &NotificationRequested,
+        grant: &GrantResult<Grant>,
+    ) -> Result<Option<SuperAgentSessionNotice>> {
+        Ok(self
+            .manager
+            .super_agent_session_notice(
+                source,
+                request,
+                &self.session_id,
+                &self.owner,
+                grant.as_ref().map_err(|e| *e),
+                Utc::now(),
+            )
+            .await?)
+    }
+
+    async fn notification_text(
+        &self,
+        notice: SuperAgentSessionNotice,
+        id: WorkId,
+        turns: &baybo_turn::TurnLifecycle,
+        grant: &Grant,
+    ) -> Result<String, SuperAgentError> {
+        match notice {
+            SuperAgentSessionNotice::Completed => (self.read_result)(&self.owner, id).await,
+            SuperAgentSessionNotice::Question {
+                id: question_id, ..
+            } => {
+                self.manager
+                    .question_body(id, question_id, turns, grant, Utc::now())
+                    .await
+            }
+            SuperAgentSessionNotice::Failed(reason) => Ok(match reason {
+                Failure::InvalidReport => "The worker could not produce a valid result.",
+                Failure::Permission => "The required permission was unavailable.",
+                Failure::Budget => "This work reached its execution budget.",
+                Failure::Blocked => "The worker could not complete this work.",
+                Failure::RetryLimit => "This work reached its retry limit.",
+            }
+            .to_owned()),
+        }
+    }
+
+    async fn prepare_message(
+        &self,
+        source: EventId,
+        pending: Pending,
+        agent: &AgentLoop,
+        turns: &baybo_turn::TurnLifecycle,
+    ) -> Result<Option<(SuperAgentSessionIntent, ChatMessage)>> {
+        let request = match pending {
+            Pending::Input { intent, read } => {
+                let input = read
+                    .await
+                    .map_err(|_| anyhow::anyhow!("SuperAgentSession input unavailable"))?;
+                ensure!(
+                    input.receipt_id == source
+                        && input.super_agent_session_id == self.session_id
+                        && input.owner == self.owner
+                        && !input.client_event_id.trim().is_empty()
+                        && input.client_event_id.trim() == input.client_event_id,
+                    "SuperAgentSession input identity mismatch"
+                );
+                let text = agent.sanitize_session_text(&input.text).await?;
+                let message = ChatMessage::user(vec![ContentBlock::Text(text)])
+                    .with_platform_msg_id(input.client_event_id);
+                return Ok(Some((intent, message)));
+            }
+            Pending::Notice(request) => request,
+        };
+
+        let grant = (self.current_grant)(request.work_id);
+        let Some(notice) = self.notice(source, &request, &grant).await? else {
+            return Ok(None);
+        };
+        let body = self
+            .notification_text(notice, request.work_id, turns, &grant?)
+            .await;
+        // An explicit denial during the read survives a subsequent grant restoration.
+        let denied = match &body {
+            Err(SuperAgentError::Grant(error @ GrantError::Denied(_))) => Some(*error),
+            _ => None,
+        };
+        let text = match body {
+            Ok(text) => agent.sanitize_session_text(&text).await,
+            Err(error) => Err(error.into()),
+        };
+        let latest = denied.map_or_else(|| (self.current_grant)(request.work_id), Err);
+        if self.notice(source, &request, &latest).await?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some((
+            SuperAgentSessionIntent::Notification(request),
+            ChatMessage::assistant(vec![ContentBlock::Text(text?)]),
+        )))
+    }
+}
+
 type Confirmation = Result<Option<SessionMessageAppendOutcome>>;
 
 /// Only the scoped consumer can construct an envelope. The mailbox owns
@@ -283,10 +408,9 @@ impl AgentActor {
     ) -> Confirmation {
         let session = &self.durable.session;
         let resources = &mut self.volatile;
-        let worker = &target.worker;
         let source = reference.id;
         ensure!(
-            session.id == target.session_id && session.is_super_agent_session_for(worker.owner()),
+            session.id == target.session_id && session.is_super_agent_session_for(&target.owner),
             "SuperAgentSession Actor mismatch"
         );
         if let Some(ordinal) = resources
@@ -296,39 +420,17 @@ impl AgentActor {
         {
             return Ok(Some(SessionMessageAppendOutcome::Existing { ordinal }));
         }
-        let (intent, message) = match pending {
-            Pending::Input { intent, read } => {
-                let input = tokio::select! {
-                    _ = resources.actor_token.cancelled() => anyhow::bail!("SuperAgentSession stopped"),
-                    _ = reply.closed() => anyhow::bail!("SuperAgentSession consumer paused"),
-                    result = read => result,
-                }
-                .map_err(|_| anyhow::anyhow!("SuperAgentSession input unavailable"))?;
-                ensure!(
-                    input.session_id == session.id
-                        && input.owner == worker.owner()
-                        && !input.client_event_id.trim().is_empty()
-                        && input.client_event_id.trim() == input.client_event_id,
-                    "SuperAgentSession input identity mismatch"
-                );
-                let text = worker.sanitize_session_input(&input.text).await?;
-                let message = ChatMessage::user(vec![ContentBlock::Text(text)])
-                    .with_platform_msg_id(input.client_event_id);
-                (intent, message)
-            }
-            Pending::Notice(request) => {
-                let Some(text) = worker.notification(source, &request, &session.id).await? else {
-                    return Ok(None);
-                };
-                (
-                    SuperAgentSessionIntent::Notification(request),
-                    ChatMessage::assistant(vec![ContentBlock::Text(text)]),
-                )
-            }
+        let prepared = tokio::select! {
+            _ = resources.actor_token.cancelled() => anyhow::bail!("SuperAgentSession stopped"),
+            _ = reply.closed() => anyhow::bail!("SuperAgentSession consumer paused"),
+            result = target.prepare_message(source, pending, &resources.agent_loop, &resources.turn_lifecycle) => result?,
+        };
+        let Some((intent, message)) = prepared else {
+            return Ok(None);
         };
         let evidence = SuperAgentSessionAppend {
-            scope: worker.delivery_scope().clone(),
-            owner: worker.owner().to_owned(),
+            scope: target.manager.delivery_scope().clone(),
+            owner: target.owner.clone(),
             source,
             intent,
         };

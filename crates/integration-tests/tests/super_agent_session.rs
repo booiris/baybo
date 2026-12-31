@@ -17,8 +17,7 @@ fn sessions(db: &Store) -> SessionManager {
 }
 
 #[tokio::test]
-async fn super_agent_session_rejects_direct_actor_input_chat_control_and_unscoped_transcript_writes()
- {
+async fn super_agent_session_rejects_direct_actor_input_chat_control_and_unscoped_user_writes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("gateway.db");
     let id = SessionId::from("opaque");
@@ -68,13 +67,11 @@ async fn super_agent_session_rejects_direct_actor_input_chat_control_and_unscope
             .unwrap()
             .is_empty()
     );
+    for message in [ChatMessage::user, ChatMessage::user_interjection] {
+        let input = message(vec![ContentBlock::Text("unrequested".into())]);
+        assert!(manager.append_session_message(&id, &input).await.is_err());
+    }
     let unsolicited = ChatMessage::assistant(vec![ContentBlock::Text("unrequested".into())]);
-    assert!(
-        manager
-            .append_session_message(&id, &unsolicited)
-            .await
-            .is_err()
-    );
     assert!(
         manager
             .append_session_message_idempotent(&id, "fake", &unsolicited)

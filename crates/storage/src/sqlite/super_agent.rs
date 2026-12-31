@@ -217,6 +217,20 @@ impl WorkStore for SqliteWorkStore {
             .await
     }
 
+    async fn load_claim(
+        &self,
+        scope: &EventScope,
+        id: WorkId,
+        attempt: AttemptId,
+    ) -> Result<AttemptClaimed, StorageError> {
+        let scope = scope.clone();
+        self.pool
+            .interact("work.load_claim", move |conn| {
+                load_claim(conn, &scope, id, attempt)
+            })
+            .await
+    }
+
     async fn source(
         &self,
         scope: &EventScope,

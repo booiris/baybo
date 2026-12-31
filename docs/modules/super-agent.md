@@ -3,8 +3,9 @@
 [`SuperAgentManager`](../../crates/super-agent/src/lib.rs) in `baybo-super-agent`
 tracks commitments across Turns. The [SQLite adapter](storage.md#super-agent-work)
 persists each transition. Each owner has one **SuperAgentSession** per
-instance. It holds accepted inputs, questions, results and public failure
-messages. Each Work has a separate Worker session for execution.
+instance. This is the owner's long-lived main Agent conversation. Its
+current responsibilities are recording accepted inputs, questions, results
+and public failures. Each Work has a separate Worker session for execution.
 
 The [implementation plan](../todo/work.md#implementation-plan) covers
 Work, native execution and ordered delivery. Tests drive the Worker today.
@@ -131,20 +132,25 @@ signal the live scope. Confirm exit there before releasing the slot.
 
 The model returns a single proposal such as
 `{"outcome":"Ready","body":"Draft text"}`. A `NeedInput` proposal names
-`Material` or `Clarification` in `question`. `Wait` refers to the single
-granted project run. `Blocked` may identify a missing input. Unknown
+`Material` or `Clarification` in `question` and supplies a specific question
+in the owner's language in `body`, for example
+`{"outcome":"NeedInput","question":"Material","body":"Which invoice should I reconcile?"}`.
+`Wait` refers to the single granted project run. `Blocked` requires the
+same question text when it identifies a `missing` input. Unknown
 fields, including model-supplied IDs or revisions, invalidate the proposal.
 
 `WorkerOutput::from_proposal` binds the admitted claim and requested
 deliverable. `TurnOutput::Structured.value` stores the attempt's `WorkerOutput`.
 Its `report` is a strict version 1 `WorkerReport` and its sibling `body` contains
-nonblank sanitized text exclusively for Ready. The attempted Work, session,
+nonblank sanitized text for a proposed answer or question. Other proposals
+cannot carry a body. Only a winning Ready result is eligible for the
+automatic memory hook. The attempted Work, session,
 range, grant revision, result Turn and requested type must agree. A malformed
 final proposal leaves a null structured value and settles as InvalidReport.
 A denied operation produces a trusted Blocked outcome. A follow-up can
 supersede a valid result before settlement. [Administrative traces](query.md#worker-visibility)
-show each attempt, including superseded drafts. SuperAgentSession must obtain the
-winning result through `Worker::result`. Business events carry only
+show each attempt, including superseded drafts. The scheduler owns access
+to the winning result. Business events carry only
 references. See the [restart and isolation tests](../../crates/agent/tests/worker.rs).
 
 ## Decisions and recovery
@@ -236,20 +242,54 @@ An accepted input supplies the user message. A `NotificationRequested` from
 Work settlement supplies a question, result or public failure. The Actor
 writes each directly to the transcript in log order without opening a Turn.
 
-The Gateway needs the scheduler's shared Worker, supervisor, Actor spawner,
-SessionManager and database, the registered owner channel and the authenticated
-address from intake. Subscribe to assistant ordinals before starting the inbox.
+The Gateway shares the scheduler's domain manager and live grant resolver.
+The inbox needs only the owner-checked result operation from its running
+`WorkControl`. SessionManager owns creation and binding. Validate the
+authenticated intake address before exposing it and subscribe to assistant
+ordinals before starting the inbox.
+
+The following assembly example targets 06 and 07A. This standalone branch
+exercises these operations with a test acceptance event and the same
+execution instance that settled the Work.
 
 ```rust
-use baybo_agent::actor::super_agent_session::{SuperAgentSessionConfig, SuperAgentSessionInbox};
+use std::sync::Arc;
+use baybo_agent::actor::super_agent_session::{
+    SuperAgentSessionConfig, SuperAgentSessionInbox, SuperAgentSessionInput,
+    SuperAgentSessionInputReader,
+};
 use baybo_gateway::push::SuperAgentSessionPush;
+use baybo_store::work::intake::SuperAgentInputAccepted;
 
-sessions.get_or_create_super_agent_session(&session_id, owner).await?;
+let super_agent_session_id = intake.super_agent_session_id().clone();
+sessions.get_or_create_super_agent_session(&super_agent_session_id, owner).await?;
+let read_accepted_input: SuperAgentSessionInputReader<SuperAgentInputAccepted> =
+    Arc::new(move |reference, input| {
+        let intake = intake.clone();
+        Box::pin(async move {
+            let message = intake.read_accepted_input(reference, &input).await?;
+            Ok(SuperAgentSessionInput {
+                receipt_id: input.receipt_id,
+                super_agent_session_id: message.super_agent_session_id,
+                owner: message.owner,
+                client_event_id: message.client_event_id.to_string(),
+                text: message.text,
+            })
+        })
+    });
+let control = running.control.clone();
 let inbox = SuperAgentSessionInbox::subscribe(
     &stores.events,
     SuperAgentSessionConfig {
-        session_id,
-        worker,
+        super_agent_session_id,
+        owner: owner.to_owned(),
+        sessions,
+        manager,
+        current_grant,
+        read_result: Arc::new(move |owner, id| {
+            let control = control.clone();
+            Box::pin(async move { control.result(owner, id).await })
+        }),
         supervisor,
         spawn,
         channel,
@@ -267,25 +307,24 @@ inbox.run(&wake, poll_interval, shutdown).await;
   and `WorkSpec.super_agent_session_id`. Settlement records this destination
   in `NotificationRequested.super_agent_session_id`. Validate the binding
   before exposing the address. Bind `SuperAgentSessionInputReader<E>` to
-  `SuperAgentInputAccepted`. Use `(EventRef, E)` to verify that the receipt
-  is `reference.id`, check current authority and read the original input in
-  this scope. Return a `SuperAgentSessionInput` with `session_id`, authenticated
-  `owner`, the original `client_event_id` and approved `text`. A failed read
-  leaves the event pending. One acceptance yields one row regardless of
-  how many assignments follow. No separate echo event is needed.
+  `SuperAgentInputAccepted`. Intake validates the stored receipt and reads
+  its owner-scoped material through `read_accepted_input`. The Actor checks
+  `receipt_id == reference.id`, the owner, destination and client key.
+  An accepted input can precede any Work assignment. Recording it requires
+  no execution grant. A failed read leaves the event pending. One acceptance
+  yields one row regardless of how many assignments follow.
 - **Scheduler (06)** starts the consumer as its own cancellable task, with
   a dedicated `Notify` after intake and settlement commits and a positive
   periodic scan interval. It scans immediately on startup. A full page
   continues without waiting. Stop the task on pause or shutdown, then
-  drain the Actors. Restart on the same scope to resume. Share the live
-  `WorkerConfig.current_grant` resolver. An unavailable binding must be
-  distinguishable from a valid policy decision to deny access. The current
-  synchronous grant interface treats an invalid binding as unavailable.
+  drain the Actors. Restart on the same scope to resume. Share the
+  `CurrentGrant` resolver. `GrantError::Unavailable` leaves the event pending.
+  A frozen grant can expire even while live policy is unavailable.
   Keep the quiet-hours watch sender alive for the push task.
 - **Client (08)** uses the [read-only SuperAgentSession sync contract](../sync-protocol.md#read-only-superagentsession).
   Keep Work status and receipt state in their own queries.
-- **Dispatcher (09)** will interpret ambiguous owner text after the Actor
-  has appended the input. Recover an outstanding decision by receipt ID.
+- **Routing (09)** will reuse the main session's ordinary AgentLoop after
+  the Actor has appended the input. Track decisions independently by receipt ID.
   A user row confirms the append only. A restart between append and decision
   must resume routing without appending again. Work notices never start a route.
 
@@ -300,10 +339,19 @@ discards the remaining page and reads again. Replay is read-only.
 [SuperAgentManager::super_agent_session_notice](../../crates/super-agent/src/super_agent_session.rs)
 checks the original notification, Work version, destination, owner, channel
 and live authority. Only a winning Done result with notifications enabled
-reaches `Worker::result`. WaitingUser yields its typed question and question
-ID. Failed yields a public reason from the failure enum. The Worker rechecks
-the notification after reading a completed result. SQLite checks the binding
-and Work version inside the append. Stopped, superseded and unauthorized
+reaches `WorkControl::result(owner, work_id)`. For WaitingUser,
+[`SuperAgentManager::question_body`](../../crates/super-agent/src/worker.rs)
+checks the current question ID, resolves its original claim and verifies the
+settled Turn against the frozen input range and the WaitingUser decision.
+It returns only the validated question body. VerifyEffects uses a trusted
+request to check external changes, even when the interrupted Turn produced
+no answer. The model cannot request this classification. Failed yields a
+public reason from the failure enum.
+
+The Actor uses its AgentLoop's security gateway for every message. It
+rechecks notification eligibility after the read. A confirmed denial during
+the read remains conclusive if the policy changes again. SQLite checks the
+binding and Work version inside the append. Stopped, superseded and unauthorized
 requests get a [durable suppression fact](storage.md#superagentsession-delivery-evidence).
 A restored grant cannot revive one. Worker drafts, tools and Trace content
 are excluded.

@@ -214,7 +214,9 @@ codec. The stored input requires the complete Agent binding.
 `Turn::with_redacted_agent_grant` omits the Agent binding from the frozen
 request so a trace export cannot serve as a dispatch request. Status
 details, spawned child prompts and final results remain available for
-inspection. The scoped Worker resolves the deliverable for SuperAgentSession.
+inspection. The scheduler's result operation resolves the deliverable for
+SuperAgentSession. A question's sanitized text lives in the same structured
+output and is read separately through the Super Agent domain.
 `retain_execution` keeps the parent registration
 live until the last owned actor or Job has finished cleanup.
 

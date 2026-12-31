@@ -47,6 +47,9 @@ A spawned session's `trigger` is **inherited from the root** session (so a subag
 
 ### SuperAgentSession binding
 
+SuperAgentSession is the owner's long-lived main Agent conversation. Its
+current inbox records accepted inputs and Work notifications. The ordinary
+AgentLoop can run internal turns and compact the active window.
 `SessionManager::get_or_create_super_agent_session(id, owner)` accepts the stable address
 from trusted intake. It creates a parentless owner-channel root and verifies
 the persisted row, including after concurrent creation. An ordinary session,
