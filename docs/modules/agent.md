@@ -520,9 +520,11 @@ and `ActorStop`. Other sessions reject misrouted deliveries.
 It verifies the target and owner, resolves duplicates before reading material
 and confirms persistence through the one-shot reply. Closing the mailbox
 releases queued replies so the consumer can retry. Delivery runs no model,
-tools, slash commands or ask prelude. The actor skips background notification
-timers and follow-ups for this session. Natural language routing is planned
-for [step 09](../todo/work.md#implementation-plan).
+tools, slash commands or ask prelude. The shared loop checks for pending
+background notifications and performs the same final save on `ActorStop`.
+SuperAgentSession cannot host background jobs, and delivery queues no
+background work. Natural language routing is planned for
+[step 09](../todo/work.md#implementation-plan).
 
 Each new row triggers an owner-channel activity hint. Echoes stay user rows
 even for command-like text and never re-enter routing. Only a newly inserted

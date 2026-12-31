@@ -417,7 +417,6 @@ impl AgentActor {
             .restore_transcript_from_store()
             .await;
 
-        let delivery_only = self.durable.session.trigger.is_super_agent_session();
         // Notification work uses a timer so a fire-and-forget result can be
         // reported while the session is otherwise idle. Inbound messages win
         // the biased race and reset the retry schedule.
@@ -428,7 +427,7 @@ impl AgentActor {
                 biased;
                 _ = self.volatile.actor_token.cancelled() => Some(AgentMessage::ActorStop),
                 msg = mailbox.recv() => msg,
-                _ = tokio::time::sleep(notification_retry.delay()), if !delivery_only && self.has_background_notification_work() => {
+                _ = tokio::time::sleep(notification_retry.delay()), if self.has_background_notification_work() => {
                     self.handle_background_notification_timer().await;
                     notification_retry.after_timer_attempt(self.has_background_notification_work());
                     continue;
@@ -462,10 +461,8 @@ impl AgentActor {
                     // a duplicate. This save heals that window. Activity is
                     // preserved: reaped-idle sessions must not jump to the top
                     // of the recency-ordered chat list.
-                    if !delivery_only {
-                        self.persist_session_state_preserving_activity("actor_stop")
-                            .await;
-                    }
+                    self.persist_session_state_preserving_activity("actor_stop")
+                        .await;
                     break;
                 }
                 // Coalesce a leading run of NON-slash `UserInput`s already
@@ -527,9 +524,6 @@ impl AgentActor {
                 other => {
                     self.dispatch_one(other).await;
                 }
-            }
-            if delivery_only {
-                continue;
             }
             // The turn that just ran finished dispatching its grouped spawns,
             // so seal their cohorts: membership is now final and the barrier

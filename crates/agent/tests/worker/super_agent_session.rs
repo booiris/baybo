@@ -363,6 +363,8 @@ async fn distinct_question_and_failure_survive_idle_reaping() {
         Decision::WaitingUser
     );
     rt.deliver().await;
+    let id = super_agent_session_id();
+    let delivered = rt.db.sessions.get(&id).await.unwrap().unwrap();
     assert_eq!(
         rt.supervisor
             .reap_idle(&rt.db.sessions, chrono::Duration::zero())
@@ -376,6 +378,10 @@ async fn distinct_question_and_failure_survive_idle_reaping() {
     })
     .await
     .unwrap();
+    let reaped = rt.db.sessions.get(&id).await.unwrap().unwrap();
+    assert_eq!(reaped.last_active, delivered.last_active);
+    assert!(!reaped.state.background_notifications.has_work());
+    assert_eq!(rt.db.stub.captured_requests().len(), 1);
     rt.db
         .manager
         .answer(req.work_id, question, rt.db.source().await, Utc::now())
@@ -413,7 +419,7 @@ async fn distinct_question_and_failure_survive_idle_reaping() {
     let links = rt
         .db
         .sessions
-        .super_agent_session_message_links(&super_agent_session_id(), 0, 1)
+        .super_agent_session_message_links(&id, 0, 1)
         .await
         .unwrap();
     assert_eq!(links[0].question, Some(question));
