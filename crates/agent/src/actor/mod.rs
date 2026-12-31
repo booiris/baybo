@@ -71,7 +71,7 @@ pub struct BuiltinFireContext {
 /// Messages that can be sent to an AgentActor.
 #[derive(Debug)]
 pub enum AgentMessage {
-    SuperAgentSessionDelivery(Box<super_agent_session::SuperAgentSessionRequest>),
+    SuperAgentSession(Box<super_agent_session::SuperAgentSessionEvent>),
     /// A user sent a message.
     UserInput(Box<IncomingMessage>),
     /// A client-batched group of user messages for this session, delivered as
@@ -182,7 +182,7 @@ impl AgentMessage {
     fn allowed_for(&self, trigger: &baybo_model::TriggerSource) -> bool {
         match self {
             Self::ActorStop => true,
-            Self::SuperAgentSessionDelivery(_) => trigger.is_super_agent_session(),
+            Self::SuperAgentSession(_) => trigger.is_super_agent_session(),
             _ => !trigger.is_super_agent_session(),
         }
     }
@@ -206,7 +206,7 @@ impl mailbox::Prioritized for AgentMessage {
     fn priority(&self) -> mailbox::MessagePriority {
         use mailbox::MessagePriority;
         match self {
-            AgentMessage::SuperAgentSessionDelivery(_)
+            AgentMessage::SuperAgentSession(_)
             | AgentMessage::UserInput(_)
             | AgentMessage::UserInputBatch(_)
             | AgentMessage::CronTrigger { .. }
@@ -547,8 +547,8 @@ impl AgentActor {
     async fn dispatch_one(&mut self, msg: AgentMessage) {
         let session_id = self.durable.session.id.clone();
         match msg {
-            AgentMessage::SuperAgentSessionDelivery(request) => {
-                self.handle_super_agent_session_delivery(*request).await;
+            AgentMessage::SuperAgentSession(request) => {
+                self.handle_super_agent_session_event(*request).await;
             }
             AgentMessage::UserInput(incoming) => {
                 if let Err(e) = self.handle_user_input(*incoming).await {

@@ -505,32 +505,30 @@ time and use Project's retry loop outside the driver lock.
 
 ### SuperAgentSession Actor
 
-The [live delivery consumer](super-agent.md#ordered-superagentsession-delivery)
-routes one request at a time through the supervisor and priority mailbox.
+The [session inbox](super-agent.md#superagentsession-inbox) sends accepted
+inputs and Work notifications through the supervisor in event log order.
 SuperAgentSession and ordinary Chat share
 [`AgentActor::run`](../../crates/agent/src/actor/mod.rs) for transcript
 restoration, mailbox reads, cancellation and shutdown. Both an explicit
 stop and a mailbox disconnect cancel the actor's child tokens on exit.
 `AgentMessage::allowed_for` checks the session trigger before input
-coalescing. A SuperAgentSession accepts only `SuperAgentSessionDelivery`
-and `ActorStop`. Other sessions reject misrouted deliveries.
+coalescing. The mailbox accepts `AgentMessage::SuperAgentSession` and
+`ActorStop` for this session. Ordinary Chat input cannot bypass intake.
 
-`dispatch_one` passes each admitted request to the
-[delivery handler](../../crates/agent/src/actor/super_agent_session.rs).
-It verifies the target and owner, resolves duplicates before reading material
-and confirms persistence through the one-shot reply. Closing the mailbox
-releases queued replies so the consumer can retry. Delivery runs no model,
-tools, slash commands or ask prelude. The shared loop checks for pending
-background notifications and performs the same final save on `ActorStop`.
-SuperAgentSession cannot host background jobs, and delivery queues no
-background work. Natural language routing is planned for
-[step 09](../todo/work.md#implementation-plan).
+`dispatch_one` passes each [session event](../../crates/agent/src/actor/super_agent_session.rs)
+to the Actor. It verifies the owner and destination, looks up the source
+event ID before reading material, and appends directly to the transcript.
+An accepted input becomes a user row, even when its text starts with a slash.
+A current Work notification becomes an assistant row. Neither append opens
+a Turn. [Step 09](../todo/work.md#implementation-plan) will route ambiguous
+input after the user row is durable and record its decision separately.
 
-Each new row triggers an owner-channel activity hint. Echoes stay user rows
-even for command-like text and never re-enter routing. Only a newly inserted
-assistant message produces a pushable reply ordinal. A failed write leaves
-the source pending. A crash after insert can lose a wake-up, and the next
-scan recovers the row without another broadcast or push.
+Each new row triggers an owner-channel activity hint. Only new assistant
+rows publish their ordinal to the [push task](gateway.md#read-only-superagentsession).
+The Actor confirms the write or durable suppression through the one-shot
+reply. Closing the mailbox releases queued replies so the inbox can retry.
+A crash after commit can lose a wake-up. Recovery finds the original row
+without another broadcast or push.
 
 ### Actor-side slash commands
 

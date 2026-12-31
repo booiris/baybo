@@ -243,12 +243,11 @@ process is still alive, `TurnRecovery::on_actor_panic` performs the same repair
 for all non-terminal turns in the panicked session, using the actor task's crash time
 as the close time.
 
-### SuperAgentSession delivery traces
+### SuperAgentSession history
 
-A `super_agent_delivery` Turn under `super_agent_session` identifies the source
-event, with no model Step or tool Span. Its output carries ordinal metadata.
-The Web trace mirror classifies delivery as non-chat. Viewing or replaying
-a trace cannot advance the live SuperAgentSession subscription.
+An Actor append creates no Turn, Step or Span. Use the [history references](../sync-protocol.md#read-only-superagentsession)
+to follow a user row to its acceptance or an assistant row to its notification.
+Trace replay cannot advance the live SuperAgentSession subscription.
 
 ### Worker traces
 

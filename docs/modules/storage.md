@@ -567,8 +567,10 @@ Preserve IDs, positions, causes and subscription checkpoints. Verify that
 the append-only triggers are intact before committing the offline change.
 The runtime reads only the current schema.
 
-Delivery reuses the sessions table, the unique per-session message source
-key, Work rows, Event Log and independent checkpoints. The session upsert
+The Actor uses the acceptance event ID for a user row and the notification
+event ID for an assistant row. The unique per-session source key preserves
+the ordinal across retries. The [inbox](super-agent.md#superagentsession-inbox)
+uses an independent Event Log checkpoint. The session upsert
 cannot change the trigger of a SuperAgentSession or adopt a preexisting row.
 Ordinary transcript appends, control-event writes and compaction reject this
 session.

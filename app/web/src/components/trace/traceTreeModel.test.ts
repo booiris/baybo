@@ -263,9 +263,8 @@ describe('turnLabels', () => {
     expect(turnLabels(turns).map((l) => l.short)).toEqual(['#1', '#2', '#3']);
   });
 
-  it('labels SuperAgentSession delivery separately from the Worker run', () => {
-    const turns = [mkKindTurn('a', 'super_agent_run'), mkKindTurn('b', 'super_agent_delivery')];
-    expect(turnLabels(turns).map((l) => l.long)).toEqual(['Worker run #1', 'SuperAgentSession delivery #2']);
+  it('labels a Worker run', () => {
+    expect(turnLabels([mkKindTurn('a', 'super_agent_run')])[0].long).toBe('Worker run #1');
   });
 
   it('treats a cron-result delivery as non-chat, and a cron fire as a turn', () => {

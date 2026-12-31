@@ -85,13 +85,15 @@ Existing outbound tools follow normal Agent policy and Work restrictions.
 
 ```mermaid
 flowchart TB
-    U["Owner request in natural language"] --> I["Business Event Log"]
+    U["Owner request"] --> T["Authenticated intake"]
+    T -->|Accepted input and receipt| I["Business Event Log"]
     C["Cron deadline"] --> I
     P["Project run change"] --> I
-    I -->|Read by cursor| G{"Match commands and subscriptions"}
+    I -->|External events| G{"Match subscriptions"}
     G -->|Known target| M["SuperAgentManager"]
-    T["Authenticated follow-up or stop"] --> M
-    G -->|Interpret intent| D["Brief Dispatcher decision"]
+    T -->|Explicit action| M
+    I -->|Accepted inputs and Work notices in order| H["SuperAgentSession Actor"]
+    H -->|After appending ambiguous owner input| D["Brief Dispatcher decision"]
     D -->|Structured proposal| M
     M -->|Start or continue| Q["Ordered inputs per item"]
     Q --> A["Worker A"]
@@ -99,16 +101,14 @@ flowchart TB
     A -->|Structured report| M
     B -->|Structured report| M
     M -->|Record decisions and notification requests| I
-    I -->|Independent cursor| O["SuperAgentSession delivery consumer"]
-    O --> H["SuperAgentSession Actor"]
     H --> R["Owner receives a conclusion, question or draft"]
 ```
 
 - **Intake** authenticates, sanitizes and deduplicates. Return a receipt once
   SQLite commits, then wake the scheduler. Network, model, approval and Worker
   waits happen after commit. A scan picks up missed signals when the in-memory
-  channel fills. Routing consumes authorized input events only. Delivery reads
-  only notifications for its target. Both ignore their own output.
+  channel fills. The Actor appends accepted inputs and authorized notifications
+  directly. Only owner inputs can require a routing decision.
 - **Dispatcher** reads bounded SuperAgentSession context and current work summaries for a
   time-limited structured decision. It can answer short questions, clarify,
   start or continue work and propose subscriptions. It has no shell, general
@@ -336,9 +336,10 @@ Stopping cannot undo external effects that have already occurred.
 `SuperAgentWork { work_id }` to [`TriggerSource`](../../crates/model/src/session.rs)
 as independent root sessions. Bind native identity through
 [`AgentProfile`](../modules/agent-profiles.md) and retain model selection rules.
-Business IDs connect Work to SuperAgentSession. Each keeps separate Trace and context and
-uses [Session](../modules/session.md) for single-Actor writes, cold recovery
-and compaction. Workers and their children use the ordinary Agent's
+Business IDs connect Work to SuperAgentSession. Each has its own context and
+uses [Session](../modules/session.md) for single-Actor writes and cold recovery.
+SuperAgentSession appends messages directly and keeps the full transcript.
+Workers and their children use ordinary context compaction and the Agent's
 [Trace](../modules/trace.md#worker-traces) recording, secret masking and
 replay. An operator can inspect drafts, failed attempts and tool calls
 before settlement. Only the winning result is eligible for SuperAgentSession delivery.
@@ -350,15 +351,16 @@ session attachment from bypassing dispatch. `hidden` controls display only.
 | --- | --- | --- |
 | `SuperAgentRoute` | SuperAgentSession | Make a short decision from persisted events and read-only summaries. Return a structured proposal without waiting for approval or sending push. |
 | `SuperAgentRun` | Work | Run the native Agent loop in a separate session under this Work’s policy. Return a structured report and support cancellation by item. |
-| `SuperAgentDelivery` | SuperAgentSession | Append owner input or visible assistant messages in order without inference. Only eligible assistant results trigger push. |
 
-Under the [Turn contract](../modules/turn.md), count the first two as cancellable
-chat turns and exclude delivery. End the Turn before waiting for a person.
+Under the [Turn contract](../modules/turn.md), count both as cancellable
+chat turns. End the Turn before waiting for a person.
 Keep progress and errors in the execution session. Apply the Agent’s memory
 policy within the Work’s scope.
-`SuperAgentRoute` reads an ordered snapshot through the triggering input, writes
-the decision to Turn output and bypasses ordinary reply append.
-`SuperAgentDelivery` alone appends each owner message and final reply once.
+The Actor appends each accepted input once using its receipt ID. When
+interpretation is needed, `SuperAgentRoute` then reads an ordered snapshot
+through that input and writes the decision to Turn output. The Actor appends
+approved replies and Work notifications directly. A transcript write
+creates no Turn. Only a new assistant row can trigger push.
 Keep internal decision JSON out of the conversation. Review storage encoding,
 `is_chat_turn`, `is_attended`, `is_user_facing`, crash recovery, Trace types,
 visibility, chat sync and push together. Give SuperAgentSession inference its own short
@@ -434,9 +436,10 @@ general automation management API.
 
 Follow the [intake through delivery protocol](work.md#from-intake-to-delivery).
 SuperAgentSession has a stable session ID. Return a receipt only after `accept` commits.
-Fail explicitly if the database cannot accept writes. The routing consumer
-can acknowledge input only after `decide` commits a decision or records a
-durable obligation to handle it later.
+Fail explicitly if the database cannot accept writes. Track routing by receipt
+ID. A crash after the user row commits can leave the decision outstanding.
+Resume the decision after finding the existing row. Reuse a committed decision
+or a durable obligation to handle it later.
 
 **Input before echo.** A receipt may precede the SuperAgentSession message. For text without
 a durable source, use [blob storage](../../crates/storage/src/sqlite/blob.rs)
@@ -458,9 +461,10 @@ Only a true retry changes the attempt and Turn IDs. On a terminal signal,
 missed broadcast or Actor exit, look up the exact persisted Turn and settle
 from its validated structured report.
 
-**Delivery.** The SuperAgentSession consumer sends requests to the SuperAgentSession Actor in order.
-The Actor calls [`append_session_message_idempotent`](../modules/session.md)
-with the notification request’s `event_id` as `source_event_id`. Advance the
+**Session writes.** The [inbox](../modules/super-agent.md#superagentsession-inbox)
+sends events to the SuperAgentSession Actor in order. The Actor calls
+[`append_super_agent_session_message`](../modules/session.md#superagentsession-binding)
+with the acceptance or notification event ID as `source_event_id`. Advance the
 contiguous cursor only after a successful append, confirmation of the original
 row or a durable suppression decision. Never skip a failed write. Quiet hours
 delay push while SuperAgentSession writes proceed. Replies reference the original request

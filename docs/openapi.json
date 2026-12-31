@@ -12667,7 +12667,6 @@
           "subagent_notification",
           "issue_run",
           "super_agent_run",
-          "super_agent_delivery",
           "resume",
           "ask_settlement"
         ]

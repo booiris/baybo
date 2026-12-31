@@ -18,7 +18,7 @@ pub(super) fn deny_super_agent_session(conn: &Connection, id: &str) -> Result<()
     )?;
     ensure!(
         !is_super_agent_session,
-        "SuperAgentSession requires a delivery request"
+        "SuperAgentSession requires a committed source event"
     );
     Ok(())
 }
@@ -70,18 +70,18 @@ pub(super) fn check_super_agent_session_append(
             )?;
             ensure!(current, "Work changed before SuperAgentSession append");
         }
-        SuperAgentSessionIntent::Echo {
+        SuperAgentSessionIntent::Input {
             producer,
             kind,
             version,
         } => {
-            let echo: bool = conn.query_row(
+            let accepted: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM event_log WHERE scope=?1 AND event_id=?2 AND producer=?3 AND kind=?4 AND schema_version=?5)",
             params![scope.0, source.to_string(), producer, kind, version], |row| row.get(0),
         )?;
             ensure!(
-                echo && message.from_user() && !message.platform_msg_id().trim().is_empty(),
-                "invalid SuperAgentSession echo"
+                accepted && message.from_user() && !message.platform_msg_id().trim().is_empty(),
+                "invalid SuperAgentSession input"
             );
         }
     }

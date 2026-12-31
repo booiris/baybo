@@ -371,15 +371,15 @@ impl Worker {
             .await?)
     }
 
-    pub(crate) async fn sanitize_echo(&self, text: &str) -> Result<String> {
+    pub(crate) async fn sanitize_session_input(&self, text: &str) -> Result<String> {
         self.config
             .security
             .sanitize_answer_text(text)
             .await
-            .map_err(|_| anyhow!("SuperAgentSession echo rejected"))
+            .map_err(|_| anyhow!("SuperAgentSession input rejected"))
     }
 
-    pub(crate) async fn check_notification(
+    async fn check_notification(
         &self,
         source: EventId,
         request: &baybo_store::work::NotificationRequested,
@@ -415,7 +415,18 @@ impl Worker {
             return Ok(None);
         };
         let text = match notice {
-            SuperAgentSessionNotice::Completed => self.result(request.work_id).await?,
+            SuperAgentSessionNotice::Completed => {
+                let body = self.result(request.work_id).await?;
+                // The live grant or winning Work version can change during result lookup.
+                if self
+                    .check_notification(source, request, destination)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                body
+            }
             SuperAgentSessionNotice::Question { question, .. } => match question {
                 Question::Material => "Please provide the missing material for this work.",
                 Question::Clarification => "Could you clarify what you want this work to achieve?",

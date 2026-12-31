@@ -16,7 +16,6 @@ pub(super) async fn run_actor(
     execution: ExecutionContext,
 ) {
     let session_id = actor.durable.session.id.clone();
-    let is_super_agent_session = actor.durable.session.trigger.is_super_agent_session();
     let user_id = actor.durable.session.user.id.clone();
     let channel = actor.durable.session.channel.clone();
     let response_tx = actor.volatile.response_tx.clone();
@@ -43,7 +42,7 @@ pub(super) async fn run_actor(
         "agent actor panicked; recovering in-flight turns"
     );
     let summary = recovery.on_actor_panic(&session_id, Utc::now()).await;
-    if summary.turns_cancelled > 0 && !is_super_agent_session {
+    if summary.turns_cancelled > 0 {
         let notice = AgentOutput {
             session_id,
             user_id,

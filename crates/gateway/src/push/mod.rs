@@ -4,11 +4,14 @@
 //! Each device receives its own encrypted preview through the remote host.
 //! Only the platform client decrypts it.
 //!
-//! The reply's persisted ordinal rides the `Completed` event
+//! Ordinary replies carry their persisted ordinal on the `Completed` event
 //! ([`TurnPhase::Completed { reply_ordinal }`](baybo_turn::TurnPhase)); the
 //! dispatcher reads exactly that row (no read-after-write poll). A completion
 //! with no ordinal — a non-message output, or a reply whose store write failed
 //! — has no durable row to preview, so it is **not pushed** at all.
+//!
+//! The SuperAgentSession Actor publishes the ordinal of a newly committed
+//! assistant message directly. Its pushes respect the owner quiet-hours policy.
 //!
 //! The `owner` scope is not a preference: a push names its session so the app
 //! can deep-link the tap, and every chat read is scoped to that pool, so a
@@ -347,27 +350,52 @@ impl From<web::WebPushBinding> for PushTarget {
     }
 }
 
-#[derive(Clone)]
-struct SuperAgentSessionPush {
+/// One registered owner session. Its actor publishes ordinals only after commit.
+pub struct SuperAgentSessionPush {
     session: SessionId,
+    replies: broadcast::Receiver<i64>,
     quiet: watch::Receiver<bool>,
+    deferred: Option<i64>,
 }
 
 impl SuperAgentSessionPush {
-    fn eligible(&self, event: &TurnLifecycleEvent) -> bool {
-        event.session_id == self.session
-            && self.quiet.has_changed().is_ok()
-            && !*self.quiet.borrow()
+    pub fn subscribe<E>(
+        inbox: &baybo_agent::actor::super_agent_session::SuperAgentSessionInbox<E>,
+        quiet: watch::Receiver<bool>,
+    ) -> Self {
+        let (session, replies) = inbox.subscribe_replies();
+        Self {
+            session: session.clone(),
+            replies,
+            quiet,
+            deferred: None,
+        }
     }
 
-    async fn wait_until_open(&mut self) -> bool {
-        self.quiet.wait_for(|quiet| !*quiet).await.is_ok()
+    async fn recv(&mut self) -> Option<(SessionId, i64)> {
+        loop {
+            tokio::select! {
+                biased;
+                result = self.replies.recv() => match result {
+                    Ok(ordinal) => self.deferred = Some(ordinal),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
+                changed = self.quiet.changed(), if self.deferred.is_some() => changed.ok()?,
+            }
+            self.quiet.has_changed().ok()?;
+            if !*self.quiet.borrow_and_update() {
+                return self
+                    .deferred
+                    .take()
+                    .map(|ordinal| (self.session.clone(), ordinal));
+            }
+        }
     }
 }
 
 /// Composes the stores, vault, and sink into the per-turn dispatch.
 pub struct PushDispatcher {
-    super_agent_session_push: Option<SuperAgentSessionPush>,
     device_store: Arc<dyn DeviceStore>,
     session_store: Arc<dyn SessionStore>,
     session_manager: Arc<SessionManager>,
@@ -411,7 +439,6 @@ impl PushDispatcher {
         registrar: Option<Arc<dyn PushRegistrar>>,
     ) -> Self {
         Self {
-            super_agent_session_push: None,
             device_store,
             session_store,
             session_manager,
@@ -424,17 +451,6 @@ impl PushDispatcher {
             push_counter_seeded: OnceCell::new(),
             badge_memo: Mutex::new(None),
         }
-    }
-
-    /// A single owner has one SuperAgentSession. The Gateway keeps the live quiet-hours
-    /// sender for the lifetime of the delivery service.
-    pub fn with_super_agent_session_push(
-        mut self,
-        session: SessionId,
-        quiet: watch::Receiver<bool>,
-    ) -> Self {
-        self.super_agent_session_push = Some(SuperAgentSessionPush { session, quiet });
-        self
     }
 
     /// The icon-badge total, recomputed at most once per [`BADGE_MEMO_TTL`].
@@ -520,8 +536,7 @@ impl PushDispatcher {
     /// the user is already holding somewhere else. Scoped off the chat API's
     /// own channel so the two cannot drift.
     fn is_pushable_session(session: &baybo_model::Session) -> bool {
-        (session.trigger.is_chat_conversation()
-            || session.is_super_agent_session_for(crate::auth::OWNER_USER_ID))
+        session.trigger.is_chat_conversation()
             && session.channel == crate::api::admin::chat::chat_list_channel(None)
     }
 
@@ -538,8 +553,7 @@ impl PushDispatcher {
     /// True iff this terminal event might buzz a phone: a successfully-
     /// completed turn whose reply a user is meant to read.
     ///
-    /// SuperAgentSession publishes an ordinal only for a new push-eligible assistant reply.
-    /// Four other kinds qualify — a real user turn, its continuation after the user
+    /// Four kinds qualify — a real user turn, its continuation after the user
     /// answered an ask (they may have walked away), and both halves of the cron
     /// story: a **recurring** fire, whose session is a conversation the user
     /// reads the result in, and the **delivery** of a one-shot's result into
@@ -549,14 +563,6 @@ impl PushDispatcher {
     /// Everything else (compaction, subagents, their notifications) is
     /// machinery, not a message.
     pub fn should_dispatch(ev: &TurnLifecycleEvent) -> bool {
-        if ev.kind == TurnInputKind::SuperAgentDelivery {
-            return matches!(
-                ev.phase,
-                TurnPhase::Completed {
-                    reply_ordinal: Some(_)
-                }
-            );
-        }
         matches!(ev.phase, TurnPhase::Completed { .. })
             && matches!(
                 ev.kind,
@@ -570,13 +576,7 @@ impl PushDispatcher {
     /// Dispatch on the completed edge of a real user turn. The reply's ordinal
     /// rides the event, so there's no per-turn cursor to track on other edges.
     pub async fn handle_event(&self, ev: &TurnLifecycleEvent) {
-        if Self::should_dispatch(ev)
-            && (ev.kind != TurnInputKind::SuperAgentDelivery
-                || self
-                    .super_agent_session_push
-                    .as_ref()
-                    .is_some_and(|policy| policy.eligible(ev)))
-        {
+        if Self::should_dispatch(ev) {
             self.dispatch_completed(ev).await;
         }
     }
@@ -600,11 +600,6 @@ impl PushDispatcher {
         let Some(session) = self.pushable_session(&ev.session_id).await else {
             return;
         };
-        if session.trigger.is_super_agent_session()
-            != (ev.kind == TurnInputKind::SuperAgentDelivery)
-        {
-            return;
-        }
         if ev.kind == TurnInputKind::Cron && !session.trigger.is_cron_conversation() {
             tracing::debug!(
                 session = %ev.session_id,
@@ -612,19 +607,25 @@ impl PushDispatcher {
             );
             return;
         }
-        if ev.kind == TurnInputKind::SuperAgentDelivery {
-            let Some(text) = self.reply_text_at(&ev.session_id, reply_ordinal).await else {
-                return;
-            };
-            self.fan_out(&ev.session_id, || async {
-                reply_preview_json(Some(&text), &ev.session_id, self.badge_total().await)
-            })
-            .await;
-            return;
-        }
         self.fan_out(&ev.session_id, || {
             let session_id = ev.session_id.clone();
             async move { self.build_preview(&session_id, reply_ordinal).await }
+        })
+        .await;
+    }
+
+    async fn dispatch_session_reply(&self, id: &SessionId, ordinal: i64) {
+        let Ok(Some(session)) = self.session_manager.get(id).await else {
+            return;
+        };
+        if !session.is_super_agent_session_for(crate::auth::OWNER_USER_ID) {
+            return;
+        }
+        let Some(text) = self.reply_text_at(id, ordinal).await else {
+            return;
+        };
+        self.fan_out(id, || async {
+            reply_preview_json(Some(&text), id, self.badge_total().await)
         })
         .await;
     }
@@ -702,11 +703,7 @@ impl PushDispatcher {
     /// fed by [`ask::AskPushRelay`] rather than the turn lifecycle bus
     /// (nothing terminal has happened; that is the point).
     pub async fn dispatch_ask(&self, push: &ask::AskPush) {
-        if self
-            .pushable_session(&push.session_id)
-            .await
-            .is_none_or(|session| session.trigger.is_super_agent_session())
-        {
+        if self.pushable_session(&push.session_id).await.is_none() {
             return;
         }
         // Everything between the relay's `try_send` and the POST below — store
@@ -1162,13 +1159,14 @@ async fn recv_ask(asks: &mut Option<ask::AskPushStream>) -> Option<ask::AskPush>
     }
 }
 
-/// Subscribe to the lifecycle bus and dispatch pushes until `shutdown` fires.
+/// Dispatch completed Turns, asks and committed SuperAgentSession replies until shutdown.
 /// Subscribe happens before the spawn returns so no post-subscribe event slips
 /// through unobserved.
 pub fn spawn<F>(
     dispatcher: Arc<PushDispatcher>,
     turn_lifecycle: Arc<TurnLifecycle>,
     mut asks: Option<ask::AskPushStream>,
+    mut super_agent: Option<SuperAgentSessionPush>,
     shutdown: F,
 ) -> JoinHandle<()>
 where
@@ -1179,39 +1177,21 @@ where
     // task: completed-turn pushes are a separate, independently-useful
     // feature and must survive the ask relay going away.
     let mut asks_open = asks.is_some();
-    let mut push_policy = dispatcher.super_agent_session_push.clone();
-    let mut deferred = None;
     tokio::spawn(async move {
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
-                open = async {
-                    match &mut push_policy {
-                        Some(policy) => policy.wait_until_open().await,
-                        None => std::future::pending().await,
-                    }
-                }, if deferred.is_some() => {
-                    if let Some(event) = deferred.take() && open {
-                        dispatcher.handle_event(&event).await;
-                    }
-                }
+                reply = async { super_agent.as_mut()?.recv().await }, if super_agent.is_some() => match reply {
+                    Some((id, ordinal)) => dispatcher.dispatch_session_reply(&id, ordinal).await,
+                    None => super_agent = None,
+                },
                 recv = recv_ask(&mut asks), if asks_open => match recv {
                     Some(push) => dispatcher.dispatch_ask(&push).await,
                     None => asks_open = false,
                 },
                 recv = events.recv() => match recv {
                     Ok(ev) => {
-                        if ev.kind == TurnInputKind::SuperAgentDelivery && PushDispatcher::should_dispatch(&ev)
-                            && let Some(policy) = &push_policy && ev.session_id == policy.session
-                        {
-                            // Like the device collapse key, keep only the newest wake-up.
-                            if !policy.eligible(&ev) {
-                                deferred = Some(ev);
-                                continue;
-                            }
-                            deferred = None;
-                        }
                         dispatcher.handle_event(&ev).await;
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -1287,6 +1267,10 @@ mod tests {
             work_id: baybo_model::WorkId::new(),
         };
         assert!(!PushDispatcher::is_pushable_session(&worker));
+        let mut owner_session = session_on(baybo_model::ChannelType::owner());
+        owner_session.trigger = baybo_model::TriggerSource::SuperAgentSession;
+        owner_session.user.id = crate::auth::OWNER_USER_ID.into();
+        assert!(!PushDispatcher::is_pushable_session(&owner_session));
         assert!(PushDispatcher::is_pushable_session(&session_on(
             baybo_model::ChannelType::owner()
         )));
@@ -1302,47 +1286,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn super_agent_session_quiet_hours_delay_only_the_push_and_fail_closed_on_policy_loss() {
-        let (updates, quiet) = watch::channel(true);
-        let mut policy = SuperAgentSessionPush {
-            session: SessionId::from("s1"),
+    async fn super_agent_session_push_keeps_only_the_latest_quiet_hours_reply() {
+        let session = SessionId::from("owner-session");
+        let (actor, replies) = broadcast::channel(4);
+        let (updates, quiet) = watch::channel(false);
+        let mut source = SuperAgentSessionPush {
+            session: session.clone(),
+            replies,
             quiet,
+            deferred: None,
         };
-        let mut delivery = event(
-            TurnPhase::Completed {
-                reply_ordinal: Some(2),
-            },
-            TurnInputKind::SuperAgentDelivery,
-        );
-        assert!(!policy.eligible(&delivery));
-        assert!(futures::poll!(Box::pin(policy.wait_until_open())).is_pending());
-        updates.send(false).unwrap();
-        assert!(policy.wait_until_open().await);
-        assert!(policy.eligible(&delivery));
-        delivery.session_id = SessionId::from("other");
-        assert!(!policy.eligible(&delivery));
+        actor.send(0).unwrap();
+        assert_eq!(source.recv().await, Some((session.clone(), 0)));
+
         updates.send(true).unwrap();
+        for ordinal in [2, 4] {
+            actor.send(ordinal).unwrap();
+            assert!(futures::poll!(Box::pin(source.recv())).is_pending());
+        }
+        updates.send(false).unwrap();
+        assert_eq!(source.recv().await, Some((session, 4)));
+        assert!(futures::poll!(Box::pin(source.recv())).is_pending());
+
         drop(updates);
-        assert!(!policy.wait_until_open().await);
+        actor.send(6).unwrap();
+        assert_eq!(source.recv().await, None);
     }
 
-    #[test]
-    fn super_agent_session_push_requires_owner_binding_and_a_new_assistant_ordinal() {
-        let mut session = session_on(baybo_model::ChannelType::owner());
-        session.trigger = baybo_model::TriggerSource::SuperAgentSession;
-        assert!(!PushDispatcher::is_pushable_session(&session));
-        session.user.id = crate::auth::OWNER_USER_ID.to_owned();
-        assert!(PushDispatcher::is_pushable_session(&session));
-        for reply_ordinal in [None, Some(0)] {
-            let completed = event(
-                TurnPhase::Completed { reply_ordinal },
-                TurnInputKind::SuperAgentDelivery,
-            );
-            assert_eq!(
-                PushDispatcher::should_dispatch(&completed),
-                reply_ordinal.is_some()
-            );
-        }
+    #[tokio::test]
+    async fn super_agent_session_push_stops_when_the_actor_source_closes() {
+        let (actor, replies) = broadcast::channel(1);
+        let (_updates, quiet) = watch::channel(true);
+        let mut source = SuperAgentSessionPush {
+            session: SessionId::from("owner-session"),
+            replies,
+            quiet,
+            deferred: None,
+        };
+        actor.send(1).unwrap();
+        assert!(futures::poll!(Box::pin(source.recv())).is_pending());
+        drop(actor);
+        assert_eq!(source.recv().await, None);
     }
 
     #[test]

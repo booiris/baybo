@@ -3596,12 +3596,12 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
     use baybo_store::session::{SuperAgentSessionAppend, SuperAgentSessionIntent};
 
     #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
-    struct TestEcho {
+    struct TestInputAccepted {
         key: String,
     }
-    impl Event for TestEcho {
+    impl Event for TestInputAccepted {
         const PRODUCER: &'static str = "test-intake";
-        const KIND: &'static str = "TestEcho";
+        const KIND: &'static str = "TestInputAccepted";
         const VERSION: u32 = 1;
 
         fn subject(&self) -> EventSubject {
@@ -3629,7 +3629,7 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
                 dedup_key: key.into(),
                 cause: None,
                 occurred_at: chrono::Utc::now(),
-                event: TestEcho { key: key.into() },
+                event: TestInputAccepted { key: key.into() },
             })
             .await
             .unwrap()
@@ -3638,10 +3638,10 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
             owner: OWNER_USER_ID.into(),
             source,
             scope,
-            intent: SuperAgentSessionIntent::Echo {
-                producer: TestEcho::PRODUCER,
-                kind: TestEcho::KIND,
-                version: TestEcho::VERSION,
+            intent: SuperAgentSessionIntent::Input {
+                producer: TestInputAccepted::PRODUCER,
+                kind: TestInputAccepted::KIND,
+                version: TestInputAccepted::VERSION,
             },
         };
         let text = ChatMessage::user(vec![ContentBlock::Text("trip itinerary".into())])

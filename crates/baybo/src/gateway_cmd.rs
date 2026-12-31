@@ -676,6 +676,7 @@ async fn start(config: Arc<BayboConfig>) -> anyhow::Result<()> {
             dispatcher,
             Arc::clone(&graph.turn_lifecycle),
             ask_stream,
+            None,
             async move { push_shutdown.wait().await },
         ));
         tracing::debug!(

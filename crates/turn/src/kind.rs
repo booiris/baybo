@@ -29,7 +29,6 @@ pub enum TurnInputKind {
     /// One execution of a board issue by its assignee.
     IssueRun,
     SuperAgentRun,
-    SuperAgentDelivery,
     /// Continuation of a turn whose ask was answered after the asking actor
     /// was gone: the chat Resume door. Applies the answers, then carries on
     /// with the conversation and ends in a reply.
@@ -50,10 +49,7 @@ impl TurnInputKind {
     /// and `/stop` and the issue-run stopper find the turn to cancel through
     /// this predicate.
     pub fn is_chat_turn(self) -> bool {
-        !matches!(
-            self,
-            Self::Compact | Self::CronNotification | Self::SuperAgentDelivery
-        )
+        !matches!(self, Self::Compact | Self::CronNotification)
     }
 
     /// A human can see and answer asks raised by this turn.
@@ -65,11 +61,7 @@ impl TurnInputKind {
             | Self::Resume
             | Self::AskSettlement
             | Self::IssueRun => true,
-            Self::Cron
-            | Self::CronNotification
-            | Self::Spawned
-            | Self::SuperAgentRun
-            | Self::SuperAgentDelivery => false,
+            Self::Cron | Self::CronNotification | Self::Spawned | Self::SuperAgentRun => false,
         }
     }
 
@@ -118,13 +110,6 @@ pub struct ResumeInput {
 pub struct Verification {
     pub question_id: AttemptId,
     pub answer: WorkInputAssigned,
-}
-
-/// Delivery traces identify the committed request without copying its contents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SuperAgentDeliveryInput {
-    pub source_event_id: EventId,
 }
 
 /// Complete frozen claim. Only references travel with the Turn input.
@@ -186,7 +171,6 @@ pub enum TurnInput {
     /// which — the reconcile path has no other way to tell them apart.
     IssueRun(IssueRunInput),
     SuperAgentRun(Box<SuperAgentRunInput>),
-    SuperAgentDelivery(SuperAgentDeliveryInput),
     /// Continuation of `resumed_turn_id`, the turn that parked on asks,
     /// after they were answered with no live actor to receive the answers.
     /// Which asks it applied is the ledger's to say (every unapplied ask of
@@ -208,7 +192,6 @@ impl TurnInput {
             TurnInput::SubagentNotification(_) => TurnInputKind::SubagentNotification,
             TurnInput::IssueRun(_) => TurnInputKind::IssueRun,
             TurnInput::SuperAgentRun(_) => TurnInputKind::SuperAgentRun,
-            TurnInput::SuperAgentDelivery(_) => TurnInputKind::SuperAgentDelivery,
             TurnInput::Resume(_) => TurnInputKind::Resume,
             TurnInput::AskSettlement => TurnInputKind::AskSettlement,
         }
@@ -286,7 +269,6 @@ mod tests {
             (Compact, true, false, false),
             (IssueRun, true, false, true),
             (SuperAgentRun, false, false, true),
-            (SuperAgentDelivery, false, false, false),
             (Cron, false, false, true),
             (CronNotification, false, false, false),
             (Spawned, false, false, true),
@@ -318,9 +300,6 @@ mod tests {
                 action_payload: serde_json::json!({"cron_job_id": "c1", "kind": "nested"}),
             }),
             TurnInput::CronNotification(ContentInput { content: vec![] }),
-            TurnInput::SuperAgentDelivery(SuperAgentDeliveryInput {
-                source_event_id: EventId::new(),
-            }),
             TurnInput::Compact,
             TurnInput::Spawned(SpawnedInput {
                 initial_prompt: vec![ContentBlock::Text("task".into())],

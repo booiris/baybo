@@ -62,9 +62,9 @@ Startup recovery reads the original request from `TurnLifecycle` directly.
 ### SuperAgentSession visibility
 
 Administrative session summaries classify a SuperAgentSession root as `super_agent_session`.
-A `super_agent_delivery` input contains a source event ID and supplies
-no generated title. The owner-facing [history API](../sync-protocol.md#read-only-superagentsession)
-resolves Work and question references from durable evidence.
+The owner-facing [history API](../sync-protocol.md#read-only-superagentsession)
+resolves each message's source event, Work and question references directly
+from the transcript and event log.
 
 ### Trace trees assemble from batched reads
 

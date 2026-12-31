@@ -212,9 +212,10 @@ operations and resources. Normal approval and sandbox rules still apply.
 - [Human asks](modules/human-ask.md) keep the original request, resolution and
   application state. Replaying an answer cannot authorize another tool call.
   [Cost](modules/cost.md) keeps the spend records and synchronous budget check.
-- [Super Agent](todo/super-agent.md), the first planned consumer,
-  keeps an active attempt on the work item, derives prior attempts from events
-  and Turns, and uses an independent reader for SuperAgentSession delivery.
+- [Super Agent](todo/super-agent.md) keeps the active attempt on the work item
+  and derives prior attempts from events and Turns.
+  The [SuperAgentSession inbox](modules/super-agent.md#superagentsession-inbox)
+  sends committed inputs and Work notifications to the Actor for direct append.
 
 ## Observability
 

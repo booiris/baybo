@@ -531,7 +531,6 @@ fn memory_recall_query(input: &TurnInput) -> Option<Vec<ContentBlock>> {
         // answer to an ask, not a fresh user instruction.
         TurnInput::Compact
         | TurnInput::SuperAgentRun(_)
-        | TurnInput::SuperAgentDelivery(_)
         | TurnInput::Spawned(_)
         | TurnInput::SubagentNotification(_)
         | TurnInput::CronNotification(_)

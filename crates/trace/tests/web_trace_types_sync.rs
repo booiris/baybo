@@ -307,7 +307,6 @@ fn web_trace_types_cover_the_turn_input_kinds() {
         TurnInputKind::SubagentNotification,
         TurnInputKind::IssueRun,
         TurnInputKind::SuperAgentRun,
-        TurnInputKind::SuperAgentDelivery,
         TurnInputKind::Resume,
         TurnInputKind::AskSettlement,
     ];
@@ -322,7 +321,6 @@ fn web_trace_types_cover_the_turn_input_kinds() {
             | TurnInputKind::SubagentNotification
             | TurnInputKind::IssueRun
             | TurnInputKind::SuperAgentRun
-            | TurnInputKind::SuperAgentDelivery
             | TurnInputKind::Resume
             | TurnInputKind::AskSettlement => {}
         }
@@ -370,8 +368,8 @@ fn web_trace_types_cover_the_turn_input_kinds() {
         .collect();
     assert_eq!(
         non_chat.len(),
-        3,
-        "expected compact, cron_notification and super_agent_delivery, got {non_chat:?}"
+        2,
+        "expected exactly compact + cron_notification to be non-chat, got {non_chat:?}"
     );
     for w in non_chat {
         assert!(

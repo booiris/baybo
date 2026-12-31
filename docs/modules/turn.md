@@ -55,9 +55,10 @@ Duplicate delivery still loads the full row to check the original input.
 
 These are two different things, and the docs use the two names deliberately:
 
-- A **Turn** is the row in `turns`. Every externally-triggered unit of work a
-  session performs opens one, including `/compact`, cron-result delivery
-  and SuperAgentSession append attempts. If it has a state machine and a trace subtree, it is a Turn.
+- A **Turn** is an execution with a row in `turns`, a state machine and a
+  trace subtree. This includes `/compact` and cron-result delivery.
+  The [SuperAgentSession Actor](agent.md#superagentsession-actor) appends
+  committed inputs and Work notifications directly to its transcript.
 - A **chat turn** is the subset that drives the `TurnState` projection and
   determines which replies `/stop` can interrupt. Full turns and lightweight
   queries both use `TurnInputKind::is_chat_turn()` for that decision.
@@ -75,18 +76,17 @@ Chat classification, transcript writes and push eligibility are independent.
 | `Compact`              | no                         | no                                  | no          |
 | `AskSettlement`        | yes                        | no                                  | no          |
 | `SuperAgentRun`        | yes                        | private validated answer or question | no          |
-| `SuperAgentDelivery`   | no                         | owner echo or assistant notice       | new assistant ordinal only |
 | `IssueRun`             | yes                        | yes                                 | no (issue runs report on their card) |
 
-A cron notification carries a reply produced earlier. A SuperAgentSession delivery
-carries a committed input or a notice from Work settlement. Neither runs
-inference. Both can trigger push after an assistant append. A spawned
-Turn can run inference and never pushes directly.
+A cron notification carries a reply produced earlier and can trigger push
+after an assistant append. A spawned Turn can run inference and never pushes
+directly. SuperAgentSession pushes use the [committed assistant ordinal](gateway.md#read-only-superagentsession)
+independently of the Turn lifecycle bus.
 
 `Turn::is_chat_turn` delegates to `TurnInputKind::is_chat_turn`.
 The Web mirror in `app/web/src/types/trace.ts` uses the same classification.
 The trace tree labels every Turn in storage order, including maintenance
-and delivery. `crates/trace/tests/web_trace_types_sync.rs` checks the
+and cron notifications. `crates/trace/tests/web_trace_types_sync.rs` checks the
 wire kinds and non-chat set.
 
 ### State machine
@@ -127,12 +127,12 @@ A turn is described along two independent axes, each with one source of truth â€
 ```rust
 // input kind â€” what payload fed the turn; a projection of TurnInput.
 // The wire tag of TurnInput lives in `turns.kind`.
-pub enum TurnInputKind { UserChat, Cron, CronNotification, Compact, Spawned, SubagentNotification, IssueRun, SuperAgentRun, SuperAgentDelivery, Resume, AskSettlement }
+pub enum TurnInputKind { UserChat, Cron, CronNotification, Compact, Spawned, SubagentNotification, IssueRun, SuperAgentRun, Resume, AskSettlement }
 ```
 
 - **Input kind** comes from `Turn::input_kind()`. The payload variants
   correspond one-to-one with `TurnInputKind`. The non-chat kinds are
-  `Compact`, `CronNotification` and `SuperAgentDelivery`. A
+  `Compact` and `CronNotification`. A
   `Resume(ResumeInput { resumed_turn_id })` continues a Turn whose asks
   were answered after its Actor exited. The payload links the original
   Turn. `AskSettlement` applies outstanding ask results before the
@@ -150,7 +150,6 @@ Three predicates live on `TurnInputKind`, each the one home for its question:
 | `AskSettlement`        | yes            | yes           | no               |
 | `SubagentNotification` | yes            | yes           | no               |
 | `SuperAgentRun`        | yes            | no            | no               |
-| `SuperAgentDelivery`   | no             | no            | no               |
 | `IssueRun`             | yes            | yes           | no               |
 | `Compact`              | no             | yes           | no               |
 | `Cron`                 | yes            | no            | no               |
@@ -218,20 +217,6 @@ details, spawned child prompts and final results remain available for
 inspection. The scoped Worker resolves the deliverable for SuperAgentSession.
 `retain_execution` keeps the parent registration
 live until the last owned actor or Job has finished cleanup.
-
-### SuperAgentSession delivery
-
-`SuperAgentDeliveryInput` carries the source event ID of one committed
-request. The stored kind is `super_agent_delivery` and the origin is
-`super_agent_session`. A new assistant row completes with a Message output
-containing its ordinal and no body. Echoes and duplicate appends use
-structured ordinal metadata, so the push bus sees no reply. A suppression
-that wins the final recheck also completes without a reply.
-
-A delivery Turn traces one append attempt. Redelivery finds the original
-message by its source event ID. A failed attempt may leave a failed Turn.
-Recovery uses the [subscription](super-agent.md#ordered-superagentsession-delivery)
-and persisted messages, independently of Turn completion.
 
 ### Conditional writes and notifications
 

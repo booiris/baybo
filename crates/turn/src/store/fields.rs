@@ -21,7 +21,6 @@ impl TurnInput {
             Self::Cron(input) => encode(input),
             Self::Spawned(input) => encode(input),
             Self::IssueRun(input) => encode(input),
-            Self::SuperAgentDelivery(input) => encode(input),
             Self::SuperAgentRun(input) => encode(input),
             Self::Resume(input) => encode(input),
             Self::Compact | Self::AskSettlement => Ok(EMPTY.into()),
@@ -38,7 +37,6 @@ impl TurnInput {
                 decode_object(json).map(Self::SubagentNotification)
             }
             TurnInputKind::IssueRun => decode_object(json).map(Self::IssueRun),
-            TurnInputKind::SuperAgentDelivery => decode_object(json).map(Self::SuperAgentDelivery),
             TurnInputKind::SuperAgentRun => decode_object(json).map(Self::SuperAgentRun),
             TurnInputKind::Resume => decode_object(json).map(Self::Resume),
             TurnInputKind::Compact => decode_object(json).map(|Empty {}| Self::Compact),

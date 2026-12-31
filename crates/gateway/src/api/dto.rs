@@ -613,7 +613,6 @@ pub enum TurnInputKind {
     SubagentNotification,
     IssueRun,
     SuperAgentRun,
-    SuperAgentDelivery,
     Resume,
     AskSettlement,
 }
@@ -629,7 +628,6 @@ impl From<baybo_turn::TurnInputKind> for TurnInputKind {
             baybo_turn::TurnInputKind::SubagentNotification => Self::SubagentNotification,
             baybo_turn::TurnInputKind::IssueRun => Self::IssueRun,
             baybo_turn::TurnInputKind::SuperAgentRun => Self::SuperAgentRun,
-            baybo_turn::TurnInputKind::SuperAgentDelivery => Self::SuperAgentDelivery,
             baybo_turn::TurnInputKind::Resume => Self::Resume,
             baybo_turn::TurnInputKind::AskSettlement => Self::AskSettlement,
         }

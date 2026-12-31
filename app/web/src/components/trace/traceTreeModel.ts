@@ -51,7 +51,6 @@ export interface TurnLabel {
  */
 const TURN_KIND_LABEL: Partial<Record<TurnInputKind, string>> = {
   compact: 'Compaction',
-  super_agent_delivery: 'SuperAgentSession delivery',
   super_agent_run: 'Worker run',
   cron_notification: 'Cron delivery',
   subagent_notification: 'Background results',

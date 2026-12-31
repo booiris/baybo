@@ -220,10 +220,7 @@ impl ExecutionContext {
         ensure!(
             self.owns_actor(session)
                 && !session.trigger.is_super_agent_session()
-                && !matches!(
-                    input,
-                    TurnInput::SuperAgentRun(_) | TurnInput::SuperAgentDelivery(_)
-                )
+                && !matches!(input, TurnInput::SuperAgentRun(_))
                 && (self.work.is_none() || matches!(input, TurnInput::Spawned(_))),
             "turn requires a matching execution scope"
         );

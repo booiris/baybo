@@ -1,16 +1,15 @@
-//! File-backed local delivery. The test-only echo producer stands in for intake.
+//! File-backed session writes with a test producer for the intake acceptance fact.
 use super::*;
 use baybo_agent::actor::super_agent_session::{
     SUPER_AGENT_SESSION_CONSUMER, SUPER_AGENT_SESSION_SUBSCRIPTION_VERSION,
-    SuperAgentSessionDelivery, SuperAgentSessionDeliveryConfig, SuperAgentSessionEcho,
-    SuperAgentSessionEchoReader,
+    SuperAgentSessionConfig, SuperAgentSessionInbox, SuperAgentSessionInput,
+    SuperAgentSessionInputReader,
 };
 use baybo_channels::{Channel, ChannelKind};
 use baybo_model::event_log::{EventPosition, EventRef, EventSubject};
 use baybo_model::{ChannelType, Role};
 use baybo_store::event_log::{Event, EventSubscription, LoggedEvent};
 use baybo_store::work::{NotificationRequested, NotificationSuppressed, SuppressionReason};
-use baybo_turn::{TurnInput, TurnPhase};
 use rusqlite::Connection;
 
 const CLIENT: &str = "client-7";
@@ -18,22 +17,22 @@ const ECHO: &str = "/stop is literal owner text";
 const LIMIT: usize = 64;
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
-struct EchoRequest {
-    receipt: EventId,
+struct InputAccepted {
+    client_event_id: String,
 }
 
-impl Event for EchoRequest {
+impl Event for InputAccepted {
     const PRODUCER: &'static str = "test-intake";
-    const KIND: &'static str = "EchoRequest";
+    const KIND: &'static str = "InputAccepted";
     const VERSION: u32 = 1;
 
     fn subject(&self) -> EventSubject {
-        EventSubject::new("receipt", self.receipt)
+        EventSubject::new("input", &self.client_event_id)
     }
 }
 
-fn test_echo() -> SuperAgentSessionEcho {
-    SuperAgentSessionEcho {
+fn test_input() -> SuperAgentSessionInput {
+    SuperAgentSessionInput {
         owner: OWNER.into(),
         session_id: super_agent_session_id(),
         client_event_id: CLIENT.into(),
@@ -54,7 +53,7 @@ struct Runtime {
     db: Fixture,
     supervisor: AgentSupervisor,
     worker: Arc<Worker>,
-    delivery: SuperAgentSessionDelivery<EchoRequest>,
+    inbox: SuperAgentSessionInbox<InputAccepted>,
 }
 
 impl Runtime {
@@ -62,22 +61,26 @@ impl Runtime {
         Self::open_with(path, |_| {}).await
     }
 
-    async fn open_with(
-        path: &Path,
-        setup: impl FnOnce(&mut SuperAgentSessionDeliveryConfig),
-    ) -> Self {
+    async fn open_with(path: &Path, setup: impl FnOnce(&mut SuperAgentSessionConfig)) -> Self {
         Self::open_with_reader(
             path,
             setup,
-            Arc::new(|_, _| Box::pin(async { Ok(test_echo()) })),
+            Arc::new(|_, input| {
+                Box::pin(async move {
+                    Ok(SuperAgentSessionInput {
+                        client_event_id: input.client_event_id,
+                        ..test_input()
+                    })
+                })
+            }),
         )
         .await
     }
 
     async fn open_with_reader(
         path: &Path,
-        setup: impl FnOnce(&mut SuperAgentSessionDeliveryConfig),
-        read_echo: SuperAgentSessionEchoReader<EchoRequest>,
+        setup: impl FnOnce(&mut SuperAgentSessionConfig),
+        read_input: SuperAgentSessionInputReader<InputAccepted>,
     ) -> Self {
         let db = Fixture::open(path).await;
         db.policy.write().agent.channel = ChannelType::owner();
@@ -86,7 +89,7 @@ impl Runtime {
             |_| {},
         );
         let worker = Arc::new(Worker::from_config(config));
-        let mut config = SuperAgentSessionDeliveryConfig {
+        let mut config = SuperAgentSessionConfig {
             session_id: super_agent_session_id(),
             worker: worker.clone(),
             supervisor: supervisor.clone(),
@@ -98,13 +101,13 @@ impl Runtime {
             )),
         };
         setup(&mut config);
-        let delivery =
-            SuperAgentSessionDelivery::subscribe(&db.store.events, config, read_echo).unwrap();
+        let inbox =
+            SuperAgentSessionInbox::subscribe(&db.store.events, config, read_input).unwrap();
         Self {
             db,
             supervisor,
             worker,
-            delivery,
+            inbox,
         }
     }
 
@@ -116,16 +119,18 @@ impl Runtime {
         )
     }
 
-    async fn echo(&self, scope: &str, receipt: EventId) -> EventRef {
+    async fn accept(&self, scope: &str, client_event_id: &str) -> EventRef {
         self.db
             .store
             .events
             .publish_for_test(EventFact {
                 scope: EventScope(scope.into()),
-                dedup_key: receipt.to_string(),
+                dedup_key: client_event_id.into(),
                 cause: None,
                 occurred_at: Utc::now(),
-                event: EchoRequest { receipt },
+                event: InputAccepted {
+                    client_event_id: client_event_id.into(),
+                },
             })
             .await
             .unwrap()
@@ -161,8 +166,8 @@ impl Runtime {
             .unwrap()
     }
 
-    async fn deliver(&self) {
-        self.delivery.process_page(LIMIT).await.unwrap();
+    async fn process(&self) {
+        self.inbox.process_page(LIMIT).await.unwrap();
         assert!(
             self.reader()
                 .pending(LIMIT)
@@ -175,13 +180,12 @@ impl Runtime {
 }
 
 #[tokio::test]
-async fn echo_precedes_fast_result_even_with_competing_readers_and_scope_gaps() {
+async fn accepted_input_precedes_fast_result_without_creating_a_session_turn() {
     let dir = tempdir().unwrap();
     let rt = Runtime::open(&dir.path().join("db")).await;
-    let receipt = rt.db.source().await;
-    rt.echo("other", EventId::new()).await;
-    let echo = rt.echo(OWNER, receipt).await;
-    let request = rt.db.claim_from(receipt).await;
+    rt.accept("other", CLIENT).await;
+    let input = rt.accept(OWNER, CLIENT).await;
+    let request = rt.db.claim_from(input.id).await;
     assert_eq!(rt.settle(&request, ready()).await, Decision::Completed);
     let log = rt.replay().await;
     let result = log.last().unwrap();
@@ -195,10 +199,9 @@ async fn echo_precedes_fast_result_even_with_competing_readers_and_scope_gaps() 
     );
 
     let mut events = rt.db.turns.subscribe_lifecycle_events();
-    let (a, b) = tokio::join!(
-        rt.delivery.process_page(LIMIT),
-        rt.delivery.process_page(LIMIT)
-    );
+    let (id, mut replies) = rt.inbox.subscribe_replies();
+    assert_eq!(id, &super_agent_session_id());
+    let (a, b) = tokio::join!(rt.inbox.process_page(LIMIT), rt.inbox.process_page(LIMIT));
     assert_eq!(a.unwrap() + b.unwrap(), log.len());
     assert_eq!(
         rt.reader().pending(1).await.unwrap().checkpoint,
@@ -234,7 +237,7 @@ async fn echo_precedes_fast_result_even_with_competing_readers_and_scope_gaps() 
         .unwrap();
     assert_eq!(
         (links[0].ordinal, links[0].source, links[0].work),
-        (0, echo.id, None)
+        (0, input.id, None)
     );
     assert_eq!(
         (links[1].ordinal, links[1].source, links[1].work),
@@ -248,17 +251,12 @@ async fn echo_precedes_fast_result_even_with_competing_readers_and_scope_gaps() 
             .unwrap(),
         Some(0)
     );
-    let mut completions = vec![];
-    while let Ok(event) = events.try_recv() {
-        assert_eq!(event.kind, TurnInputKind::SuperAgentDelivery);
-        if let TurnPhase::Completed { reply_ordinal } = event.phase {
-            completions.push(reply_ordinal);
-        }
-    }
-    assert_eq!(completions, [None, Some(1)]);
+    assert!(events.try_recv().is_err());
+    assert_eq!(replies.try_recv().unwrap(), 1);
+    assert!(replies.try_recv().is_err());
     println!(
-        "client={CLIENT} test_receipt={receipt} echo={} work={} attempt={} turn={} notice={} ordinals={},{}",
-        echo.id,
+        "client={CLIENT} receipt={} work={} attempt={} turn={} notice={} ordinals={},{}",
+        input.id,
         request.work_id,
         request.attempt.attempt_id,
         request.attempt.turn_id,
@@ -272,14 +270,62 @@ async fn echo_precedes_fast_result_even_with_competing_readers_and_scope_gaps() 
         .list_by_session(&super_agent_session_id(), None)
         .await
         .unwrap();
-    assert_eq!(turns.len(), 2);
-    for turn in turns {
-        assert_eq!(turn.origin, baybo_model::TriggerKind::SuperAgentSession);
-        assert!(matches!(turn.input, TurnInput::SuperAgentDelivery(_)));
-        assert!(!turn.is_chat_turn());
-    }
+    assert!(turns.is_empty());
     assert_eq!(rt.db.stub.captured_requests().len(), 1);
     assert_eq!(rt.replay().await, log);
+    rt.supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn accepted_input_survives_restart_before_and_after_append_without_any_work() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let accepted = {
+        let rt = Runtime::open(&path).await;
+        rt.accept(OWNER, CLIENT).await
+    };
+    {
+        let rt = Runtime::open(&path).await;
+        let (_, mut replies) = rt.inbox.subscribe_replies();
+        let conn = Connection::open(&path).unwrap();
+        fail_ack(&conn, accepted.position);
+        assert!(rt.inbox.process_page(LIMIT).await.is_err());
+        assert_eq!(rt.rows().await.len(), 1);
+        assert!(replies.try_recv().is_err());
+        rt.supervisor.shutdown_all().await;
+        conn.execute_batch("DROP TRIGGER fail_ack").unwrap();
+    }
+
+    let rt = Runtime::open_with_reader(
+        &path,
+        |_| {},
+        Arc::new(|_, _| panic!("already committed input was read again")),
+    )
+    .await;
+    rt.process().await;
+    assert_eq!(
+        rt.reader().pending(1).await.unwrap().checkpoint,
+        accepted.position
+    );
+    let rows = rt.rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].platform_msg_id(), CLIENT);
+    let links = rt
+        .db
+        .sessions
+        .super_agent_session_message_links(&super_agent_session_id(), 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(links[0].source, accepted.id);
+    assert!(
+        rt.db
+            .turns
+            .list_by_session(&super_agent_session_id(), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
 }
 
@@ -289,9 +335,8 @@ async fn write_failure_blocks_later_rows_and_lost_ack_recovers_the_original_ordi
     let path = dir.path().join("db");
     let result = {
         let rt = Runtime::open(&path).await;
-        let receipt = rt.db.source().await;
-        let echo = rt.echo(OWNER, receipt).await;
-        let request = rt.db.claim_from(receipt).await;
+        let input = rt.accept(OWNER, CLIENT).await;
+        let request = rt.db.claim_from(input.id).await;
         rt.settle(&request, ready()).await;
         let result = rt.replay().await.last().unwrap().reference;
         let conn = Connection::open(&path).unwrap();
@@ -300,40 +345,32 @@ async fn write_failure_blocks_later_rows_and_lost_ack_recovers_the_original_ordi
             WHEN NEW.source_event_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'disk error'); END;"#,
         )
         .unwrap();
-        assert!(rt.delivery.process_page(LIMIT).await.is_err());
+        assert!(rt.inbox.process_page(LIMIT).await.is_err());
         assert_eq!(
             rt.reader().pending(1).await.unwrap().events[0].reference,
-            echo
+            input
         );
         assert!(rt.rows().await.is_empty());
         conn.execute_batch("DROP TRIGGER fail_write").unwrap();
         fail_ack(&conn, result.position);
-        let mut events = rt.db.turns.subscribe_lifecycle_events();
+        let (_, mut replies) = rt.inbox.subscribe_replies();
         for _ in 0..2 {
-            assert!(rt.delivery.process_page(LIMIT).await.is_err());
+            assert!(rt.inbox.process_page(LIMIT).await.is_err());
             assert_eq!(rt.rows().await.len(), 2);
             assert_eq!(
                 rt.reader().pending(1).await.unwrap().events[0].reference,
                 result
             );
         }
-        let mut pushes = vec![];
-        while let Ok(event) = events.try_recv() {
-            if let TurnPhase::Completed {
-                reply_ordinal: Some(ordinal),
-            } = event.phase
-            {
-                pushes.push(ordinal);
-            }
-        }
-        assert_eq!(pushes, [1]);
+        assert_eq!(replies.try_recv().unwrap(), 1);
+        assert!(replies.try_recv().is_err());
         rt.supervisor.shutdown_all().await;
         conn.execute_batch("DROP TRIGGER fail_ack").unwrap();
         result
     };
     let rt = Runtime::open(&path).await;
-    let mut events = rt.db.turns.subscribe_lifecycle_events();
-    rt.deliver().await;
+    let (_, mut replies) = rt.inbox.subscribe_replies();
+    rt.process().await;
     assert_eq!(rt.rows().await.len(), 2);
     assert_eq!(
         rt.db
@@ -346,7 +383,7 @@ async fn write_failure_blocks_later_rows_and_lost_ack_recovers_the_original_ordi
             .unwrap(),
         Some(1)
     );
-    assert!(events.try_recv().is_err());
+    assert!(replies.try_recv().is_err());
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
 }
@@ -362,7 +399,7 @@ async fn distinct_question_and_failure_survive_idle_reaping() {
             .await,
         Decision::WaitingUser
     );
-    rt.deliver().await;
+    rt.process().await;
     let id = super_agent_session_id();
     let delivered = rt.db.sessions.get(&id).await.unwrap().unwrap();
     assert_eq!(
@@ -399,8 +436,8 @@ async fn distinct_question_and_failure_survive_idle_reaping() {
         rt.settle(&next, json!({"outcome":"Blocked"})).await,
         Decision::Failed(Failure::Blocked)
     );
-    let mut events = rt.db.turns.subscribe_lifecycle_events();
-    rt.deliver().await;
+    let (_, mut replies) = rt.inbox.subscribe_replies();
+    rt.process().await;
     let rows = rt.rows().await;
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|m| m.role == Role::Assistant));
@@ -426,13 +463,8 @@ async fn distinct_question_and_failure_survive_idle_reaping() {
     assert_eq!(links[1].question, None);
     assert!(links.iter().all(|l| l.work == Some(req.work_id)));
     assert_ne!(links[0].source, links[1].source);
-    assert_eq!(events.try_recv().unwrap().phase, TurnPhase::Started);
-    assert_eq!(
-        events.try_recv().unwrap().phase,
-        TurnPhase::Completed {
-            reply_ordinal: Some(1)
-        }
-    );
+    assert_eq!(replies.try_recv().unwrap(), 1);
+    assert!(replies.try_recv().is_err());
     rt.supervisor.shutdown_all().await;
 }
 
@@ -469,7 +501,7 @@ async fn stale_stopped_and_revoked_notices_are_durably_suppressed() {
     let last = rt.replay().await.last().unwrap().reference;
     let conn = Connection::open(&path).unwrap();
     fail_ack(&conn, last.position);
-    assert!(rt.delivery.process_page(LIMIT).await.is_err());
+    assert!(rt.inbox.process_page(LIMIT).await.is_err());
     assert_eq!(
         rt.reader().pending(1).await.unwrap().events[0].reference,
         last
@@ -508,7 +540,7 @@ async fn stale_stopped_and_revoked_notices_are_durably_suppressed() {
 
     // Revisit the revoked request with live authority restored. No resurrection.
     let rt = Runtime::open(&path).await;
-    rt.deliver().await;
+    rt.process().await;
     assert!(rt.rows().await.is_empty());
     let log = rt.replay().await;
     let row = log
@@ -545,7 +577,7 @@ async fn missing_policy_is_retryable_and_never_accepted_as_revocation() {
     let log = rt.replay().await;
     let grant = rt.db.policy.read().clone();
     rt.db.policy.write().agent = AgentGrant::redacted();
-    assert!(rt.delivery.process_page(LIMIT).await.is_err());
+    assert!(rt.inbox.process_page(LIMIT).await.is_err());
     assert_eq!(rt.replay().await, log);
     assert_eq!(
         rt.reader().pending(1).await.unwrap().events[0],
@@ -553,7 +585,7 @@ async fn missing_policy_is_retryable_and_never_accepted_as_revocation() {
     );
     assert!(rt.rows().await.is_empty());
     *rt.db.policy.write() = grant;
-    rt.deliver().await;
+    rt.process().await;
     assert_eq!(rt.rows().await.len(), 1);
     rt.supervisor.shutdown_all().await;
 }
@@ -583,7 +615,7 @@ async fn ordinary_session_at_the_target_keeps_its_binding_and_transcript() {
         .unwrap();
     let request = rt.db.claim().await;
     rt.settle(&request, ready()).await;
-    assert!(rt.delivery.process_page(LIMIT).await.is_err());
+    assert!(rt.inbox.process_page(LIMIT).await.is_err());
     assert_eq!(
         rt.reader().pending(1).await.unwrap().events[0],
         *rt.replay().await.last().unwrap()
@@ -598,7 +630,7 @@ async fn ordinary_session_at_the_target_keeps_its_binding_and_transcript() {
 }
 
 #[tokio::test]
-async fn unknown_versions_and_corrupt_payloads_block_only_the_delivery_consumer() {
+async fn unknown_versions_and_corrupt_payloads_block_only_the_session_inbox() {
     #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
     struct BrokenNotice {
         broken: bool,
@@ -614,13 +646,13 @@ async fn unknown_versions_and_corrupt_payloads_block_only_the_delivery_consumer(
     }
 
     #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
-    struct FutureEcho {
+    struct FutureInput {
         receipt: EventId,
     }
-    impl Event for FutureEcho {
-        const PRODUCER: &'static str = EchoRequest::PRODUCER;
-        const KIND: &'static str = EchoRequest::KIND;
-        const VERSION: u32 = EchoRequest::VERSION + 1;
+    impl Event for FutureInput {
+        const PRODUCER: &'static str = InputAccepted::PRODUCER;
+        const KIND: &'static str = InputAccepted::KIND;
+        const VERSION: u32 = InputAccepted::VERSION + 1;
 
         fn subject(&self) -> EventSubject {
             EventSubject::new("receipt", self.receipt)
@@ -647,21 +679,21 @@ async fn unknown_versions_and_corrupt_payloads_block_only_the_delivery_consumer(
                     dedup_key: fact.dedup_key,
                     cause: None,
                     occurred_at: fact.occurred_at,
-                    event: FutureEcho { receipt: unrelated },
+                    event: FutureInput { receipt: unrelated },
                 })
                 .await
                 .unwrap()
         } else {
             rt.db.store.events.publish_for_test(fact).await.unwrap()
         };
-        rt.echo(OWNER, unrelated).await;
+        rt.accept(OWNER, CLIENT).await;
         let log = rt.replay().await;
         let other = rt
             .db
             .store
             .events
             .subscribe(EventScope(OWNER.into()), "different".into(), 1);
-        let error = rt.delivery.process_page(LIMIT).await.unwrap_err();
+        let error = rt.inbox.process_page(LIMIT).await.unwrap_err();
         assert!(format!("{error:#}").contains(&format!("position {}", bad.position.0)));
         let page = rt.reader().pending(LIMIT).await.unwrap();
         assert_eq!(page.checkpoint, log[0].reference.position);
@@ -673,7 +705,7 @@ async fn unknown_versions_and_corrupt_payloads_block_only_the_delivery_consumer(
 }
 
 #[tokio::test]
-async fn a_delivery_misrouted_to_a_chat_actor_stays_pending_without_reading_input() {
+async fn an_event_misrouted_to_a_chat_actor_stays_pending_without_reading_input() {
     let dir = tempdir().unwrap();
     let read = Arc::new(AtomicBool::new(false));
     let observed = read.clone();
@@ -688,19 +720,19 @@ async fn a_delivery_misrouted_to_a_chat_actor_stays_pending_without_reading_inpu
         },
         Arc::new(move |_, _| {
             observed.store(true, Ordering::SeqCst);
-            Box::pin(async { Ok(test_echo()) })
+            Box::pin(async { Ok(test_input()) })
         }),
     )
     .await;
-    let echo = rt.echo(OWNER, rt.db.source().await).await;
-    let result = tokio::time::timeout(WAIT, rt.delivery.process_page(LIMIT))
+    let input = rt.accept(OWNER, CLIENT).await;
+    let result = tokio::time::timeout(WAIT, rt.inbox.process_page(LIMIT))
         .await
         .unwrap();
     assert!(result.is_err());
     assert!(!read.load(Ordering::SeqCst));
     assert_eq!(
         rt.reader().pending(1).await.unwrap().events[0].reference,
-        echo
+        input
     );
     assert!(rt.rows().await.is_empty());
     assert!(rt.db.stub.captured_requests().is_empty());
@@ -716,21 +748,21 @@ async fn mailbox_acceptance_without_a_write_cannot_move_the_checkpoint() {
         config.spawn = Arc::new(move |_, _, _, _, _| tx.clone());
     })
     .await;
-    let echo = rt.echo(OWNER, rt.db.source().await).await;
+    let input = rt.accept(OWNER, CLIENT).await;
     let close = async {
         let request = mailbox.recv().await.unwrap();
         assert!(matches!(
             request,
-            baybo_agent::actor::AgentMessage::SuperAgentSessionDelivery(_)
+            baybo_agent::actor::AgentMessage::SuperAgentSession(_)
         ));
         assert_eq!(
             rt.reader().pending(1).await.unwrap().events[0].reference,
-            echo
+            input
         );
         drop(request);
     };
     let (result, ()) = tokio::time::timeout(WAIT, async {
-        tokio::join!(rt.delivery.process_page(LIMIT), close)
+        tokio::join!(rt.inbox.process_page(LIMIT), close)
     })
     .await
     .unwrap();
@@ -738,12 +770,12 @@ async fn mailbox_acceptance_without_a_write_cannot_move_the_checkpoint() {
     assert!(rt.rows().await.is_empty());
     assert_eq!(
         rt.reader().pending(1).await.unwrap().events[0].reference,
-        echo
+        input
     );
     drop(rt);
 
     let rt = Runtime::open(&path).await;
-    rt.deliver().await;
+    rt.process().await;
     assert_eq!(rt.rows().await.len(), 1);
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
@@ -759,7 +791,7 @@ async fn a_different_super_agent_session_never_consumes_another_destinations_req
     let req = rt.db.claim().await;
     rt.settle(&req, ready()).await;
     let log = rt.replay().await;
-    assert!(rt.delivery.process_page(LIMIT).await.is_err());
+    assert!(rt.inbox.process_page(LIMIT).await.is_err());
     assert_eq!(
         rt.reader().pending(1).await.unwrap().events[0],
         *log.last().unwrap()
@@ -781,11 +813,11 @@ async fn live_scan_recovers_without_a_wakeup_and_can_pause_without_inference() {
     use tokio_util::sync::CancellationToken;
     let dir = tempdir().unwrap();
     let rt = Runtime::open(&dir.path().join("db")).await;
-    let echo = rt.echo(OWNER, rt.db.source().await).await;
+    let input = rt.accept(OWNER, CLIENT).await;
     let wake = tokio::sync::Notify::new();
     let shutdown = CancellationToken::new();
     let observe = async {
-        while rt.reader().pending(1).await.unwrap().checkpoint != echo.position {
+        while rt.reader().pending(1).await.unwrap().checkpoint != input.position {
             tokio::task::yield_now().await;
         }
         let second = rt.db.source().await;
@@ -794,10 +826,10 @@ async fn live_scan_recovers_without_a_wakeup_and_can_pause_without_inference() {
             tokio::task::yield_now().await;
         }
         shutdown.cancel();
-        rt.echo(OWNER, second).await
+        rt.accept(OWNER, &second.to_string()).await
     };
     let (_, pending) = tokio::time::timeout(WAIT, async {
-        tokio::join!(rt.delivery.run(&wake, WAIT, shutdown.clone()), observe)
+        tokio::join!(rt.inbox.run(&wake, WAIT, shutdown.clone()), observe)
     })
     .await
     .unwrap();
@@ -811,7 +843,7 @@ async fn live_scan_recovers_without_a_wakeup_and_can_pause_without_inference() {
 }
 
 #[tokio::test]
-async fn unreadable_and_misbound_echoes_block_until_verified_then_retry_without_material() {
+async fn unreadable_and_misbound_inputs_block_until_verified_then_retry_without_material() {
     use std::sync::atomic::AtomicUsize;
 
     let dir = tempdir().unwrap();
@@ -824,45 +856,44 @@ async fn unreadable_and_misbound_echoes_block_until_verified_then_retry_without_
         Arc::new(move |_, _| {
             let index = count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
-                let mut echo = test_echo();
+                let mut input = test_input();
                 match index {
                     0 => anyhow::bail!("material store temporarily unavailable"),
-                    1 => echo.owner = "other".into(),
-                    2 => echo.session_id = SessionId::from("other-session"),
-                    3 => echo.client_event_id.clear(),
+                    1 => input.owner = "other".into(),
+                    2 => input.session_id = SessionId::from("other-session"),
+                    3 => input.client_event_id.clear(),
                     4 => {}
                     _ => panic!("material reread after commit"),
                 }
-                Ok(echo)
+                Ok(input)
             })
         }),
     )
     .await;
-    let echo = rt.echo(OWNER, rt.db.source().await).await;
+    let input = rt.accept(OWNER, CLIENT).await;
     for _ in 0..4 {
-        assert!(rt.delivery.process_page(LIMIT).await.is_err());
+        assert!(rt.inbox.process_page(LIMIT).await.is_err());
         assert_eq!(
             rt.reader().pending(1).await.unwrap().events[0].reference,
-            echo
+            input
         );
         assert!(rt.rows().await.is_empty());
     }
     let conn = Connection::open(&path).unwrap();
-    fail_ack(&conn, echo.position);
-    assert!(rt.delivery.process_page(LIMIT).await.is_err());
+    fail_ack(&conn, input.position);
+    assert!(rt.inbox.process_page(LIMIT).await.is_err());
     assert_eq!(rt.rows().await.len(), 1);
     conn.execute_batch("DROP TRIGGER fail_ack").unwrap();
-    rt.deliver().await;
+    rt.process().await;
     assert_eq!(reads.load(Ordering::SeqCst), 5);
     assert_eq!(rt.rows().await.len(), 1);
-    assert_eq!(
+    assert!(
         rt.db
             .turns
             .list_by_session(&super_agent_session_id(), None)
             .await
             .unwrap()
-            .len(),
-        1
+            .is_empty()
     );
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
@@ -879,7 +910,7 @@ async fn only_the_winning_draft_reaches_the_super_agent_session_after_later_inpu
         .await
         .unwrap();
     assert_eq!(rt.settle(&first, ready()).await, Decision::Queued);
-    rt.deliver().await;
+    rt.process().await;
     assert!(rt.rows().await.is_empty());
     assert!(rt.supervisor.is_empty());
     let grant = rt.db.policy.read().clone();
@@ -897,7 +928,7 @@ async fn only_the_winning_draft_reaches_the_super_agent_session_after_later_inpu
             .await,
         Decision::Completed
     );
-    rt.deliver().await;
+    rt.process().await;
     assert_eq!(
         rt.rows().await,
         [ChatMessage::assistant(vec![ContentBlock::Text(
@@ -909,7 +940,7 @@ async fn only_the_winning_draft_reaches_the_super_agent_session_after_later_inpu
 }
 
 #[tokio::test]
-async fn pausing_an_unfinished_echo_releases_the_actor_for_the_next_scan() {
+async fn pausing_an_unfinished_input_releases_the_actor_for_the_next_scan() {
     use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
     let dir = tempdir().unwrap();
@@ -927,25 +958,25 @@ async fn pausing_an_unfinished_echo_releases_the_actor_for_the_next_scan() {
                     reading.notify_one();
                     std::future::pending::<()>().await;
                 }
-                Ok(test_echo())
+                Ok(test_input())
             })
         }),
     )
     .await;
-    let echo = rt.echo(OWNER, rt.db.source().await).await;
+    let input = rt.accept(OWNER, CLIENT).await;
     let wake = Notify::new();
     let shutdown = CancellationToken::new();
     tokio::time::timeout(WAIT, async {
-        tokio::join!(rt.delivery.run(&wake, WAIT, shutdown.clone()), async {
+        tokio::join!(rt.inbox.run(&wake, WAIT, shutdown.clone()), async {
             started.notified().await;
             shutdown.cancel();
         });
         assert_eq!(
             rt.reader().pending(1).await.unwrap().events[0].reference,
-            echo
+            input
         );
         assert!(rt.rows().await.is_empty());
-        rt.deliver().await;
+        rt.process().await;
     })
     .await
     .unwrap();

@@ -133,7 +133,7 @@ impl SessionMessageAppendOutcome {
     }
 }
 
-/// Trusted delivery evidence. The store checks the binding and current
+/// Evidence for a committed owner input or Work notification. The store checks the binding and current
 /// Work version inside the transaction that claims the source event.
 #[derive(Clone)]
 pub struct SuperAgentSessionAppend {
@@ -146,7 +146,7 @@ pub struct SuperAgentSessionAppend {
 #[derive(Clone)]
 pub enum SuperAgentSessionIntent {
     Notification(crate::work::NotificationRequested),
-    Echo {
+    Input {
         producer: &'static str,
         kind: &'static str,
         version: u32,

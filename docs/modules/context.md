@@ -139,8 +139,9 @@ return results before the next inference in the current Turn.
 It shares the in-memory mirror operation with `append_idempotent`. Only
 `Inserted` extends the active window and its ordinal list. A duplicate
 returns the stored ordinal. Hydration after reaping reads durable rows.
-SuperAgentSession delivery needs no system prompt, model budget, memory writes or
-compaction.
+Appending an accepted input or Work notice leaves the system prompt, model
+budget, memory and compaction untouched. The first visible message gets
+ordinal zero.
 
 ### The system prompt's lifecycle
 

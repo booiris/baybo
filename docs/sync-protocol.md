@@ -633,7 +633,7 @@ rows also include a `super_agent_session` object.
 
 | Field | How to use it |
 | --- | --- |
-| `source_event_id` | Identify the original echo or notification request. |
+| `source_event_id` | Identify the accepted input (its receipt ID) or the Work notification request. |
 | `work_id` | Open the Work for a notification. For echoes, resolve all assigned Work IDs through the intake receipt. |
 | `question_id` | Identify the original question even after it has been answered. Check the current Work before answering with both IDs. |
 
@@ -646,4 +646,4 @@ API. A durable receipt can precede the echo. Retry an uncertain intake
 request there with the same key and content. Disable Chat outbox sends,
 slash commands, model changes, direct Chat binding and Chat controls for
 SuperAgentSession. The server rejects them even on a subscribed socket. Neither a push
-nor a successful history read advances the server's delivery checkpoint.
+nor a successful history read advances the server's inbox checkpoint.

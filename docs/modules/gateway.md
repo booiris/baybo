@@ -209,15 +209,17 @@ writability before deduplication, optimistic echo or forwarding, including
 each row of a batch. See [SuperAgentSession sync](../sync-protocol.md#read-only-superagentsession)
 for receipt matching and recovery.
 
-`PushDispatcher::with_super_agent_session_push` binds the server-selected SuperAgentSession ID and
-a live quiet-hours watch receiver. Only a new assistant ordinal on a
-completed delivery can wake a device. The dispatcher reads the exact
-assistant row and checks the owner. During quiet hours the push task
-retains the newest wake-up for that SuperAgentSession in memory while continuing to
-handle other sessions. A closed policy channel disables SuperAgentSession pushes.
-Wake-ups are best effort across shutdown. History stays durable.
+`SuperAgentSessionPush::subscribe(&inbox, quiet_hours)` binds the session ID,
+new assistant ordinals and the live quiet-hours policy. Pass this subscription
+to `push::spawn` before starting the inbox. After a successful append the
+Actor publishes the ordinal directly. The dispatcher checks the stored
+owner binding and reads the exact assistant row. User inputs, duplicates
+and suppressed notifications produce no wake-up. During quiet hours only
+the newest wake-up is retained. Losing the policy disables this source
+while ordinary Turn and ask pushes continue. Push is best effort. History
+stays durable across lag or shutdown.
 
-The [service assembly](super-agent.md#ordered-superagentsession-delivery) still requires
+The [service assembly](super-agent.md#superagentsession-inbox) still requires
 the intake and scheduler branches. Gateway startup on this baseline does
 not launch a consumer or register an intake route.
 

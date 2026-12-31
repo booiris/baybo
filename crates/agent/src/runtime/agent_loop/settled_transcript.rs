@@ -20,8 +20,8 @@ pub(crate) struct SettledTranscript<'a> {
 }
 
 impl AgentLoop {
-    /// SuperAgentSession has no prompt, asks or inference. Its first ordinal belongs to
-    /// the first visible delivery, including after a failed append.
+    /// Keep the first visible ordinal for the committed input or Work notice.
+    /// Seeding a system prompt here would insert an unrelated row before it.
     pub(crate) async fn append_super_agent_session(
         &mut self,
         id: &baybo_model::SessionId,
