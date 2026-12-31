@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use baybo_model::{
     AgentProfileId, ChannelType, ChatMessage, ControlEvent, ControlEventKind, FolderId,
-    LineageKind, LlmEntryName, Session, SessionId, TriggerKind,
+    LineageKind, LlmEntryName, Session, SessionId,
 };
 use chrono::{DateTime, Utc};
 
@@ -553,12 +553,11 @@ pub trait SessionStore: Send + Sync {
         session_ids: &[SessionId],
     ) -> Result<Vec<(SessionId, Option<String>)>>;
 
-    /// Batch scope checks need the persisted trigger even on a shared channel.
-    /// Unknown IDs yield no entry. Read flat columns only.
-    async fn session_routes(
-        &self,
-        session_ids: &[SessionId],
-    ) -> Result<Vec<(SessionId, ChannelType, TriggerKind)>>;
+    /// Channel tag of each requested session (flat column, no blob
+    /// decode). Sessions without a row yield no entry. Powers batch
+    /// scope checks without a per-id session load.
+    async fn session_channels(&self, session_ids: &[SessionId])
+    -> Result<Vec<(SessionId, String)>>;
 
     /// Bump `last_active` in one targeted write without loading the session.
     /// Returns `false` when the session id is unknown.

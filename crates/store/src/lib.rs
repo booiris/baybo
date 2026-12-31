@@ -18,7 +18,6 @@ pub mod cron;
 pub mod deck;
 pub mod device;
 pub mod error;
-pub mod event_log;
 pub mod human_ask;
 pub mod message_search;
 pub mod project;
@@ -32,7 +31,6 @@ pub mod task;
 pub mod test_support;
 pub mod trace;
 pub mod turn;
-pub mod work;
 
 pub use agent_profile::{AgentProfileRow, AgentProfileStore, AgentProfileUpdate};
 pub use blob::{BlobMeta, BlobReader, BlobStore, ByteStream, MAX_BLOB_BYTES, SHA256_PREFIX};

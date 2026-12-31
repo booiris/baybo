@@ -6,8 +6,12 @@ use baybo_store::project::{
     IssueActor, IssueRow, IssueRunRow, IssueStatus, NewIssueRun, RunStatus, RunTrigger,
 };
 
-/// A live or recovered execution result. Human stops suppress comment
-/// follow-up even though the ledger also uses Cancelled for system stops.
+/// How a run ended, as the executor that ran it saw it.
+///
+/// The executor decides these — only it watched the turn — and the board
+/// decides what they cost the card. `stopped_by_a_human` is separate from
+/// `status` because the ledger row cannot carry it and it changes what the
+/// board owes: a person who pressed stop is not asking for a follow-up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOutcome {
     pub status: RunStatus,
@@ -157,9 +161,9 @@ const MAX_RUN_RESUMES: i64 = 2;
 /// Maximum unclaimed wait, excluding known block time; holds lack a release timestamp.
 const MAX_QUEUED_WAIT_HOURS: i64 = 48;
 
-pub(crate) const GAVE_UP_RESUMING: &str = r#"this run was interrupted and handed back out too many times without ever finishing, so the board stopped resuming it — retry the card once you know why"#;
+const GAVE_UP_RESUMING: &str = r#"this run was interrupted and handed back out too many times without ever finishing, so the board stopped resuming it — retry the card once you know why"#;
 
-pub(crate) const WAITED_TOO_LONG: &str = r#"this run waited too long to be picked up and never was; the card has moved on since — retry it if the work is still wanted"#;
+const WAITED_TOO_LONG: &str = r#"this run waited too long to be picked up and never was; the card has moved on since — retry it if the work is still wanted"#;
 
 const PARKED_BY_A_BLOCK: &str = "the card is blocked; leaving its recorded run parked";
 
@@ -183,8 +187,15 @@ pub(crate) enum Verdict {
 
 /// Decide whether a recorded row may run now.
 ///
-/// The executor owns a running row even when an edit cancels the card.
-/// Queued rows enter this check after recovery has ruled out a prior result.
+/// A `Running` row is its executor's, and this answers `Stands` for one
+/// before anything else — including before the card is read. The rule lives
+/// here rather than at the call sites because only three of the four filter
+/// by status on the way in (`resume_project_runs` sees `Queued` rows,
+/// `release_holds` and `call_off_dead_holds` `Held` ones);
+/// `redrive_after_unblock` hands over whatever is unsettled. It used to
+/// reach the call-off below, so one `update_issue` that lifted a block *and*
+/// cancelled the card settled a live row under the agent still working it,
+/// and stamped it "interrupted before it could resume" — which it was not.
 pub(crate) fn verdict(
     run: &IssueRunRow,
     card: Option<&IssueRow>,

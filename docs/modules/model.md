@@ -10,14 +10,13 @@ Contents:
 - **Session types**: `Session`, `User`, `ChannelType`, `SessionState`, `TriggerSource`, `CronTrigger`, `IssueTrigger`, `TriggerKind`, `Lineage`, `LineageKind`, `BackgroundNotificationState`, `BackgroundNotificationGroup`, `BackgroundNotificationDelivery`, `MAX_SESSION_TITLE_LEN`
 - **Memory types**: `MessageSource::RecalledMemory` (the framed recall-injection marker) + the `ChatMessage::recalled_memory` constructor
 - **Task types** (`task`): `Task`, `TaskStatus`, the `TASK_CREATE_TOOL_NAME` / `TASK_GET_TOOL_NAME` / `TASK_LIST_TOOL_NAME` / `TASK_UPDATE_TOOL_NAME` consts, and `TASK_MUTATING_TOOL_NAMES`
-- **[Business events](storage.md#business-event-log)** in [`event_log`](../../crates/model/src/event_log.rs) use `EventFact<E>` to carry a domain payload with its scope, deduplication key, occurrence time and optional cause. `EventRef` pairs the stable `EventId` with the database-local `EventPosition`. `WorkId` and `AttemptId` distinguish a work item from one execution attempt.
 - **Control events**: `ControlEvent`, `ControlEventKind`
 - **Folder types**: `FolderId`, `FolderSummary`, `MAX_FOLDER_NAME_LEN`
 - **Agent-profile types**: `AgentProfileId`, `AgentFramework`, `BUILTIN_AGENT_PROFILE_ID`, `MAX_AGENT_PROFILE_NAME_CHARS`
 - **Governance types**: `TrustLevel`, `ArtifactSource`
 - **Security types**: `PlaceholderId`, `SecretKind`
 - **Cost & money types**: `CostRecord`, `CostSummary`, `CallReason`, `TimeRange`, `MicroUsd` (integer micro-USD; the project never uses floats for money)
-- **Cron types**: `CronJob`, `CronExecution`, `CronTarget`, `CronSchedule`, `CronStatus`, `ExecutionStatus`, `CronPreflight`, `PreflightDecision`, `PreflightResult`
+- **Cron types**: `CronJob`, `CronExecution`, `CronSchedule`, `CronStatus`, `ExecutionStatus`, `CronPreflight`, `PreflightDecision`, `PreflightResult`
 - **Human asks**: `AskKind`, `AskPhase`, `AskRequest`, `AskResolution`. The during-execute approval phases are `DuringExecuteResumable` and `DuringExecuteNonResumable`, serialized and stored in snake_case. Questions remain resumable by kind. WebSocket events and REST transcripts share `AskStepSummary`, `AskStepQuestion`, and `QuestionOption`. These types derive `utoipa::ToSchema` for the REST schema.
 - **Approval types**: `ApprovalDecision`, `ApprovedResource`, `HostPattern`, `ResourceAccess`
 - **Subagent spawn protocol** (`spawn_protocol`): `SubagentSpawnRequest`, `SubagentModelOptions`, `SubagentParentContext`, `SubagentResult`, `SubagentExitStatus`, `PendingBackgroundResult`, `BackgroundJobKind`, `OnTimeout`, the `SPAWN_SUBAGENT_TOOL_NAME` const, and related markers (`SUBAGENT_CHANNEL_TAG`, `BACKGROUND_SUBAGENT_HANDLE_PREFIX`, `BACKGROUND_DISPATCH_YIELD_GUIDANCE`)
@@ -31,43 +30,6 @@ Contents:
   - `CohortKey` — `CohortKey::new(turn_id, &name)`, the turn-scoped key a barrier cohort is held and routed under. A group name and a cohort key are different types so one cannot stand in for the other.
 
 ## Design Decisions
-
-### Worker roots
-
-`TriggerSource::SuperAgentWork { work_id }` identifies a Work root and is
-inherited by its native children. Its `TriggerKind` serializes as
-`super_agent_work`. These sessions have no project or cron identity and
-cannot pin a model. A [Worker root](agent.md#native-worker) can host detached
-jobs when Work permissions allow. It collects their results in the same Turn.
-Subagent sessions cannot host detached jobs.
-
-The reserved `SessionId::new_worker()` prefix prevents a client taking a new
-ID before dispatch. The stored trigger determines isolation on recovery.
-`TriggerSource::work_id` identifies the Work throughout its tree.
-`Session::is_direct_child_of` checks the parent link, root ID and inherited
-trigger at creation, resume and during [lineage walks](session.md#root-session-ancestry).
-`TriggerSource::is_chat_conversation` admits user conversations and recurring
-Cron conversations for the default Chat list, attachment, badges and push.
-
-### Business event declarations
-
-`EventFact<E>` is a data envelope. The [persistence contract](../../crates/store/src/event_log.rs)
-requires `E: Event` when appending a fact or decoding a row. Each domain
-defines its own payload and converts its typed ID to a shared `EventSubject`
-for publication and replay. A new domain can introduce a subject and payload
-without changing `model`. See [business event declarations](storage.md#declaring-an-event)
-for the stable names and versioning rules.
-
-### Cron targets
-
-`CronJob.target` is copied into `CronExecution.target` by `CronExecution::pending`.
-Both snapshots require a top-level `target`. Ordinary fires use `{"kind":"agent_v1"}`.
-The event-only target uses `{"kind":"super_agent_v1","work_id":"<ULID>","schedule_revision":7}`.
-The revision is a `u64` owned by the scheduling work item. The tag version
-and schedule revision evolve independently of the business event version.
-Missing, null, unknown and incomplete targets fail decoding. Only the execution
-snapshot determines the [handoff](cron.md#durable-handoff-to-super-agent).
-The target stays out of create and patch requests and the public Cron DTOs.
 
 ### The `<tool_output>` envelope lives here
 

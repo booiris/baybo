@@ -155,39 +155,15 @@ pub enum TriggerSource {
     /// follow-up sees what the same agent did last time — and never listed
     /// in the chat surface: its transcript belongs to the issue.
     Issue(IssueTrigger),
-    SuperAgentWork {
-        work_id: crate::WorkId,
-    },
 }
 
 impl TriggerSource {
-    pub fn work_id(&self) -> Option<crate::WorkId> {
-        match self {
-            Self::SuperAgentWork { work_id } => Some(*work_id),
-            Self::User | Self::Cron(_) | Self::Issue(_) => None,
-        }
-    }
-
-    pub fn is_worker(&self) -> bool {
-        self.work_id().is_some()
-    }
-
-    /// The global chat list, attachment, unread badge and push share this set.
-    pub fn is_chat_conversation(&self) -> bool {
-        match self {
-            Self::User => true,
-            Self::Cron(_) => self.is_cron_conversation(),
-            Self::Issue(_) | Self::SuperAgentWork { .. } => false,
-        }
-    }
-
     /// Kind discriminator for this trigger.
     pub fn kind(&self) -> TriggerKind {
         match self {
             TriggerSource::User => TriggerKind::User,
             TriggerSource::Cron(_) => TriggerKind::Cron,
             TriggerSource::Issue(_) => TriggerKind::Issue,
-            Self::SuperAgentWork { .. } => TriggerKind::SuperAgentWork,
         }
     }
 
@@ -196,14 +172,14 @@ impl TriggerSource {
         match self {
             TriggerSource::Issue(issue) => Some(&issue.project_id),
             TriggerSource::Cron(cron) => cron.project_id.as_ref(),
-            Self::User | Self::SuperAgentWork { .. } => None,
+            TriggerSource::User => None,
         }
     }
 
     fn cron(&self) -> Option<&CronTrigger> {
         match self {
             Self::Cron(cron) => Some(cron),
-            Self::User | Self::Issue(_) | Self::SuperAgentWork { .. } => None,
+            Self::User | Self::Issue(_) => None,
         }
     }
 
@@ -222,9 +198,9 @@ impl TriggerSource {
     /// [`Session`], which is the only place that knows it.
     pub fn can_host_background_jobs(&self) -> bool {
         match self {
-            Self::User | Self::SuperAgentWork { .. } => true,
-            Self::Cron(_) => self.is_cron_conversation(),
-            Self::Issue(_) => false,
+            TriggerSource::User => true,
+            TriggerSource::Cron(_) => self.is_cron_conversation(),
+            TriggerSource::Issue(_) => false,
         }
     }
 
@@ -242,7 +218,7 @@ impl TriggerSource {
     pub fn can_pin_its_own_llm(&self) -> bool {
         match self {
             TriggerSource::User | TriggerSource::Cron(_) => true,
-            Self::Issue(_) | Self::SuperAgentWork { .. } => false,
+            TriggerSource::Issue(_) => false,
         }
     }
 
@@ -250,7 +226,7 @@ impl TriggerSource {
     pub fn issue(&self) -> Option<&IssueTrigger> {
         match self {
             Self::Issue(issue) => Some(issue),
-            Self::User | Self::Cron(_) | Self::SuperAgentWork { .. } => None,
+            Self::User | Self::Cron(_) => None,
         }
     }
 
@@ -301,7 +277,6 @@ pub enum TriggerKind {
     Spawned,
     /// Work on a project board. See docs/todo/kanban.md.
     Issue,
-    SuperAgentWork,
 }
 
 impl TriggerKind {
@@ -311,7 +286,6 @@ impl TriggerKind {
             Self::Cron => "cron",
             Self::Spawned => "spawned",
             Self::Issue => "issue",
-            Self::SuperAgentWork => "super_agent_work",
         }
     }
 }
@@ -420,28 +394,25 @@ pub struct Session {
 pub const MAX_SESSION_TITLE_LEN: usize = 80;
 
 impl Session {
-    /// The parent link, root and inherited business trigger must all agree.
-    pub fn is_direct_child_of(&self, parent: &Session) -> bool {
-        self.id != parent.id
-            && self
-                .lineage
-                .as_ref()
-                .is_some_and(|link| link.parent_session_id == parent.id)
-            && self.root_session_id == parent.root_session_id
-            && self.trigger == parent.trigger
-    }
-
-    /// Whether this session can receive results from detached subagents
-    /// and `Bash` commands. Work permissions can further restrict these tools.
+    /// Whether a turn in this session may create background work (detached
+    /// subagents and detached `Bash` commands): whether a job's completion
+    /// notification could land here.
     ///
-    /// Top-level user sessions and recurring cron conversations can receive
-    /// a follow-up notification turn through their registered actor (see
-    /// [`BackgroundNotificationState::cron_report_handles`]). A Worker root
-    /// collects results in the same Turn before submitting its report.
-    /// Subagent sessions cannot host jobs, even with a Worker trigger.
+    /// Delivering a background result means running an autonomous
+    /// notification turn in a conversation the user can open and read, so
+    /// the requirement is a live, registered, user-visible conversation.
+    /// Top-level user sessions qualify, and so does a recurring cron fire's
+    /// own conversation: it is listed, replyable and pushable, and its actor
+    /// is registered with the supervisor exactly so a reply reaches it (see
+    /// `agent::actor::router::cron`). A one-shot fire's workspace is
+    /// invisible and deliberately unregistered, and a subagent session's
+    /// turn ends with the child, so both keep blocking / kill-on-timeout.
     ///
-    /// This session property stays fixed across turns so the tool schemas
-    /// and prompt-cache prefix can stay stable.
+    /// That includes a recurring fire's own turn: it reports what it has,
+    /// and the result arrives as a follow-up (see
+    /// [`BackgroundNotificationState::cron_report_handles`]). Fixed for the
+    /// session's life, which keeps the offered tool schemas — and so the
+    /// prompt-cache prefix — stable across its turns.
     pub fn can_host_background_jobs(&self) -> bool {
         self.trigger.can_host_background_jobs()
             && match &self.lineage {
@@ -1097,7 +1068,6 @@ mod tests {
             Some("sess-origin")
         );
         assert!(back.is_cron_conversation());
-        assert!(back.is_chat_conversation());
         assert!(!back.is_private_cron_session());
         assert_eq!(back.cron_job_title(), Some("Morning brief"));
     }
@@ -1129,12 +1099,6 @@ mod tests {
             job_title: None,
             project_id: Some(project_id.clone()),
         });
-        let work_id = crate::WorkId::new();
-        let worker = TriggerSource::SuperAgentWork { work_id };
-        assert_eq!(worker.work_id(), Some(work_id));
-        assert!(!worker.is_chat_conversation());
-        assert!(!cron.is_chat_conversation());
-        assert!(TriggerSource::User.is_chat_conversation());
         assert_eq!(cron.project(), Some(&project_id));
         assert!(!cron.is_issue_session());
         assert!(!TriggerSource::User.is_issue_session());
@@ -1159,7 +1123,6 @@ mod tests {
         assert!(!issue.is_cron_conversation());
         assert_eq!(issue.project(), Some(&project_id));
         assert!(issue.is_issue_session());
-        assert!(!issue.is_chat_conversation());
         assert_eq!(issue.issue().map(|issue| issue.number), Some(7));
     }
 

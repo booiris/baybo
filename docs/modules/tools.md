@@ -405,27 +405,6 @@ Every refusal a tool or the executor reports to the model is therefore worded fr
 
 `ApprovalGateMap` keeps two `DashMap`s — `type_level: DashMap<ChannelType, Arc<dyn ApprovalGate>>` for sidecar registrations and `session_level: DashMap<(ChannelType, SessionId), Arc<dyn ApprovalGate>>` for session-scoped clients. `get(channel, session_id)` tries the session-level entry first and falls back to the type-level gate, returning `AutoDenyGate` when neither is present. `ChannelRegistry::install` adds type-level gates. Connections can detach and reconnect without removing those gates.
 
-### Work restrictions
-
-The [execution context](agent.md#execution-context) applies the same
-restriction to discovery and the pinned adapter after `ToolInvoke` resolution.
-`Tool::is_native_read` uses `Any` to check the concrete adapter. Registering
-another tool named Read cannot grant it scoped access. The executor records
-possible effects before invoking any other adapter and observes a typed
-denial before error sanitization turns it into text.
-
-The native `ReadTool::execute` uses `ToolContext::read_policy`.
-`ReadPolicy::Standard` consults the configured virtual resolver before
-ordinary file access. `ReadPolicy::WorkDirOnly` skips virtual reads and opens
-only regular files beneath `<workspace>/work/` using descriptor-relative `openat` and
-`NOFOLLOW`. A permission waiver leaves this check in force.
-
-`background::DispatchRecord` can carry the owner's task tracker. It counts
-each terminal future from the foreground window through handover and cleanup.
-The supervisor registers all jobs under their normal handles for `JobList`
-and `JobStop`. A common escort handles cancellation, shutdown and cleanup.
-It sends notifications to actors or returns results to the owning Turn.
-
 ### Bash permission policy
 
 `permission`: `auto` (default), `manual`, or `free`. `auto` judges destructive commands before the active execution route and judges sandbox failures before automatic unsandboxed retry; if the judge does not approve automatic escape, Baybo asks for approval.
@@ -515,25 +494,21 @@ tool can name things after it before the work starts), a kind and summary for
   time. Where `ToolContext::overrun_moves_to_background` says an overrun moves
   to the background (`on_timeout = background`, a `background_eligible`
   session, a sink wired, and a turn that is not a cron fire's own), the job is
-  handed over when its run time elapses. Other overruns are cancelled.
-  An ordinary Turn's cancellation only covers foreground work.
-  A Worker retains cancellation ownership after hand-over.
+  handed over when its run time elapses; otherwise it is cancelled then. The turn's own stop cancels a job only
+  while it is in the foreground.
 - **The hand-over** to the `BackgroundJobSink` (`ToolContext::background_jobs`,
   `baybo_agent::BackgroundJobManager` in production): one in-flight registry
-  entry keyed by handle. For ordinary sessions an escort delivers the result as
+  entry keyed by handle, one escort that delivers the result as
   `BackgroundJobFinished` unless `/stop` / `JobStop` drained the entry or the
-  process is shutting down. A [Worker](agent.md#native-worker) collects
-  escorted results within the same Turn before the next model call.
+  process is shutting down, and the turn-scoped cohort key for a grouped job.
 - **The answer** the model gets: `background::ack`, one header per way the
   job got there, the handle, the tool's own detail lines, and
-  guidance for the session's delivery mode. Chat gets
-  `BACKGROUND_DISPATCH_YIELD_GUIDANCE`. Workers see that the result will
-  follow the current batch.
+  `BACKGROUND_DISPATCH_YIELD_GUIDANCE`.
 - **The hand-over record.** `run` records every hand-over
   (`HandedOver { handle, group }`) on `ToolContext::background_dispatch`; the
-  executor surfaces it as `ExecutedTool::handed_over`. Ordinary sessions
-  count grouped jobs into the turn's notification cohort. Worker batches
-  already wait for all their jobs and skip this notification state.
+  executor surfaces it as `ExecutedTool::handed_over`, and the agent loop
+  counts a grouped one into the turn's cohort and keeps the turn's handles —
+  for any tool, with no string matching on the answer.
 
 The tool keeps what differs: how its work survives the turn (Bash: a detached
 process group streaming to output files; `spawn_subagent`: a child actor or

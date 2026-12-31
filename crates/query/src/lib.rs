@@ -186,7 +186,6 @@ pub enum SessionKind {
     /// Work on a project board. Browsable in the trace viewer; never in
     /// the chat surface.
     Issue,
-    SuperAgentWork,
 }
 
 fn derive_session_kind(session: &Session) -> SessionKind {
@@ -200,7 +199,6 @@ fn derive_session_kind(session: &Session) -> SessionKind {
     match session.trigger {
         baybo_model::TriggerSource::Cron(_) => SessionKind::Cron,
         baybo_model::TriggerSource::Issue(_) => SessionKind::Issue,
-        baybo_model::TriggerSource::SuperAgentWork { .. } => SessionKind::SuperAgentWork,
         baybo_model::TriggerSource::User => SessionKind::User,
     }
 }
@@ -231,10 +229,7 @@ fn turn_input_text(input: &TurnInput) -> Option<String> {
                 .and_then(serde_json::Value::as_str)
                 .and_then(truncate_title_text);
         }
-        TurnInput::SuperAgentRun(_)
-        | TurnInput::Compact
-        | TurnInput::Resume(_)
-        | TurnInput::AskSettlement => None,
+        TurnInput::Compact | TurnInput::Resume(_) | TurnInput::AskSettlement => None,
     }?;
 
     let text = blocks
@@ -660,10 +655,7 @@ impl QueryApi {
             |r| r.id.to_string(),
             Step::from_row,
         );
-        Ok(TurnDetail {
-            turn: turn.with_redacted_agent_grant(),
-            steps,
-        })
+        Ok(TurnDetail { turn, steps })
     }
 
     // ── 4. load_step ───────────────────────────────────────────
@@ -790,13 +782,7 @@ impl QueryApi {
     // ── 5. find_recoverable_turns ───────────────────────────────
 
     pub async fn find_recoverable_turns(&self) -> Result<Vec<Turn>> {
-        Ok(self
-            .turns
-            .list_recoverable()
-            .await?
-            .into_iter()
-            .map(Turn::with_redacted_agent_grant)
-            .collect())
+        Ok(self.turns.list_recoverable().await?)
     }
 
     // ── 6. list_active_subagents ───────────────────────────────
@@ -1335,7 +1321,7 @@ impl QueryApi {
                 step_blocks.truncate(pos + 1);
             }
             turns.push(ReplayTurn {
-                turn: turn.with_redacted_agent_grant(),
+                turn,
                 steps: step_blocks,
             });
             if Some(turn_id) == truncate_after_turn {
@@ -1499,7 +1485,7 @@ impl QueryApi {
             .ok_or_else(|| QueryError::NotFound(format!("turn {turn_id}")))?;
         let step_blocks = self.load_step_tree_for_turn(turn_id).await?;
         Ok(TurnTrace {
-            turn: turn.with_redacted_agent_grant(),
+            turn,
             steps: step_blocks,
         })
     }
@@ -2361,20 +2347,17 @@ mod tests {
                 .filter_map(|id| sessions.get(id).map(|s| (id.clone(), s.title.clone())))
                 .collect())
         }
-        async fn session_routes(
+        async fn session_channels(
             &self,
             session_ids: &[SessionId],
-        ) -> std::result::Result<
-            Vec<(SessionId, ChannelType, TriggerKind)>,
-            baybo_store::StorageError,
-        > {
+        ) -> std::result::Result<Vec<(SessionId, String)>, baybo_store::StorageError> {
             let sessions = self.sessions.lock();
             Ok(session_ids
                 .iter()
                 .filter_map(|id| {
                     sessions
                         .get(id)
-                        .map(|s| (id.clone(), s.channel.clone(), s.trigger.kind()))
+                        .map(|s| (id.clone(), s.channel.as_str().to_string()))
                 })
                 .collect())
         }

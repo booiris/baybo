@@ -13,18 +13,18 @@ use baybo_store::project::{
     BoardCards, DEFAULT_MAX_PARALLEL_ISSUE_RUNS, IssueActor, IssueEventAppendOutcome,
     IssueEventBody, IssueEventClientMsgId, IssueEventRow, IssuePriority, IssueRow, IssueRunRow,
     IssueStatus, IssueUpdate, NewIssue, NewIssueEvent, ProjectRow, ProjectStore, ProjectUpdate,
-    RunSettlement, RunStatus, RunTrigger, Spend,
+    RunStatus, RunTrigger, Spend,
 };
 use baybo_store::{AgentProfileStore, BlobStore};
 use baybo_workspace::WorkspacePaths;
 use chrono::{DateTime, Utc};
 
+use crate::CommentDelivery;
 use crate::attachments::{self, AttachmentRequest};
 use crate::budget::Headroom;
 use crate::error::{ProjectError, Result};
 use crate::events::ProjectEvents;
 use crate::runs::{RunOutcome, Transition, ledger_entry, triggers_run};
-use crate::{CommentDelivery, RunRecovery};
 
 /// The columns a card's branch may be merged from.
 ///
@@ -363,8 +363,6 @@ pub struct ProjectManager {
     merging: tokio::sync::Mutex<()>,
     /// Optional closer for prompts abandoned by settled runs.
     prompts: parking_lot::Mutex<Option<Arc<dyn crate::CardPromptCloser>>>,
-    /// Retry unreadable evidence or a failed recovery write on the next board tick.
-    pending_recovery: parking_lot::Mutex<HashMap<IssueRunId, ProjectId>>,
     /// What interrupts a live run. See [`crate::IssueRunStopper`].
     stopper: Arc<dyn crate::IssueRunStopper>,
     /// Runs already told to stop, so the driver's next pass does not tell
@@ -392,14 +390,6 @@ pub fn no_stopper() -> Arc<dyn crate::IssueRunStopper> {
 
     #[async_trait::async_trait]
     impl crate::IssueRunStopper for StopNothing {
-        async fn recover_run(
-            &self,
-            _: &SessionId,
-            _: &IssueRunId,
-        ) -> std::result::Result<crate::RunRecovery, String> {
-            Ok(crate::RunRecovery::Resume)
-        }
-
         async fn stop_run(
             &self,
             _session: &baybo_model::SessionId,
@@ -448,15 +438,9 @@ impl ProjectManager {
             leadless: parking_lot::Mutex::default(),
             merging: tokio::sync::Mutex::new(()),
             prompts: parking_lot::Mutex::default(),
-            pending_recovery: parking_lot::Mutex::default(),
             stopper,
             stopping: parking_lot::Mutex::default(),
         }
-    }
-
-    /// Bind this reader to the board authorized by the caller's trusted assembly.
-    pub fn run_reader(&self, project: &ProjectId) -> crate::ProjectRunReader {
-        crate::ProjectRunReader::new(self.store.clone(), project.clone())
     }
 
     pub(crate) fn set_prompt_closer(&self, closer: Arc<dyn crate::CardPromptCloser>) {
@@ -777,7 +761,6 @@ impl ProjectManager {
     ///
     /// Returns how many cards it moved, for the tests and the log.
     pub async fn drive(&self, project: &ProjectId) -> usize {
-        self.retry_recovery(project).await;
         // One board at a time, process-wide. Reading the load and acting on
         // it is not atomic against the store, and three runs settling
         // together would otherwise each see the other two's slots as free
@@ -1122,9 +1105,7 @@ impl ProjectManager {
                         );
                         continue;
                     }
-                    if !self.stand_down_for_the_question(&issue, &runs).await {
-                        continue;
-                    }
+                    self.stand_down_for_the_question(&issue, &runs).await;
                 }
                 if self
                     .enqueue_as(&issue, question, lead.clone(), &IssueActor::System)
@@ -1224,15 +1205,12 @@ impl ProjectManager {
     }
 
     /// Settle a block-parked row after the caller preflights the lead run.
-    async fn stand_down_for_the_question(&self, issue: &IssueRow, runs: &[IssueRunRow]) -> bool {
+    async fn stand_down_for_the_question(&self, issue: &IssueRow, runs: &[IssueRunRow]) {
         let Some(parked) = crate::runs::unsettled(runs) else {
-            return true;
+            return;
         };
-        if self.pending_recovery.lock().contains_key(&parked.id) {
-            return false;
-        }
         if !crate::runs::parked_by_a_block(parked, issue) {
-            return true;
+            return;
         }
         tracing::info!(
             issue = issue.number,
@@ -1240,7 +1218,7 @@ impl ProjectManager {
             "the block parked this run; settling it so the lead can be asked to decide the block"
         );
         self.settle_off(parked, RunStatus::Cancelled, RUN_STOOD_DOWN_FOR_A_BLOCK)
-            .await
+            .await;
     }
 
     /// Whether the standing cancel is the operator's. Read failures answer
@@ -1347,27 +1325,20 @@ impl ProjectManager {
         }
     }
 
-    async fn settle_off(&self, run: &IssueRunRow, status: RunStatus, reason: &str) -> bool {
+    async fn settle_off(&self, run: &IssueRunRow, status: RunStatus, reason: &str) {
         let prompts = self.prompt_closer();
-        match crate::settle::settle_run(
+        if let Err(e) = crate::settle::settle_run(
             &self.store,
             &self.events,
             prompts.as_deref(),
             run,
-            RunSettlement {
-                expected: run.status,
-                actor: IssueActor::System,
-                status,
-                error: Some(reason.to_owned()),
-            },
+            IssueActor::System,
+            status,
+            Some(reason),
         )
         .await
         {
-            Ok(row) => row.is_some(),
-            Err(e) => {
-                tracing::error!(issue = run.number, error = %e, "could not settle a run the board is done with");
-                false
-            }
+            tracing::error!(issue = run.number, error = %e, "could not settle a run the board is done with");
         }
     }
 
@@ -1410,45 +1381,14 @@ impl ProjectManager {
     /// that a card whose branch cannot be read still stops shimmering.
     ///
     /// `briefed_at` is [`IssueRunEvent::briefed_at`](crate::IssueRunEvent) —
-    /// what this run was told, as an instant. Only the committing caller
-    /// returns `Ok(true)`. A lost claim or prior settlement returns `Ok(false)`.
-    /// Retry a storage failure with the original outcome.
+    /// what this run was told, as an instant.
     pub async fn finish_run(
         &self,
         run: &IssueRunRow,
         checkout: &Path,
         briefed_at: DateTime<Utc>,
         outcome: RunOutcome,
-    ) -> Result<bool> {
-        self.finish_in_state(run, checkout, briefed_at, RunStatus::Running, outcome)
-            .await
-    }
-
-    /// A failed session open or a terminal Turn found during re-delivery
-    /// ends a queued run without executing it. A concurrent claim wins.
-    pub async fn finish_before_claim(
-        &self,
-        event: &crate::IssueRunEvent,
-        outcome: RunOutcome,
-    ) -> Result<bool> {
-        self.finish_in_state(
-            &event.run,
-            &event.checkout,
-            event.briefed_at,
-            RunStatus::Queued,
-            outcome,
-        )
-        .await
-    }
-
-    async fn finish_in_state(
-        &self,
-        run: &IssueRunRow,
-        checkout: &Path,
-        briefed_at: DateTime<Utc>,
-        expected: RunStatus,
-        outcome: RunOutcome,
-    ) -> Result<bool> {
+    ) {
         // Under the driver's lock, because the gap between the settle and
         // the follow-up enqueue below is otherwise a window a drive tick
         // can win: the just-settled card reads as stalled (or as awaiting
@@ -1457,26 +1397,22 @@ impl ProjectManager {
         // swallowing the nudge and billing a lead run in its place.
         let _driving = self.driving.lock().await;
         let prompts = self.prompt_closer();
-        let Some(settled) = crate::settle::settle_run(
+        if let Err(e) = crate::settle::settle_run(
             &self.store,
             &self.events,
             prompts.as_deref(),
             run,
-            RunSettlement {
-                expected,
-                actor: IssueActor::Agent(run.agent_id.clone()),
-                status: outcome.status,
-                error: outcome.error,
-            },
+            IssueActor::Agent(run.agent_id.clone()),
+            outcome.status,
+            outcome.error.as_deref(),
         )
-        .await?
-        else {
-            return Ok(false);
-        };
-        self.record_branch(&settled, checkout).await;
-        self.wake_after_run(&settled, briefed_at, outcome.stopped_by_a_human)
+        .await
+        {
+            tracing::error!(run = %run.id, error = %e, "could not settle a finished run; the boot sweep will retry it");
+        }
+        self.record_branch(run, checkout).await;
+        self.wake_after_run(run, briefed_at, outcome.stopped_by_a_human)
             .await;
-        Ok(true)
     }
 
     /// Record the branch a run's work is on, once there is work on it.
@@ -1666,14 +1602,21 @@ impl ProjectManager {
         if started.is_some_and(|started| started.id == parked.id) {
             return;
         }
+        // Re-check current gates; the run claim resolves concurrent redispatches.
+        if self.card_for(&parked).await.is_none() {
+            return;
+        }
         match parked.status {
             RunStatus::Queued => {
-                self.resume_queued(parked).await;
+                tracing::info!(
+                    issue = issue.number,
+                    run = %parked.id,
+                    "unblocked; handing its parked run back out"
+                );
+                (self.dispatch)(parked);
             }
             RunStatus::Held => {
-                if self.card_for(&parked).await.is_some()
-                    && let Err(e) = self.release_held_runs(&issue.project_id).await
-                {
+                if let Err(e) = self.release_held_runs(&issue.project_id).await {
                     tracing::error!(issue = issue.number, error = %e, "could not release held runs after an unblock");
                 }
             }
@@ -2151,43 +2094,26 @@ impl ProjectManager {
                 "nothing is running on this issue",
             ));
         };
-        let mut current = run;
-        loop {
-            if current.status == RunStatus::Running && current.session_id.is_some() {
-                self.stop_live_run(&current, crate::RunStopReason::Operator)
-                    .await;
-                return Ok(());
-            }
-            let prompts = self.prompt_closer();
-            if crate::settle::settle_run(
-                &self.store,
-                &self.events,
-                prompts.as_deref(),
-                &current,
-                RunSettlement {
-                    expected: current.status,
-                    actor: IssueActor::User,
-                    status: RunStatus::Cancelled,
-                    error: Some(RUN_CANCELLED_BEFORE_STARTING.to_owned()),
-                },
-            )
-            .await?
-            .is_some()
-            {
-                return Ok(());
-            }
-            // A claim or hold transition can win the write. Follow only
-            // this run, never a successor that has taken the card's slot.
-            let Some(live) = self
-                .store
-                .get_run(&current.id)
-                .await?
-                .filter(crate::runs::is_unsettled)
-            else {
-                return Ok(());
-            };
-            current = live;
+        // A run with a session is stopped by cancelling its turn, and the
+        // executor settles it on the way out. Only a run that never reached
+        // one — `Queued` or `Held` — is settled here.
+        if run.status == RunStatus::Running && run.session_id.is_some() {
+            self.stop_live_run(&run, crate::RunStopReason::Operator)
+                .await;
+            return Ok(());
         }
+        let prompts = self.prompt_closer();
+        crate::settle::settle_run(
+            &self.store,
+            &self.events,
+            prompts.as_deref(),
+            &run,
+            IssueActor::User,
+            RunStatus::Cancelled,
+            Some(RUN_CANCELLED_BEFORE_STARTING),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Run an issue again, unless another run or block already holds the card.
@@ -2278,74 +2204,6 @@ impl ProjectManager {
         Ok(count)
     }
 
-    async fn retry_recovery(&self, project: &ProjectId) {
-        let pending: Vec<_> = self
-            .pending_recovery
-            .lock()
-            .iter()
-            .filter(|(_, board)| *board == project)
-            .map(|(id, _)| id.clone())
-            .collect();
-        if pending.is_empty() || self.writable_project(project).await.is_err() {
-            return;
-        }
-        for id in pending {
-            match self.store.get_run(&id).await {
-                Ok(Some(run)) if run.status == RunStatus::Queued => {
-                    self.resume_queued(run).await;
-                }
-                Ok(_) => {
-                    self.pending_recovery.lock().remove(&id);
-                }
-                Err(_) => tracing::warn!(run = %id, "could not retry run recovery"),
-            }
-        }
-    }
-
-    async fn resume_queued(&self, run: IssueRunRow) -> bool {
-        if let Some(session) = &run.session_id {
-            match self.stopper.recover_run(session, &run.id).await {
-                Ok(RunRecovery::Resume) => {
-                    self.pending_recovery.lock().remove(&run.id);
-                }
-                Ok(RunRecovery::Finished {
-                    briefed_at,
-                    outcome,
-                }) => {
-                    // Only branch discovery needs the path. A finished card may
-                    // already have reclaimed its tree.
-                    let root =
-                        crate::worktree::worktree_root(&self.paths, &run.project_id, run.number);
-                    match self
-                        .finish_in_state(&run, &root, briefed_at, RunStatus::Queued, outcome)
-                        .await
-                    {
-                        Ok(_) => {
-                            self.pending_recovery.lock().remove(&run.id);
-                        }
-                        Err(_) => {
-                            tracing::warn!(run = %run.id, "could not commit recovered result; retrying next tick");
-                            self.pending_recovery.lock().insert(run.id, run.project_id);
-                        }
-                    }
-                    return false;
-                }
-                prior => {
-                    if prior.is_err() {
-                        tracing::warn!(run = %run.id, "could not read prior execution; leaving run queued");
-                    }
-                    self.pending_recovery.lock().insert(run.id, run.project_id);
-                    return false;
-                }
-            }
-        }
-        if self.card_for(&run).await.is_none() {
-            return false;
-        }
-        (self.dispatch)(run);
-        true
-    }
-
     async fn resume_project_runs(&self, project: &ProjectId) -> Result<usize> {
         self.writable_project(project).await?;
         let mut count = 0;
@@ -2353,9 +2211,12 @@ impl ProjectManager {
             if run.status != RunStatus::Queued {
                 continue;
             }
-            if self.resume_queued(run).await {
-                count += 1;
+            // The shared verdict parks blocked rows and settles exhausted recovery.
+            if self.card_for(&run).await.is_none() {
+                continue;
             }
+            count += 1;
+            (self.dispatch)(run);
         }
         match self.release_held_runs(project).await {
             Ok(released) => count += released,

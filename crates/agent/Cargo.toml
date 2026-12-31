@@ -13,7 +13,6 @@ absolute_paths = "warn"
 test-support = []
 
 [dependencies]
-baybo-super-agent = { workspace = true }
 baybo-cron = { workspace = true }
 baybo-model = { workspace = true }
 baybo-human-ask = { workspace = true }
@@ -58,8 +57,6 @@ async-stream = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-baybo-query = { workspace = true }
-baybo-tools = { workspace = true, features = ["test-support"] }
 baybo-cost = { workspace = true, features = ["test-support"] }
 baybo-store = { workspace = true, features = ["test-support"] }
 baybo-human-ask = { workspace = true, features = ["test-support"] }

@@ -48,17 +48,6 @@ display title and span and token counts are computed only for the chosen page.
 
 The trace-browser listing must scale with page size, not total history. Everything needed pre-pagination — has-turns, latest turn's `status_kind`, turn count — comes from one session scan plus one grouped `TurnStore::session_turn_stats` query. Per-session aggregates that need further store reads (the full latest `TurnStatus`, span counts via `TraceStore::trace_counts_by_turn`, token totals via `CostStore::query_session`) run for the returned page only. The row title prefers `Session.title`; untitled rows derive a one-line, `MAX_SESSION_TITLE_LEN`-bounded fallback from the earliest text-bearing turn input already loaded for the page, so the list does not read full transcripts. Span counting never materialises span `data` blobs — those inline LLM/tool payloads run to hundreds of KB each, and the listing needs only the number.
 
-### Worker visibility
-
-Worker sessions appear as `super_agent_work` in administrative traces.
-Root and child sessions use ordinary title lookup and search, full and
-incremental message history, status details and replay. Trace can show
-an attempt's result before Work settlement. The root Turn's input carries
-event references. Its resolved brief is in the session message log.
-Turn detail, turn trace, replay (including CLI export) and the recoverable
-Turn list use `Turn::with_redacted_agent_grant` to omit the Agent authorization binding.
-Startup recovery reads the original request from `TurnLifecycle` directly.
-
 ### Trace trees assemble from batched reads
 
 `load_turn_trace` / `replay` / `load_step` build their `steps → spans → events` trees from grouped store queries — `TraceStore::list_spans_by_turn` (one JOIN through `steps`) and `TraceStore::list_span_events_for_spans` (one IN-list query for exactly the spans missing inline events) — and group in memory. Per-step / per-span store round-trips are off the table: a large turn's tree is a fixed handful of queries, not O(steps + spans) pool checkouts.

@@ -11,7 +11,7 @@ use baybo_model::{
 };
 use baybo_session::SessionManager;
 use baybo_subagent::{SpawnedSubagent, SubagentRun};
-use baybo_turn::{CancelReason, SpawnedInput, TurnInput, TurnLifecycle, TurnOutput, TurnSpec};
+use baybo_turn::{CancelReason, SpawnedInput, TurnInput, TurnLifecycle, TurnOutput};
 use baybo_workspace::WorkspacePaths;
 use chrono::Utc;
 use futures::{FutureExt, StreamExt};
@@ -26,7 +26,6 @@ use crate::external_agent::{
     EXTERNAL_SUBAGENT_TIMEOUT, ExternalAgent, ExternalAgentEvent, ExternalAgentRegistry,
     ExternalAgentRequest,
 };
-use crate::runtime::execution::ExecutionContext;
 use crate::runtime::llm_pool::LlmPoolHandle;
 
 /// `output_tx` buffer for a subagent's actor. Intentionally smaller than
@@ -119,20 +118,10 @@ impl baybo_subagent::SubagentSpawner for ActorSubagentSpawner {
             Err(e) => return self.failed(&fan_out_root, format!("load parent session: {e}")),
         };
 
-        let anchor = match ExecutionContext::caller()
-            .admit_child(&parent, &request.backend, || self.anchor(&parent_ctx))
-            .await
-        {
-            Ok(anchor) => anchor,
-            Err(error) => return self.failed(&fan_out_root, error.to_string()),
-        };
         let spawned = match request.backend.clone() {
-            SubagentBackend::Baybo => {
-                self.spawn_baybo_subagent(parent, parent_ctx, request, anchor)
-                    .await
-            }
+            SubagentBackend::Baybo => self.spawn_baybo_subagent(parent, parent_ctx, request).await,
             SubagentBackend::External { external_kind } => {
-                self.spawn_external_subagent(parent, parent_ctx, request, external_kind, anchor)
+                self.spawn_external_subagent(parent, parent_ctx, request, external_kind)
                     .await
             }
         };
@@ -177,7 +166,6 @@ impl ActorSubagentSpawner {
         parent: Session,
         parent_ctx: SubagentParentContext,
         request: SubagentSpawnRequest,
-        effective_parent_token: CancellationToken,
     ) -> SpawnedSubagent {
         let pin = match self.llm_pool.read().subagent_pin(
             request.llm.as_ref(),
@@ -188,6 +176,7 @@ impl ActorSubagentSpawner {
             Ok(pin) => pin,
             Err(reason) => return SpawnedSubagent::Failed(SubagentResult::failed(reason)),
         };
+        let effective_parent_token = self.anchor(&parent_ctx);
         let SubagentParentContext {
             turn_id: parent_turn_id,
             span_id: parent_span_id,
@@ -281,8 +270,8 @@ impl ActorSubagentSpawner {
         parent_ctx: SubagentParentContext,
         request: SubagentSpawnRequest,
         kind: ExternalAgentKind,
-        anchor: CancellationToken,
     ) -> SpawnedSubagent {
+        let anchor = self.anchor(&parent_ctx);
         let SubagentParentContext {
             turn_id: parent_turn_id,
             span_id: parent_span_id,
@@ -437,17 +426,31 @@ impl ActorSubagentSpawner {
                     child.id,
                 )));
             }
-            // The row already exists and save() deliberately preserves its title.
-            match self
+            // The only place the task text reaches the session row: it exists
+            // otherwise solely inside the spawn request and the trace span
+            // label, so the surface that lists a parent's children
+            // (`/v1/chat/sessions/{id}/subagents`) would have nothing to name
+            // them by.
+            //
+            // Through the SETTER, not the struct field: `save`'s DO UPDATE
+            // deliberately omits `title` (it belongs to the targeted setters so
+            // a stale in-memory `Session` cannot clobber a rename), and
+            // `create_spawned_session` has already inserted the row — so
+            // assigning `child.title` here would be silently dropped.
+            // Best-effort: a child with no title still lists under its profile
+            // name, which is not worth failing a spawn over.
+            child.title = Some(request.task_summary.clone());
+            if let Err(e) = self
                 .session_manager
+                .store()
                 .set_title_if_absent(&child.id, &request.task_summary)
                 .await
             {
-                Ok(true) => child.title = Some(request.task_summary.clone()),
-                Ok(false) => {}
-                Err(error) => {
-                    warn!(session_id = %child.id, %error, "failed to stamp subagent task title")
-                }
+                warn!(
+                    session_id = %child.id,
+                    error = %e,
+                    "failed to stamp subagent task title",
+                );
             }
             Ok(child)
         }
@@ -505,7 +508,7 @@ fn validate_resume_session(
             "resume_session_id {resume_id:?} is not a subagent session"
         ));
     };
-    if !child.is_direct_child_of(parent) {
+    if lineage.parent_session_id != parent.id {
         return Err(format!(
             "resume_session_id {resume_id:?} belongs to a different parent session"
         ));
@@ -592,30 +595,45 @@ async fn run_external_agent_turn(
     session_manager: Arc<baybo_session::SessionManager>,
     turn_ctx: ExternalTurnCtx,
 ) -> SubagentResult {
-    let spec = TurnSpec {
-        session_id: child_session_id.clone(),
-        origin: turn_ctx.trigger_kind,
-        input: TurnInput::Spawned(SpawnedInput {
-            initial_prompt: vec![ContentBlock::Text(request.task.clone())],
-        }),
-        parent_turn_id: Some(turn_ctx.parent_turn_id),
-    };
-    let (turn_id, _guard) = match turn_ctx.lifecycle.begin_fresh(spec, &request.cancel).await {
-        Ok(started) => started,
+    let cancel = request.cancel.clone();
+    let initial_prompt = vec![ContentBlock::Text(request.task.clone())];
+    let turn = match turn_ctx
+        .lifecycle
+        .start_turn(
+            child_session_id.clone(),
+            turn_ctx.trigger_kind,
+            TurnInput::Spawned(SpawnedInput { initial_prompt }),
+            Some(turn_ctx.parent_turn_id),
+        )
+        .await
+    {
+        Ok(j) => j,
         Err(e) => {
             return SubagentResult {
                 child_session_id,
                 final_content: None,
-                status: if request.cancel.is_cancelled() {
-                    SubagentExitStatus::Cancelled
-                } else {
-                    SubagentExitStatus::Failed {
-                        reason: format!("start subagent turn: {e}"),
-                    }
+                status: SubagentExitStatus::Failed {
+                    reason: format!("start subagent turn: {e}"),
                 },
             };
         }
     };
+    // Register the cancel token so an operator-issued turn cancel trips
+    // the run, then move Pending → InProgress.
+    let _cancel_guard = turn_ctx.lifecycle.register_running(turn.id, cancel);
+    if let Err(e) = turn_ctx.lifecycle.start(&turn.id).await {
+        let _ = turn_ctx
+            .lifecycle
+            .fail(&turn.id, format!("start: {e}"))
+            .await;
+        return SubagentResult {
+            child_session_id,
+            final_content: None,
+            status: SubagentExitStatus::Failed {
+                reason: format!("start subagent turn: {e}"),
+            },
+        };
+    }
 
     let (result, token_usage) =
         run_external_agent(agent, kind, request, child_session_id, session_manager).await;
@@ -627,8 +645,8 @@ async fn run_external_agent_turn(
     if let Some(usage) = token_usage {
         turn_ctx.cost_manager.record_external_tokens(
             &turn_ctx.user_id,
-            result.child_session_id.clone(),
-            turn_id,
+            turn.session_id.clone(),
+            turn.id,
             SpanId::default(),
             baybo_llm::CallReason::Chat,
             &format!("{} (external agent)", kind.as_str()),
@@ -645,7 +663,7 @@ async fn run_external_agent_turn(
             let _ = turn_ctx
                 .lifecycle
                 .complete(
-                    &turn_id,
+                    &turn.id,
                     // Subagent (Spawned) output — not a user turn, never pushed.
                     TurnOutput::Message {
                         content,
@@ -655,18 +673,18 @@ async fn run_external_agent_turn(
                 .await;
         }
         SubagentExitStatus::Failed { reason } => {
-            let _ = turn_ctx.lifecycle.fail(&turn_id, reason.clone()).await;
+            let _ = turn_ctx.lifecycle.fail(&turn.id, reason.clone()).await;
         }
         SubagentExitStatus::Timeout | SubagentExitStatus::ForegroundWaitElapsed => {
             let _ = turn_ctx
                 .lifecycle
-                .cancel(&turn_id, CancelReason::SubagentTimeout, vec![])
+                .cancel(&turn.id, CancelReason::SubagentTimeout, vec![])
                 .await;
         }
         SubagentExitStatus::Cancelled => {
             let _ = turn_ctx
                 .lifecycle
-                .cancel(&turn_id, CancelReason::ParentCancelled, vec![])
+                .cancel(&turn.id, CancelReason::ParentCancelled, vec![])
                 .await;
         }
     }
@@ -1093,23 +1111,6 @@ mod resume_validation_tests {
 
     fn claude_request() -> baybo_model::SubagentBackendKind {
         baybo_model::SubagentBackendKind::External(ExternalAgentKind::Claude)
-    }
-
-    #[test]
-    fn resume_requires_the_same_work_even_with_a_matching_parent_id() {
-        let mut parent = mk_parent("p");
-        let mut child = mk_child("c", "p", LineageKind::Subagent, Some(baybo_tag()));
-        parent.trigger = TriggerSource::SuperAgentWork {
-            work_id: baybo_model::WorkId::new(),
-        };
-        child.trigger = TriggerSource::SuperAgentWork {
-            work_id: baybo_model::WorkId::new(),
-        };
-        assert!(
-            validate_resume_session(&child, &parent, baybo_request(), "general-purpose").is_err()
-        );
-        child.trigger = parent.trigger.clone();
-        validate_resume_session(&child, &parent, baybo_request(), "general-purpose").unwrap();
     }
 
     #[test]

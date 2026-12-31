@@ -779,10 +779,10 @@ pub enum SessionCmd {
     /// by session, newest first (`docs/search.md`): sessions by their newest
     /// match (a title match dates from the session's last activity), hits
     /// inside a session newest first. Title matches are marked
-    /// `[title match]`; a title-only match prints no hit lines. Searches all
-    /// channels by default, including bot, Worker and subagent sessions.
-    /// Hidden, archived and private cron sessions require `--include-*` or
-    /// `--all`. Words are AND-ed and
+    /// `[title match]`; a title-only match prints no hit lines. Reaches
+    /// every channel `session list` shows — bot channels and subagent runs
+    /// included — but, like the chat UI, skips hidden, archived and cron-workspace
+    /// sessions until asked (`--include-*` / `--all`). Words are AND-ed and
     /// matched literally: FTS5 operators are inert, Latin words of three or
     /// more letters are prefix-widened, Han text is substring-matched. Each
     /// message hit prints `#<ordinal>`, the `ordinal` of the row

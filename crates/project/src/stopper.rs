@@ -1,4 +1,4 @@
-//! Inspecting a prior execution and stopping a live run.
+//! Stopping a run that is already executing.
 //!
 //! The board records and settles runs; it does not own the turns underneath
 //! them. The seam is kept even though this crate can see `baybo-turn`: what
@@ -9,10 +9,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use baybo_model::{IssueRunId, SessionId};
+use baybo_model::SessionId;
 use baybo_turn::{CancelReason, TurnLifecycle};
-
-use crate::RunRecovery;
 
 /// Why the board is stopping a run that is already executing.
 ///
@@ -26,19 +24,12 @@ pub enum RunStopReason {
     BudgetExhausted,
 }
 
-/// Consults the executor about a previous or live run.
+/// Stops the turn under a card's live run.
 ///
 /// The executor watching that turn is what settles the ledger row, so this
-/// port never writes run state.
+/// only has to interrupt: implementations must not write run state.
 #[async_trait]
 pub trait IssueRunStopper: Send + Sync {
-    /// Inspect only this session and run. Read errors must never authorize a restart.
-    async fn recover_run(
-        &self,
-        session: &SessionId,
-        run: &IssueRunId,
-    ) -> Result<RunRecovery, String>;
-
     /// Stop whatever is executing in `session`. Idempotent: a session with
     /// nothing live is not an error, because the board re-reads a stopped
     /// run on its next tick before its executor has settled it.
@@ -57,16 +48,6 @@ struct TurnRunStopper {
 
 #[async_trait]
 impl IssueRunStopper for TurnRunStopper {
-    async fn recover_run(
-        &self,
-        session: &SessionId,
-        run: &IssueRunId,
-    ) -> Result<RunRecovery, String> {
-        RunRecovery::lookup(&self.turns, session, run)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
     async fn stop_run(&self, session: &SessionId, reason: RunStopReason) -> Result<(), String> {
         let reason = match reason {
             RunStopReason::Operator => CancelReason::OperatorCancel,
@@ -74,12 +55,12 @@ impl IssueRunStopper for TurnRunStopper {
         };
         let turns = self
             .turns
-            .active_chat_turn_ids(session)
+            .list_active_chat_turns_by_session(session)
             .await
             .map_err(|e| format!("issue run turns: {e}"))?;
-        for turn_id in turns {
+        for turn in turns {
             self.turns
-                .cancel(&turn_id, reason, vec![])
+                .cancel(&turn.id, reason, vec![])
                 .await
                 .map_err(|e| format!("cancel issue run: {e}"))?;
         }

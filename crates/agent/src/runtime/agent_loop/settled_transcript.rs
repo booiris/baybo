@@ -6,13 +6,13 @@ use baybo_model::{ChatMessage, ContentBlock, Session};
 use baybo_session::SessionMessageAppendOutcome;
 use baybo_tools::TurnTokens;
 use baybo_trace::{CompressionTrigger, SpanRecorder};
-use baybo_turn::{TurnInput, TurnInputKind, TurnLifecycle, TurnOutput, TurnSpec};
+use baybo_turn::{TurnInput, TurnInputKind, TurnLifecycle, TurnOutput};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::{AgentLoop, BatchTurn, CompactionNotice, TurnCancellation, compaction_failed_text};
-use crate::runtime::scope;
+use crate::runtime::scope::{self, TurnSpec};
 
 /// Exclusive access to a loop's transcript after its outstanding asks have been settled.
 pub(crate) struct SettledTranscript<'a> {

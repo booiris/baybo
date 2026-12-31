@@ -345,22 +345,6 @@ it registers.
 
 ### Gateway DTOs and shared model types
 
-Administrative trace labels include `super_agent_work` and
-`super_agent_run`. Turn DTOs include results and diagnostics for all
-origins. The background jobs dashboard shows command and task summaries
-for every parent. Chat attachment and
-subscription use [`SessionManager::lookup_for_chat`](session.md#worker-sessions)
-before checking the channel. The TurnState projector requires a resolved
-session, so a preallocated Turn with no session row emits no Chat frame.
-Chat and push exclude Worker roots and their native children.
-The default list, attachment, badge count and both push paths share
-`TriggerSource::is_chat_conversation`. The operator list can additionally
-show private Cron workspaces. Subagent detail, sync and listing go through
-[SessionManager's lineage checks](session.md#root-session-ancestry).
-Batch read and hide validate all IDs before writing. A Worker ID returns
-the same 404 as a missing session, even on the owner channel.
-No public Worker dispatcher is installed.
-
 Route handlers call the manager `pub async fn` methods directly
 (`SessionManager`, `TurnLifecycle`, `CronScheduler`,
 `TraceStore`, `SkillRegistry`, `ToolRegistry`) and serialise into DTOs
@@ -1187,16 +1171,6 @@ restart, surfaced as `requires_restart: true` (the reloader reports
 error). `POST /v1/config/reload` re-reads the file on demand and returns
 a `ReloadOutcome`. If the gateway was booted without a config path
 (pure-default boot), the mutation endpoints return `400 Bad Request`.
-
-### Operator cancellation
-
-The online [CLI](cli.md#turn-cancellation) uses the authenticated
-`POST /v1/turns/{id}/cancel` route. Its `AdminState` shares the executing
-runtime's `TurnLifecycle`. A repeat can signal a live owner even when a
-different lifecycle already committed cancellation. A missing ID returns
-404. A successful response carries the winning Turn, including an earlier
-completion. Callers that reserve capacity must separately follow the
-[exit protocol](turn.md#cancellation-and-exit-confirmation).
 
 ## Runtime Assembly
 

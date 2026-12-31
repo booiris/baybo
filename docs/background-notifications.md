@@ -5,10 +5,6 @@ subagents and detached `Bash` commands into their parent conversation. It does
 not cover cron-result delivery, progress notices, or background context
 summarisation; those are separate pipelines with different delivery contracts.
 
-[Native Workers](modules/agent.md#native-worker) share the job registry and
-escort. They collect outcomes before the next model call in the same Turn
-and skip the parent conversation notification pipeline below.
-
 A recurring cron fire uses this pipeline unchanged for work it moves to the
 background; only what happens to the notification turn differs. A batch
 carrying only handles the fire started (`cron_report_handles`) is the fire's report:
