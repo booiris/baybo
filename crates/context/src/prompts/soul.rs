@@ -38,11 +38,11 @@ const TOP_HINT_ISSUE: &str =
 /// Which shape of session a prompt is being assembled for.
 ///
 /// Card runs omit conversational persona affordances and keep card state on
-/// the board. Every other session uses the ordinary conversation prompt.
+/// the board. Workers keep the persona and receive job results within the same Turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptShape {
-    /// Any session that is not a card run.
     Chat,
+    Worker,
     /// A run the board dispatched for one card
     /// ([`baybo_model::TriggerSource::Issue`]).
     Issue,
@@ -52,7 +52,9 @@ impl PromptShape {
     /// Read issue scope from [`baybo_model::TriggerSource`] through its
     /// canonical accessor, so that question keeps one home.
     pub fn for_trigger(trigger: &baybo_model::TriggerSource) -> Self {
-        if trigger.issue().is_some() {
+        if trigger.is_worker() {
+            Self::Worker
+        } else if trigger.issue().is_some() {
             Self::Issue
         } else {
             Self::Chat
@@ -61,7 +63,7 @@ impl PromptShape {
 
     fn top_hint(self) -> &'static str {
         match self {
-            Self::Chat => TOP_HINT,
+            Self::Chat | Self::Worker => TOP_HINT,
             Self::Issue => TOP_HINT_ISSUE,
         }
     }
@@ -70,7 +72,7 @@ impl PromptShape {
     /// types mean.
     fn memory_rules(self) -> (&'static str, &'static str) {
         match self {
-            Self::Chat => (WHAT_TO_WRITE_CHAT, TYPES_CHAT),
+            Self::Chat | Self::Worker => (WHAT_TO_WRITE_CHAT, TYPES_CHAT),
             Self::Issue => (WHAT_TO_WRITE_BOARD, TYPES_BOARD),
         }
     }
@@ -87,20 +89,12 @@ impl PromptShape {
     /// Empty is also not inert. A seed template reads as an instruction to
     /// fill it in, which is the same failure [`TOP_HINT_ISSUE`] exists to
     /// stop, arriving through the other half of the prompt.
-    /// Whether the prompt carries the standing [`BACKGROUND_TASKS_HINT`].
-    /// See that constant for why a card's run does not.
-    fn carries_background_hint(self) -> bool {
-        match self {
-            Self::Chat => true,
-            Self::Issue => false,
-        }
+    fn carries_user_sections(self) -> bool {
+        matches!(self, Self::Chat | Self::Worker)
     }
 
-    fn carries_user_sections(self) -> bool {
-        match self {
-            Self::Chat => true,
-            Self::Issue => false,
-        }
+    fn carries_background_hint(self) -> bool {
+        self == Self::Chat
     }
 }
 

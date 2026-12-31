@@ -9,9 +9,11 @@
 //!   asserted against the payload: a maintenance turn runs inside a
 //!   `User`-trigger session and records `origin = User` honestly.
 
-use baybo_model::{ContentBlock, TurnId};
+use baybo_model::{AttemptId, ContentBlock, EventId, SessionId, TurnId, WorkId};
+use baybo_store::work::{Attempt, Deliverable, Grant, WorkInputAssigned};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::num::NonZeroU32;
 
 /// What payload fed this turn, projected from [`TurnInput`] for display
 /// and kind-level predicates.
@@ -26,6 +28,7 @@ pub enum TurnInputKind {
     SubagentNotification,
     /// One execution of a board issue by its assignee.
     IssueRun,
+    SuperAgentRun,
     /// Continuation of a turn whose ask was answered after the asking actor
     /// was gone: the chat Resume door. Applies the answers, then carries on
     /// with the conversation and ends in a reply.
@@ -58,7 +61,7 @@ impl TurnInputKind {
             | Self::Resume
             | Self::AskSettlement
             | Self::IssueRun => true,
-            Self::Cron | Self::CronNotification | Self::Spawned => false,
+            Self::Cron | Self::CronNotification | Self::Spawned | Self::SuperAgentRun => false,
         }
     }
 
@@ -91,6 +94,8 @@ pub struct SpawnedInput {
 #[serde(deny_unknown_fields)]
 pub struct IssueRunInput {
     pub run_id: baybo_model::IssueRunId,
+    /// The dispatcher reads the card before checkout and Turn creation.
+    pub briefed_at: chrono::DateTime<chrono::Utc>,
     pub brief: Vec<ContentBlock>,
 }
 
@@ -98,6 +103,40 @@ pub struct IssueRunInput {
 #[serde(deny_unknown_fields)]
 pub struct ResumeInput {
     pub resumed_turn_id: TurnId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Verification {
+    pub question_id: AttemptId,
+    pub answer: WorkInputAssigned,
+}
+
+/// Complete frozen claim. Only references travel with the Turn input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuperAgentRunInput {
+    pub work_id: WorkId,
+    pub session_id: SessionId,
+    pub attempt: Attempt,
+    pub goal: EventId,
+    pub required: Deliverable,
+    pub grant: Grant,
+    pub call_limit: NonZeroU32,
+    /// Resolve before acting on the batch. This grants no permission to retry.
+    pub verification: Option<Verification>,
+    pub inputs: Vec<WorkInputAssigned>,
+}
+
+impl SuperAgentRunInput {
+    pub fn turn_spec(&self) -> crate::TurnSpec {
+        crate::TurnSpec {
+            session_id: self.session_id.clone(),
+            origin: baybo_model::TriggerKind::SuperAgentWork,
+            input: TurnInput::SuperAgentRun(Box::new(self.clone())),
+            parent_turn_id: None,
+        }
+    }
 }
 
 /// What initially fed this turn.
@@ -131,6 +170,7 @@ pub enum TurnInput {
     /// a session hosting several runs can still say which turn belongs to
     /// which — the reconcile path has no other way to tell them apart.
     IssueRun(IssueRunInput),
+    SuperAgentRun(Box<SuperAgentRunInput>),
     /// Continuation of `resumed_turn_id`, the turn that parked on asks,
     /// after they were answered with no live actor to receive the answers.
     /// Which asks it applied is the ledger's to say (every unapplied ask of
@@ -151,6 +191,7 @@ impl TurnInput {
             TurnInput::Spawned(_) => TurnInputKind::Spawned,
             TurnInput::SubagentNotification(_) => TurnInputKind::SubagentNotification,
             TurnInput::IssueRun(_) => TurnInputKind::IssueRun,
+            TurnInput::SuperAgentRun(_) => TurnInputKind::SuperAgentRun,
             TurnInput::Resume(_) => TurnInputKind::Resume,
             TurnInput::AskSettlement => TurnInputKind::AskSettlement,
         }
@@ -227,6 +268,7 @@ mod tests {
             (SubagentNotification, true, false, true),
             (Compact, true, false, false),
             (IssueRun, true, false, true),
+            (SuperAgentRun, false, false, true),
             (Cron, false, false, true),
             (CronNotification, false, false, false),
             (Spawned, false, false, true),
@@ -235,6 +277,16 @@ mod tests {
             assert_eq!(kind.is_user_facing(), user_facing, "{kind:?} user-facing");
             assert_eq!(kind.is_chat_turn(), chat, "{kind:?} chat turn");
         }
+    }
+
+    #[test]
+    fn issue_run_requires_brief_time() {
+        let fields = serde_json::json!({
+            "run_id": baybo_model::IssueRunId::generate(),
+            "brief": [],
+        });
+        let error = serde_json::from_value::<IssueRunInput>(fields).unwrap_err();
+        assert!(error.to_string().contains("briefed_at"));
     }
 
     #[test]
@@ -255,6 +307,7 @@ mod tests {
             TurnInput::SubagentNotification(ContentInput { content: vec![] }),
             TurnInput::IssueRun(IssueRunInput {
                 run_id: IssueRunId::generate(),
+                briefed_at: chrono::Utc::now(),
                 brief: vec![],
             }),
             resume_input(),
@@ -265,7 +318,16 @@ mod tests {
             assert_eq!(back, input);
             let turn = Turn::new(SessionId::from("s"), TriggerKind::User, input, None);
             let row = turn.to_row().unwrap();
-            assert_eq!(serde_json::to_value(turn.input_kind()).unwrap(), row.kind);
+            let mut expected = serde_json::to_value(&turn.input).unwrap();
+            assert_eq!(
+                expected.as_object_mut().unwrap().remove("kind").unwrap(),
+                row.header.kind
+            );
+            assert_eq!(serde_json::from_str::<Value>(&row.input).unwrap(), expected);
+            assert_eq!(
+                serde_json::to_value(turn.input_kind()).unwrap(),
+                row.header.kind
+            );
             assert_eq!(Turn::from_row(row).unwrap().input, turn.input);
         }
     }

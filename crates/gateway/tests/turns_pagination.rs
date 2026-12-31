@@ -33,9 +33,11 @@ async fn build_router_with_seeded_turns(sessions: &[(&str, TriggerKind, usize)])
                     action_payload: serde_json::json!({}),
                 }),
                 TriggerKind::Issue => TurnInput::IssueRun(IssueRunInput {
+                    briefed_at: chrono::Utc::now(),
                     run_id: baybo_model::IssueRunId::generate(),
                     brief: vec![ContentBlock::Text("work".into())],
                 }),
+                TriggerKind::SuperAgentWork => panic!("workers require a claim"),
                 TriggerKind::Spawned => TurnInput::Spawned(SpawnedInput {
                     initial_prompt: vec![ContentBlock::Text("task".into())],
                 }),

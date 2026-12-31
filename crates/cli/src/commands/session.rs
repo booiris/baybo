@@ -56,6 +56,7 @@ async fn search(ctx: &CommandContext, args: SessionSearchArgs) -> Result<Command
         include_hidden: args.all || args.include_hidden,
         include_archived: args.all || args.include_archived,
         include_cron_workspaces: args.all || args.include_cron_workspaces,
+        include_workers: true,
     };
     let limits = SearchLimits {
         sessions: args.limit,
@@ -80,12 +81,13 @@ fn plural(n: usize) -> &'static str {
 fn scope_line(scope: &SearchScope) -> String {
     let yes_no = |b: bool| if b { "yes" } else { "no" };
     format!(
-        "scope: channel={}  session={}  hidden={}  archived={}  cron-workspaces={}",
+        "scope: channel={}  session={}  hidden={}  archived={}  cron-workspaces={}  workers={}",
         scope.channel.as_ref().map_or("any", ChannelType::as_str),
         scope.session.as_ref().map_or("any", SessionId::as_str),
         yes_no(scope.include_hidden),
         yes_no(scope.include_archived),
         yes_no(scope.include_cron_workspaces),
+        yes_no(scope.include_workers),
     )
 }
 
@@ -276,6 +278,7 @@ fn render_search_json(
             "include_hidden": scope.include_hidden,
             "include_archived": scope.include_archived,
             "include_cron_workspaces": scope.include_cron_workspaces,
+            "include_workers": scope.include_workers,
         },
         "limits": {
             "sessions": limits.sessions,
@@ -686,14 +689,15 @@ mod tests {
             include_hidden: true,
             include_archived: false,
             include_cron_workspaces: false,
+            include_workers: true,
         };
         assert_eq!(
             scope_line(&scope),
-            "scope: channel=owner  session=s1  hidden=yes  archived=no  cron-workspaces=no"
+            "scope: channel=owner  session=s1  hidden=yes  archived=no  cron-workspaces=no  workers=yes"
         );
         assert_eq!(
             scope_line(&SearchScope::default()),
-            "scope: channel=any  session=any  hidden=no  archived=no  cron-workspaces=no"
+            "scope: channel=any  session=any  hidden=no  archived=no  cron-workspaces=no  workers=no"
         );
     }
 

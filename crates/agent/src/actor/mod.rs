@@ -98,6 +98,7 @@ pub enum AgentMessage {
     /// watches this turn's terminal edge.
     IssueRun {
         run_id: baybo_model::IssueRunId,
+        briefed_at: chrono::DateTime<chrono::Utc>,
         number: i64,
         brief: String,
         /// The card's files, already resolved into the blocks a model is
@@ -543,6 +544,7 @@ impl AgentActor {
             }
             AgentMessage::IssueRun {
                 run_id,
+                briefed_at,
                 number,
                 brief,
                 files,
@@ -550,7 +552,7 @@ impl AgentActor {
             } => {
                 debug!(session_id = %session_id, %run_id, number, "received issue run");
                 if let Err(e) = self
-                    .dispatch_issue_run(&run_id, number, &brief, files, &checkout)
+                    .dispatch_issue_run(&run_id, briefed_at, number, &brief, files, &checkout)
                     .await
                 {
                     // A cancelled run is not a failed one — the operator
@@ -724,6 +726,7 @@ impl AgentActor {
     async fn dispatch_issue_run(
         &mut self,
         run_id: &baybo_model::IssueRunId,
+        briefed_at: chrono::DateTime<chrono::Utc>,
         number: i64,
         brief: &str,
         files: Vec<baybo_model::MediaBlock>,
@@ -731,6 +734,7 @@ impl AgentActor {
     ) -> anyhow::Result<()> {
         let turn_input = TurnInput::IssueRun(IssueRunInput {
             run_id: run_id.clone(),
+            briefed_at,
             // The turn records the brief as written; the context gets the
             // framed spelling of the same thing. Same ordering either way.
             brief: baybo_model::prose_with_media(brief.to_string(), &files),
@@ -869,7 +873,7 @@ impl AgentActor {
             &self.volatile.turn_lifecycle,
             // Nothing to interrupt: the turn only names an existing row.
             CancellationToken::new(),
-            scope::TurnSpec {
+            baybo_turn::TurnSpec {
                 session_id: self.durable.session.id.clone(),
                 origin: self.durable.session.trigger.kind(),
                 input: TurnInput::CronNotification(ContentInput {
@@ -997,7 +1001,7 @@ impl AgentActor {
             // Not a cancellable turn: the append is one store write with
             // nothing to interrupt. The token is never tripped.
             CancellationToken::new(),
-            scope::TurnSpec {
+            baybo_turn::TurnSpec {
                 session_id: session_id.clone(),
                 origin,
                 input: TurnInput::CronNotification(ContentInput {
@@ -1563,10 +1567,7 @@ impl AgentActor {
         Ok(())
     }
 
-    /// Run the agent loop for a subagent-spawned session. Distinct from
-    /// `handle_user_input` because the TurnInput must be `Spawned` (not
-    /// `UserChat`) so `TurnLifecycle::start_turn`'s allowed-for check
-    /// passes regardless of the inherited trigger kind.
+    /// A spawned turn records its parent and inherits the session root trigger.
     async fn handle_subagent_spawned(
         &mut self,
         incoming: IncomingMessage,

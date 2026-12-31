@@ -1,4 +1,18 @@
+use baybo_model::event_log::EventPosition;
 use thiserror::Error;
+
+/// A required event could not be interpreted by this consumer.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum EventDecodeError {
+    #[error("unsupported schema version {version} at event position {}", position.0)]
+    UnsupportedVersion {
+        position: EventPosition,
+        version: u32,
+    },
+
+    #[error("invalid payload at event position {}", position.0)]
+    InvalidPayload { position: EventPosition },
+}
 
 /// Error returned by every `*Store` trait. Concrete adapters (e.g. the
 /// sqlite impls in `baybo-storage`) map their backend failures onto these

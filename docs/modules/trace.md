@@ -243,6 +243,13 @@ process is still alive, `TurnRecovery::on_actor_panic` performs the same repair
 for all non-terminal turns in the panicked session, using the actor task's crash time
 as the close time.
 
+### Worker traces
+
+The [Worker](agent.md#native-worker) and its native children use the same
+`SpanRecorder`, event stream and secret masking as other Agent sessions.
+[Trace queries](query.md#worker-visibility) can inspect intermediate work,
+including attempts that never deliver a result to Home.
+
 ## Constraints
 
 - Depends on `baybo-turn` (for `CancelReason`) and `baybo-model` (for `TurnId`, `SessionId`, `ChatMessage`, `ContentBlock`, `SecretKind`, etc.). No dependency on `baybo-storage`.

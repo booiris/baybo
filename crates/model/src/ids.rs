@@ -25,6 +25,16 @@ use ulid::Ulid;
 pub struct SessionId(String);
 
 impl SessionId {
+    const WORKER_PREFIX: &'static str = "super-agent-";
+
+    pub fn new_worker() -> Self {
+        Self::with_prefix(Self::WORKER_PREFIX)
+    }
+
+    pub fn has_worker_prefix(&self) -> bool {
+        self.as_str().starts_with(Self::WORKER_PREFIX)
+    }
+
     pub fn new() -> Self {
         Self(uuid::Uuid::new_v4().to_string())
     }
@@ -168,6 +178,21 @@ macro_rules! ulid_newtype {
             }
         }
     };
+}
+
+ulid_newtype! {
+    /// Stable identity of a business event, independent of its log position.
+    EventId
+}
+
+ulid_newtype! {
+    /// Stable identity of a work item across attempts.
+    WorkId
+}
+
+ulid_newtype! {
+    /// One claim of a work item by a worker.
+    AttemptId
 }
 
 ulid_newtype! {

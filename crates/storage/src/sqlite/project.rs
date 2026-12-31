@@ -1,7 +1,10 @@
 //! sqlite implementation of [`ProjectStore`].
 
 use async_trait::async_trait;
-use baybo_model::{AgentProfileId, IssueId, IssueRunId, ProjectId, SessionId};
+use baybo_model::event_log::EventFact;
+use baybo_model::{
+    AgentProfileId, EventId, IssueEventId, IssueId, IssueRunId, ProjectId, SessionId,
+};
 use rusqlite::OptionalExtension;
 
 use super::{SqlitePool, row::RowDecoder};
@@ -9,9 +12,10 @@ use baybo_store::StorageError;
 use baybo_store::project::{
     ACTOR_AGENT_PREFIX, AttentionCounts, BoardActivity, CardSignals, DrainMarks,
     IdempotentIssueEvent, IssueActor, IssueAttachment, IssueEventAppendOutcome, IssueEventBody,
-    IssueEventClientMsgId, IssueEventRow, IssuePriority, IssueRow, IssueRunRow, IssueStatus,
-    IssueUpdate, NewIssue, NewIssueEvent, NewIssueRun, ProjectRow, ProjectStore, ProjectUpdate,
-    Result, RunSpend, RunStatus, RunTrigger, SettledRunFacts, Spend,
+    IssueEventClientMsgId, IssueEventRow, IssuePriority, IssueRow, IssueRunRow, IssueRunSettled,
+    IssueStatus, IssueUpdate, NewIssue, NewIssueEvent, NewIssueRun, ProjectRow, ProjectStore,
+    ProjectUpdate, Result, RunSettlement, RunSpend, RunStatus, RunTrigger, SettledRunFacts, Spend,
+    project_event_scope,
 };
 
 pub struct SqliteProjectStore {
@@ -54,55 +58,32 @@ impl SqliteProjectStore {
             client_msg_id,
             created_at: chrono::Utc::now(),
         };
-        let id = row.id.as_str().to_string();
-        let issue_id = row.issue_id.as_str().to_string();
-        let project = row.project_id.as_str().to_string();
-        let number = row.number;
-        let actor = row.actor.to_storage();
-        let kind = row.body.kind().to_owned();
-        let body = serde_json::to_string(&row.body)
-            .map_err(|e| StorageError::Storage(format!("serialize issue event: {e}")))?;
-        let created = super::time::to_us(row.created_at);
-        let consequences_applied = row.client_msg_id.is_none();
-        let client_msg_id = row.client_msg_id.as_ref().map(|id| id.as_str().to_owned());
+        let entry = row.clone();
         let existing = self
             .pool
             .interact_write("issue_events.append_idempotent", move |conn| {
                 let tx = conn.transaction()?;
-                let inserted = tx.execute(
-                    "INSERT INTO issue_events (id, issue_id, project_id, number, actor, kind, \
-                     body, created_at, client_msg_id, comment_consequences_applied) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-                     ON CONFLICT DO NOTHING",
-                    rusqlite::params![
-                        id,
-                        issue_id,
-                        project,
-                        number,
-                        actor,
-                        kind,
-                        body,
-                        created,
-                        client_msg_id,
-                        consequences_applied,
-                    ],
-                )?;
+                let inserted = insert_timeline_entry(&tx, &entry)?;
                 if inserted == 1 {
                     tx.commit()?;
                     return Ok(None);
                 }
-                let key = client_msg_id.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "issue event insert conflicted without a client message id to resolve"
-                    )
-                })?;
+                let key = entry
+                    .client_msg_id
+                    .as_ref()
+                    .map(IssueEventClientMsgId::as_str)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "issue event insert conflicted without a client message id to resolve"
+                        )
+                    })?;
                 let existing = IDEMPOTENT_EVENT
                     .optional(
                         tx.prepare(&format!(
                             "SELECT {EVENT_COLUMNS} FROM issue_events \
                              WHERE issue_id = ?1 AND client_msg_id = ?2"
                         ))?
-                        .query(rusqlite::params![issue_id, key])?,
+                        .query(rusqlite::params![entry.issue_id.as_str(), key])?,
                     )?
                     .ok_or_else(|| {
                         anyhow::anyhow!(
@@ -118,6 +99,32 @@ impl SqliteProjectStore {
             None => Ok(IssueEventAppendOutcome::Inserted(row)),
         }
     }
+}
+
+fn insert_timeline_entry(
+    tx: &rusqlite::Transaction<'_>,
+    row: &IssueEventRow,
+) -> anyhow::Result<usize> {
+    Ok(tx.execute(
+        r#"INSERT INTO issue_events (id, issue_id, project_id, number, actor, kind,
+             body, created_at, client_msg_id, comment_consequences_applied)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+           ON CONFLICT(issue_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING"#,
+        rusqlite::params![
+            row.id.as_str(),
+            row.issue_id.as_str(),
+            row.project_id.as_str(),
+            row.number,
+            row.actor.to_storage(),
+            row.body.kind(),
+            serde_json::to_string(&row.body)?,
+            super::time::to_us(row.created_at),
+            row.client_msg_id
+                .as_ref()
+                .map(IssueEventClientMsgId::as_str),
+            row.client_msg_id.is_none(),
+        ],
+    )?)
 }
 
 const EVENT_COLUMNS: &str = "id, issue_id, project_id, number, actor, body, created_at, client_msg_id, \
@@ -1667,6 +1674,23 @@ impl ProjectStore for SqliteProjectStore {
             .await
     }
 
+    async fn run_on_active_board(
+        &self,
+        project: &ProjectId,
+        issue: &IssueId,
+        run: &IssueRunId,
+    ) -> Result<Option<IssueRunRow>> {
+        let keys = [project.to_string(), issue.to_string(), run.to_string()];
+        self.pool.interact("issue_runs.on_active_board", move |conn| {
+            RUN.optional(conn.prepare(&format!(
+                r#"SELECT {RUN_COLUMNS} FROM issue_runs r
+                   WHERE r.project_id = ?1 AND r.issue_id = ?2 AND r.id = ?3
+                     AND EXISTS (SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)
+                     AND EXISTS (SELECT 1 FROM issues WHERE project_id = ?1 AND id = ?2 AND number = r.number)"#
+            ))?.query(rusqlite::params_from_iter(&keys))?)
+        }).await
+    }
+
     async fn claim_run(&self, id: &IssueRunId, session: &SessionId) -> Result<bool> {
         let id = id.as_str().to_string();
         let session = session.as_str().to_string();
@@ -1696,24 +1720,74 @@ impl ProjectStore for SqliteProjectStore {
     async fn settle_run(
         &self,
         id: &IssueRunId,
-        status: RunStatus,
-        error: Option<&str>,
-    ) -> Result<bool> {
-        let id = id.as_str().to_string();
-        let status = status.as_str();
-        let error = error.map(str::to_owned);
-        let now = super::time::now_us();
-        let affected = self
-            .pool
+        settlement: &RunSettlement,
+    ) -> Result<Option<IssueRunRow>> {
+        let outcome = settlement
+            .status
+            .outcome()
+            .ok_or_else(|| StorageError::Storage("settlement requires a terminal status".into()))?;
+        let id = id.to_string();
+        let settlement = settlement.clone();
+        let at = chrono::Utc::now();
+        let timeline_id = IssueEventId::generate();
+        let event_id = EventId::new();
+        self.pool
             .interact_write("issue_runs.settle", move |conn| {
-                Ok(conn.execute(
-                    "UPDATE issue_runs SET status = ?2, error = ?3, settled_at = ?4 \
-                     WHERE id = ?1 AND settled_at IS NULL",
-                    rusqlite::params![id, status, error, now],
-                )?)
+                let tx = conn.transaction()?;
+                let Some(run) = ({
+                    let mut stmt = tx.prepare(&format!(
+                        r#"UPDATE issue_runs SET status = ?2, error = ?3, settled_at = ?4
+                       WHERE id = ?1 AND settled_at IS NULL AND status = ?5
+                       RETURNING {RUN_COLUMNS}"#
+                    ))?;
+                    RUN.optional(stmt.query(rusqlite::params![
+                        id,
+                        settlement.status.as_str(),
+                        settlement.error,
+                        super::time::to_us(at),
+                        settlement.expected.as_str()
+                    ])?)?
+                }) else {
+                    return Ok(None);
+                };
+
+                let entry = IssueEventRow {
+                    id: timeline_id.clone(),
+                    issue_id: run.issue_id.clone(),
+                    project_id: run.project_id.clone(),
+                    number: run.number,
+                    actor: settlement.actor.clone(),
+                    body: IssueEventBody::RunSettled {
+                        run_id: run.id.clone(),
+                        attempt: run.attempt,
+                        status: run.status,
+                        error: run.error.clone(),
+                    },
+                    created_at: at,
+                    client_msg_id: None,
+                };
+                anyhow::ensure!(
+                    insert_timeline_entry(&tx, &entry)? == 1,
+                    "missing settlement entry"
+                );
+                let fact = EventFact {
+                    scope: project_event_scope(&run.project_id),
+                    dedup_key: id.clone(),
+                    cause: None,
+                    occurred_at: at,
+                    event: IssueRunSettled {
+                        project_id: entry.project_id,
+                        issue_id: entry.issue_id,
+                        run_id: run.id.clone(),
+                        timeline_id: entry.id,
+                        outcome,
+                    },
+                };
+                super::event_log::append_in_tx(&tx, event_id, &fact)?;
+                tx.commit()?;
+                Ok(Some(run))
             })
-            .await?;
-        Ok(affected > 0)
+            .await
     }
 
     async fn hold_run(&self, id: &IssueRunId) -> Result<Option<IssueRunRow>> {
@@ -2183,6 +2257,15 @@ mod tests {
                 > opened.rules_changed_at,
             "coming back is the operator turning the board on again"
         );
+    }
+
+    fn settlement(expected: RunStatus, status: RunStatus, error: Option<&str>) -> RunSettlement {
+        RunSettlement {
+            expected,
+            status,
+            error: error.map(str::to_owned),
+            actor: IssueActor::System,
+        }
     }
 
     fn new_run(issue: &IssueRow) -> NewIssueRun {
@@ -2767,6 +2850,157 @@ mod tests {
         );
     }
 
+    async fn queued_run(store: &SqliteProjectStore) -> IssueRunRow {
+        let p = project("proj-a", "A");
+        store.create_project(&p).await.unwrap();
+        let issue = store
+            .create_issue(&new_issue(&p.id, "work", IssueStatus::InProgress))
+            .await
+            .unwrap();
+        store.enqueue_run(&new_run(&issue)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn racing_settlements_commit_one_timeline_and_one_fact_for_independent_readers() {
+        use baybo_store::project::issue_run_subject;
+        let (dir, store) = store().await;
+        let path = dir.path().join("test.db");
+        let peer = crate::Store::open(&path).await.unwrap();
+        let run = queued_run(&store).await;
+        let scope = project_event_scope(&run.project_id);
+        let watch = peer.events.subscribe(scope.clone(), "watch".into(), 1);
+        let report = peer.events.subscribe(scope.clone(), "report".into(), 1);
+        let history = peer.events.replay(scope.clone());
+        let before = history.head().await.unwrap();
+        let failure = settlement(
+            RunStatus::Queued,
+            RunStatus::Failed,
+            Some("secret /private/checkout"),
+        );
+        let cancel = RunSettlement {
+            actor: IssueActor::User,
+            ..settlement(RunStatus::Queued, RunStatus::Cancelled, None)
+        };
+        let (a, b) = tokio::join!(
+            store.settle_run(&run.id, &failure),
+            peer.project.settle_run(&run.id, &cancel)
+        );
+        let winner = match (a.unwrap(), b.unwrap()) {
+            (Some(_), None) => failure,
+            (None, Some(_)) => cancel,
+            other => panic!("expected one winner, got {other:?}"),
+        };
+        let settled = store.get_run(&run.id).await.unwrap().unwrap();
+        assert_eq!(settled.status, winner.status);
+        assert_eq!(settled.error, winner.error);
+        let timeline = store.list_events(&run.issue_id).await.unwrap();
+        assert_eq!(timeline.len(), 1);
+        let entry = &timeline[0];
+        assert_eq!(entry.actor, winner.actor);
+        assert_eq!(Some(entry.created_at), settled.settled_at);
+        assert_eq!(
+            entry.body,
+            IssueEventBody::RunSettled {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                status: winner.status,
+                error: winner.error,
+            }
+        );
+
+        let page = watch.pending(10).await.unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page, report.pending(10).await.unwrap());
+        let event = &page.events[0];
+        assert_eq!(event.dedup_key, run.id.to_string());
+        assert_eq!(event.scope, scope);
+        assert_eq!(event.occurred_at, entry.created_at);
+        assert_eq!(
+            event.decode::<IssueRunSettled>().unwrap().unwrap(),
+            IssueRunSettled {
+                project_id: run.project_id.clone(),
+                issue_id: run.issue_id.clone(),
+                run_id: run.id.clone(),
+                timeline_id: entry.id.clone(),
+                outcome: winner.status.outcome().unwrap(),
+            }
+        );
+        assert!(
+            watch
+                .acknowledge(page.checkpoint, event.reference.position)
+                .await
+                .unwrap()
+        );
+        let subject = issue_run_subject(&run.id);
+        let through = history.head().await.unwrap();
+        assert_eq!(
+            history
+                .read(before, through, Some(&subject), 10)
+                .await
+                .unwrap(),
+            page.events
+        );
+        assert!(watch.pending(10).await.unwrap().events.is_empty());
+        assert_eq!(report.pending(10).await.unwrap(), page);
+        assert_eq!(store.list_events(&run.issue_id).await.unwrap(), timeline);
+        assert_eq!(store.get_run(&run.id).await.unwrap().unwrap(), settled);
+        assert_eq!(
+            peer.events
+                .replay(project_event_scope(&ProjectId::generate()))
+                .head()
+                .await
+                .unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn either_append_failure_rolls_back_settlement_and_allows_the_same_result_again() {
+        let (_dir, store) = store().await;
+        let run = queued_run(&store).await;
+        let session = SessionId::from("worker");
+        assert!(store.claim_run(&run.id, &session).await.unwrap());
+        let claimed = store.get_run(&run.id).await.unwrap().unwrap();
+        let history = super::super::event_log::SqliteEventLog::new(store.pool.clone())
+            .replay(project_event_scope(&run.project_id));
+        let result = settlement(
+            RunStatus::Running,
+            RunStatus::Failed,
+            Some("private provider error"),
+        );
+        let stale = settlement(
+            RunStatus::Queued,
+            RunStatus::Failed,
+            Some("checkout failed"),
+        );
+        assert!(store.settle_run(&run.id, &stale).await.unwrap().is_none());
+        let invalid = settlement(RunStatus::Running, RunStatus::Held, None);
+        assert!(store.settle_run(&run.id, &invalid).await.is_err());
+        for table in ["issue_events", "event_log"] {
+            store.pool.interact_write("test.fail_append", move |conn| {
+                Ok(conn.execute_batch(&format!(
+                    "CREATE TRIGGER fail_append BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'append failed'); END"
+                ))?)
+            }).await.unwrap();
+            assert!(store.settle_run(&run.id, &result).await.is_err());
+            assert_eq!(store.get_run(&run.id).await.unwrap().unwrap(), claimed);
+            assert!(store.list_events(&run.issue_id).await.unwrap().is_empty());
+            assert_eq!(history.head().await.unwrap(), Default::default());
+            store
+                .pool
+                .interact_write("test.repair", |conn| {
+                    Ok(conn.execute_batch("DROP TRIGGER fail_append")?)
+                })
+                .await
+                .unwrap();
+        }
+        let row = store.settle_run(&run.id, &result).await.unwrap().unwrap();
+        assert_eq!(row.session_id, Some(session));
+        assert_eq!(row.error, result.error);
+        assert_eq!(store.list_events(&run.issue_id).await.unwrap().len(), 1);
+        assert_ne!(history.head().await.unwrap(), Default::default());
+    }
+
     #[tokio::test]
     async fn a_run_is_recorded_before_anything_is_dispatched() {
         let (_dir, store) = store().await;
@@ -2802,15 +3036,23 @@ mod tests {
 
         assert!(
             store
-                .settle_run(&run.id, RunStatus::Done, None)
+                .settle_run(
+                    &run.id,
+                    &settlement(RunStatus::Running, RunStatus::Done, None)
+                )
                 .await
                 .unwrap()
+                .is_some()
         );
         assert!(
             !store
-                .settle_run(&run.id, RunStatus::Failed, Some("late"))
+                .settle_run(
+                    &run.id,
+                    &settlement(RunStatus::Running, RunStatus::Failed, Some("late"))
+                )
                 .await
-                .unwrap(),
+                .unwrap()
+                .is_some(),
             "a settled run stays settled, so the boot re-drive can replay freely"
         );
         let settled = store.get_run(&run.id).await.unwrap().unwrap();
@@ -2843,8 +3085,12 @@ mod tests {
             .await
             .unwrap();
         store
-            .settle_run(&run.id, RunStatus::Cancelled, None)
+            .settle_run(
+                &run.id,
+                &settlement(RunStatus::Running, RunStatus::Cancelled, None),
+            )
             .await
+            .unwrap()
             .unwrap();
 
         let marks = store.drain_marks(&p.id).await.unwrap();
@@ -2860,8 +3106,12 @@ mod tests {
 
         let second = store.enqueue_run(&new_run(&issue)).await.unwrap();
         store
-            .settle_run(&second.id, RunStatus::Done, None)
+            .settle_run(
+                &second.id,
+                &settlement(RunStatus::Queued, RunStatus::Done, None),
+            )
             .await
+            .unwrap()
             .unwrap();
         let marks = store.drain_marks(&p.id).await.unwrap();
         assert!(
@@ -2898,8 +3148,12 @@ mod tests {
             .unwrap();
         let done = store.enqueue_run(&new_run(&three)).await.unwrap();
         store
-            .settle_run(&done.id, RunStatus::Done, None)
+            .settle_run(
+                &done.id,
+                &settlement(RunStatus::Queued, RunStatus::Done, None),
+            )
             .await
+            .unwrap()
             .unwrap();
 
         store.requeue_unsettled().await.unwrap();
@@ -3310,8 +3564,12 @@ mod tests {
             store.claim_run(&run.id, session).await.unwrap();
             if settle {
                 store
-                    .settle_run(&run.id, RunStatus::Done, None)
+                    .settle_run(
+                        &run.id,
+                        &settlement(RunStatus::Running, RunStatus::Done, None),
+                    )
                     .await
+                    .unwrap()
                     .unwrap();
             }
         }
@@ -3426,8 +3684,12 @@ mod tests {
             .await
             .unwrap();
         store
-            .settle_run(&first.id, RunStatus::Done, None)
+            .settle_run(
+                &first.id,
+                &settlement(RunStatus::Running, RunStatus::Done, None),
+            )
             .await
+            .unwrap()
             .unwrap();
 
         let second = store.enqueue_run(&new_run(&issue)).await.unwrap();
@@ -3499,8 +3761,12 @@ mod tests {
             .unwrap();
         let run = store.enqueue_run(&new_run(&issue)).await.unwrap();
         store
-            .settle_run(&run.id, RunStatus::Cancelled, Some("called off"))
+            .settle_run(
+                &run.id,
+                &settlement(RunStatus::Queued, RunStatus::Cancelled, Some("called off")),
+            )
             .await
+            .unwrap()
             .unwrap();
 
         let facts = store
@@ -3540,8 +3806,12 @@ mod tests {
             let run = store.enqueue_run(&new_run(&issue)).await.unwrap();
             store.claim_run(&run.id, &session).await.unwrap();
             store
-                .settle_run(&run.id, RunStatus::Done, None)
+                .settle_run(
+                    &run.id,
+                    &settlement(RunStatus::Running, RunStatus::Done, None),
+                )
                 .await
+                .unwrap()
                 .unwrap();
         }
 

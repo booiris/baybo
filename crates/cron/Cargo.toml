@@ -37,6 +37,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+baybo-storage = { workspace = true }
 tempfile = { workspace = true }
 # `ToolContext::for_test` — the tool tests build a context per trigger kind.
 baybo-tools = { workspace = true, features = ["test-support"] }

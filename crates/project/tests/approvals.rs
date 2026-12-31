@@ -361,7 +361,7 @@ async fn a_settling_run_takes_its_own_parked_prompt_with_it() {
             .await
             .expect("start run")
     );
-    let run = f.run_of(number).await;
+    assert!(run.session_id.is_none());
     let parked = f.raise(&session_id, "call-1").await;
     let call_id = wait_for_announcement(&f, number).await;
 
@@ -376,7 +376,8 @@ async fn a_settling_run_takes_its_own_parked_prompt_with_it() {
                 stopped_by_a_human: false,
             },
         )
-        .await;
+        .await
+        .expect("settle");
 
     assert_eq!(
         f.resolutions(number).await,
@@ -437,7 +438,8 @@ async fn closing_a_runs_prompts_only_touches_its_own_session() {
                 stopped_by_a_human: false,
             },
         )
-        .await;
+        .await
+        .expect("settle");
 
     assert_eq!(outcome_of(a).await, ApprovalOutcome::abandoned());
     assert_eq!(f.resolutions(first).await.len(), 1, "its own card closed");

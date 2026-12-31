@@ -386,6 +386,7 @@ dependencies = [
  "baybo-model",
  "baybo-process",
  "baybo-project",
+ "baybo-query",
  "baybo-sandbox",
  "baybo-security",
  "baybo-session",
@@ -394,6 +395,7 @@ dependencies = [
  "baybo-storage",
  "baybo-store",
  "baybo-subagent",
+ "baybo-super-agent",
  "baybo-tools",
  "baybo-trace",
  "baybo-turn",
@@ -622,6 +624,7 @@ dependencies = [
  "baybo-model",
  "baybo-process",
  "baybo-security",
+ "baybo-storage",
  "baybo-store",
  "baybo-tools",
  "chrono",
@@ -771,6 +774,7 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "baybo-agent",
  "baybo-channels",
  "baybo-cli",
@@ -1217,6 +1221,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "baybo-super-agent"
+version = "0.2.1"
+dependencies = [
+ "baybo-model",
+ "baybo-storage",
+ "baybo-store",
+ "baybo-turn",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "baybo-task"
 version = "0.2.1"
 dependencies = [
@@ -1278,6 +1299,7 @@ dependencies = [
  "rand 0.10.1",
  "reqwest 0.13.2",
  "rmcp",
+ "rustix",
  "serde",
  "serde_json",
  "shell-words",

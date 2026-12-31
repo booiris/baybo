@@ -411,8 +411,8 @@ signature, not a call-site convention — and renders it as a delimited block:
 
 ```
 <recent_conversations agent="baybo" memory="/…/personas/baybo/memory">
-- 晚饭吃什么 (2 new messages, last on 2026-07-31): /…/logs/sessions/94133c….jsonl
-- 压缩 background compression (13 new messages, 1150 earlier, last on 2026-08-01): /…/a4e1eb…@1150.jsonl
+- What’s for dinner? (2 new messages, last on 2026-07-31): /…/logs/sessions/94133c….jsonl
+- Background compression (13 new messages, 1150 earlier, last on 2026-08-01): /…/a4e1eb…@1150.jsonl
 </recent_conversations>
 ```
 
@@ -460,9 +460,11 @@ earlier failure leaves the cursor alone: a store error, a digest that renders
 empty, a mint that fails. Those used to be logged as a lost window; they are
 now a deferral, and the next pass sees the same work.
 
-A conversation whose **turn is still writing** is left out of the digest
-entirely (`TurnLifecycle::sessions_with_live_turns`, one grouped query rather
-than one per candidate). Reading it now would consolidate half an exchange and
+A conversation with a **non-terminal Turn** is left out of the digest
+entirely (`TurnLifecycle::sessions_with_live_turns`, one grouped query).
+This checks durable status. A cancelled execution can still be unwinding
+after its row becomes terminal. See [exit confirmation](turn.md#cancellation-and-exit-confirmation).
+Reading a conversation mid-turn would consolidate half an exchange and
 then step over the rest. Deferring is only safe *because* the cursor is an
 ordinal this pass simply does not advance — a time cursor cannot express "not
 yet", since a deferred message's `created_at` does not move and the next
@@ -474,8 +476,9 @@ Deferral has no timeout, deliberately — waiting is the safe direction — but 
 turn that never settles would then skip its conversation for the life of the
 process. A `warn!` names the deferred sessions once per pass, because a stuck
 turn is an operator problem and this is the only place that sees it as one.
-(`with_turn` is what keeps such rows rare: every exit past `start()` settles
-the row, so only a crash leaves one behind, and boot recovery closes those.)
+The [execution helpers](agent.md#turn-execution-and-redelivery) attempt
+settlement on both success and error. A dropped future or a failed write
+can leave a row open for [recovery](turn.md#recovery).
 
 The two structural skips — an agent on an external framework, an agent whose
 profile is gone — do **not** advance anything either. Their conversations are
@@ -518,8 +521,10 @@ months-old conversation is an index range scan costing what that tail costs.
 
 ### Reading other conversations
 
-`SessionTranscriptReader` serves a session its own transcript, and any other
-session's — **there is no identity check**. This was own-session-only, then
+Dream selection and cross-session transcript reads exclude Worker sessions.
+Under `Inherit`, a [Worker](session.md#worker-sessions) can read its own
+transcript, including rows superseded by compaction.
+For ordinary conversations, `SessionTranscriptReader` has no identity check. This was own-session-only, then
 briefly same-person-only, and neither survived contact with real data: keying
 on the caller's identity denied the pass most of the conversations it exists
 to consolidate. See [`docs/todo/user-identity.md`](../todo/user-identity.md).
@@ -644,10 +649,10 @@ day-of-week `0` and counts Sunday as `1`, so every numeric spelling of
   channel implementation and would be the right one. **Filter on it before
   running this feature on a deployment with a sidecar channel.**
 
-- **Any session can read any transcript.** `SessionTranscriptReader` enforces
+- **Ordinary transcripts remain shared.** `SessionTranscriptReader` enforces
   nothing beyond the path round-trip (see "Reading other conversations"), so
   this is not scoped to the dream pass: an ordinary turn, a subagent, or a
-  relayed conversation can `Read` any session's full transcript given its id.
+  relayed conversation can `Read` any non-Worker session's full transcript given its id.
   Ids are unguessable (`SessionId::new()`), so this needs a leaked id rather
   than enumeration — but the dream digest prints them, and so do traces and
   logs.

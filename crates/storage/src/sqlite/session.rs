@@ -6,8 +6,8 @@ use rusqlite::OptionalExtension;
 
 use super::{SqlitePool, row::RowDecoder};
 use baybo_model::{
-    AgentFramework, AgentProfileId, ChatMessage, ControlEvent, ControlEventKind, FolderId,
-    LineageKind, LlmEntryName, Session, SessionId, TriggerKind,
+    AgentFramework, AgentProfileId, ChannelType, ChatMessage, ControlEvent, ControlEventKind,
+    FolderId, LineageKind, LlmEntryName, Session, SessionId, TriggerKind,
 };
 use baybo_store::StorageError;
 use baybo_store::session::{
@@ -333,7 +333,19 @@ impl SessionStore for SqliteSessionStore {
                          created_subus_ns = excluded.created_subus_ns,
                          last_active = excluded.last_active,
                          last_active_subus_ns = excluded.last_active_subus_ns,
-                         data = excluded.data"#,
+                         data = excluded.data
+                       WHERE (sessions.trigger_kind != ?19 AND excluded.trigger_kind != ?19)
+                          OR (sessions.trigger_kind = ?19 AND excluded.trigger_kind = ?19
+                              AND sessions.root_session_id = excluded.root_session_id
+                              AND sessions.channel = excluded.channel
+                              AND sessions.parent_session_id IS excluded.parent_session_id
+                              AND sessions.parent_turn_id IS excluded.parent_turn_id
+                              AND sessions.parent_span_id IS excluded.parent_span_id
+                              AND sessions.lineage_kind IS excluded.lineage_kind
+                              AND sessions.agent_id IS excluded.agent_id
+                              AND sessions.agent_framework IS excluded.agent_framework
+                              AND json_extract(sessions.data,'$.trigger.work_id') = json_extract(excluded.data,'$.trigger.work_id')
+                              AND json_extract(sessions.data,'$.user.id') = json_extract(excluded.data,'$.user.id'))"#,
                     rusqlite::params![
                         id,
                         root_id,
@@ -356,6 +368,7 @@ impl SessionStore for SqliteSessionStore {
                         agent_id,
                         framework,
                         data,
+                        baybo_model::TriggerKind::SuperAgentWork.as_str(),
                     ],
                 )?;
                 Ok(())
@@ -1429,7 +1442,7 @@ impl SessionStore for SqliteSessionStore {
                        FROM session_messages m \
                        JOIN sessions s ON s.id = m.session_id \
                        WHERE s.dreamed_through_ordinal IS NULL \
-                         AND s.trigger_kind != 'issue' \
+                         AND s.trigger_kind NOT IN (?3, ?4) \
                          AND m.created_at >= ?1 AND m.created_at < ?2 \
                          AND m.compaction_inserted = 0 \
                          AND m.source IN ({HUMAN_SOURCES_SQL}) \
@@ -1443,7 +1456,7 @@ impl SessionStore for SqliteSessionStore {
                        FROM session_messages m \
                        JOIN sessions s ON s.id = m.session_id \
                        WHERE s.dreamed_through_ordinal IS NOT NULL \
-                         AND s.trigger_kind != 'issue' \
+                         AND s.trigger_kind NOT IN (?3, ?4) \
                          AND m.ordinal > s.dreamed_through_ordinal \
                          AND m.compaction_inserted = 0 \
                        GROUP BY m.session_id \
@@ -1451,17 +1464,25 @@ impl SessionStore for SqliteSessionStore {
                      ORDER BY last_at DESC"
                 ))?;
                 let rows = stmt
-                    .query_map(rusqlite::params![since_us, until_us], |row| {
-                        Ok((
-                            row.get::<_, String>("session_id")?,
-                            row.get::<_, Option<String>>("agent_id")?,
-                            row.get::<_, Option<String>>("title")?,
-                            row.get::<_, i64>("last_at")?,
-                            row.get::<_, i64>("human_msgs")?,
-                            row.get::<_, i64>("read_from")?,
-                            row.get::<_, i64>("latest")?,
-                        ))
-                    })?
+                    .query_map(
+                        rusqlite::params![
+                            since_us,
+                            until_us,
+                            baybo_model::TriggerKind::Issue.as_str(),
+                            baybo_model::TriggerKind::SuperAgentWork.as_str()
+                        ],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>("session_id")?,
+                                row.get::<_, Option<String>>("agent_id")?,
+                                row.get::<_, Option<String>>("title")?,
+                                row.get::<_, i64>("last_at")?,
+                                row.get::<_, i64>("human_msgs")?,
+                                row.get::<_, i64>("read_from")?,
+                                row.get::<_, i64>("latest")?,
+                            ))
+                        },
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             })
@@ -1650,30 +1671,33 @@ impl SessionStore for SqliteSessionStore {
             .await
     }
 
-    async fn session_channels(
+    async fn session_routes(
         &self,
         session_ids: &[SessionId],
-    ) -> Result<Vec<(SessionId, String)>> {
+    ) -> Result<Vec<(SessionId, ChannelType, TriggerKind)>> {
         if session_ids.is_empty() {
             return Ok(Vec::new());
         }
         let keys: Vec<String> = session_ids.iter().map(|s| s.as_str().to_string()).collect();
         self.pool
-            .interact("sessions.session_channels", move |conn| {
+            .interact("sessions.session_routes", move |conn| {
                 let placeholders = super::in_placeholders(keys.len());
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT id, channel FROM sessions \
+                    "SELECT id, channel, trigger_kind FROM sessions \
                      WHERE id IN ({placeholders}) AND channel IS NOT NULL"
                 ))?;
-                let rows = stmt
-                    .query_map(rusqlite::params_from_iter(keys.iter()), |row| {
+                RowDecoder {
+                    table: "sessions",
+                    key: "id",
+                    decode: |row| {
                         Ok((
-                            SessionId::from(row.get::<_, String>("id")?),
-                            row.get::<_, String>("channel")?,
+                            SessionId::from(row.get_ref("id")?.as_str()?),
+                            ChannelType::from(row.get_ref("channel")?.as_str()?),
+                            data::trigger_kind(row.get_ref("trigger_kind")?.as_str()?)?,
                         ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
+                    },
+                }
+                .complete(stmt.query(rusqlite::params_from_iter(keys.iter()))?)
             })
             .await
     }
@@ -1802,6 +1826,9 @@ mod tests {
         let project_id = baybo_model::ProjectId::parse("01JCONTRACT").unwrap();
         let mut session = make_root_session("trigger");
         for trigger in [
+            TriggerSource::SuperAgentWork {
+                work_id: baybo_model::WorkId::new(),
+            },
             TriggerSource::User,
             TriggerSource::Cron(CronTrigger {
                 cron_job_id: "job".into(),

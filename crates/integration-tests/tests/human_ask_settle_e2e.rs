@@ -425,6 +425,7 @@ async fn an_issue_run_settles_before_its_brief() {
     harness
         .mailbox
         .send(AgentMessage::IssueRun {
+            briefed_at: chrono::Utc::now(),
             run_id: baybo_model::IssueRunId::generate(),
             number: 1,
             brief: "fix it".to_string(),

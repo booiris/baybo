@@ -69,7 +69,7 @@ pub struct AgentTestHarness {
     pub turn_store: Arc<MemoryTurnStore>,
     /// The same `TurnLifecycle` instance the actor drives. Exposed so a test
     /// can cancel the session's in-flight turn the way the Router's `/stop`
-    /// does (`list_active_chat_turns_by_session` → `cancel`), which trips the very
+    /// does (`active_chat_turn_ids` → `cancel`), which trips the very
     /// token the agent loop threads into the live LLM call.
     pub turn_lifecycle: Arc<TurnLifecycle>,
     pub cost_store: Arc<MemoryCostStore>,

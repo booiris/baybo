@@ -528,7 +528,7 @@ is the CLI's problem; the baybo-side transcript is display plus memory input).
 | Persona directory deleted while sessions live | empty overlay, soul re-seeded; no error |
 | Stale `profile.llm` pin | existing tolerance: `warn!` + default |
 | External CLI crash / parse error / lost resume state | turn fails visibly; `resume_key` untouched, nothing auto-cleared |
-| `/stop` on an external turn | the cancel token kills the subprocess (existing `register_running` path) |
+| `/stop` on an external turn | The [Turn lifecycle](../modules/turn.md#cancellation-and-exit-confirmation) signals the run token so the CLI driver can stop the subprocess. |
 
 Persona directories are never swept. A deleted profile leaves its folder in
 place — which is what lets its bound conversations keep their persona — and

@@ -130,6 +130,7 @@ zstd = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+baybo-turn = { workspace = true, features = ["test-support"] }
 baybo-gateway = { workspace = true, features = ["test-support"] }
 baybo-human-ask = { workspace = true, features = ["test-support"] }
 baybo-tools = { workspace = true, features = ["test-support"] }

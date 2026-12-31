@@ -17,7 +17,7 @@
 use baybo_model::SessionId;
 use baybo_session::SessionManager;
 
-use crate::api::admin::chat::{UNREAD_COUNT_CAP, is_excluded_from_global_chat};
+use crate::api::admin::chat::UNREAD_COUNT_CAP;
 
 /// Ceiling on the icon badge. iOS renders large numbers as a wide pill that
 /// crowds the icon, and past a point the digit stops being information.
@@ -33,10 +33,7 @@ const BADGE_MAX: i64 = 999;
 /// The visible set is [`list_sessions`](crate::api::admin::chat)'s, plus
 /// `!archived`: the iOS client buckets archived conversations onto their own
 /// screen, so counting them would push the icon past anything the main list
-/// can account for. It is written out here rather than shared with
-/// `list_sessions`, whose predicate is parameterised by the `include_hidden` /
-/// `include_cron` query flags — a flag-taking shared helper would obscure both
-/// call sites more than the duplication does.
+/// can account for. The badge uses the default list visibility rules.
 pub(crate) async fn unread_badge_total(session_manager: &SessionManager) -> Option<i64> {
     let channel = crate::api::admin::chat::chat_list_channel(None);
     let sessions = match session_manager.list_by_channel(&channel).await {
@@ -48,7 +45,7 @@ pub(crate) async fn unread_badge_total(session_manager: &SessionManager) -> Opti
     };
     let ids: Vec<SessionId> = sessions
         .into_iter()
-        .filter(|s| !s.hidden && !s.archived && !is_excluded_from_global_chat(s))
+        .filter(|s| !s.hidden && !s.archived && s.trigger.is_chat_conversation())
         .map(|s| s.id)
         .collect();
     match session_manager.unread_total(&ids, UNREAD_COUNT_CAP).await {

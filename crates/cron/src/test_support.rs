@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 /// live and still carries the status and slot of the snapshot the caller read.
 fn unmoved(stored: &CronJob, expected: &CronJob) -> bool {
     !stored.is_deleted()
+        && stored.target == expected.target
         && stored.status == expected.status
         && stored.next_trigger_at == expected.next_trigger_at
 }
@@ -160,10 +161,7 @@ impl CronStore for InMemoryCronStore {
         let mut jobs = self.jobs.lock();
         match jobs.iter_mut().find(|j| j.id == expected.id) {
             Some(existing) if unmoved(existing, expected) => {
-                existing.status = fire.status;
-                existing.next_trigger_at = fire.next_trigger_at;
-                existing.last_triggered_at = Some(fire.last_triggered_at);
-                existing.updated_at = fire.updated_at;
+                fire.apply_to(existing);
                 Ok(true)
             }
             _ => Ok(false),
@@ -242,18 +240,20 @@ impl CronStore for InMemoryCronStore {
         &self,
         exec: &CronExecution,
         expected_job: &CronJob,
+        fire: Option<CronFire>,
     ) -> Result<bool> {
         // Hold the job snapshot lock until the execution is inserted, mirroring
         // sqlite's immediate transaction around the version check and insert.
-        let jobs = self.jobs.lock();
-        let unchanged = jobs.iter().any(|stored| {
+        let mut jobs = self.jobs.lock();
+        let Some(job) = jobs.iter_mut().find(|stored| {
             stored.id == expected_job.id
+                && stored.id == exec.job_id
+                && stored.target == exec.target
                 && unmoved(stored, expected_job)
                 && stored.updated_at == expected_job.updated_at
-        });
-        if !unchanged {
+        }) else {
             return Ok(false);
-        }
+        };
         let mut executions = self.executions.lock();
         if executions.iter().any(|existing| {
             existing.job_id == exec.job_id
@@ -265,8 +265,16 @@ impl CronStore for InMemoryCronStore {
                 exec.scheduled_fire_time.timestamp_micros()
             )));
         }
-        executions.push(exec.clone());
+        if let Some(fire) = fire {
+            fire.apply_to(job);
+        }
+        executions.push(exec.clone().into_recorded());
         Ok(true)
+    }
+
+    async fn load_execution(&self, id: &str) -> Result<CronExecution> {
+        self.execution(id)
+            .ok_or_else(|| StorageError::NotFound(id.into()))
     }
 
     async fn list_executions_by_job(&self, job_id: &str) -> Result<Vec<CronExecution>> {

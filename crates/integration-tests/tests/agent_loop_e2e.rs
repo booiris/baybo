@@ -406,7 +406,7 @@ async fn large_tool_result_is_stored_once_and_trace_points_to_transcript() {
     for turn in turns {
         for step in harness
             .trace_store
-            .list_steps_by_turn(&turn.id)
+            .list_steps_by_turn(&turn.header.id)
             .await
             .unwrap()
         {
@@ -1986,7 +1986,11 @@ async fn background_notification_keeps_later_spans_persisted() {
         .expect("list turns");
     let mut llm_inputs = Vec::new();
     for turn in &turns {
-        for step in trace_store.list_steps_by_turn(&turn.id).await.unwrap() {
+        for step in trace_store
+            .list_steps_by_turn(&turn.header.id)
+            .await
+            .unwrap()
+        {
             let step = baybo_trace::Step::from_row(step).unwrap();
             for row in trace_store.list_spans_by_step(&step.id).await.unwrap() {
                 let span = baybo_trace::Span::from_row(row).unwrap();
@@ -3502,8 +3506,7 @@ async fn unattended_child_runs_zero_access_mcp_ungated_but_still_denies_uncovere
 /// model scripted to call the tool.
 #[tokio::test(start_paused = true)]
 async fn recurring_fire_that_reports_nothing_notifies_no_one() {
-    use baybo_store::TurnStore;
-    use baybo_turn::{Turn, TurnInputKind, TurnOutput};
+    use baybo_turn::{TurnInputKind, TurnOutput};
 
     // Stand-in for `report_nothing`: flips the fire's silence handle exactly as
     // the real tool does (its own flip is unit-tested in `baybo-cron`).
@@ -3619,12 +3622,12 @@ async fn recurring_fire_that_reports_nothing_notifies_no_one() {
     // Its Cron job completed with a reply-less `Structured` output (not a
     // `Message`), so the push dispatcher skips it (`gateway::push` returns early
     // on a `Completed` edge with no reply ordinal).
-    let rows = TurnStore::list_all(harness.turn_store.as_ref())
+    let cron_job = harness
+        .turn_lifecycle
+        .list_by_session(&fire_session_id, None)
         .await
-        .unwrap();
-    let cron_job = rows
-        .iter()
-        .map(|r| serde_json::from_str::<Turn>(&r.data).expect("turn row deserializes"))
+        .unwrap()
+        .into_iter()
         .find(|j| j.input_kind() == TurnInputKind::Cron)
         .expect("a cron fire turn");
     assert!(
@@ -3682,6 +3685,7 @@ async fn one_shot_cron_result_lands_in_the_scheduling_conversation() {
 
     // The execution ledger, as the waiter leaves it just before delivering.
     let turn = baybo_model::CronJob {
+        target: baybo_model::CronTarget::Agent,
         preflight: None,
         id: "cj-dinner".into(),
         user_id: harness.session.user.id.clone(),
@@ -3710,7 +3714,7 @@ async fn one_shot_cron_result_lands_in_the_scheduling_conversation() {
     assert!(
         harness
             .cron_store
-            .record_execution_if_job_unchanged(&execution, &turn)
+            .record_execution_if_job_unchanged(&execution, &turn, None)
             .await
             .expect("record execution")
     );
@@ -3848,6 +3852,7 @@ async fn replayed_cron_result_does_not_duplicate_the_notification() {
         .expect("append fire reply");
 
     let turn = baybo_model::CronJob {
+        target: baybo_model::CronTarget::Agent,
         preflight: None,
         id: "cj-1".into(),
         user_id: harness.session.user.id.clone(),
@@ -3872,7 +3877,7 @@ async fn replayed_cron_result_does_not_duplicate_the_notification() {
     assert!(
         harness
             .cron_store
-            .record_execution_if_job_unchanged(&execution, &turn)
+            .record_execution_if_job_unchanged(&execution, &turn, None)
             .await
             .unwrap()
     );
@@ -4069,6 +4074,7 @@ async fn a_cron_notification_that_cannot_be_persisted_is_not_marked_delivered() 
     let origin_id = harness.session.id.clone();
 
     let turn = baybo_model::CronJob {
+        target: baybo_model::CronTarget::Agent,
         preflight: None,
         id: "cj-1".into(),
         user_id: harness.session.user.id.clone(),
@@ -4093,7 +4099,7 @@ async fn a_cron_notification_that_cannot_be_persisted_is_not_marked_delivered() 
     assert!(
         harness
             .cron_store
-            .record_execution_if_job_unchanged(&execution, &turn)
+            .record_execution_if_job_unchanged(&execution, &turn, None)
             .await
             .unwrap()
     );
@@ -5523,6 +5529,7 @@ async fn an_issue_run_is_refused_a_tool_scoped_to_another_trigger() {
     harness
         .mailbox
         .send(AgentMessage::IssueRun {
+            briefed_at: chrono::Utc::now(),
             run_id: baybo_model::IssueRunId::generate(),
             number: 7,
             brief: "Check the dev server renders".into(),
@@ -5558,9 +5565,11 @@ async fn an_issue_run_executes_as_its_own_kind_of_turn() {
     });
 
     let run_id = baybo_model::IssueRunId::generate();
+    let briefed_at = chrono::Utc::now();
     harness
         .mailbox
         .send(AgentMessage::IssueRun {
+            briefed_at,
             run_id: run_id.clone(),
             number: 7,
             brief: "Fix the WS reconnect storm\n\nThe timer never clears.".into(),
@@ -5605,6 +5614,10 @@ async fn an_issue_run_executes_as_its_own_kind_of_turn() {
         .iter()
         .find(|t| t.input_kind() == baybo_turn::TurnInputKind::IssueRun)
         .expect("the run opened a turn of its own kind");
+    assert!(
+        matches!(&run_turn.input, baybo_turn::TurnInput::IssueRun(input)
+        if input.run_id == run_id && input.briefed_at == briefed_at)
+    );
     assert!(
         run_turn.is_terminal(),
         "and it finished, so the waiter has an edge to settle on: {:?}",
@@ -5756,7 +5769,7 @@ async fn an_llm_span_records_its_tool_set_by_reference() {
     for turn in &turns {
         for step in harness
             .trace_store
-            .list_steps_by_turn(&turn.id)
+            .list_steps_by_turn(&turn.header.id)
             .await
             .unwrap()
         {
@@ -6111,16 +6124,13 @@ async fn cron_notification_turns(
     harness: &AgentTestHarness,
     session: &SessionId,
 ) -> Vec<baybo_turn::Turn> {
-    use baybo_store::TurnStore;
-    TurnStore::list_all(harness.turn_store.as_ref())
+    harness
+        .turn_lifecycle
+        .list_by_session(session, None)
         .await
         .unwrap()
-        .iter()
-        .map(|r| serde_json::from_str::<baybo_turn::Turn>(&r.data).expect("turn row"))
-        .filter(|t| {
-            &t.session_id == session
-                && t.input_kind() == baybo_turn::TurnInputKind::CronNotification
-        })
+        .into_iter()
+        .filter(|t| t.input_kind() == baybo_turn::TurnInputKind::CronNotification)
         .collect()
 }
 
