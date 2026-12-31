@@ -1,12 +1,17 @@
 # Super Agent
 
 [`SuperAgentManager`](../../crates/super-agent/src/lib.rs) in `baybo-super-agent`
-tracks commitments across Turns. The [SQLite adapter](storage.md#super-agent-work) persists each
-transition. This covers steps 03 and 05 of the [implementation plan](../todo/work.md#implementation-plan).
-Only tests drive the Worker today. [Cron](cron.md#durable-handoff-to-super-agent)
-can commit a targeted alarm to the log. No scheduler consumes it here yet.
-SuperAgentSession delivery and public intake remain future work. Project issues retain their own lifecycle
-and [Task](task.md) remains a session checklist.
+tracks commitments across Turns. The [SQLite adapter](storage.md#super-agent-work)
+persists each transition. Each owner has one **SuperAgentSession** per
+instance. It holds accepted inputs, questions, results and public failure
+messages. Each Work has a separate Worker session for execution.
+
+The [implementation plan](../todo/work.md#implementation-plan) covers
+Work, native execution and ordered delivery. Tests drive the Worker today.
+[Cron](cron.md#durable-handoff-to-super-agent) can commit a targeted alarm
+to the log. The Gateway still needs the scheduler, public intake and
+[delivery startup](#ordered-superagentsession-delivery). Project issues
+retain their own lifecycle and [Task](task.md) remains a session checklist.
 
 The [native Worker](agent.md#native-worker) runs the ordinary Agent loop.
 Its [permission contract](../todo/super-agent.md#worker-permissions) combines
@@ -222,3 +227,88 @@ permission changes, private results, cancellation and cold recovery.
 Run `cargo nextest run -p baybo-super-agent -p baybo-store -p baybo-storage`
 for the pure rules, [file-backed races and recovery](../../crates/super-agent/tests/work.rs)
 and shared log contracts.
+
+## Ordered SuperAgentSession delivery
+
+[SuperAgentSessionDelivery](../../crates/agent/src/actor/super_agent_session.rs)
+consumes events for one authenticated instance and owner. It uses the
+scheduler's shared runtime and intake's authoritative address, typed echo
+request and authorized material reader. Production startup must provide all
+four before consuming events.
+
+The Gateway assembles the following calls after enabling the service. The
+variables stand for values supplied by those two components. The owner
+channel must be the registered subscribed channel. Use the same supervisor,
+Actor spawner, Worker, SessionManager, database and TurnLifecycle across
+execution, push and delivery.
+
+```rust
+use baybo_agent::actor::super_agent_session::{
+    SuperAgentSessionDelivery, SuperAgentSessionDeliveryConfig,
+};
+
+sessions.get_or_create_super_agent_session(&session_id, owner).await?;
+let dispatcher = dispatcher.with_super_agent_session_push(session_id.clone(), quiet_hours);
+let delivery = SuperAgentSessionDelivery::subscribe(
+    &stores.events,
+    SuperAgentSessionDeliveryConfig {
+        session_id,
+        worker,
+        supervisor,
+        spawn,
+        channel,
+    },
+    read_echo,
+)?;
+delivery.run(&delivery_wake, poll_interval, shutdown).await;
+```
+
+- **Intake (07A)** uses the same opaque `SessionId` for the delivery config
+  and `WorkSpec.super_agent_session_id`. Settlement records this destination
+  in `NotificationRequested.super_agent_session_id`. Validate the binding
+  before exposing the address. The `SuperAgentSessionEchoReader<E>`
+  argument is an `Arc` of a function from `(EventRef, E)` to
+  `BoxFuture<'static, anyhow::Result<SuperAgentSessionEcho>>`. Use the
+  committed echo request as `E: Event + Send + 'static`. Resolve its exact
+  receipt and authorized input in this scope. Return `session_id`, authenticated `owner`,
+  the original nonempty `client_event_id` and approved `text`. A failed
+  read leaves the request pending. One echo request per accepted input
+  covers any number of assignments.
+- **Scheduler (06)** starts the consumer as its own cancellable task, with
+  a dedicated `Notify` after intake and settlement commits and a positive
+  periodic scan interval. It scans immediately on startup. A full page
+  continues without waiting. Stop the task on pause or shutdown, then
+  drain the Actors. Restart on the same scope to resume. Share the live
+  `WorkerConfig.current_grant` resolver. An unavailable binding must be
+  distinguishable from a valid policy decision to deny access. The current
+  synchronous grant interface treats an invalid binding as unavailable.
+  Keep the quiet-hours watch sender alive for the push task.
+- **Client (08)** uses the [read-only SuperAgentSession sync contract](../sync-protocol.md#read-only-superagentsession).
+  Keep Work status and receipt state in their own queries.
+
+The subscription uses the manager's scope, consumer `super-agent-session`
+and version 1. It walks `pending(limit)` in log order. Unrelated producers
+and kinds can advance the checkpoint. An unknown version, mismatched subject,
+invalid payload, conflicting destination or failed read blocks this consumer
+at that row. Each acknowledgement compares the previous checkpoint with
+the actual next position, including across scope gaps. A lost comparison
+discards the remaining page and reads again. Replay never calls delivery.
+
+[SuperAgentManager::super_agent_session_notice](../../crates/super-agent/src/super_agent_session.rs)
+checks the original notification, Work version, destination, owner, channel
+and live authority. Only a winning Done result with notifications enabled
+reaches `Worker::result`. WaitingUser yields its typed question and question
+ID. Failed yields a public reason from the failure enum. The Actor rechecks
+the notification before appending. Stopped, superseded and unauthorized
+requests get a [durable suppression fact](storage.md#superagentsession-delivery-evidence).
+A restored grant cannot revive one. Worker drafts, tools and Trace content
+are excluded.
+
+The Actor replies after a new row, the original ordinal or confirmed
+suppression. A send, a Turn start and a push provide no delivery guarantee.
+Retrying a committed source skips material reads and Turn creation. See
+[Actor ownership](agent.md#superagentsession-actor), [Turn classification](turn.md#superagentsession-delivery)
+and the [file-backed tests](../../crates/agent/tests/worker/super_agent_session.rs).
+These tests use real native Worker settlement and a test-only echo source.
+They cover local restart and faults. The two-slot intake, cancellation,
+recovery and Gateway restart demonstration needs both upstream components.

@@ -567,6 +567,28 @@ Preserve IDs, positions, causes and subscription checkpoints. Verify that
 the append-only triggers are intact before committing the offline change.
 The runtime reads only the current schema.
 
+Delivery reuses the sessions table, the unique per-session message source
+key, Work rows, Event Log and independent checkpoints. The session upsert
+cannot change the trigger of a SuperAgentSession or adopt a preexisting row.
+Ordinary transcript appends, control-event writes and compaction reject this
+session.
+
+[The checked append](../../crates/storage/src/sqlite/session/super_agent_session.rs)
+runs inside the same immediate transaction as ordinal assignment. It
+validates the stored binding, scoped source, message role and echo key.
+For notifications it verifies the original v1 request and checks the live
+Work version, destination, owner and channel under the writer lock. A
+concurrent answer or stop forces a fresh domain decision. Only a new row
+updates activity. SuperAgentSession messages stay out of Chat search.
+
+`NotificationSuppressed` v1 records the original request as its cause
+and stores the Work ID, requested version and reason. Its deduplication
+key uses the source event ID. Suppression checks for a prior message in
+the same transaction. The reverse check happens before append. For history,
+one page query follows the source to the original state decision and
+`AttemptEnded` fact. The WaitingUser attempt ID remains the question
+reference even after an answer clears current state.
+
 ### Business event log
 
 The shared log records facts that need ordered recovery or independent readers.

@@ -366,6 +366,16 @@ pub enum WorkStepKind {
     Status,
 }
 
+/// Stable source of one SuperAgentSession ordinal. Echoes match a receipt by platform_msg_id.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChatSuperAgentSessionLink {
+    pub source_event_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
+}
+
 /// One transcript row, flattened from `ChatMessage` into a shape the
 /// web client can render without re-implementing the content-block
 /// matcher. Two shapes ride this struct, discriminated by [`Self::kind`]:
@@ -374,6 +384,8 @@ pub enum WorkStepKind {
 /// `reconstruct_transcript_with_attachments`).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ChatTranscriptItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub super_agent_session: Option<ChatSuperAgentSessionLink>,
     /// Stable row id, unique within the session and identical on every
     /// redelivery (sync, backfill): `m<ordinal>` for a message,
     /// `w<ordinal>` for a work block, `n<seq>` for a control-event row.
@@ -1242,7 +1254,7 @@ async fn get_session(
     authed: Option<Extension<AuthedClient>>,
 ) -> Result<Json<ChatSessionDetail>> {
     let authed = authed.as_ref().map(|ext| &ext.0);
-    let (sid, session) = load_scoped_chat_session(&state, &session_id, authed).await?;
+    let (sid, session) = load_chat_history(&state, &session_id, authed).await?;
     session_detail(
         &state,
         sid,
@@ -1279,7 +1291,7 @@ pub(crate) async fn session_detail(
     let compaction_points = if before_ordinal.is_none() {
         state
             .session_manager
-            .compaction_boundaries(&sid)
+            .compaction_boundaries(&sid, Some(OWNER_USER_ID))
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(session_id = %sid, error = %e, "chat: compaction boundaries lookup failed");
@@ -1339,7 +1351,7 @@ async fn build_history_page(
     // before serialising.
     let mut tail = state
         .session_manager
-        .history_tail(sid, before_ordinal, limit + 1)
+        .history_tail(sid, Some(OWNER_USER_ID), before_ordinal, limit + 1)
         .await
         .map_err(|e| GatewayError::Internal(format!("load history tail: {e}")))?;
     let has_more = tail.len() > limit;
@@ -1411,6 +1423,7 @@ async fn build_history_page(
         &attachment_map,
         &compaction_watermarks(state, sid).await,
     );
+    let transcript = attach_super_agent_session_links(state, session, transcript).await?;
     Ok(HistoryPage {
         transcript,
         has_more,
@@ -1440,7 +1453,7 @@ async fn sync_session(
     authed: Option<Extension<AuthedClient>>,
 ) -> Result<Json<ChatSyncResponse>> {
     let authed = authed.as_ref().map(|ext| &ext.0);
-    let (sid, session) = load_scoped_chat_session(&state, &session_id, authed).await?;
+    let (sid, session) = load_chat_history(&state, &session_id, authed).await?;
     session_sync(&state, sid, session, query).await
 }
 
@@ -1458,7 +1471,7 @@ async fn session_sync(
         .clamp(1, MAX_HISTORY_LIMIT);
 
     let rebased = if let Some(since) = query.since_ordinal {
-        match sync_difference(state, &sid, since, limit).await? {
+        match sync_difference(state, &session, since, limit).await? {
             Some(response) => return Ok(Json(response)),
             // Difference exceeded the limit (in emitted rows) or the raw
             // scan bound — fall through to a newest-page rebase.
@@ -1491,7 +1504,7 @@ async fn session_sync(
 async fn sync_compaction_points(state: &AdminState, sid: &SessionId) -> Vec<CompactionPoint> {
     state
         .session_manager
-        .compaction_boundaries(sid)
+        .compaction_boundaries(sid, Some(OWNER_USER_ID))
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(session_id = %sid, error = %e, "chat: sync compaction boundaries lookup failed");
@@ -1509,7 +1522,7 @@ async fn sync_compaction_points(state: &AdminState, sid: &SessionId) -> Vec<Comp
 async fn compaction_watermarks(state: &AdminState, sid: &SessionId) -> Vec<i64> {
     state
         .session_manager
-        .compaction_boundaries(sid)
+        .compaction_boundaries(sid, Some(OWNER_USER_ID))
         .await
         .map(|b| b.into_iter().map(|(ordinal, _)| ordinal).collect())
         .unwrap_or_default()
@@ -1523,14 +1536,15 @@ async fn compaction_watermarks(state: &AdminState, sid: &SessionId) -> Vec<i64> 
 /// watching user — with a raw scan bound as the safety valve.
 async fn sync_difference(
     state: &AdminState,
-    sid: &SessionId,
+    session: &Session,
     since: i64,
     limit: usize,
 ) -> Result<Option<ChatSyncResponse>> {
+    let sid = &session.id;
     let scan_bound = limit.saturating_mul(SYNC_SCAN_BOUND_MULTIPLIER);
     let raw = state
         .session_manager
-        .history_since(sid, since, scan_bound + 1)
+        .history_since(sid, Some(OWNER_USER_ID), since, scan_bound + 1)
         .await
         .map_err(|e| GatewayError::Internal(format!("load sync difference: {e}")))?;
     if raw.len() > scan_bound {
@@ -1550,7 +1564,9 @@ async fn sync_difference(
             .session_manager
             .latest_session_ordinal(sid)
             .await
-            .map_err(|e| GatewayError::Internal(format!("load newest ordinal: {e}")))?,
+            .map_err(|e| GatewayError::Internal(format!("load newest ordinal: {e}")))?
+            // An insert between these two reads was never in the difference.
+            .map(|ordinal| ordinal.min(since)),
     };
     // Control events are selected at `>=` the cursor — a row anchored
     // exactly at the cursor is re-delivered on purpose (a notice can be
@@ -1599,7 +1615,7 @@ async fn sync_difference(
         return Ok(None);
     }
     Ok(Some(ChatSyncResponse {
-        rows: transcript,
+        rows: attach_super_agent_session_links(state, session, transcript).await?,
         next_cursor,
         rebased: false,
         // A difference merges into the client's rendered thread; the
@@ -1608,6 +1624,44 @@ async fn sync_difference(
         has_more_older: false,
         compaction_points: sync_compaction_points(state, sid).await,
     }))
+}
+
+async fn attach_super_agent_session_links(
+    state: &AdminState,
+    session: &Session,
+    mut rows: Vec<ChatTranscriptItem>,
+) -> Result<Vec<ChatTranscriptItem>> {
+    if !session.trigger.is_super_agent_session() || rows.is_empty() {
+        return Ok(rows);
+    }
+    let missing = || GatewayError::Internal("missing SuperAgentSession delivery reference".into());
+    let first = rows
+        .first()
+        .and_then(|row| row.ordinal)
+        .ok_or_else(missing)?;
+    let last = rows
+        .last()
+        .and_then(|row| row.ordinal)
+        .ok_or_else(missing)?;
+    let links = state
+        .session_manager
+        .super_agent_session_message_links(&session.id, first, last)
+        .await
+        .map_err(|e| GatewayError::Internal(format!("SuperAgentSession references: {e}")))?;
+    if links.len() != rows.len() {
+        return Err(missing());
+    }
+    for (row, link) in rows.iter_mut().zip(links) {
+        if row.ordinal != Some(link.ordinal) {
+            return Err(missing());
+        }
+        row.super_agent_session = Some(ChatSuperAgentSessionLink {
+            source_event_id: link.source.to_string(),
+            work_id: link.work.map(|id| id.to_string()),
+            question_id: link.question.map(|id| id.to_string()),
+        });
+    }
+    Ok(rows)
 }
 
 /// Page size for a subagent listing. The fan-out limiter bounds CONCURRENT
@@ -1866,7 +1920,7 @@ async fn lookup_session_message(
     authed: Option<Extension<AuthedClient>>,
 ) -> Result<Json<ChatMessageLookup>> {
     let authed = authed.as_ref().map(|ext| &ext.0);
-    let (sid, _session) = load_scoped_chat_session(&state, &session_id, authed).await?;
+    let (sid, _session) = load_chat_history(&state, &session_id, authed).await?;
     let key = query.platform_msg_id.trim();
     if key.is_empty() {
         return Err(GatewayError::BadRequest(
@@ -3019,10 +3073,14 @@ fn parse_create_session_request(body: &Bytes) -> Result<CreateSessionRequest> {
     Ok(request)
 }
 
-async fn lookup_chat_session(state: &AdminState, sid: &SessionId) -> Result<Option<Session>> {
+async fn lookup_chat_session(
+    state: &AdminState,
+    sid: &SessionId,
+    reader: Option<&str>,
+) -> Result<Option<Session>> {
     state
         .session_manager
-        .lookup_for_chat(sid)
+        .lookup_for_chat_read(sid, reader)
         .await
         .map_err(|error| match error {
             SessionError::NotFound(_) => GatewayError::NotFound(format!("chat session {sid}")),
@@ -3052,7 +3110,7 @@ async fn create_or_load_chat_session(
     // if that profile has since been deleted or moved to an external
     // framework — validation belongs to the create half only.
     let sid = SessionId::from(session_id.as_str());
-    if let Some(existing) = lookup_chat_session(state, &sid).await? {
+    if let Some(existing) = lookup_chat_session(state, &sid, None).await? {
         // Scope to the chat channel (`owner` for every chat caller). One gateway is
         // one owner; web/device identity is an authentication concern, not a
         // partition within the owner's conversations.
@@ -3150,9 +3208,26 @@ async fn load_scoped_chat_session(
     session_id: &str,
     authed: Option<&AuthedClient>,
 ) -> Result<(SessionId, Session)> {
+    load_chat_session(state, session_id, authed, None).await
+}
+
+async fn load_chat_history(
+    state: &AdminState,
+    session_id: &str,
+    authed: Option<&AuthedClient>,
+) -> Result<(SessionId, Session)> {
+    load_chat_session(state, session_id, authed, Some(OWNER_USER_ID)).await
+}
+
+async fn load_chat_session(
+    state: &AdminState,
+    session_id: &str,
+    authed: Option<&AuthedClient>,
+    reader: Option<&str>,
+) -> Result<(SessionId, Session)> {
     let sid = SessionId::from(session_id);
     let not_found = || GatewayError::NotFound(format!("chat session {session_id}"));
-    let session = lookup_chat_session(state, &sid)
+    let session = lookup_chat_session(state, &sid, reader)
         .await?
         .ok_or_else(not_found)?;
     if session.channel != chat_list_channel(authed) {
@@ -3514,6 +3589,7 @@ impl WorkAccumulator {
             let started = self.started;
             let ordinal = self.ordinal.unwrap_or_default();
             items.push(ChatTranscriptItem {
+                super_agent_session: None,
                 id: format!("w{ordinal}"),
                 ordinal: Some(ordinal),
                 kind: TranscriptItemKind::Work,
@@ -4017,6 +4093,7 @@ fn message_item(
         return None;
     }
     Some(ChatTranscriptItem {
+        super_agent_session: None,
         id: format!("m{ordinal}"),
         ordinal: Some(ordinal),
         kind: TranscriptItemKind::Message,
@@ -4052,6 +4129,7 @@ fn control_event_item(ev: ControlEvent) -> ChatTranscriptItem {
         None => (TranscriptItemKind::Message, "user".to_owned()),
     };
     ChatTranscriptItem {
+        super_agent_session: None,
         id: baybo_model::control_event_row_id(ev.seq),
         ordinal: None,
         kind,

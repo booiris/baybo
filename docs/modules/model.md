@@ -32,6 +32,14 @@ Contents:
 
 ## Design Decisions
 
+### SuperAgentSession identity
+
+`TriggerSource::SuperAgentSession` maps to `super_agent_session`. The
+[SuperAgentSession binding](session.md#superagentsession-binding) is a root without a Work, project
+or cron identity. `Session::is_super_agent_session_for` requires the authenticated user,
+both owner-channel fields, a self root and no lineage. SuperAgentSession has no model
+pin, detached jobs or ordinary Chat listing.
+
 ### Worker roots
 
 `TriggerSource::SuperAgentWork { work_id }` identifies a Work root and is

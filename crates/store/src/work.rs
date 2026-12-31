@@ -43,12 +43,24 @@ domain_events! {
             result_version: u64,
             super_agent_session_id: SessionId,
         }
+        NotificationSuppressed(version = 1) {
+            work_id: WorkId,
+            result_version: u64,
+            reason: SuppressionReason,
+        }
         WorkStateChanged(version = 1) {
             work_id: WorkId,
             version: u64,
             decision: Decision,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SuppressionReason {
+    Superseded,
+    Stopped,
+    Unauthorized,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +261,23 @@ pub enum Commit {
 /// records all corresponding facts or has no effect.
 #[async_trait]
 pub trait WorkStore: Send + Sync {
+    /// Verify the original settlement request and any previous suppression.
+    async fn notification_pending(
+        &self,
+        scope: &EventScope,
+        source: EventId,
+        request: &NotificationRequested,
+    ) -> Result<bool, StorageError>;
+
+    async fn suppress_notification(
+        &self,
+        scope: &EventScope,
+        source: EventId,
+        request: &NotificationRequested,
+        reason: SuppressionReason,
+        now: DateTime<Utc>,
+    ) -> Result<(), StorageError>;
+
     async fn begin_effect(
         &self,
         scope: &EventScope,

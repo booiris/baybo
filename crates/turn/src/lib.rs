@@ -26,8 +26,8 @@ pub use cancel::CancelReason;
 pub use cancellation_registry::{TurnCancellationGuard, TurnIdle};
 pub use error::TurnError;
 pub use kind::{
-    ContentInput, CronInput, IssueRunInput, ResumeInput, SpawnedInput, SuperAgentRunInput,
-    TurnInput, TurnInputKind, TurnOutput, Verification,
+    ContentInput, CronInput, IssueRunInput, ResumeInput, SpawnedInput, SuperAgentDeliveryInput,
+    SuperAgentRunInput, TurnInput, TurnInputKind, TurnOutput, Verification,
 };
 pub use lifecycle::{TurnLifecycle, TurnLifecycleEvent, TurnPhase, TurnStart};
 

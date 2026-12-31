@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
 use baybo_model::{ContentBlock, EventId, IssueRunId, Session, SessionId, TurnId, WorkId};
+use baybo_super_agent::super_agent_session::SuperAgentSessionNotice;
 use baybo_super_agent::{
     Decision, Deliverable, ExecutionRequest, Grant, Settlement, SuperAgentManager, Verification,
     WorkState, WorkerOutput,
@@ -350,5 +351,88 @@ impl Worker {
             .confirm_exit(id, request.attempt, idle, Utc::now())
             .await?;
         Ok(Some(idle))
+    }
+}
+
+impl Worker {
+    pub(crate) fn delivery_scope(&self) -> &baybo_model::event_log::EventScope {
+        self.config.manager.delivery_scope()
+    }
+
+    pub(crate) fn owner(&self) -> &str {
+        &self.config.owner
+    }
+
+    pub(crate) async fn open_super_agent_session(&self, id: &SessionId) -> Result<Session> {
+        Ok(self
+            .config
+            .sessions
+            .get_or_create_super_agent_session(id, self.owner())
+            .await?)
+    }
+
+    pub(crate) async fn sanitize_echo(&self, text: &str) -> Result<String> {
+        self.config
+            .security
+            .sanitize_answer_text(text)
+            .await
+            .map_err(|_| anyhow!("SuperAgentSession echo rejected"))
+    }
+
+    pub(crate) async fn check_notification(
+        &self,
+        source: EventId,
+        request: &baybo_store::work::NotificationRequested,
+        destination: &SessionId,
+    ) -> Result<Option<SuperAgentSessionNotice>> {
+        let current = (self.config.current_grant)(request.work_id);
+        Ok(self
+            .config
+            .manager
+            .super_agent_session_notice(
+                source,
+                request,
+                destination,
+                self.owner(),
+                &current,
+                Utc::now(),
+            )
+            .await?)
+    }
+
+    pub(crate) async fn notification(
+        &self,
+        source: EventId,
+        request: &baybo_store::work::NotificationRequested,
+        destination: &SessionId,
+    ) -> Result<Option<String>> {
+        use baybo_super_agent::{Failure, Question};
+
+        let Some(notice) = self
+            .check_notification(source, request, destination)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let text = match notice {
+            SuperAgentSessionNotice::Completed => self.result(request.work_id).await?,
+            SuperAgentSessionNotice::Question { question, .. } => match question {
+                Question::Material => "Please provide the missing material for this work.",
+                Question::Clarification => "Could you clarify what you want this work to achieve?",
+                Question::VerifyEffects => {
+                    "Please verify what took effect before this work continues."
+                }
+            }
+            .to_owned(),
+            SuperAgentSessionNotice::Failed(reason) => match reason {
+                Failure::InvalidReport => "The worker could not produce a valid result.",
+                Failure::Permission => "The required permission was unavailable.",
+                Failure::Budget => "This work reached its execution budget.",
+                Failure::Blocked => "The worker could not complete this work.",
+                Failure::RetryLimit => "This work reached its retry limit.",
+            }
+            .to_owned(),
+        };
+        Ok(Some(text))
     }
 }

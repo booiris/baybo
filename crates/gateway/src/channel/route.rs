@@ -417,7 +417,13 @@ pub(super) async fn run_inbound_loop<R: super::adapter::FrameSource>(
                     );
                     continue;
                 };
-                let admitted = match state.session_manager.lookup_for_chat(&session_id).await {
+                let reader = (channel_type.as_str() == ChannelType::OWNER)
+                    .then_some(crate::auth::OWNER_USER_ID);
+                let admitted = match state
+                    .session_manager
+                    .lookup_for_chat_read(&session_id, reader)
+                    .await
+                {
                     Ok(Some(session)) => session.channel == *channel_type,
                     Ok(None) => true,
                     Err(baybo_session::SessionError::NotFound(_)) => false,
@@ -941,6 +947,27 @@ async fn resolve_inbound_session(
                 {
                     tracing::debug!(error = %e, "send not-subscribed notice failed");
                 }
+                return None;
+            }
+            // Subscription grants read access only. Gate both Message and Messages
+            // before deduplication, attachment handling or the optimistic echo.
+            if !state
+                .session_manager
+                .lookup_for_chat(&session_id)
+                .await
+                .is_ok_and(|row| row.is_none_or(|session| session.channel == *channel_type))
+            {
+                let _ = sidecar
+                    .send_frame(Frame::Notice {
+                        session_id,
+                        user_id: String::new(),
+                        level: "error".into(),
+                        text: "session unavailable for chat input".into(),
+                        transient: true,
+                        mid_turn: Some(false),
+                        durable_id: None,
+                    })
+                    .await;
                 return None;
             }
             // A restart or FIFO eviction loses the in-memory key. Check the

@@ -1,4 +1,9 @@
 mod data;
+mod super_agent_session;
+
+use super_agent_session::{
+    check_super_agent_session_append, deny_super_agent_session, super_agent_session_links,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -12,7 +17,8 @@ use baybo_model::{
 use baybo_store::StorageError;
 use baybo_store::session::{
     ActiveMessageRow, DreamCandidate, NewTokenAnchor, Result, SessionMessageAppendOutcome,
-    SessionStore, StoredMessage, TokenAnchor,
+    SessionStore, StoredMessage, SuperAgentSessionAppend, SuperAgentSessionMessageLink,
+    TokenAnchor,
 };
 
 pub struct SqliteSessionStore {
@@ -20,6 +26,96 @@ pub struct SqliteSessionStore {
 }
 
 impl SqliteSessionStore {
+    async fn append_once(
+        &self,
+        session_id: &SessionId,
+        source_event_id: &str,
+        message: &ChatMessage,
+        delivery: Option<SuperAgentSessionAppend>,
+    ) -> Result<SessionMessageAppendOutcome> {
+        if source_event_id.is_empty() {
+            return Err(StorageError::Storage(
+                "source_event_id must not be empty".to_string(),
+            ));
+        }
+
+        let role = message.role.as_str().to_string();
+        let content = serde_json::to_string(&message.content)
+            .map_err(|e| StorageError::Storage(format!("serialize message content: {e}")))?;
+        let content = super::payload::EncodedText::prepare(content, "[]".to_string())
+            .map_err(StorageError::Internal)?;
+        let now_us = super::time::to_us(chrono::Utc::now());
+        let session_id = session_id.as_str().to_string();
+        let source_event_id = source_event_id.to_string();
+        let source = message.source().as_str().to_string();
+        let platform_msg_id = message.platform_msg_id().to_string();
+        let indexed = message.clone();
+        self.pool
+            .interact_write("sessions.append_session_message_idempotent", move |conn| {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                match delivery {
+                    Some(ref evidence) => check_super_agent_session_append(&tx, &session_id, evidence, &indexed)?,
+                    None => deny_super_agent_session(&tx, &session_id)?,
+                }
+                content.persist(&tx)?;
+                let inserted: Option<i64> = tx
+                    .query_row(
+                        "INSERT INTO session_messages \
+                         (session_id, ordinal, role, content, created_at, source, \
+                          platform_msg_id, source_event_id, content_payload_hash) \
+                         SELECT ?1, COALESCE(MAX(ordinal), -1) + 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 \
+                         FROM session_messages WHERE session_id = ?1 \
+                         ON CONFLICT DO NOTHING \
+                         RETURNING ordinal",
+                        rusqlite::params![
+                            session_id,
+                            role,
+                            content.inline,
+                            now_us,
+                            source,
+                            platform_msg_id,
+                            source_event_id,
+                            content.hash,
+                        ],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+
+                if let Some(ordinal) = inserted {
+                    if delivery.is_some() {
+                        tx.execute("UPDATE sessions SET last_active=?2, last_active_subus_ns=0 WHERE id=?1", (&session_id, now_us))?;
+                    } else {
+                        super::search::index_row(&tx, &session_id, ordinal, &indexed)?;
+                    }
+                    tx.commit()?;
+                    return Ok(SessionMessageAppendOutcome::Inserted { ordinal });
+                }
+
+                // `Existing` means the row — and therefore its index entry — was
+                // written by the first delivery of this source event. Indexing
+                // here would duplicate it.
+                let ordinal: i64 = tx
+                    .query_row(
+                        "SELECT ordinal FROM session_messages \
+                         WHERE session_id = ?1 AND source_event_id = ?2",
+                        rusqlite::params![session_id, source_event_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "idempotent session_message insert returned no row and no existing key"
+                        )
+                    })?;
+                if let Some(hash) = content.hash.as_ref() {
+                    super::payload::delete_unreferenced(&tx, hash)?;
+                }
+                tx.commit()?;
+                Ok(SessionMessageAppendOutcome::Existing { ordinal })
+            })
+            .await
+    }
+
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
@@ -334,7 +430,7 @@ impl SessionStore for SqliteSessionStore {
                          last_active = excluded.last_active,
                          last_active_subus_ns = excluded.last_active_subus_ns,
                          data = excluded.data
-                       WHERE (sessions.trigger_kind != ?19 AND excluded.trigger_kind != ?19)
+                       WHERE (sessions.trigger_kind NOT IN (?19, ?20) AND excluded.trigger_kind NOT IN (?19, ?20))
                           OR (sessions.trigger_kind = ?19 AND excluded.trigger_kind = ?19
                               AND sessions.root_session_id = excluded.root_session_id
                               AND sessions.channel = excluded.channel
@@ -345,6 +441,7 @@ impl SessionStore for SqliteSessionStore {
                               AND sessions.agent_id IS excluded.agent_id
                               AND sessions.agent_framework IS excluded.agent_framework
                               AND json_extract(sessions.data,'$.trigger.work_id') = json_extract(excluded.data,'$.trigger.work_id')
+                              AND json_extract(sessions.data,'$.user.channel') = json_extract(excluded.data,'$.user.channel')
                               AND json_extract(sessions.data,'$.user.id') = json_extract(excluded.data,'$.user.id'))"#,
                     rusqlite::params![
                         id,
@@ -369,6 +466,7 @@ impl SessionStore for SqliteSessionStore {
                         framework,
                         data,
                         baybo_model::TriggerKind::SuperAgentWork.as_str(),
+                        baybo_model::TriggerKind::SuperAgentSession.as_str(),
                     ],
                 )?;
                 Ok(())
@@ -712,7 +810,9 @@ impl SessionStore for SqliteSessionStore {
                 // The FTS mirror must be atomic with the row: a crash between
                 // the two leaves the message permanently unsearchable, and
                 // nothing downstream can detect the gap.
-                let tx = conn.transaction()?;
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                deny_super_agent_session(&tx, &sid)?;
                 content.persist(&tx)?;
                 let ordinal: i64 = tx
                     .query_row(
@@ -750,77 +850,35 @@ impl SessionStore for SqliteSessionStore {
         source_event_id: &str,
         message: &ChatMessage,
     ) -> Result<SessionMessageAppendOutcome> {
-        if source_event_id.is_empty() {
-            return Err(StorageError::Storage(
-                "source_event_id must not be empty".to_string(),
-            ));
-        }
+        self.append_once(session_id, source_event_id, message, None)
+            .await
+    }
 
-        let role = message.role.as_str().to_string();
-        let content = serde_json::to_string(&message.content)
-            .map_err(|e| StorageError::Storage(format!("serialize message content: {e}")))?;
-        let content = super::payload::EncodedText::prepare(content, "[]".to_string())
-            .map_err(StorageError::Internal)?;
-        let now_us = super::time::to_us(chrono::Utc::now());
-        let session_id = session_id.as_str().to_string();
-        let source_event_id = source_event_id.to_string();
-        let source = message.source().as_str().to_string();
-        let platform_msg_id = message.platform_msg_id().to_string();
-        let indexed = message.clone();
+    async fn append_super_agent_session_message(
+        &self,
+        session_id: &SessionId,
+        evidence: &SuperAgentSessionAppend,
+        message: &ChatMessage,
+    ) -> Result<SessionMessageAppendOutcome> {
+        self.append_once(
+            session_id,
+            &evidence.source.to_string(),
+            message,
+            Some(evidence.clone()),
+        )
+        .await
+    }
+
+    async fn super_agent_session_message_links(
+        &self,
+        session_id: &SessionId,
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<SuperAgentSessionMessageLink>> {
+        let id = session_id.clone();
         self.pool
-            .interact_write("sessions.append_session_message_idempotent", move |conn| {
-                let tx = conn.transaction()?;
-                content.persist(&tx)?;
-                let inserted: Option<i64> = tx
-                    .query_row(
-                        "INSERT INTO session_messages \
-                         (session_id, ordinal, role, content, created_at, source, \
-                          platform_msg_id, source_event_id, content_payload_hash) \
-                         SELECT ?1, COALESCE(MAX(ordinal), -1) + 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 \
-                         FROM session_messages WHERE session_id = ?1 \
-                         ON CONFLICT DO NOTHING \
-                         RETURNING ordinal",
-                        rusqlite::params![
-                            session_id,
-                            role,
-                            content.inline,
-                            now_us,
-                            source,
-                            platform_msg_id,
-                            source_event_id,
-                            content.hash,
-                        ],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-
-                if let Some(ordinal) = inserted {
-                    super::search::index_row(&tx, &session_id, ordinal, &indexed)?;
-                    tx.commit()?;
-                    return Ok(SessionMessageAppendOutcome::Inserted { ordinal });
-                }
-
-                // `Existing` means the row — and therefore its index entry — was
-                // written by the first delivery of this source event. Indexing
-                // here would duplicate it.
-                let ordinal: i64 = tx
-                    .query_row(
-                        "SELECT ordinal FROM session_messages \
-                         WHERE session_id = ?1 AND source_event_id = ?2",
-                        rusqlite::params![session_id, source_event_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "idempotent session_message insert returned no row and no existing key"
-                        )
-                    })?;
-                if let Some(hash) = content.hash.as_ref() {
-                    super::payload::delete_unreferenced(&tx, hash)?;
-                }
-                tx.commit()?;
-                Ok(SessionMessageAppendOutcome::Existing { ordinal })
+            .interact("sessions.super_agent_session_message_links", move |conn| {
+                super_agent_session_links(conn, &id, first, last)
             })
             .await
     }
@@ -865,7 +923,10 @@ impl SessionStore for SqliteSessionStore {
         let created_us = super::time::to_us(created_at);
         self.pool
             .interact_write("sessions.append_control_event", move |conn| {
-                let seq: i64 = conn
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                deny_super_agent_session(&tx, &sid)?;
+                let seq: i64 = tx
                     .query_row(
                         "INSERT INTO session_control_events \
                      (session_id, seq, after_ordinal, kind, text, created_at, platform_msg_id) \
@@ -888,6 +949,7 @@ impl SessionStore for SqliteSessionStore {
                             "INSERT … RETURNING returned no rows for session_control_events"
                         )
                     })?;
+                tx.commit()?;
                 Ok(seq)
             })
             .await
@@ -947,6 +1009,7 @@ impl SessionStore for SqliteSessionStore {
             .interact_write("sessions.apply_session_compaction", move |conn| {
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                deny_super_agent_session(&tx, &session_param)?;
 
                 // Next ordinal doubles as the supersede pointer: every
                 // existing active row points at it, and the first new active
@@ -1442,7 +1505,7 @@ impl SessionStore for SqliteSessionStore {
                        FROM session_messages m \
                        JOIN sessions s ON s.id = m.session_id \
                        WHERE s.dreamed_through_ordinal IS NULL \
-                         AND s.trigger_kind NOT IN (?3, ?4) \
+                         AND s.trigger_kind NOT IN (?3, ?4, ?5) \
                          AND m.created_at >= ?1 AND m.created_at < ?2 \
                          AND m.compaction_inserted = 0 \
                          AND m.source IN ({HUMAN_SOURCES_SQL}) \
@@ -1456,7 +1519,7 @@ impl SessionStore for SqliteSessionStore {
                        FROM session_messages m \
                        JOIN sessions s ON s.id = m.session_id \
                        WHERE s.dreamed_through_ordinal IS NOT NULL \
-                         AND s.trigger_kind NOT IN (?3, ?4) \
+                         AND s.trigger_kind NOT IN (?3, ?4, ?5) \
                          AND m.ordinal > s.dreamed_through_ordinal \
                          AND m.compaction_inserted = 0 \
                        GROUP BY m.session_id \
@@ -1469,7 +1532,8 @@ impl SessionStore for SqliteSessionStore {
                             since_us,
                             until_us,
                             baybo_model::TriggerKind::Issue.as_str(),
-                            baybo_model::TriggerKind::SuperAgentWork.as_str()
+                            baybo_model::TriggerKind::SuperAgentWork.as_str(),
+                            baybo_model::TriggerKind::SuperAgentSession.as_str()
                         ],
                         |row| {
                             Ok((

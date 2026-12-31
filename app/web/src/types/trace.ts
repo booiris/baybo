@@ -415,6 +415,7 @@ export type TurnInputKind =
   | 'subagent_notification'
   | 'issue_run'
   | 'super_agent_run'
+  | 'super_agent_delivery'
   | 'resume'
   | 'ask_settlement';
 
@@ -426,7 +427,7 @@ export type TurnInputKind =
  * viewer disagree with the transcript.
  */
 export function isChatTurn(kind: TurnInputKind): boolean {
-  return kind !== 'compact' && kind !== 'cron_notification';
+  return kind !== 'compact' && kind !== 'cron_notification' && kind !== 'super_agent_delivery';
 }
 
 export interface ReplayStep {

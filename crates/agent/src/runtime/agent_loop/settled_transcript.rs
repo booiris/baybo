@@ -20,6 +20,24 @@ pub(crate) struct SettledTranscript<'a> {
 }
 
 impl AgentLoop {
+    /// SuperAgentSession has no prompt, asks or inference. Its first ordinal belongs to
+    /// the first visible delivery, including after a failed append.
+    pub(crate) async fn append_super_agent_session(
+        &mut self,
+        id: &baybo_model::SessionId,
+        evidence: &baybo_session::SuperAgentSessionAppend,
+        message: &ChatMessage,
+    ) -> anyhow::Result<SessionMessageAppendOutcome> {
+        anyhow::ensure!(
+            self.context_manager.session_id() == id,
+            "SuperAgentSession context mismatch"
+        );
+        Ok(self
+            .context_manager
+            .append_super_agent_session(evidence, message)
+            .await?)
+    }
+
     /// A door's prelude: settle the session's unapplied asks before the door
     /// appends anything, so each result lands adjacent to the row that
     /// raised it. Opens no turn when there is nothing to settle; otherwise

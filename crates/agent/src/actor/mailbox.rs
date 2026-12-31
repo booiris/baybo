@@ -135,10 +135,7 @@ impl<T: Prioritized> MailboxSender<T> {
     /// receiver has been dropped.
     pub async fn send(&self, msg: T) -> Result<(), SendError<T>> {
         match Arc::clone(&self.shared.capacity).acquire_owned().await {
-            Ok(permit) => {
-                self.enqueue(permit, msg);
-                Ok(())
-            }
+            Ok(permit) => self.enqueue(permit, msg).map_err(SendError),
             Err(_) => Err(SendError(msg)),
         }
     }
@@ -151,25 +148,28 @@ impl<T: Prioritized> MailboxSender<T> {
     /// receiver is gone.
     pub fn try_send(&self, msg: T) -> Result<(), TrySendError<T>> {
         match Arc::clone(&self.shared.capacity).try_acquire_owned() {
-            Ok(permit) => {
-                self.enqueue(permit, msg);
-                Ok(())
-            }
+            Ok(permit) => self.enqueue(permit, msg).map_err(TrySendError::Closed),
             Err(TryAcquireError::NoPermits) => Err(TrySendError::Full(msg)),
             Err(TryAcquireError::Closed) => Err(TrySendError::Closed(msg)),
         }
     }
 
-    fn enqueue(&self, permit: OwnedSemaphorePermit, msg: T) {
+    fn enqueue(&self, permit: OwnedSemaphorePermit, msg: T) -> Result<(), T> {
         let seq = self.shared.next_seq.fetch_add(1, AtomicOrdering::Relaxed);
         let priority = msg.priority();
-        self.shared.queue.lock().push(Entry {
+        let mut queue = self.shared.queue.lock();
+        if self.is_closed() {
+            return Err(msg);
+        }
+        queue.push(Entry {
             priority,
             seq,
             msg,
             _permit: permit,
         });
+        drop(queue);
         self.shared.signal.notify_one();
+        Ok(())
     }
 }
 
@@ -267,6 +267,10 @@ impl<T> Drop for MailboxReceiver<T> {
     fn drop(&mut self) {
         // Fail any pending and future sends instead of blocking forever.
         self.shared.capacity.close();
+        // Queued requests own their response senders. Release them even if a
+        // supervisor or another caller still has a mailbox handle.
+        let pending = std::mem::take(&mut *self.shared.queue.lock());
+        drop(pending);
     }
 }
 
@@ -345,6 +349,27 @@ mod tests {
     }
 
     use MessagePriority::{BackgroundJobFinished, Stop, Trigger};
+
+    #[test]
+    fn dropping_a_receiver_releases_queued_replies_with_live_senders() {
+        use tokio::sync::oneshot::{self, error::TryRecvError as ReplyError};
+
+        #[derive(Debug)]
+        struct Request {
+            _reply: oneshot::Sender<()>,
+        }
+        impl Prioritized for Request {
+            fn priority(&self) -> MessagePriority {
+                Trigger
+            }
+        }
+        let (reply, mut result) = oneshot::channel();
+        let (tx, rx) = channel(1);
+        tx.try_send(Request { _reply: reply }).unwrap();
+        drop(rx);
+        assert!(tx.is_closed());
+        assert_eq!(result.try_recv(), Err(ReplyError::Closed));
+    }
 
     #[tokio::test]
     async fn pops_highest_priority_first() {

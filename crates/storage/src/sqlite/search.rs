@@ -254,6 +254,7 @@ const SEARCH_SCOPE_PREDICATE: &str = r#"
     AND (:session IS NULL OR x.session_id = :session)
     AND (:include_hidden OR COALESCE(s.hidden, 0) = 0)
     AND (:include_archived OR COALESCE(s.archived, 0) = 0)
+    AND COALESCE(s.trigger_kind, '') != :super_agent_session_kind
     AND (:include_workers OR COALESCE(s.trigger_kind, '') != :worker_kind)
     AND (:include_cron_workspaces OR NOT (COALESCE(s.trigger_kind, '') = :cron_kind
          AND json_extract(s.data, '$.trigger.conversation') = 0))
@@ -272,6 +273,7 @@ fn search_rows<'stmt>(
         ":include_hidden": scope.include_hidden,
         ":include_archived": scope.include_archived,
         ":include_workers": scope.include_workers,
+        ":super_agent_session_kind": TriggerKind::SuperAgentSession.as_str(),
         ":worker_kind": TriggerKind::SuperAgentWork.as_str(),
         ":include_cron_workspaces": scope.include_cron_workspaces,
         ":cron_kind": TriggerKind::Cron.as_str(),

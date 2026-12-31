@@ -59,6 +59,13 @@ Turn detail, turn trace, replay (including CLI export) and the recoverable
 Turn list use `Turn::with_redacted_agent_grant` to omit the Agent authorization binding.
 Startup recovery reads the original request from `TurnLifecycle` directly.
 
+### SuperAgentSession visibility
+
+Administrative session summaries classify a SuperAgentSession root as `super_agent_session`.
+A `super_agent_delivery` input contains a source event ID and supplies
+no generated title. The owner-facing [history API](../sync-protocol.md#read-only-superagentsession)
+resolves Work and question references from durable evidence.
+
 ### Trace trees assemble from batched reads
 
 `load_turn_trace` / `replay` / `load_step` build their `steps → spans → events` trees from grouped store queries — `TraceStore::list_spans_by_turn` (one JOIN through `steps`) and `TraceStore::list_span_events_for_spans` (one IN-list query for exactly the spans missing inline events) — and group in memory. Per-step / per-span store round-trips are off the table: a large turn's tree is a fixed handful of queries, not O(steps + spans) pool checkouts.

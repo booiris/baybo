@@ -1608,11 +1608,31 @@ impl ContextManager {
         source_event_id: &str,
         msg: &ChatMessage,
     ) -> Result<SessionMessageAppendOutcome> {
-        match self
+        let result = self
             .sessions
             .append_session_message_idempotent(&self.session_id, source_event_id, msg)
-            .await
-        {
+            .await;
+        self.mirror_append(msg, result)
+    }
+
+    pub async fn append_super_agent_session(
+        &mut self,
+        evidence: &baybo_session::SuperAgentSessionAppend,
+        msg: &ChatMessage,
+    ) -> Result<SessionMessageAppendOutcome> {
+        let result = self
+            .sessions
+            .append_super_agent_session_message(&self.session_id, evidence, msg)
+            .await;
+        self.mirror_append(msg, result)
+    }
+
+    fn mirror_append(
+        &mut self,
+        msg: &ChatMessage,
+        result: baybo_session::Result<SessionMessageAppendOutcome>,
+    ) -> Result<SessionMessageAppendOutcome> {
+        match result {
             Ok(outcome) => {
                 if outcome.was_inserted() {
                     self.push_message(msg);

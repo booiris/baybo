@@ -10,6 +10,7 @@ pub mod router;
 mod runner;
 pub mod state;
 pub mod subagent;
+pub mod super_agent_session;
 pub mod supervisor;
 
 use std::sync::Arc;
@@ -68,8 +69,9 @@ pub struct BuiltinFireContext {
 }
 
 /// Messages that can be sent to an AgentActor.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum AgentMessage {
+    SuperAgentSessionDelivery(Box<super_agent_session::SuperAgentSessionRequest>),
     /// A user sent a message.
     UserInput(Box<IncomingMessage>),
     /// A client-batched group of user messages for this session, delivered as
@@ -194,7 +196,8 @@ impl mailbox::Prioritized for AgentMessage {
     fn priority(&self) -> mailbox::MessagePriority {
         use mailbox::MessagePriority;
         match self {
-            AgentMessage::UserInput(_)
+            AgentMessage::SuperAgentSessionDelivery(_)
+            | AgentMessage::UserInput(_)
             | AgentMessage::UserInputBatch(_)
             | AgentMessage::CronTrigger { .. }
             | AgentMessage::IssueRun { .. }
@@ -404,6 +407,11 @@ impl AgentActor {
             .restore_transcript_from_store()
             .await;
 
+        if self.durable.session.trigger.is_super_agent_session() {
+            self.run_super_agent_session(mailbox).await;
+            return;
+        }
+
         // Notification work uses a timer so a fire-and-forget result can be
         // reported while the session is otherwise idle. Inbound messages win
         // the biased race and reset the retry schedule.
@@ -533,6 +541,9 @@ impl AgentActor {
     async fn dispatch_one(&mut self, msg: AgentMessage) {
         let session_id = self.durable.session.id.clone();
         match msg {
+            AgentMessage::SuperAgentSessionDelivery(_) => {
+                warn!(%session_id, "rejected SuperAgentSession delivery to a non-SuperAgentSession actor")
+            }
             AgentMessage::UserInput(incoming) => {
                 if let Err(e) = self.handle_user_input(*incoming).await {
                     if is_turn_cancelled(&e) {
@@ -1169,7 +1180,12 @@ impl AgentActor {
         let rows = match self
             .volatile
             .session_manager
-            .history_since(&pending.fire_session_id, ordinal - 1, FIRE_REPLY_READ_LIMIT)
+            .history_since(
+                &pending.fire_session_id,
+                None,
+                ordinal - 1,
+                FIRE_REPLY_READ_LIMIT,
+            )
             .await
         {
             Ok(rows) => rows,

@@ -219,7 +219,11 @@ impl ExecutionContext {
     pub(super) fn admit_turn(&self, session: &Session, input: &TurnInput) -> Result<()> {
         ensure!(
             self.owns_actor(session)
-                && !matches!(input, TurnInput::SuperAgentRun(_))
+                && !session.trigger.is_super_agent_session()
+                && !matches!(
+                    input,
+                    TurnInput::SuperAgentRun(_) | TurnInput::SuperAgentDelivery(_)
+                )
                 && (self.work.is_none() || matches!(input, TurnInput::Spawned(_))),
             "turn requires a matching execution scope"
         );

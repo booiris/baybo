@@ -155,6 +155,7 @@ pub enum TriggerSource {
     /// follow-up sees what the same agent did last time — and never listed
     /// in the chat surface: its transcript belongs to the issue.
     Issue(IssueTrigger),
+    SuperAgentSession,
     SuperAgentWork {
         work_id: crate::WorkId,
     },
@@ -164,7 +165,7 @@ impl TriggerSource {
     pub fn work_id(&self) -> Option<crate::WorkId> {
         match self {
             Self::SuperAgentWork { work_id } => Some(*work_id),
-            Self::User | Self::Cron(_) | Self::Issue(_) => None,
+            Self::User | Self::Cron(_) | Self::Issue(_) | Self::SuperAgentSession => None,
         }
     }
 
@@ -172,12 +173,16 @@ impl TriggerSource {
         self.work_id().is_some()
     }
 
+    pub fn is_super_agent_session(&self) -> bool {
+        matches!(self, Self::SuperAgentSession)
+    }
+
     /// The global chat list, attachment, unread badge and push share this set.
     pub fn is_chat_conversation(&self) -> bool {
         match self {
             Self::User => true,
             Self::Cron(_) => self.is_cron_conversation(),
-            Self::Issue(_) | Self::SuperAgentWork { .. } => false,
+            Self::Issue(_) | Self::SuperAgentWork { .. } | Self::SuperAgentSession => false,
         }
     }
 
@@ -187,6 +192,7 @@ impl TriggerSource {
             TriggerSource::User => TriggerKind::User,
             TriggerSource::Cron(_) => TriggerKind::Cron,
             TriggerSource::Issue(_) => TriggerKind::Issue,
+            Self::SuperAgentSession => TriggerKind::SuperAgentSession,
             Self::SuperAgentWork { .. } => TriggerKind::SuperAgentWork,
         }
     }
@@ -196,14 +202,16 @@ impl TriggerSource {
         match self {
             TriggerSource::Issue(issue) => Some(&issue.project_id),
             TriggerSource::Cron(cron) => cron.project_id.as_ref(),
-            Self::User | Self::SuperAgentWork { .. } => None,
+            Self::User | Self::SuperAgentSession | Self::SuperAgentWork { .. } => None,
         }
     }
 
     fn cron(&self) -> Option<&CronTrigger> {
         match self {
             Self::Cron(cron) => Some(cron),
-            Self::User | Self::Issue(_) | Self::SuperAgentWork { .. } => None,
+            Self::User | Self::Issue(_) | Self::SuperAgentSession | Self::SuperAgentWork { .. } => {
+                None
+            }
         }
     }
 
@@ -224,7 +232,7 @@ impl TriggerSource {
         match self {
             Self::User | Self::SuperAgentWork { .. } => true,
             Self::Cron(_) => self.is_cron_conversation(),
-            Self::Issue(_) => false,
+            Self::Issue(_) | Self::SuperAgentSession => false,
         }
     }
 
@@ -242,7 +250,7 @@ impl TriggerSource {
     pub fn can_pin_its_own_llm(&self) -> bool {
         match self {
             TriggerSource::User | TriggerSource::Cron(_) => true,
-            Self::Issue(_) | Self::SuperAgentWork { .. } => false,
+            Self::Issue(_) | Self::SuperAgentWork { .. } | Self::SuperAgentSession => false,
         }
     }
 
@@ -250,7 +258,9 @@ impl TriggerSource {
     pub fn issue(&self) -> Option<&IssueTrigger> {
         match self {
             Self::Issue(issue) => Some(issue),
-            Self::User | Self::Cron(_) | Self::SuperAgentWork { .. } => None,
+            Self::User | Self::Cron(_) | Self::SuperAgentSession | Self::SuperAgentWork { .. } => {
+                None
+            }
         }
     }
 
@@ -301,6 +311,7 @@ pub enum TriggerKind {
     Spawned,
     /// Work on a project board. See docs/todo/kanban.md.
     Issue,
+    SuperAgentSession,
     SuperAgentWork,
 }
 
@@ -311,6 +322,7 @@ impl TriggerKind {
             Self::Cron => "cron",
             Self::Spawned => "spawned",
             Self::Issue => "issue",
+            Self::SuperAgentSession => "super_agent_session",
             Self::SuperAgentWork => "super_agent_work",
         }
     }
@@ -420,6 +432,16 @@ pub struct Session {
 pub const MAX_SESSION_TITLE_LEN: usize = 80;
 
 impl Session {
+    pub fn is_super_agent_session_for(&self, owner: &str) -> bool {
+        self.trigger.is_super_agent_session()
+            && self.id == self.root_session_id
+            && self.lineage.is_none()
+            && self.channel == ChannelType::owner()
+            && self.user.channel == self.channel
+            && !owner.trim().is_empty()
+            && self.user.id == owner
+    }
+
     /// The parent link, root and inherited business trigger must all agree.
     pub fn is_direct_child_of(&self, parent: &Session) -> bool {
         self.id != parent.id
@@ -1066,6 +1088,21 @@ mod tests {
         let back: TriggerSource = serde_json::from_str(&s).unwrap();
         assert_eq!(back, t);
         assert_eq!(back.kind(), TriggerKind::User);
+    }
+
+    #[test]
+    fn super_agent_session_trigger_and_origin_share_the_same_wire_name() {
+        let trigger = TriggerSource::SuperAgentSession;
+        let kind = trigger.kind();
+        assert_eq!(kind, TriggerKind::SuperAgentSession);
+        assert_eq!(kind.as_str(), "super_agent_session");
+        let wire = serde_json::json!({ "kind": kind.as_str() });
+        assert_eq!(serde_json::to_value(&trigger).unwrap(), wire);
+        assert_eq!(serde_json::to_value(kind).unwrap(), wire["kind"]);
+        assert_eq!(
+            serde_json::from_value::<TriggerSource>(wire).unwrap(),
+            trigger
+        );
     }
 
     #[test]

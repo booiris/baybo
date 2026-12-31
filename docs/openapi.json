@@ -9002,6 +9002,30 @@
           }
         }
       },
+      "ChatSuperAgentSessionLink": {
+        "type": "object",
+        "description": "Stable source of one SuperAgentSession ordinal. Echoes match a receipt by platform_msg_id.",
+        "required": [
+          "source_event_id"
+        ],
+        "properties": {
+          "question_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_event_id": {
+            "type": "string"
+          },
+          "work_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ChatSyncResponse": {
         "type": "object",
         "description": "Response from `GET /v1/chat/sessions/{session_id}/sync` — the one\nforward-recovery pull. Full-fidelity on every path: rows carry work\nblocks and notices exactly like the history surface.",
@@ -9166,6 +9190,16 @@
               "$ref": "#/components/schemas/ChatWorkStep"
             },
             "description": "Reconstructed progress steps for a `work` item (reasoning, tool\ncalls + results, mid-turn narration). Empty for `message` items."
+          },
+          "super_agent_session": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChatSuperAgentSessionLink"
+              }
+            ]
           },
           "text": {
             "type": "string",
@@ -12063,7 +12097,8 @@
           "cron",
           "subagent",
           "issue",
-          "super_agent_work"
+          "super_agent_work",
+          "super_agent_session"
         ]
       },
       "SetAgentAvatarRequest": {
@@ -12632,6 +12667,7 @@
           "subagent_notification",
           "issue_run",
           "super_agent_run",
+          "super_agent_delivery",
           "resume",
           "ask_settlement"
         ]
@@ -12644,7 +12680,8 @@
           "cron",
           "spawned",
           "issue",
-          "super_agent_work"
+          "super_agent_work",
+          "super_agent_session"
         ]
       },
       "TurnStatus": {

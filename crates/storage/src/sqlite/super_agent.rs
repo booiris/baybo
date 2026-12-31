@@ -33,6 +33,14 @@ fn claim_key(id: WorkId, attempt: AttemptId) -> String {
     format!("claim:{id}:{attempt}")
 }
 
+fn notification_key(id: WorkId, version: u64) -> String {
+    format!("notify:{id}:{version}")
+}
+
+fn suppression_key(source: EventId) -> String {
+    format!("suppress:{source}")
+}
+
 fn decision_key(id: WorkId, attempt: Attempt) -> String {
     format!("decision:{id}:{}:{}", attempt.attempt_id, attempt.after_seq)
 }
@@ -73,8 +81,80 @@ fn load_claim(
     decode(&event)
 }
 
+pub(super) fn notification_pending(
+    conn: &Connection,
+    scope: &EventScope,
+    source: EventId,
+    request: &NotificationRequested,
+) -> anyhow::Result<bool> {
+    let key = notification_key(request.work_id, request.result_version);
+    let original =
+        lookup(conn, scope, key)?.ok_or_else(|| anyhow::anyhow!("unknown notification request"))?;
+    anyhow::ensure!(
+        original.reference.id == source && decode::<NotificationRequested>(&original)? == *request,
+        "notification identity mismatch"
+    );
+    let Some(event) = lookup(conn, scope, suppression_key(source))? else {
+        return Ok(true);
+    };
+    let suppressed: NotificationSuppressed = decode(&event)?;
+    anyhow::ensure!(
+        event.cause == Some(source)
+            && suppressed.work_id == request.work_id
+            && suppressed.result_version == request.result_version,
+        "notification suppression mismatch"
+    );
+    Ok(false)
+}
+
 #[async_trait]
 impl WorkStore for SqliteWorkStore {
+    async fn notification_pending(
+        &self,
+        scope: &EventScope,
+        source: EventId,
+        request: &NotificationRequested,
+    ) -> Result<bool, StorageError> {
+        let scope = scope.clone();
+        let request = request.clone();
+        self.pool
+            .interact("work.notification_pending", move |conn| {
+                notification_pending(conn, &scope, source, &request)
+            })
+            .await
+    }
+
+    async fn suppress_notification(
+        &self,
+        scope: &EventScope,
+        source: EventId,
+        request: &NotificationRequested,
+        reason: SuppressionReason,
+        now: DateTime<Utc>,
+    ) -> Result<(), StorageError> {
+        let scope = scope.clone();
+        let request = request.clone();
+        self.pool.interact_write("work.suppress_notification", move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if notification_pending(&tx, &scope, source, &request)? {
+                // Another consumer may already have written the row but lost its ACK.
+                let delivered: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_messages WHERE session_id=?1 AND source_event_id=?2)",
+                    params![request.super_agent_session_id.as_str(), source.to_string()], |row| row.get(0))?;
+                if !delivered {
+                    append_in_tx(&tx, EventId::new(), &EventFact {
+                        scope: scope.clone(), dedup_key: suppression_key(source), cause: Some(source), occurred_at: now,
+                        event: NotificationSuppressed {
+                            work_id: request.work_id, result_version: request.result_version, reason,
+                        },
+                    })?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
     async fn begin_effect(
         &self,
         scope: &EventScope,
@@ -525,7 +605,7 @@ impl Write {
                     self.append(
                         tx,
                         self.notification,
-                        format!("notify:{work_id}:{version}"),
+                        notification_key(work_id, version),
                         Some(cause),
                         NotificationRequested {
                             work_id,

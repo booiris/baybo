@@ -28,7 +28,9 @@ const MAX_LINEAGE_WALK_HOPS: u32 = 128;
 fn allows_chat_lookup(kind: TriggerKind) -> bool {
     match kind {
         TriggerKind::User | TriggerKind::Cron | TriggerKind::Issue => true,
-        TriggerKind::SuperAgentWork | TriggerKind::Spawned => false,
+        TriggerKind::SuperAgentSession | TriggerKind::SuperAgentWork | TriggerKind::Spawned => {
+            false
+        }
     }
 }
 
@@ -174,7 +176,7 @@ impl SessionManager {
         channel: ChannelType,
         binding: Option<AgentBinding>,
     ) -> Result<Session> {
-        if let Some(session) = self.chat_session(session_id).await? {
+        if let Some(session) = self.chat_session(session_id, None).await? {
             return Ok(session);
         }
         self.create_bound_session(
@@ -185,6 +187,43 @@ impl SessionManager {
             binding,
         )
         .await
+    }
+
+    /// The authenticated intake service owns the address. Never adopt a chat row,
+    /// even when another creator wins between the lookup and INSERT.
+    pub async fn get_or_create_super_agent_session(
+        &self,
+        id: &SessionId,
+        owner: &str,
+    ) -> Result<Session> {
+        if owner.trim().is_empty() || id.as_str().trim().is_empty() {
+            return Err(SessionError::InvalidArgument(
+                "missing SuperAgentSession identity".into(),
+            ));
+        }
+        let session = match self.get(id).await? {
+            Some(session) => session,
+            None => {
+                self.create_bound_session(
+                    id.clone(),
+                    User {
+                        id: owner.to_owned(),
+                        name: None,
+                        channel: ChannelType::owner(),
+                    },
+                    ChannelType::owner(),
+                    TriggerSource::SuperAgentSession,
+                    None,
+                )
+                .await?
+            }
+        };
+        if session.id != *id || !session.is_super_agent_session_for(owner) {
+            return Err(SessionError::InvalidState(
+                "SuperAgentSession binding conflict".into(),
+            ));
+        }
+        Ok(session)
     }
 
     /// Bind a preallocated Work root or verify its durable identity on reentry.
@@ -232,8 +271,13 @@ impl SessionManager {
     }
 
     /// Stored identity takes precedence over the prefix, including legacy IDs.
-    async fn chat_session(&self, id: &SessionId) -> Result<Option<Session>> {
+    async fn chat_session(&self, id: &SessionId, reader: Option<&str>) -> Result<Option<Session>> {
         match self.get(id).await? {
+            Some(session)
+                if reader.is_some_and(|owner| session.is_super_agent_session_for(owner)) =>
+            {
+                Ok(Some(session))
+            }
             Some(session) if !allows_chat_lookup(session.trigger.kind()) => {
                 Err(SessionError::NotFound(format!("session {id}")))
             }
@@ -247,7 +291,16 @@ impl SessionManager {
     /// Resolve an address for Chat without creating it. Only an unreserved,
     /// unused ID returns `None`. Callers still enforce channel and surface policy.
     pub async fn lookup_for_chat(&self, id: &SessionId) -> Result<Option<Session>> {
-        self.chat_session(id).await.map_err(|err| match err {
+        self.lookup_for_chat_read(id, None).await
+    }
+
+    /// Only authenticated owner reads may additionally resolve SuperAgentSession.
+    pub async fn lookup_for_chat_read(
+        &self,
+        id: &SessionId,
+        owner: Option<&str>,
+    ) -> Result<Option<Session>> {
+        self.chat_session(id, owner).await.map_err(|err| match err {
             SessionError::InvalidArgument(_) => SessionError::NotFound(format!("session {id}")),
             other => other,
         })
@@ -294,6 +347,11 @@ impl SessionManager {
             TriggerSource::User => "",
             TriggerSource::Cron(_) => "cron-",
             TriggerSource::Issue(_) => "issue-",
+            TriggerSource::SuperAgentSession => {
+                return Err(SessionError::InvalidArgument(
+                    "SuperAgentSession requires its bound address".into(),
+                ));
+            }
             TriggerSource::SuperAgentWork { .. } => {
                 return Err(SessionError::InvalidArgument(
                     "worker requires a claim".into(),
@@ -326,6 +384,11 @@ impl SessionManager {
         parent: &Session,
         lineage: baybo_model::Lineage,
     ) -> Result<Session> {
+        if parent.trigger.is_super_agent_session() {
+            return Err(SessionError::InvalidArgument(
+                "SuperAgentSession cannot spawn children".into(),
+            ));
+        }
         let prefix = match lineage.kind {
             baybo_model::LineageKind::Subagent => "subagent-",
         };
@@ -413,6 +476,11 @@ impl SessionManager {
             .get(&session.id)
             .await?
             .ok_or_else(|| SessionError::NotFound(format!("session {}", session.id)))?;
+        if stored.trigger.is_super_agent_session() != session.trigger.is_super_agent_session() {
+            return Err(SessionError::InvalidState(
+                "SuperAgentSession binding conflict".into(),
+            ));
+        }
         if stored.trigger.is_worker() != session.trigger.is_worker() {
             return Err(SessionError::InvalidState("worker binding conflict".into()));
         }
@@ -466,7 +534,15 @@ impl SessionManager {
     }
 
     async fn require_chat_session(&self, id: &SessionId) -> Result<Session> {
-        self.lookup_for_chat(id)
+        self.require_display_session(id, None).await
+    }
+
+    async fn require_display_session(
+        &self,
+        id: &SessionId,
+        reader: Option<&str>,
+    ) -> Result<Session> {
+        self.lookup_for_chat_read(id, reader)
             .await?
             .ok_or_else(|| SessionError::NotFound(format!("session {id}")))
     }
@@ -642,10 +718,11 @@ impl SessionManager {
     pub async fn history_tail(
         &self,
         session_id: &SessionId,
+        reader: Option<&str>,
         before_ordinal: Option<i64>,
         limit: usize,
     ) -> Result<Vec<(i64, DateTime<Utc>, ChatMessage)>> {
-        self.require_chat_session(session_id).await?;
+        self.require_display_session(session_id, reader).await?;
         self.store
             .load_active_session_messages_tail(session_id, before_ordinal, limit)
             .await
@@ -661,10 +738,11 @@ impl SessionManager {
     pub async fn history_since(
         &self,
         session_id: &SessionId,
+        reader: Option<&str>,
         after_ordinal: i64,
         limit: usize,
     ) -> Result<Vec<(i64, DateTime<Utc>, ChatMessage)>> {
-        self.require_chat_session(session_id).await?;
+        self.require_display_session(session_id, reader).await?;
         self.store
             .load_active_session_messages_since(session_id, after_ordinal, limit)
             .await
@@ -680,8 +758,9 @@ impl SessionManager {
     pub async fn compaction_boundaries(
         &self,
         session_id: &SessionId,
+        reader: Option<&str>,
     ) -> Result<Vec<(i64, DateTime<Utc>)>> {
-        self.require_chat_session(session_id).await?;
+        self.require_display_session(session_id, reader).await?;
         self.store
             .compaction_boundaries(session_id)
             .await
@@ -806,6 +885,30 @@ impl SessionManager {
             .append_session_message_idempotent(session_id, source_event_id, message)
             .await
             .map_err(SessionError::from)
+    }
+
+    pub async fn append_super_agent_session_message(
+        &self,
+        id: &SessionId,
+        evidence: &crate::SuperAgentSessionAppend,
+        message: &ChatMessage,
+    ) -> Result<SessionMessageAppendOutcome> {
+        Ok(self
+            .store
+            .append_super_agent_session_message(id, evidence, message)
+            .await?)
+    }
+
+    pub async fn super_agent_session_message_links(
+        &self,
+        id: &SessionId,
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<crate::SuperAgentSessionMessageLink>> {
+        Ok(self
+            .store
+            .super_agent_session_message_links(id, first, last)
+            .await?)
     }
 
     pub async fn find_message_ordinal_by_source_event_id(

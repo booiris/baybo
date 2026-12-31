@@ -181,8 +181,9 @@ tasks. Native children enter the same scope. Every provider call still
 passes the ordinary CostManager gate, including retries and compression.
 The root and its native children use the ordinary [Trace](trace.md)
 recorder, including model inputs, outputs, tool calls, errors and usage.
-Operators can inspect attempts before settlement. SuperAgentSession delivery and
-automatic memory writes still require a winning result.
+Operators can inspect attempts before settlement. Publishing a completed
+answer to SuperAgentSession and automatic memory writes require a winning result.
+Questions and failure notices follow their own settlement decisions.
 
 - **Inherit** uses the supplied Agent's registry, skills, memory, channel,
   approval policy and sandbox. Only a winning settlement can send the
@@ -501,6 +502,23 @@ Turn cannot be read, the waiter leaves the row for boot recovery. A
 successful read with no matching execution still permits the existing
 actor-exit diagnosis. Failed settlement writes retain the result and brief
 time and use Project's retry loop outside the driver lock.
+
+### SuperAgentSession Actor
+
+The [live delivery consumer](super-agent.md#ordered-superagentsession-delivery) routes
+one request at a time through the existing supervisor and priority mailbox.
+The Actor checks its own session and owner, resolves duplicates before
+reading material, and sends a one-shot response after persistence. Its
+dedicated loop accepts only SuperAgentSession deliveries and stop. It runs no Agent
+inference, tools, slash commands, ask prelude or background notifications.
+The ordinary loop rejects a misrouted delivery. Dropping the receiver also
+drops queued replies so a waiting consumer can retry.
+
+Each new row triggers an owner-channel activity hint. Echoes stay user rows
+even for command-like text and never re-enter routing. Only a newly inserted
+assistant message produces a pushable reply ordinal. A failed write leaves
+the source pending. A crash after insert can lose a wake-up, and the next
+scan recovers the row without another broadcast or push.
 
 ### Actor-side slash commands
 

@@ -133,6 +133,33 @@ impl SessionMessageAppendOutcome {
     }
 }
 
+/// Trusted delivery evidence. The store checks the binding and current
+/// Work version inside the transaction that claims the source event.
+#[derive(Clone)]
+pub struct SuperAgentSessionAppend {
+    pub scope: baybo_model::event_log::EventScope,
+    pub owner: String,
+    pub source: baybo_model::EventId,
+    pub intent: SuperAgentSessionIntent,
+}
+
+#[derive(Clone)]
+pub enum SuperAgentSessionIntent {
+    Notification(crate::work::NotificationRequested),
+    Echo {
+        producer: &'static str,
+        kind: &'static str,
+        version: u32,
+    },
+}
+
+pub struct SuperAgentSessionMessageLink {
+    pub ordinal: i64,
+    pub source: baybo_model::EventId,
+    pub work: Option<baybo_model::WorkId>,
+    pub question: Option<baybo_model::AttemptId>,
+}
+
 /// Persistence interface for sessions.
 ///
 /// `SessionId` is the caller-supplied opaque string (see
@@ -314,6 +341,20 @@ pub trait SessionStore: Send + Sync {
         source_event_id: &str,
         message: &ChatMessage,
     ) -> Result<SessionMessageAppendOutcome>;
+
+    async fn append_super_agent_session_message(
+        &self,
+        session_id: &SessionId,
+        evidence: &SuperAgentSessionAppend,
+        message: &ChatMessage,
+    ) -> Result<SessionMessageAppendOutcome>;
+
+    async fn super_agent_session_message_links(
+        &self,
+        session_id: &SessionId,
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<SuperAgentSessionMessageLink>>;
 
     /// Look up the transcript row already claimed by a source-event id.
     async fn find_message_ordinal_by_source_event_id(

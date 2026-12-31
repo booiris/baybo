@@ -15,6 +15,7 @@ pub mod search;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub use baybo_store::session::{SuperAgentSessionAppend, SuperAgentSessionMessageLink};
 pub use baybo_store::{
     ActiveMessageRow, NewTokenAnchor, SessionFolderRow, SessionFolderStore,
     SessionMessageAppendOutcome, SessionStore, StoredMessage, TokenAnchor,

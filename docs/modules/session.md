@@ -41,9 +41,26 @@ The same `User` has independent sessions on different channels. Sessions are key
 
 ### Trigger and lineage are orthogonal
 
-`Session.trigger: TriggerSource` records the **business source** that started this session (`User`, `Cron(CronTrigger)`, `Issue(IssueTrigger)`, or `SuperAgentWork { work_id }`). `Session.lineage: Option<Lineage>` records the **parent relationship** when the session was spawned from another (`Subagent`).
+`Session.trigger: TriggerSource` records the **business source** that started this session (`User`, `Cron(CronTrigger)`, `Issue(IssueTrigger)`, `SuperAgentSession`, or `SuperAgentWork { work_id }`). `Session.lineage: Option<Lineage>` records the **parent relationship** when the session was spawned from another (`Subagent`).
 
 A spawned session's `trigger` is **inherited from the root** session (so a subagent spawned by a cron-triggered session has `trigger = Cron(...)`), making "is this work cron-driven?" an O(1) field read. `Lineage` separately records the direct parent.
+
+### SuperAgentSession binding
+
+`SessionManager::get_or_create_super_agent_session(id, owner)` accepts the stable address
+from trusted intake. It creates a parentless owner-channel root and verifies
+the persisted row, including after concurrent creation. An ordinary session,
+a Worker, another owner or a conflicting channel at that address stops
+delivery. The first binding and every existing message survive the conflict.
+
+`lookup_for_chat_read` and the display pagination methods admit SuperAgentSession with
+an explicit matching owner. Ordinary Chat lookup, creation, controls, model
+selection, subagent creation, tools' transcript reads, search, dream scans
+and batch Chat operations exclude it. The [SuperAgentSession Actor](agent.md#superagentsession-actor)
+uses `append_super_agent_session_message` with the committed source evidence.
+`super_agent_session_message_links` resolves the Work and question references for the
+rendered page. Reaping an idle Actor leaves the binding, message ordinals
+and delivery checkpoint in SQLite.
 
 ### Worker sessions
 
@@ -85,7 +102,13 @@ links before returning titles.
 
 ### Actor-model write serialization
 
-One `AgentActor` per session. All messages targeting the same session (user input, cron triggers, subagent spawns, background-job completions, model re-pins, stop) are queued through the actor handle and consumed sequentially. Therefore `SessionStore` implementations do not need to defend against concurrent writes on the same `session_id` — that guarantee comes from the actor model and is what lets `append_session_message` use a single `INSERT … SELECT MAX(ordinal)+1` without locking. Re-introducing concurrent paths into the session would invalidate the storage contract.
+The supervisor routes messages for a session through one `AgentActor`.
+Its mailbox serializes user input, cron triggers, subagent work, background
+completions, control messages and SuperAgentSession deliveries. The SuperAgentSession loop only accepts
+delivery and stop. SQLite assigns ordinals in the insert and enforces one
+row per durable source key. It rechecks the binding and Work version inside
+the [SuperAgentSession write transaction](storage.md#superagentsession-delivery-evidence), since
+other domains can change while the Actor is awaiting storage.
 
 ### Sessions have no row-deletion surface
 

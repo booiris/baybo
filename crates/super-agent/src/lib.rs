@@ -2,6 +2,7 @@
 
 mod decision;
 mod error;
+pub mod super_agent_session;
 mod worker;
 
 use std::num::NonZeroU32;
