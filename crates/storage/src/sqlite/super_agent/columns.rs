@@ -18,7 +18,9 @@ pub(super) const WORK: RowDecoder<WorkRow> = RowDecoder {
         let spec = WorkSpec {
             goal: row.get_ref("goal_event_id")?.as_str()?.parse()?,
             required: tag(row, "required")?,
-            home: SessionId::from(row.get_ref("home_session_id")?.as_str()?),
+            super_agent_session_id: SessionId::from(
+                row.get_ref("super_agent_session_id")?.as_str()?,
+            ),
             notify: row.get("notify")?,
             attempt_limit: row.get("attempt_limit")?,
             calls_per_attempt: row.get::<_, u32>("calls_per_attempt")?.try_into()?,
@@ -192,14 +194,14 @@ pub(super) fn insert(tx: &Transaction<'_>, row: &WorkRow) -> anyhow::Result<usiz
     };
     let changed = tx.execute(
         r#"INSERT INTO work_items (
-            scope,work_id,version,input_seq,consumed_seq,goal_event_id,required,home_session_id,
+            scope,work_id,version,input_seq,consumed_seq,goal_event_id,required,super_agent_session_id,
             grant_owner,grant_profile,grant_channel,grant_workspace,grant_basis,grant_access,effect_turn,
             session_id,notify,grant_revision,grant_expires_at,grant_expires_subus_ns,
             grant_project_run,grant_private_draft,attempt_limit,calls_per_attempt,retry_limit,
             remaining,retries,state,retry_at,attempt_id,turn_id,through_seq,wait_run_id,
             question_id,question,result_turn_id,failure_reason
         ) VALUES (
-            :scope,:id,:version,:input,:consumed,:goal,:required,:home,
+            :scope,:id,:version,:input,:consumed,:goal,:required,:super_agent_session_id,
             :owner,:profile,:channel,:workspace,:basis,:access,:effect_turn,
             :session,:notify,:revision,:expires,:ns,:run,:draft,:attempts,:calls,:retry_limit,
             :remaining,:retries,:state,:retry_at,:attempt,:turn,:through,:wait_run,
@@ -213,7 +215,7 @@ pub(super) fn insert(tx: &Transaction<'_>, row: &WorkRow) -> anyhow::Result<usiz
             ":consumed": i64::try_from(row.consumed_seq)?,
             ":goal": spec.goal.to_string(),
             ":required": required,
-            ":home": spec.home.as_str(),
+            ":super_agent_session_id": spec.super_agent_session_id.as_str(),
             ":owner": agent.owner,
             ":profile": agent.profile.as_str(),
             ":channel": agent.channel.as_str(),

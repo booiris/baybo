@@ -61,7 +61,7 @@ sequenceDiagram
 
 This example uses one work item and two Worker attempts. The reminder needs
 no model call. A successful run could close the item silently without a single
-Worker attempt. Count Home routing and display Turns separately. Stopping the
+Worker attempt. Count SuperAgentSession routing and display Turns separately. Stopping the
 watch leaves the project run alone.
 
 ## Concepts and boundaries
@@ -99,7 +99,7 @@ continues to display progress within a Turn with its existing sync semantics.
 
 | Module | Retains ownership of | Handoff |
 | --- | --- | --- |
-| Super Agent | Goals, grants, open questions, subscriptions, current attempt and results | Commit events, send a bounded execution request and give Home a verifiable delivery request. |
+| Super Agent | Goals, grants, open questions, subscriptions, current attempt and results | Commit events, send a bounded execution request and give SuperAgentSession a verifiable delivery request. |
 | [Project](../modules/project.md#the-run-ledger) | `issues`, `issue_runs`, comments, concurrency, budgets and worktrees | Publish `IssueRunSettled` on first settlement and expose an authorized summary of the exact run. |
 | Cron | Time zones, slot deduplication, execution snapshots and ordinary delivery recovery | Only alarms targeting Super Agent wake Work. The same fire cannot also open a normal Cron session. |
 | [Skills](../modules/skills-assessor.md) | Risk verdict cache and assessments recovered by content version | Continue using the local queue. Create Work only for a goal requiring follow-up across domains. |
@@ -143,7 +143,7 @@ The names below describe constraints. Implementation will settle the Rust types 
 | Event routing | Super Agent’s `work_subscriptions` | Find active work by scope and `thread_key`. Allow one active subscription per topic and item. Record start position, expiry conditions and version. |
 | Ordered input | `WorkInputAssigned` events and assignment and consumption positions on the item | Deduplicate by scope, `work_id` and source `event_id`. Read ranges in assignment order within each item and preserve source references. |
 | Execution history | `AttemptClaimed`, `AttemptEnded` and [Turn](../modules/turn.md) | Join by `attempt_id`. Turn holds execution and report, Trace holds the steps. Avoid scanning all work for history. |
-| Delivery progress | `NotificationRequested`, independent cursor and Home messages | Use the notification event ID as `source_event_id`. Uniqueness within a session proves that the append succeeded. |
+| Delivery progress | `NotificationRequested`, independent cursor and SuperAgentSession messages | Use the notification event ID as `source_event_id`. Uniqueness within a session proves that the append succeeded. |
 
 The platform supplies the shared log and consumer progress. Start with one
 current-state table and add subscriptions when routing by topic. Defer separate
@@ -153,7 +153,7 @@ state under the [consumer contract](event-log.md#write-and-consumption-contracts
 Retention must cover pending inputs, deduplication evidence and promised history.
 
 **Three sequences serve different purposes.** Consumers advance by Event Log
-`seq`. Work records assignment order in `input_seq`. Home displays messages in
+`seq`. Work records assignment order in `input_seq`. SuperAgentSession displays messages in
 `ordinal` order. While event 10 awaits interpretation, event 11 can go directly
 to B as input 1. If event 10 later goes to B, it becomes input 2. Even if B
 has already consumed input 1, its next Turn will see the addition.
@@ -173,7 +173,7 @@ does not require a shared `WorkStore` for all modules.
 | Event consumer | Process input, verify subscriptions and check deadlines | Super Agent deduplicates and advances state. External message content grants no authority. |
 | Scheduler | Claim due work, reconcile and settle | Receive a bounded request with input range, permission limits, execution IDs and budget. |
 | Agent runtime | Start or retrieve a Turn by ID, cancel it and confirm exit | Use the existing Actor and Turn lifecycle. Return the persisted result without writing Work tables. |
-| Home consumer | Read the deliverable version by ID and request a transcript append | Home’s single writer appends idempotently and returns the existing or new ordinal. |
+| SuperAgentSession consumer | Read the deliverable version by ID and request a transcript append | SuperAgentSession’s single writer appends idempotently and returns the existing or new ordinal. |
 
 ### From intake to delivery
 
@@ -215,7 +215,7 @@ events on the same SQLite connection. Send wake-ups only after commit.
    the next state together. Write `NotificationRequested` in that transaction
    when delivery is due. Return the original decision for duplicate reports.
    A stale attempt cannot release a newer attempt’s reservation.
-6. **Deliver.** The Home consumer verifies recipient, result version, permission
+6. **Deliver.** The SuperAgentSession consumer verifies recipient, result version, permission
    and suppression decisions. Use an [idempotent transcript append](../modules/storage.md#session-transcript-the-append-only-ordinal-log).
    Advance the contiguous cursor only after appending, finding the original row
    or durably recording suppression. Retry delivery alone on failure. Reporting
@@ -246,7 +246,7 @@ declaring success. A broken report does not justify repeating a write.
 input 5, “Remove client names.” The version changes. On a failed conditional
 update, reread the item and check the active attempt. If it still matches,
 settle through 4 and queue input 5. Keep the draft in Trace and withhold
-it from Home and automatic memory writes. Settle and release capacity
+it from SuperAgentSession and automatic memory writes. Settle and release capacity
 exactly once. If stopping committed first, follow the stop protocol.
 If completion committed first, new input requires explicit continuation.
 Unrouted free text cannot prevent an earlier result from reaching the user.
@@ -339,7 +339,7 @@ flowchart TB
     T["04 Idempotent Turn start and exit confirmation"] --> A["05 Reuse the native Agent loop"]
     W --> A
     A --> R["06 Scheduling and recovery"]
-    R --> H["07 Intake and Home"]
+    R --> H["07 Intake and SuperAgentSession"]
     P --> S["10 Watch a project run"]
     H --> S
     H --> U["08 Explicit web actions"]
@@ -426,7 +426,7 @@ flowchart TB
   startup repair, missed broadcasts, B progressing while A never returns and
   pending work surviving shutdown. Verify zero model calls while idle.
 
-**07 Owner intake, queries and Home delivery** depends on 06.
+**07 Owner intake, queries and SuperAgentSession delivery** depends on 06.
 
 - Provide [receipt and work operations](super-agent.md#initial-api-contract)
   in `super-agent / gateway / session / agent`. Start with explicit creation,
@@ -435,12 +435,12 @@ flowchart TB
   append. Return from intake without waiting for a Worker or model.
 - Recover the input and processing state by receipt after restart. Test lost
   responses, duplicates, forged ownership, unauthorized material references,
-  echo ordering, failed writes and a crash after Home append. Update OpenAPI
+  echo ordering, failed writes and a crash after SuperAgentSession append. Update OpenAPI
   and affected client types.
 
 **08 Minimal web interface** depends on 07.
 
-- Build the [web](../webui.md) entry point, Home history, work list, details,
+- Build the [web](../webui.md) entry point, SuperAgentSession history, work list, details,
   referenced follow-up and stop controls. Recover on reconnect via receipts
   and authoritative queries. Distinguish received, queued, running, waiting
   and stopping.

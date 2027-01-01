@@ -520,7 +520,7 @@ the typed spec and state without parsing JSON.
 | Purpose | Columns |
 | --- | --- |
 | Concurrency and progress | `version`, `input_seq`, `consumed_seq` |
-| Commitment and delivery | `goal_event_id`, `required`, `home_session_id`, `session_id`, `notify` |
+| Commitment and delivery | `goal_event_id`, `required`, `super_agent_session_id`, `session_id`, `notify` |
 | Agent binding | `grant_owner`, `grant_profile`, `grant_channel`, `grant_workspace`, `grant_basis`, `grant_access` |
 | Grant | `grant_revision`, `grant_expires_at`, `grant_expires_subus_ns`, `grant_project_run`, `grant_private_draft` |
 | Limits and usage | `attempt_limit`, `calls_per_attempt`, `retry_limit`, `remaining`, `retries` |
@@ -554,6 +554,18 @@ one row each. Later additions and later decisions cannot replace that answer
 for the original version. Super Agent compares the claim's upper bound with
 the consumed position to identify [pending verification](super-agent.md#decisions-and-recovery).
 This uses existing version 1 events and needs no schema change or backfill.
+
+### SuperAgentSession delivery evidence
+
+`work_items.super_agent_session_id` identifies the owner's conversation.
+`work_items.session_id` identifies the Worker. The `NotificationRequested`
+v1 payload carries the same `super_agent_session_id` as the Work.
+For databases created by earlier development builds, stop writers and back
+up the database. Rename the destination column and the corresponding key
+in existing Work notification payloads together before opening the database.
+Preserve IDs, positions, causes and subscription checkpoints. Verify that
+the append-only triggers are intact before committing the offline change.
+The runtime reads only the current schema.
 
 ### Business event log
 

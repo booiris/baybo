@@ -47,7 +47,7 @@ fn spec(goal: EventId) -> WorkSpec {
         goal,
         required: Deliverable::Summary,
         grant: grant(),
-        home: SessionId::from("home"),
+        super_agent_session_id: SessionId::from("owner-session"),
         notify: true,
         attempt_limit: 5,
         calls_per_attempt: NonZeroU32::new(3).unwrap(),
@@ -693,7 +693,7 @@ async fn additions_only_update_input_position_and_version() {
     conn.execute_batch(
         r#"
         CREATE TRIGGER immutable_work_fields BEFORE UPDATE OF
-            goal_event_id, required, session_id, home_session_id, notify,
+            goal_event_id, required, session_id, super_agent_session_id, notify,
             grant_revision, grant_expires_at, grant_expires_subus_ns, grant_project_run,
             grant_private_draft, attempt_limit, calls_per_attempt, retry_limit
         ON work_items BEGIN SELECT RAISE(ABORT, 'rewrote commitment'); END;

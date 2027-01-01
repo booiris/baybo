@@ -5,7 +5,7 @@ tracks commitments across Turns. The [SQLite adapter](storage.md#super-agent-wor
 transition. This covers steps 03 and 05 of the [implementation plan](../todo/work.md#implementation-plan).
 Only tests drive the Worker today. [Cron](cron.md#durable-handoff-to-super-agent)
 can commit a targeted alarm to the log. No scheduler consumes it here yet.
-Home delivery and public intake remain future work. Project issues retain their own lifecycle
+SuperAgentSession delivery and public intake remain future work. Project issues retain their own lifecycle
 and [Task](task.md) remains a session checklist.
 
 The [native Worker](agent.md#native-worker) runs the ordinary Agent loop.
@@ -22,7 +22,7 @@ from the runtime. A model cannot set them or classify its own retry safety.
 - **Routing** calls `create` with a stable Work ID and a `WorkSpec`. The goal
   references a committed event in the same scope. The spec fixes the required
   summary or private draft, permission ceiling, attempt and retry limits,
-  Home session and completion notification choice. Reusing the same ID and
+  SuperAgentSession and completion notification choice. Reusing the same ID and
   spec returns success. A different spec conflicts. Receipt deduplication
   before a Work ID exists belongs to intake.
 - **Targeted input** uses `assign` or `answer`. Both return the Work-local
@@ -111,7 +111,7 @@ and the **same** process-wide Turn lifecycle, including the cancellation registr
    can lose that best-effort write. Recovery never replays it.
 4. Call `result(id)` only for the winning Done result. It checks the current
    grant, decision, original claim, full spec and product again. No read calls
-   the model. Home must independently verify the recipient and delivery version.
+   the model. SuperAgentSession must independently verify the recipient and delivery version.
 5. Call `Worker::stop(id, timeout)` for both initial stop and Stopping recovery.
    It passes the authenticated owner from `WorkerConfig` and
    commits the stop before fencing even an undelivered Turn. `None` means
@@ -138,7 +138,7 @@ range, grant revision, result Turn and requested type must agree. A malformed
 final proposal leaves a null structured value and settles as InvalidReport.
 A denied operation produces a trusted Blocked outcome. A follow-up can
 supersede a valid result before settlement. [Administrative traces](query.md#worker-visibility)
-show each attempt, including superseded drafts. Home must obtain the
+show each attempt, including superseded drafts. SuperAgentSession must obtain the
 winning result through `Worker::result`. Business events carry only
 references. See the [restart and isolation tests](../../crates/agent/tests/worker.rs).
 
@@ -207,7 +207,7 @@ Malformed reports, unknown versions and invalid results fail the attempt.
 A confirmed safe failure preserves pending inputs and backs off from one
 second, doubling up to 256 seconds within the retry and attempt limits.
 A true retry allocates fresh attempt and Turn IDs. Uncertain effects require
-verification. Failure and questions request delivery. Home must recheck
+verification. Failure and questions request delivery. SuperAgentSession must recheck
 the recipient, current version and access before reading or sending anything.
 
 On restart, settle terminal Turns from their durable results. A duplicate

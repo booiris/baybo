@@ -47,6 +47,11 @@ const WAIT: Duration = Duration::from_secs(2);
 const OWNER: &str = "owner";
 const PRIVATE: &str = "draft for owner only";
 const MATERIAL: &str = "scoped material";
+
+fn super_agent_session_id() -> SessionId {
+    SessionId::from("owner-session")
+}
+
 fn grant(workspace: &Path) -> Grant {
     Grant {
         agent: AgentGrant {
@@ -352,7 +357,7 @@ impl Fixture {
                     goal: self.source().await,
                     required: Deliverable::PrivateDraft,
                     grant: policy.clone(),
-                    home: SessionId::from("home"),
+                    super_agent_session_id: super_agent_session_id(),
                     notify: true,
                     attempt_limit: 3,
                     calls_per_attempt: NonZeroU32::new(self.calls).unwrap(),
@@ -1786,17 +1791,17 @@ async fn transcript_recovery_read_is_limited_to_the_calling_worker_even_for_the_
         )
         .await
         .unwrap();
-    let home = db
+    let other_chat = db
         .sessions
         .get_or_create(
-            &SessionId::from("home"),
+            &SessionId::from("other-chat"),
             session.user.clone(),
             session.channel.clone(),
         )
         .await
         .unwrap();
     for (id, content) in [
-        (&home.id, "foreign-home-note"),
+        (&other_chat.id, "foreign-chat-note"),
         (&session.id, "compacted-private-note"),
     ] {
         db.sessions
@@ -1819,7 +1824,7 @@ async fn transcript_recovery_read_is_limited_to_the_calling_worker_even_for_the_
         );
         assert!(overview.supersede_watermark.is_none());
     }
-    let ordinary = api.load_trace_overview(&home.id, None).await.unwrap();
+    let ordinary = api.load_trace_overview(&other_chat.id, None).await.unwrap();
     assert_eq!(ordinary.session_messages.len(), 1);
     db.store
         .session
@@ -1831,7 +1836,7 @@ async fn transcript_recovery_read_is_limited_to_the_calling_worker_even_for_the_
         )
         .await
         .unwrap();
-    for id in [&req.session_id, &home.id] {
+    for id in [&req.session_id, &other_chat.id] {
         db.tool(
             "Read",
             json!({"file_path":db.paths.session_log_file(id.as_str())}),
@@ -1844,7 +1849,7 @@ async fn transcript_recovery_read_is_limited_to_the_calling_worker_even_for_the_
     let prompt = |n: usize| serde_json::to_string(&calls[n].messages).unwrap();
     assert!(!prompt(0).contains("compacted-private-note"));
     assert!(prompt(1).contains("compacted-private-note"));
-    assert!(!prompt(2).contains("foreign-home-note"));
+    assert!(!prompt(2).contains("foreign-chat-note"));
     assert!(
         db.sessions
             .transcript_from(&req.session_id, 0)

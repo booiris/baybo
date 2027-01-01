@@ -101,7 +101,7 @@ impl SuperAgentManager {
         if self.store.load(&self.scope, id).await?.is_none() {
             if spec.attempt_limit == 0
                 || !spec.grant.agent.valid()
-                || spec.home.as_str().trim().is_empty()
+                || spec.super_agent_session_id.as_str().trim().is_empty()
                 || spec.grant.revision == 0
                 || spec.grant.expires_at <= now
                 || spec

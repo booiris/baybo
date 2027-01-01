@@ -26,7 +26,7 @@ once. Each reader can process the same fact at its own pace.
 | 46 | `NotificationRequested` for W | Super Agent records the decision to tell the owner. A silent completion omits this event. |
 
 Events 44–46 share a transaction. The report counts 41 even if Super Agent is
-paused. If the gateway crashes after the owner's Home conversation saves the
+paused. If the gateway crashes after the owner's SuperAgentSession conversation saves the
 result but before the notification reader acknowledges 46, that reader retries
 the same request. The [session actor](../modules/session.md) finds the original
 row by `source_event_id`. The worker stays finished. Reading 41–46 to rebuild

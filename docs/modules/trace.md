@@ -248,7 +248,7 @@ as the close time.
 The [Worker](agent.md#native-worker) and its native children use the same
 `SpanRecorder`, event stream and secret masking as other Agent sessions.
 [Trace queries](query.md#worker-visibility) can inspect intermediate work,
-including attempts that never deliver a result to Home.
+including attempts that never deliver a result to SuperAgentSession.
 
 ## Constraints
 

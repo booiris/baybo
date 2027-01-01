@@ -48,7 +48,7 @@ fn running() -> (WorkRow, WorkerReport) {
             goal: EventId::new(),
             required: Deliverable::Summary,
             grant,
-            home: SessionId::new(),
+            super_agent_session_id: SessionId::new(),
             notify: true,
             attempt_limit: 3,
             calls_per_attempt: std::num::NonZeroU32::MIN,
