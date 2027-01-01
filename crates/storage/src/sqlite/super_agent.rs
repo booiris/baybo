@@ -530,7 +530,7 @@ impl Write {
                         NotificationRequested {
                             work_id,
                             result_version: version,
-                            home_session_id: row.spec.home.clone(),
+                            super_agent_session_id: row.spec.super_agent_session_id.clone(),
                         },
                     )?;
                 }

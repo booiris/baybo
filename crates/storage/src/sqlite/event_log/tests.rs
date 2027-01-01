@@ -16,6 +16,25 @@ use crate::Store;
 
 const START: EventPosition = EventPosition(0);
 
+#[test]
+fn notification_payload_names_the_super_agent_session() {
+    let request = NotificationRequested {
+        work_id: WorkId::new(),
+        result_version: 1,
+        super_agent_session_id: SessionId::from("owner-session"),
+    };
+    let payload = serde_json::json!({
+        "work_id": request.work_id,
+        "result_version": 1,
+        "super_agent_session_id": "owner-session",
+    });
+    assert_eq!(serde_json::to_value(&request).unwrap(), payload);
+    assert_eq!(
+        serde_json::from_value::<NotificationRequested>(payload).unwrap(),
+        request
+    );
+}
+
 fn scope() -> EventScope {
     EventScope("owner".into())
 }
@@ -511,7 +530,7 @@ async fn all_event_kinds_round_trip_with_their_indexed_subjects() {
         NotificationRequested {
             work_id,
             result_version: 1,
-            home_session_id: SessionId::from("home"),
+            super_agent_session_id: SessionId::from("owner-session"),
         },
         &work,
     )

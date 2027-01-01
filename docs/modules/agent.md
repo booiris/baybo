@@ -169,7 +169,7 @@ in the root system message so trace replay and the model see the same
 instructions across compaction. The runtime binds identifiers from the
 claim. The final assistant row contains the validated, sanitized answer
 or typed outcome. NeedInput ends this Turn.
-Home delivery, titles, push and progress narration stay separate.
+SuperAgentSession delivery, titles, push and progress narration stay separate.
 
 The [execution context](#execution-context) rechecks authority at
 material and context boundaries, model binding and invocation, execution of
@@ -181,7 +181,7 @@ tasks. Native children enter the same scope. Every provider call still
 passes the ordinary CostManager gate, including retries and compression.
 The root and its native children use the ordinary [Trace](trace.md)
 recorder, including model inputs, outputs, tool calls, errors and usage.
-Operators can inspect attempts before settlement. Home delivery and
+Operators can inspect attempts before settlement. SuperAgentSession delivery and
 automatic memory writes still require a winning result.
 
 - **Inherit** uses the supplied Agent's registry, skills, memory, channel,

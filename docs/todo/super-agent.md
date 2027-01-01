@@ -70,7 +70,7 @@ in four ways.
 
 | Question | Baybo choice | Rationale |
 | --- | --- | --- |
-| Who maintains continuity? | Start with one owner per workspace and one stable primary session, Home. | [Identity](user-identity.md) cannot equate matching names across platforms. Ordinary Chat stays separate. |
+| Who maintains continuity? | Start with one owner per workspace and one stable primary session, SuperAgentSession. | [Identity](user-identity.md) cannot equate matching names across platforms. Ordinary Chat stays separate. |
 | Who dispatches? | A new Super Agent domain service makes business decisions. The existing [`Router`](../../crates/agent/src/actor/router/mod.rs) transports runtime messages. | Decisions can require inference and must leave the global message loop free. This document calls the decision layer the Dispatcher. |
 | Who handles long operations? | Each independently resumable or cancellable work item gets its own Worker session. | [Ordinary sessions](../modules/agent.md) serialize work and can fold interjections into a running Turn. [`spawn_subagent`](../modules/subagent.md) initially waits, and in-process background jobs have [restart limits](../background-notifications.md). |
 | What counts as proactive? | Filter, follow up and prepare drafts within subscriptions and grants. Interrupt the owner only when necessary. | Start with project run changes and time. Email, calendars and GitHub are possible later sources. |
@@ -99,8 +99,8 @@ flowchart TB
     A -->|Structured report| M
     B -->|Structured report| M
     M -->|Record decisions and notification requests| I
-    I -->|Independent cursor| O["Home delivery consumer"]
-    O --> H["Home session Actor"]
+    I -->|Independent cursor| O["SuperAgentSession delivery consumer"]
+    O --> H["SuperAgentSession Actor"]
     H --> R["Owner receives a conclusion, question or draft"]
 ```
 
@@ -109,7 +109,7 @@ flowchart TB
   waits happen after commit. A scan picks up missed signals when the in-memory
   channel fills. Routing consumes authorized input events only. Delivery reads
   only notifications for its target. Both ignore their own output.
-- **Dispatcher** reads bounded Home context and current work summaries for a
+- **Dispatcher** reads bounded SuperAgentSession context and current work summaries for a
   time-limited structured decision. It can answer short questions, clarify,
   start or continue work and propose subscriptions. It has no shell, general
   file access, MCP or tools to wait for Workers. Workers handle investigation,
@@ -118,7 +118,7 @@ flowchart TB
   versions and budgets and atomically records work changes and pending actions.
   Executors claim one approved attempt at a time. They cannot grant permissions,
   subscribe to new sources or add recipients.
-- **Home** keeps user-visible history and delivers results. Workers return
+- **SuperAgentSession** keeps user-visible history and delivers results. Workers return
   structured reports. Raw tool output, call records and retry details stay in
   execution sessions. Render reports from templates by default. Use another
   model call only for synthesis across items.
@@ -179,7 +179,7 @@ full load.
 
 `ThreadKey` identifies a topic within a source, such as a project run, email
 thread or reply referencing an item. **Never subscribe a Worker to all of
-Home.** One item may follow multiple topics and one topic may inform multiple
+SuperAgentSession.** One item may follow multiple topics and one topic may inform multiple
 items. Each `(event_id, work_id)` pair yields at most one input. Related links
 help locate context without forwarding it or expanding access.
 
@@ -229,7 +229,7 @@ can create new items repeatedly and belongs to a later release.
 
 | Scenario | Condition and action | Reporting policy |
 | --- | --- | --- |
-| One-time reminder | Deliver the owner’s text at the due time without inference. | Honor explicit reminders. Write to Home while offline and show the scheduled time if late. |
+| One-time reminder | Deliver the owner’s text at the due time without inference. | Honor explicit reminders. Write to SuperAgentSession while offline and show the scheduled time if late. |
 | Recurring brief | At 09:00 on weekdays, read authorized project changes since the last successful pass. Skip inference when unchanged. | Report changes only. Combine periods missed during downtime and label the coverage window. |
 | Conditional follow-up | Watch a run. Analyze failure, close on success and remind once if still running at the deadline. | Check current facts on each change. Continue watching after the reminder. |
 | Proactive preparation (later) | With a project failure rule enabled, create a read-only diagnostic item for each new failure without another request. | Combine the same fault by rule and object. Report actionable findings and decisions that require the owner. |
@@ -308,13 +308,13 @@ The Worker receives a goal, completion criteria, permission limits, upper input
 sequence bound and evidence references. Reports are limited to
 `Ready(summary, artifacts)`, `NeedInput(question)`, `Wait(condition)` or
 `Blocked(reason)`. After [report validation](work.md#evaluating-completion),
-Home shows the result, missing material, waiting condition or blocker. The
+SuperAgentSession shows the result, missing material, waiting condition or blocker. The
 runtime samples ordinary progress. A terminal Turn records its outcome while
 the execution scope may still be unwinding and Work may need further action.
 
 **Concurrent additions.** Fix `through_seq` at claim. Check later input and
 the active attempt together at settlement. If “Remove client names” is queued
-but unconsumed when B finishes, withhold the draft from Home, continue work and
+but unconsumed when B finishes, withhold the draft from SuperAgentSession, continue work and
 deliver the revision. Check the version again before publication. Unrouted
 free text cannot recall a delivered result. Show “Follow-up received” and
 “Applied” separately. Use a stop action targeting the item for immediate
@@ -332,25 +332,25 @@ Stopping cannot undo external effects that have already occurred.
 
 ## Sessions, context and permissions
 
-**One conversation, multiple execution contexts.** Add `SuperAgentHome` and
+**One conversation, multiple execution contexts.** Add `SuperAgentSession` and
 `SuperAgentWork { work_id }` to [`TriggerSource`](../../crates/model/src/session.rs)
 as independent root sessions. Bind native identity through
 [`AgentProfile`](../modules/agent-profiles.md) and retain model selection rules.
-Business IDs connect Work to Home. Each keeps separate Trace and context and
+Business IDs connect Work to SuperAgentSession. Each keeps separate Trace and context and
 uses [Session](../modules/session.md) for single-Actor writes, cold recovery
 and compaction. Workers and their children use the ordinary Agent's
 [Trace](../modules/trace.md#worker-traces) recording, secret masking and
 replay. An operator can inspect drafts, failed attempts and tool calls
-before settlement. Only the winning result is eligible for Home delivery.
+before settlement. Only the winning result is eligible for SuperAgentSession delivery.
 Keep Workers out of ordinary chat lists. Reject ordinary Chat
 writes to both session types. Prevent slash commands, model changes and direct
 session attachment from bypassing dispatch. `hidden` controls display only.
 
 | Proposed Turn input | Session | Behavior |
 | --- | --- | --- |
-| `SuperAgentRoute` | Home | Make a short decision from persisted events and read-only summaries. Return a structured proposal without waiting for approval or sending push. |
+| `SuperAgentRoute` | SuperAgentSession | Make a short decision from persisted events and read-only summaries. Return a structured proposal without waiting for approval or sending push. |
 | `SuperAgentRun` | Work | Run the native Agent loop in a separate session under this Work’s policy. Return a structured report and support cancellation by item. |
-| `SuperAgentDelivery` | Home | Append owner input or visible assistant messages in order without inference. Only eligible assistant results trigger push. |
+| `SuperAgentDelivery` | SuperAgentSession | Append owner input or visible assistant messages in order without inference. Only eligible assistant results trigger push. |
 
 Under the [Turn contract](../modules/turn.md), count the first two as cancellable
 chat turns and exclude delivery. End the Turn before waiting for a person.
@@ -361,10 +361,10 @@ the decision to Turn output and bypasses ordinary reply append.
 `SuperAgentDelivery` alone appends each owner message and final reply once.
 Keep internal decision JSON out of the conversation. Review storage encoding,
 `is_chat_turn`, `is_attended`, `is_user_facing`, crash recovery, Trace types,
-visibility, chat sync and push together. Give Home inference its own short
+visibility, chat sync and push together. Give SuperAgentSession inference its own short
 timeout. Keep state queries independent of that Actor.
 
-Home retains owner messages, clarifications, decisions and briefs.
+SuperAgentSession retains owner messages, clarifications, decisions and briefs.
 Include bounded active work, recent results and expandable IDs in decisions.
 Retrieve older items with authorization. Read subscriptions, deadlines and
 open commitments from durable records so compaction cannot discard them.
@@ -375,7 +375,7 @@ For new work, start from the ordinary Agent with the same owner, profile,
 workspace, source channel and attendance conditions. **Omitting extra
 restrictions preserves ordinary capabilities and approval requirements.**
 Use the same model selection, multi-step reasoning, tool execution, recovery,
-skills, memory, MCP, subagents and background Jobs. Keep dispatch and Home
+skills, memory, MCP, subagents and background Jobs. Keep dispatch and SuperAgentSession
 delivery separate. Avoid maintaining a second tool registry or inference loop.
 
 `Effective scope = Agent scope at acceptance ∩ Work restrictions ∩ current Agent scope`
@@ -388,7 +388,7 @@ overrides a Work restriction.
 | Request | Additional restriction | Expected behavior |
 | --- | --- | --- |
 | Fix the failing tests | None | If the Agent can edit this repository and run tests, the Worker can inspect, edit, test and revise within one Turn. |
-| Watch this run of Mobile #42 | Read this run’s summary only, report to Home | Analyze failure without retrying the run, editing the card or writing through another tool. |
+| Watch this run of Mobile #42 | Read this run’s summary only, report to SuperAgentSession | Analyze failure without retrying the run, editing the card or writing through another tool. |
 | Draft a report from three notes | Only those notes and a private draft | Refine the draft without reading other notes, updating shared memory or sending it. |
 
 - **Authority.** Record the principal, policy basis and version, extra limits,
@@ -406,7 +406,7 @@ overrides a Work restriction.
   restrictions and apply their own checks.
 - **Context.** Resume the Work’s own history. Apply [context](../modules/context.md)
   limits to skills, memory, search, transcript reads and derived summaries on
-  initial load, hot reload, compaction and cold recovery. Keep Home and other
+  initial load, hot reload, compaction and cold recovery. Keep SuperAgentSession and other
   private transcripts separate. Recheck access before reusing cached material.
 - **Approvals.** `NeedInput` ends the Turn and records a question keyed by
   `work_id + question_id`. An answer supplies data. Use [Human Ask](../modules/human-ask.md)
@@ -433,12 +433,12 @@ general automation management API.
 ### Write order
 
 Follow the [intake through delivery protocol](work.md#from-intake-to-delivery).
-Home has a stable session ID. Return a receipt only after `accept` commits.
+SuperAgentSession has a stable session ID. Return a receipt only after `accept` commits.
 Fail explicitly if the database cannot accept writes. The routing consumer
 can acknowledge input only after `decide` commits a decision or records a
 durable obligation to handle it later.
 
-**Input before echo.** A receipt may precede the Home message. For text without
+**Input before echo.** A receipt may precede the SuperAgentSession message. For text without
 a durable source, use [blob storage](../../crates/storage/src/sqlite/blob.rs)
 to persist checked material before committing the intake event. Assign a
 distinct server-side material ID per write. Retrieve by instance, owner and
@@ -448,7 +448,7 @@ references. Concurrent submissions under one key use the first committed
 reference. A failed event commit after a successful material write may leave
 unreferenced data. Track its count and size against quotas. File writes and
 event commits cannot guarantee atomicity across storage media. Step 07 must
-recover original input after an immediate restart between receipt and Home append.
+recover original input after an immediate restart between receipt and SuperAgentSession append.
 
 **Cross-domain handoff.** Follow the [project execution path](../../crates/agent/src/actor/router/issue.rs)
 and subscribe to `TurnLifecycle` before sending execution messages. At claim,
@@ -458,12 +458,12 @@ Only a true retry changes the attempt and Turn IDs. On a terminal signal,
 missed broadcast or Actor exit, look up the exact persisted Turn and settle
 from its validated structured report.
 
-**Delivery.** The Home consumer sends requests to the Home Actor in order.
+**Delivery.** The SuperAgentSession consumer sends requests to the SuperAgentSession Actor in order.
 The Actor calls [`append_session_message_idempotent`](../modules/session.md)
 with the notification request’s `event_id` as `source_event_id`. Advance the
 contiguous cursor only after a successful append, confirmation of the original
 row or a durable suppression decision. Never skip a failed write. Quiet hours
-delay push while Home writes proceed. Replies reference the original request
+delay push while SuperAgentSession writes proceed. Replies reference the original request
 and work item. If a receipt precedes a history row, the client folds the
 temporary bubble into that row by `client_event_id`. Work details remain
 available for queries. Push serves only as a wake-up. For future external
@@ -522,7 +522,7 @@ preference. Revalidate target and authorization on the server. Return pending
 registration or active status. Users can create and revoke watches even with
 natural language routing disabled.
 
-Home history uses [chat sync](../sync-protocol.md) ordering and recovery.
+SuperAgentSession history uses [chat sync](../sync-protocol.md) ordering and recovery.
 Offer owners a read-only subscription. Send all requests through the API above.
 An ordinary Chat echo cannot serve as a durable Super Agent receipt. Work changes
 send invalidation hints only. Refetch from the API on first open, reconnect or
@@ -535,7 +535,7 @@ places shared storage, execution and recovery tests in the relevant earlier PRs.
 Explicit actions can ship before natural language routing.
 
 1. **Continuous intake.** Start disabled by default. Deliver the web owner
-   entry point, Home, native Agent Workers, work queries, referenced follow-ups
+   entry point, SuperAgentSession, native Agent Workers, work queries, referenced follow-ups
    and targeted cancellation. Make A hang indefinitely and submit B while it
    runs. B must finish independently. Fill all slots and verify C still receives
    a receipt and can be cancelled while queued.

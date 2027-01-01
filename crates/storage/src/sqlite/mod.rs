@@ -1449,7 +1449,7 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
 
                     goal_event_id TEXT NOT NULL,
                     required TEXT NOT NULL CHECK (required IN ('Summary','PrivateDraft')),
-                    home_session_id TEXT NOT NULL,
+                    super_agent_session_id TEXT NOT NULL,
                     session_id TEXT NOT NULL,
                     notify INTEGER NOT NULL CHECK (notify IN (0,1)),
                     grant_owner TEXT NOT NULL,

@@ -41,7 +41,7 @@ domain_events! {
         NotificationRequested(version = 1) {
             work_id: WorkId,
             result_version: u64,
-            home_session_id: SessionId,
+            super_agent_session_id: SessionId,
         }
         WorkStateChanged(version = 1) {
             work_id: WorkId,
@@ -155,7 +155,7 @@ pub struct WorkSpec {
     pub goal: EventId,
     pub required: Deliverable,
     pub grant: Grant,
-    pub home: SessionId,
+    pub super_agent_session_id: SessionId,
     pub notify: bool,
     pub attempt_limit: u32,
     pub calls_per_attempt: NonZeroU32,

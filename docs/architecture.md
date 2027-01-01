@@ -214,7 +214,7 @@ operations and resources. Normal approval and sandbox rules still apply.
   [Cost](modules/cost.md) keeps the spend records and synchronous budget check.
 - [Super Agent](todo/super-agent.md), the first planned consumer,
   keeps an active attempt on the work item, derives prior attempts from events
-  and Turns, and uses an independent reader for Home delivery.
+  and Turns, and uses an independent reader for SuperAgentSession delivery.
 
 ## Observability
 

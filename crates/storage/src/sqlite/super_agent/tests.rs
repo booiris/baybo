@@ -17,7 +17,7 @@ fn insert_item(conn: &mut Connection, state: WorkState) -> WorkRow {
         spec: WorkSpec {
             goal: EventId::new(),
             required: Deliverable::PrivateDraft,
-            home: SessionId::new(),
+            super_agent_session_id: SessionId::new(),
             notify: false,
             grant: Grant {
                 agent: baybo_store::work::AgentGrant {
