@@ -61,7 +61,8 @@ sequenceDiagram
 
 This example uses one work item and two Worker attempts. The reminder needs
 no model call. A successful run could close the item silently without a single
-Worker attempt. Count SuperAgentSession routing and display Turns separately. Stopping the
+Worker attempt. A routing decision can have its own Turn. Displaying an
+accepted input or a result requires only a transcript append. Stopping the
 watch leaves the project run alone.
 
 ## Concepts and boundaries
@@ -143,7 +144,7 @@ The names below describe constraints. Implementation will settle the Rust types 
 | Event routing | Super Agent’s `work_subscriptions` | Find active work by scope and `thread_key`. Allow one active subscription per topic and item. Record start position, expiry conditions and version. |
 | Ordered input | `WorkInputAssigned` events and assignment and consumption positions on the item | Deduplicate by scope, `work_id` and source `event_id`. Read ranges in assignment order within each item and preserve source references. |
 | Execution history | `AttemptClaimed`, `AttemptEnded` and [Turn](../modules/turn.md) | Join by `attempt_id`. Turn holds execution and report, Trace holds the steps. Avoid scanning all work for history. |
-| Delivery progress | `NotificationRequested`, independent cursor and SuperAgentSession messages | Use the notification event ID as `source_event_id`. Uniqueness within a session proves that the append succeeded. |
+| Session progress | `SuperAgentInputAccepted`, `NotificationRequested`, independent cursor and SuperAgentSession messages | Use the acceptance or notification event ID as `source_event_id`. Uniqueness within a session proves that the append succeeded. |
 
 The platform supplies the shared log and consumer progress. Start with one
 current-state table and add subscriptions when routing by topic. Defer separate
@@ -184,11 +185,13 @@ events on the same SQLite connection. Send wake-ups only after commit.
 
 1. **Accept.** Deduplicate by instance, owner and `client_event_id`. Check content
    and target. Restricted material needs a [recoverable reference](super-agent.md#write-order).
-   Record `SuperAgentInputAccepted` and the echo request before returning a receipt.
+   Record `SuperAgentInputAccepted` before returning its event ID as the receipt.
    Reuse the receipt for an identical request and reject conflicting content.
    Assign targeted additions in the same transaction. Stops and queries bypass
    the model. A receipt can lack a `work_id` while a decision is pending.
-2. **Route and assign.** Retrieve committed decisions by `(event_id, action_index)`.
+2. **Route and assign.** The Actor appends each accepted input once. For
+   ambiguous text, start routing after this append and check for committed
+   decisions by `(event_id, action_index)` on restart.
    For new decisions, check targets, permissions and versions. Increment each
    item’s assignment sequence and append `WorkInputAssigned`. One input can go
    to multiple items. Repeated source events cannot assign it twice. Route known
@@ -215,7 +218,7 @@ events on the same SQLite connection. Send wake-ups only after commit.
    the next state together. Write `NotificationRequested` in that transaction
    when delivery is due. Return the original decision for duplicate reports.
    A stale attempt cannot release a newer attempt’s reservation.
-6. **Deliver.** The SuperAgentSession consumer verifies recipient, result version, permission
+6. **Report.** The SuperAgentSession Actor verifies recipient, result version, permission
    and suppression decisions. Use an [idempotent transcript append](../modules/storage.md#session-transcript-the-append-only-ordinal-log).
    Advance the contiguous cursor only after appending, finding the original row
    or durably recording suppression. Retry delivery alone on failure. Reporting
@@ -431,8 +434,8 @@ flowchart TB
 - Provide [receipt and work operations](super-agent.md#initial-api-contract)
   in `super-agent / gateway / session / agent`. Start with explicit creation,
   optional restrictions, follow-up, answer and precise stop. Add restricted input storage,
-  `SuperAgentDelivery`, an independent delivery cursor and idempotent transcript
-  append. Return from intake without waiting for a Worker or model.
+  an independent inbox cursor and idempotent Actor writes for accepted inputs
+  and Work notifications. Return from intake without waiting for a Worker or model.
 - Recover the input and processing state by receipt after restart. Test lost
   responses, duplicates, forged ownership, unauthorized material references,
   echo ordering, failed writes and a crash after SuperAgentSession append. Update OpenAPI
@@ -450,7 +453,9 @@ flowchart TB
 
 **09 Natural language Dispatcher** depends on 08 and can run alongside proactive follow-up.
 
-- Add `SuperAgentRoute` and [structured routing](super-agent.md#routing-rules-and-model-decisions).
+- Add `SuperAgentRoute` and [structured routing](super-agent.md#routing-rules-and-model-decisions)
+  after the user message is durable. Resume a missing decision even if the
+  message already has an ordinal.
   Match deterministically first, clarify ambiguity and limit model proposals
   to allowed actions. Replay committed decisions without dispatching twice.
 - Cover one message creating two items, ambiguous stops, cancellation during

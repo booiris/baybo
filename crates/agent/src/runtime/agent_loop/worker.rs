@@ -27,7 +27,7 @@ impl AgentLoop {
         if !inherits_access {
             self.context_manager.restrict_to_materials();
         }
-        self.restore_transcript_from_store().await;
+        self.restore_transcript_from_store().await?;
         self.refresh_active_llm();
         self.execution.check().await?;
         self.context_manager

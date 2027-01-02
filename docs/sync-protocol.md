@@ -167,10 +167,10 @@ GET /v1/chat/sessions/{id}/sync?since_ordinal=<i64|absent>&limit=<n≤200>
 
 Semantics:
 
-- `since_ordinal` absent → newest page (`history_tail`), `rebased: false`.
+- `since_ordinal` absent → newest page (`ChatHistory::tail`), `rebased: false`.
   This *is* the cold-start / mirror-less / fresh-install path. No `listed`
   flag, no backfill decision tree — opening any session always issues sync.
-- `since_ordinal = n` → rows strictly `> n` (`history_since`), ascending.
+- `since_ordinal = n` → rows strictly `> n` (`ChatHistory::since`), ascending.
 - `next_cursor` is the coverage watermark (newest persisted ordinal
   *scanned*, visible or not) — otherwise every sync re-scans the invisible
   tool/system tail. The **rebase test counts emitted transcript rows**
@@ -608,3 +608,52 @@ constraint, and a capability-gated migration.
    deletes wire surface the gated plan would have kept: the
    `Subscribe.since_ordinal` field, `Frame::Reset`, `Frame::WorkSnapshot`,
    and `Frame::PendingApprovalsSnapshot` all leave the protocol.
+
+## Read-only SuperAgentSession
+
+The authenticated Super Agent service owns one stable SuperAgentSession ID per
+instance and owner. Intake must make that resolved ID discoverable in its
+owner response or bootstrap data. This baseline has no public intake or
+discovery endpoint yet. Clients must use the returned address unchanged.
+The ordinary Chat list, name prefixes, hidden flags and Worker session IDs
+cannot identify SuperAgentSession.
+
+Once the server has bound the address, the owner can use the existing v2
+history endpoints under `/v1/chat/sessions/{id}`.
+
+| Operation | Client behavior |
+| --- | --- |
+| `GET /sync` and `GET /sync?since_ordinal=N` | Load the baseline, merge differences by row ID and advance by `next_cursor`. Honor `rebased` and backfill as in ordinary v2. |
+| `GET /v1/chat/sessions/{id}?before_ordinal=N` | Page through older visible rows. |
+| `GET /messages?platform_msg_id=K` | Look up the committed echo ordinal for the original client key. Absence can mean delivery is still pending. |
+| Owner WS `Subscribe` | Read the current subscription state. Use `SessionActivity` as a hint to sync. Refresh on open, reconnect, a gap and foreground recovery even if no hint arrived. |
+
+Each message keeps its usual `id` and `ordinal`. Hidden prompt rows occupy
+ordinals before the first visible message. Use the returned `next_cursor`
+even when a sync page has no visible rows. SuperAgentSession history
+rows written by the inbox also include a `super_agent_session` object.
+An ordinary AgentLoop reply has no source event and omits this object.
+Sync matches references by ordinal before rendering, so both kinds of row
+can share a page. Only the message bubble carries the reference. Treat
+accepted slash-prefixed text as literal input across reconnects.
+
+| Field | How to use it |
+| --- | --- |
+| `source_event_id` | Identify the accepted input (its receipt ID) or the Work notification request. |
+| `work_id` | Open the Work for a notification. For echoes, resolve all assigned Work IDs through the intake receipt. |
+| `question_id` | Identify the original question even after it has been answered. Check the current Work before answering with both IDs. |
+
+For an echo, merge the optimistic input with the user row when
+`platform_msg_id == client_event_id`. Use that same key to find the receipt.
+Display the assistant row's sanitized question text. Use the current Work's
+question kind to distinguish material requests, clarification and verification
+of external changes. A receipt confirms acceptance. A user row confirms
+the transcript write. Decisions and assignments have independent progress.
+
+Recover the receipt, assignment, queue state, cancellation, current question,
+progress, verification and artifacts through the authenticated Super Agent
+API. A durable receipt can precede the echo. Retry an uncertain intake
+request there with the same key and content. Disable Chat outbox sends,
+slash commands, model changes, direct Chat binding and Chat controls for
+SuperAgentSession. The server rejects them even on a subscribed socket. Neither a push
+nor a successful history read advances the server's inbox checkpoint.

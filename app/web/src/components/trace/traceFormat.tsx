@@ -531,7 +531,8 @@ export function turnInputText(trace: TurnTrace, messageLog: SessionMessageRow[])
  */
 function startsATurn(message: ChatMessage, allowInjected: boolean): boolean {
   if (message.role !== 'user') return false;
-  return message.source === 'user' || (allowInjected && message.source === 'agent');
+  return message.source === 'user' || message.source === 'super_agent_input'
+    || (allowInjected && message.source === 'agent');
 }
 
 // Derive the final output text of the turn: the most recent conversation LLM

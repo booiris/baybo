@@ -263,6 +263,10 @@ describe('turnLabels', () => {
     expect(turnLabels(turns).map((l) => l.short)).toEqual(['#1', '#2', '#3']);
   });
 
+  it('labels a Worker run', () => {
+    expect(turnLabels([mkKindTurn('a', 'super_agent_run')])[0].long).toBe('Worker run #1');
+  });
+
   it('treats a cron-result delivery as non-chat, and a cron fire as a turn', () => {
     const turns = [
       mkKindTurn('a', 'cron'),

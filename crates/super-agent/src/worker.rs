@@ -1,23 +1,31 @@
-use baybo_model::WorkId;
+use baybo_model::{AttemptId, WorkId};
 use baybo_store::work::WorkRow;
-use baybo_turn::{Turn, TurnInput, TurnOutput, TurnStatus};
+use baybo_turn::{Turn, TurnInput, TurnLifecycle, TurnOutput, TurnStatus};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::decision::authorized;
+use crate::decision::check_grant;
 use crate::{
-    Attempt, Decision, Error, Execution, ExecutionRequest, Grant, Outcome, REPORT_VERSION, Result,
-    Settlement, SuperAgentManager, Verification, WorkState, WorkerReport,
+    Attempt, Decision, Error, Execution, ExecutionRequest, Grant, Outcome, Question,
+    REPORT_VERSION, Result, Settlement, SuperAgentManager, Verification, WorkState, WorkerReport,
 };
 
 /// Untrusted proposal. The runtime supplies all identifiers from the admitted claim.
 #[derive(Deserialize)]
 #[serde(tag = "outcome", deny_unknown_fields)]
 enum Proposal {
-    Ready { body: String },
-    NeedInput { question: crate::Question },
+    Ready {
+        body: String,
+    },
+    NeedInput {
+        question: Question,
+        body: String,
+    },
     Wait {},
-    Blocked { missing: Option<crate::Question> },
+    Blocked {
+        missing: Option<Question>,
+        body: Option<String>,
+    },
 }
 
 /// The Turn stores both fields. Only the report goes to the decision engine.
@@ -52,14 +60,14 @@ impl WorkerOutput {
                 },
                 Some(body),
             ),
-            Proposal::NeedInput { question } => (Outcome::NeedInput { question }, None),
+            Proposal::NeedInput { question, body } => (Outcome::NeedInput { question }, Some(body)),
             Proposal::Wait {} => (
                 Outcome::Wait {
                     run_id: request.grant.project_run.clone()?,
                 },
                 None,
             ),
-            Proposal::Blocked { missing } => (Outcome::Blocked { missing }, None),
+            Proposal::Blocked { missing, body } => (Outcome::Blocked { missing }, body),
         };
         let output = Self::for_request(request, outcome, body);
         output.valid_for(request).then_some(output)
@@ -79,21 +87,37 @@ impl WorkerOutput {
     }
 
     pub fn valid_for(&self, request: &ExecutionRequest) -> bool {
-        self.report
-            .belongs_to(request.work_id, &request.session_id, request.attempt)
-            && self.report.valid_proposal(request.required, &request.grant)
-            && match self.report.outcome {
-                Outcome::Ready { .. } => self.body.as_ref().is_some_and(|s| !s.trim().is_empty()),
-                _ => self.body.is_none(),
-            }
+        self.proposed_state(request).is_some()
     }
 
-    fn from_turn(turn: &Turn, request: &ExecutionRequest) -> Option<Self> {
+    fn proposed_state(&self, request: &ExecutionRequest) -> Option<WorkState> {
+        if !self
+            .report
+            .belongs_to(request.work_id, &request.session_id, request.attempt)
+        {
+            return None;
+        }
+        let state = self
+            .report
+            .proposed_state(request.required, &request.grant)?;
+        match (&state, self.body.as_deref()) {
+            (WorkState::Done { .. } | WorkState::WaitingUser { .. }, Some(body))
+                if !body.trim().is_empty() =>
+            {
+                Some(state)
+            }
+            (WorkState::WaitingEvent { .. } | WorkState::Failed { .. }, None) => Some(state),
+            _ => None,
+        }
+    }
+
+    fn from_turn(turn: &Turn, request: &ExecutionRequest) -> Option<(Self, WorkState)> {
         let TurnOutput::Structured { value } = turn.final_result.as_ref()? else {
             return None;
         };
         let output = Self::deserialize(value).ok()?;
-        output.valid_for(request).then_some(output)
+        let state = output.proposed_state(request)?;
+        Some((output, state))
     }
 }
 
@@ -173,7 +197,9 @@ impl SuperAgentManager {
                 Execution::UncertainEffects
             }
             TurnStatus::Completed => WorkerOutput::from_turn(turn, request)
-                .map_or(Execution::InvalidReport, |o| Execution::Report(o.report)),
+                .map_or(Execution::InvalidReport, |(output, _)| {
+                    Execution::Report(output.report)
+                }),
             TurnStatus::Failed(_) | TurnStatus::Cancelled(_) => Execution::RetrySafe,
             _ => return Err(Error::StaleAttempt),
         };
@@ -189,32 +215,72 @@ impl SuperAgentManager {
         now: DateTime<Utc>,
     ) -> Result<String> {
         let row = self.row(id).await?;
-        if !authorized(&row.spec.grant, current, now) {
-            return Err(Error::Denied);
+        check_grant(&row.spec.grant, Ok(current), now)?;
+        if row.state != (WorkState::Done { result: turn.id }) {
+            return Err(Error::StaleAttempt);
         }
+        self.settled_body(&row, turn, Decision::Completed).await
+    }
+
+    /// Read only the question for the active waiting decision. Verification
+    /// may follow an interrupted Turn with no trustworthy model output.
+    pub async fn question_body(
+        &self,
+        id: WorkId,
+        question_id: AttemptId,
+        turns: &TurnLifecycle,
+        current: &Grant,
+        now: DateTime<Utc>,
+    ) -> Result<String> {
+        let row = self.row(id).await?;
+        check_grant(&row.spec.grant, Ok(current), now)?;
+        let WorkState::WaitingUser {
+            question_id: active,
+            question,
+        } = row.state
+        else {
+            return Err(Error::StaleAttempt);
+        };
+        if active != question_id {
+            return Err(Error::StaleAttempt);
+        }
+        if question == Question::VerifyEffects {
+            return Ok(format!(
+                "Work {id} may have made an external change before it stopped. Please check the destination and report what changed, or confirm that nothing changed."
+            ));
+        }
+        let claim = self.store.load_claim(&self.scope, id, question_id).await?;
+        if claim.work_id != id
+            || claim.session_id != row.session_id
+            || claim.attempt_id != question_id
+        {
+            return Err(Error::StaleAttempt);
+        }
+        let turn = turns.get(&claim.turn_id).await?.ok_or(Error::NotFound)?;
+        self.settled_body(&row, &turn, Decision::WaitingUser).await
+    }
+
+    async fn settled_body(&self, row: &WorkRow, turn: &Turn, decision: Decision) -> Result<String> {
         let TurnInput::SuperAgentRun(request) = &turn.input else {
             return Err(Error::StaleAttempt);
         };
-        if row.state != (WorkState::Done { result: turn.id })
-            || !matches!(turn.status, TurnStatus::Completed)
+        if !matches!(turn.status, TurnStatus::Completed)
             || request.attempt.turn_id != turn.id
             || request.attempt.through_seq != row.consumed_seq
             || self
                 .store
-                .decision(&self.scope, id, request.attempt)
+                .decision(&self.scope, row.id, request.attempt)
                 .await?
-                != Some(Decision::Completed)
-            || !turn.matches_spec(
-                &self
-                    .frozen_request(&row, request.attempt)
-                    .await?
-                    .turn_spec(),
-            )
+                != Some(decision)
+            || !turn.matches_spec(&self.frozen_request(row, request.attempt).await?.turn_spec())
         {
             return Err(Error::StaleAttempt);
         }
-        WorkerOutput::from_turn(turn, request)
-            .and_then(|o| o.body)
-            .ok_or(Error::InvalidInput)
+        let (output, proposed) =
+            WorkerOutput::from_turn(turn, request).ok_or(Error::InvalidInput)?;
+        if proposed != row.state {
+            return Err(Error::StaleAttempt);
+        }
+        output.body.ok_or(Error::InvalidInput)
     }
 }

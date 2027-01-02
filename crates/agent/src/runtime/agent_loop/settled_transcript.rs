@@ -20,6 +20,30 @@ pub(crate) struct SettledTranscript<'a> {
 }
 
 impl AgentLoop {
+    pub(crate) async fn sanitize_session_text(&self, text: &str) -> anyhow::Result<String> {
+        self.security_gateway
+            .sanitize_answer_text(text)
+            .await
+            .map_err(|_| anyhow::anyhow!("SuperAgentSession text rejected"))
+    }
+
+    pub(crate) async fn append_super_agent_session(
+        &mut self,
+        id: &baybo_model::SessionId,
+        evidence: &baybo_session::SuperAgentSessionAppend,
+        message: &ChatMessage,
+    ) -> anyhow::Result<SessionMessageAppendOutcome> {
+        anyhow::ensure!(
+            self.context_manager.session_id() == id,
+            "SuperAgentSession context mismatch"
+        );
+        self.context_manager.ensure_seeded().await?;
+        Ok(self
+            .context_manager
+            .append_super_agent_session(evidence, message)
+            .await?)
+    }
+
     /// A door's prelude: settle the session's unapplied asks before the door
     /// appends anything, so each result lands adjacent to the row that
     /// raised it. Opens no turn when there is nothing to settle; otherwise

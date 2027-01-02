@@ -133,6 +133,26 @@ contains the instructions needs no change.
 to yield for a later notification Turn. [Worker jobs](agent.md#native-worker)
 return results before the next inference in the current Turn.
 
+### SuperAgentSession transcript
+
+Before appending an accepted input or Work notice, the AgentLoop calls
+`ensure_seeded()` just as it does for ordinary Chat. The first append
+persists the system prompt and any skill or deferred-tool listings ahead
+of the message. These hidden rows consume ordinals. A later append or
+model call reuses the leading system row, including after hydration.
+Initialization requires no model call or compaction.
+
+`restore_from_store` returns an error if the active transcript cannot be
+read. Only a successful empty read permits cold-start seeding. Both live
+slash expansion and the called-skill rebuild during restore or compaction
+use `ChatMessage::allows_slash_command` and the same scoped slash listing.
+Accepted owner text remains literal even on a later internal turn.
+
+`ContextManager::append_super_agent_session` uses the [checked SuperAgentSession append](storage.md#superagentsession-delivery-evidence).
+It shares the in-memory mirror operation with `append_idempotent`. Only
+`Inserted` extends the active window. A duplicate returns the stored ordinal.
+If only the prompt was committed, the inbox still retries the source event.
+
 ### The system prompt's lifecycle
 
 `messages[0]` is written once, at `ensure_seeded`, and **persisted**. A session

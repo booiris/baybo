@@ -4,11 +4,14 @@
 //! Each device receives its own encrypted preview through the remote host.
 //! Only the platform client decrypts it.
 //!
-//! The reply's persisted ordinal rides the `Completed` event
+//! Ordinary replies carry their persisted ordinal on the `Completed` event
 //! ([`TurnPhase::Completed { reply_ordinal }`](baybo_turn::TurnPhase)); the
 //! dispatcher reads exactly that row (no read-after-write poll). A completion
 //! with no ordinal — a non-message output, or a reply whose store write failed
 //! — has no durable row to preview, so it is **not pushed** at all.
+//!
+//! The SuperAgentSession Actor publishes the ordinal of a newly committed
+//! assistant message directly. Its pushes respect the owner quiet-hours policy.
 //!
 //! The `owner` scope is not a preference: a push names its session so the app
 //! can deep-link the tap, and every chat read is scoped to that pool, so a
@@ -43,7 +46,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::OnceCell;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 /// Max preview characters (kept well under provider payload limits once
@@ -347,6 +350,50 @@ impl From<web::WebPushBinding> for PushTarget {
     }
 }
 
+/// One registered owner session. Its actor publishes ordinals only after commit.
+pub struct SuperAgentSessionPush {
+    session: SessionId,
+    replies: broadcast::Receiver<i64>,
+    quiet: watch::Receiver<bool>,
+    deferred: Option<i64>,
+}
+
+impl SuperAgentSessionPush {
+    pub fn subscribe(
+        inbox: &baybo_agent::actor::super_agent_session::SuperAgentSessionInbox,
+        quiet: watch::Receiver<bool>,
+    ) -> Self {
+        let (session, replies) = inbox.subscribe_replies();
+        Self {
+            session: session.clone(),
+            replies,
+            quiet,
+            deferred: None,
+        }
+    }
+
+    async fn recv(&mut self) -> Option<(SessionId, i64)> {
+        loop {
+            tokio::select! {
+                biased;
+                result = self.replies.recv() => match result {
+                    Ok(ordinal) => self.deferred = Some(ordinal),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
+                changed = self.quiet.changed(), if self.deferred.is_some() => changed.ok()?,
+            }
+            self.quiet.has_changed().ok()?;
+            if !*self.quiet.borrow_and_update() {
+                return self
+                    .deferred
+                    .take()
+                    .map(|ordinal| (self.session.clone(), ordinal));
+            }
+        }
+    }
+}
+
 /// Composes the stores, vault, and sink into the per-turn dispatch.
 pub struct PushDispatcher {
     device_store: Arc<dyn DeviceStore>,
@@ -563,6 +610,22 @@ impl PushDispatcher {
         self.fan_out(&ev.session_id, || {
             let session_id = ev.session_id.clone();
             async move { self.build_preview(&session_id, reply_ordinal).await }
+        })
+        .await;
+    }
+
+    async fn dispatch_session_reply(&self, id: &SessionId, ordinal: i64) {
+        let Ok(Some(session)) = self.session_manager.get(id).await else {
+            return;
+        };
+        if !session.is_super_agent_session_for(crate::auth::OWNER_USER_ID) {
+            return;
+        }
+        let Some(text) = self.reply_text_at(id, ordinal).await else {
+            return;
+        };
+        self.fan_out(id, || async {
+            reply_preview_json(Some(&text), id, self.badge_total().await)
         })
         .await;
     }
@@ -1096,13 +1159,14 @@ async fn recv_ask(asks: &mut Option<ask::AskPushStream>) -> Option<ask::AskPush>
     }
 }
 
-/// Subscribe to the lifecycle bus and dispatch pushes until `shutdown` fires.
+/// Dispatch completed Turns, asks and committed SuperAgentSession replies until shutdown.
 /// Subscribe happens before the spawn returns so no post-subscribe event slips
 /// through unobserved.
 pub fn spawn<F>(
     dispatcher: Arc<PushDispatcher>,
     turn_lifecycle: Arc<TurnLifecycle>,
     mut asks: Option<ask::AskPushStream>,
+    mut super_agent: Option<SuperAgentSessionPush>,
     shutdown: F,
 ) -> JoinHandle<()>
 where
@@ -1118,6 +1182,10 @@ where
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
+                reply = async { super_agent.as_mut()?.recv().await }, if super_agent.is_some() => match reply {
+                    Some((id, ordinal)) => dispatcher.dispatch_session_reply(&id, ordinal).await,
+                    None => super_agent = None,
+                },
                 recv = recv_ask(&mut asks), if asks_open => match recv {
                     Some(push) => dispatcher.dispatch_ask(&push).await,
                     None => asks_open = false,
@@ -1199,6 +1267,10 @@ mod tests {
             work_id: baybo_model::WorkId::new(),
         };
         assert!(!PushDispatcher::is_pushable_session(&worker));
+        let mut owner_session = session_on(baybo_model::ChannelType::owner());
+        owner_session.trigger = baybo_model::TriggerSource::SuperAgentSession;
+        owner_session.user.id = crate::auth::OWNER_USER_ID.into();
+        assert!(!PushDispatcher::is_pushable_session(&owner_session));
         assert!(PushDispatcher::is_pushable_session(&session_on(
             baybo_model::ChannelType::owner()
         )));
@@ -1211,6 +1283,50 @@ mod tests {
                 "{off_pool} is not reachable from the app and must not buzz a phone",
             );
         }
+    }
+
+    #[tokio::test]
+    async fn super_agent_session_push_keeps_only_the_latest_quiet_hours_reply() {
+        let session = SessionId::from("owner-session");
+        let (actor, replies) = broadcast::channel(4);
+        let (updates, quiet) = watch::channel(false);
+        let mut source = SuperAgentSessionPush {
+            session: session.clone(),
+            replies,
+            quiet,
+            deferred: None,
+        };
+        actor.send(0).unwrap();
+        assert_eq!(source.recv().await, Some((session.clone(), 0)));
+
+        updates.send(true).unwrap();
+        for ordinal in [2, 4] {
+            actor.send(ordinal).unwrap();
+            assert!(futures::poll!(Box::pin(source.recv())).is_pending());
+        }
+        updates.send(false).unwrap();
+        assert_eq!(source.recv().await, Some((session, 4)));
+        assert!(futures::poll!(Box::pin(source.recv())).is_pending());
+
+        drop(updates);
+        actor.send(6).unwrap();
+        assert_eq!(source.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn super_agent_session_push_stops_when_the_actor_source_closes() {
+        let (actor, replies) = broadcast::channel(1);
+        let (_updates, quiet) = watch::channel(true);
+        let mut source = SuperAgentSessionPush {
+            session: SessionId::from("owner-session"),
+            replies,
+            quiet,
+            deferred: None,
+        };
+        actor.send(1).unwrap();
+        assert!(futures::poll!(Box::pin(source.recv())).is_pending());
+        drop(actor);
+        assert_eq!(source.recv().await, None);
     }
 
     #[test]

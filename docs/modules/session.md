@@ -25,7 +25,20 @@ The conversation transcript itself is **not** carried on `Session`. It lives in 
 
 - Lifecycle: `create_session` / `create_session_with_trigger` / `create_spawned_session` / `get_or_create` / `get` / `list` / `list_by_channel` / `idle_sessions` / `touch`. `idle_sessions(threshold)` only **returns** the IDs of sessions idle past the threshold — it never deletes a row (its sole consumer is the actor reaper, which evicts in-memory actors, not rows).
 - Transcript brokerage (thin pass-throughs to `SessionStore`): `append_session_message`, `append_session_message_idempotent`, `apply_session_compaction`, `load_active_session_message_rows`, its value-only `load_active_session_messages` projection, `record_token_anchor` / `load_token_anchor` (the context budget's durable provider count, see [`context.md`](context.md)), `active_index_of_ordinal`, `count_active_messages`, `latest_session_ordinal`, `load_session_messages_with_supersede`, `history`, `full_transcript`. The idempotent append atomically claims a per-session `source_event_id` for crash-replayed internal notifications; ordinary turn rows use the regular append. The agent loop keeps the in-memory `ContextManager` synchronized with both outcomes.
-- Chat-list + sync surface: the per-row toggles `set_hidden` / `set_pinned` / `set_archived` / `set_folder` / `set_title` / `set_title_if_absent` / `set_user_title` / `set_last_llm` / `set_read_cursor` / `unread_reply_count`; the title pair is asymmetric on purpose — `set_user_title` validates a user-submitted name (trim, collapse interior whitespace, non-empty, `MAX_SESSION_TITLE_LEN`, reporting `SessionError::InvalidArgument` → 400) and overwrites, while `set_title_if_absent` is the only path a machine-generated title may take, so a title pass that resolves after a rename cannot clobber it; folder CRUD `list_folders` / `create_folder` / `rename_folder` / `reparent_folder` / `reorder_folders` / `delete_folder` (depth and cycle validation live here, not in the store); pagination and point lookups `history_tail` / `history_since` / `find_message_ordinal_by_platform_msg_id`; the grouped chat-list reads `chat_list_scan` (first-line previews + second-line tail windows + unread counts for a whole visible list in three window-function queries) / `session_titles` / `ensure_chat_sessions`; and control events `append_control_event` / `list_control_events` / `list_control_events_in_range` (page-scoped).
+- Chat-list toggles and metadata include `set_hidden`, `set_pinned`, `set_archived`,
+  `set_folder`, `set_last_llm`, `set_read_cursor` and `unread_reply_count`.
+  `set_user_title` trims and collapses whitespace, rejects empty or oversized
+  names (`MAX_SESSION_TITLE_LEN`) with `SessionError::InvalidArgument` (HTTP 400)
+  and overwrites the title. Automatic titles use `set_title_if_absent` so a
+  late result preserves any manual rename.
+- The session manager validates folder depth and cycles across `list_folders`,
+  `create_folder`, `rename_folder`, `reparent_folder`, `reorder_folders` and
+  `delete_folder`.
+- `ChatHistory` provides `tail`, `since` and `message_ordinal` for sync.
+  `chat_list_scan` reads previews, tail windows and unread counts for the
+  visible list with three window queries. `session_titles` and
+  `ensure_chat_sessions` also operate on batches. Control events use
+  `append_control_event`, `list_control_events` and `list_control_events_in_range`.
 
 ## Chat search (titles and transcripts)
 
@@ -41,9 +54,42 @@ The same `User` has independent sessions on different channels. Sessions are key
 
 ### Trigger and lineage are orthogonal
 
-`Session.trigger: TriggerSource` records the **business source** that started this session (`User`, `Cron(CronTrigger)`, `Issue(IssueTrigger)`, or `SuperAgentWork { work_id }`). `Session.lineage: Option<Lineage>` records the **parent relationship** when the session was spawned from another (`Subagent`).
+`Session.trigger: TriggerSource` records the **business source** that started this session (`User`, `Cron(CronTrigger)`, `Issue(IssueTrigger)`, `SuperAgentSession`, or `SuperAgentWork { work_id }`). `Session.lineage: Option<Lineage>` records the **parent relationship** when the session was spawned from another (`Subagent`).
 
 A spawned session's `trigger` is **inherited from the root** session (so a subagent spawned by a cron-triggered session has `trigger = Cron(...)`), making "is this work cron-driven?" an O(1) field read. `Lineage` separately records the direct parent.
+
+### SuperAgentSession binding
+
+SuperAgentSession is the owner's long-lived main Agent conversation. Its
+current inbox records accepted inputs and Work notifications. The ordinary
+AgentLoop can run internal turns and compact the active window.
+`SessionManager::get_or_create_super_agent_session(id, owner)` accepts the stable address
+from trusted intake. It creates a parentless owner-channel root and verifies
+the persisted row, including after concurrent creation. An ordinary session,
+a Worker, another owner or a conflicting channel at that address stops
+delivery. The first binding and every existing message survive the conflict.
+
+`insert_if_absent` lets only the first root creator write initial state.
+`save_actor_state` persists changes to an existing Worker or SuperAgentSession
+only when `Session::same_binding` verifies the trigger, user, channel,
+root, lineage and agent binding. An older snapshot cannot roll back the
+activity timestamp of a later delivery.
+
+`chat_history` checks channel and authenticated owner before issuing a
+read-only [ChatHistory](../../crates/session/src/history.rs) for one session.
+Chat input, controls and batch operations require standard access.
+SuperAgentSession stays outside Chat listing, model selection, subagent
+creation, transcript tools, search and dream scans.
+Worker sessions have neither form of access. The board and Cron use
+`ordinary_history`, which also excludes SuperAgentSession.
+
+The [SuperAgentSession Actor](agent.md#superagentsession-actor) uses
+`append_super_agent_session_message` with committed event evidence.
+Tail and difference reads pair typed messages with their original receipt,
+Work and question references by ordinal before rendering. A missing or
+mismatched reference fails the page. Ordinary replies have no reference.
+Reaping an idle Actor leaves the binding, message ordinals and delivery
+checkpoint in SQLite.
 
 ### Worker sessions
 
@@ -85,7 +131,15 @@ links before returning titles.
 
 ### Actor-model write serialization
 
-One `AgentActor` per session. All messages targeting the same session (user input, cron triggers, subagent spawns, background-job completions, model re-pins, stop) are queued through the actor handle and consumed sequentially. Therefore `SessionStore` implementations do not need to defend against concurrent writes on the same `session_id` — that guarantee comes from the actor model and is what lets `append_session_message` use a single `INSERT … SELECT MAX(ordinal)+1` without locking. Re-introducing concurrent paths into the session would invalidate the storage contract.
+The supervisor routes messages for a session through one `AgentActor`.
+Its mailbox serializes user input, cron triggers, subagent work, background
+completions, control messages and SuperAgentSession events. The
+[shared actor loop](agent.md#superagentsession-actor) checks each message
+before batching Chat input. SuperAgentSession handles accepted owner inputs,
+Work notifications and actor shutdown. SQLite assigns ordinals in the insert and enforces one
+row per durable source key. It rechecks the binding and Work version inside
+the [SuperAgentSession write transaction](storage.md#superagentsession-delivery-evidence), since
+other domains can change while the Actor is awaiting storage.
 
 ### Sessions have no row-deletion surface
 

@@ -1677,21 +1677,17 @@ async fn issue_run_transcript(
     Query(query): Query<GetSessionQuery>,
 ) -> Result<Json<ChatSessionDetail>> {
     let sid = run_session_id(&state, &project_id, number, attempt).await?;
-    let session = state
+    let history = state
         .session_manager
-        .get(&sid)
+        .ordinary_history(&sid)
         .await
-        .map_err(|e| GatewayError::Internal(format!("load run session: {e}")))?
-        .ok_or_else(|| GatewayError::NotFound(format!("session {sid}")))?;
-    session_detail(
-        &state,
-        sid.clone(),
-        session,
-        sid.to_string(),
-        query.before_ordinal,
-        query.limit,
-    )
-    .await
+        .map_err(|e| match e {
+            baybo_session::SessionError::NotFound(_) => {
+                GatewayError::NotFound(format!("session {sid}"))
+            }
+            other => GatewayError::Internal(format!("load run session: {other}")),
+        })?;
+    session_detail(&state, &history, query.before_ordinal, query.limit).await
 }
 
 async fn run_session_id(

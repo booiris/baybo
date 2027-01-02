@@ -67,6 +67,20 @@ impl MemorySessionStore {
         Self::default()
     }
 
+    fn deny_super_agent_session(&self, id: &SessionId) -> Result<()> {
+        if self
+            .data
+            .lock()
+            .get(id)
+            .is_some_and(|session| session.trigger.is_super_agent_session())
+        {
+            return Err(StorageError::Storage(
+                "SuperAgentSession requires a committed source event".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Make every subsequent transcript append fail.
     pub fn fail_appends(&self, fail: bool) {
         self.fail_appends
@@ -111,22 +125,26 @@ impl SessionStore for MemorySessionStore {
         Ok(self.data.lock().get(session_id).cloned())
     }
 
+    async fn insert_if_absent(&self, session: &Session) -> Result<()> {
+        self.data
+            .lock()
+            .entry(session.id.clone())
+            .or_insert_with(|| session.clone());
+        Ok(())
+    }
+
     async fn save(&self, session: &Session) -> Result<()> {
         let mut data = self.data.lock();
         let mut to_store = session.clone();
         // Flat columns are owned by targeted setters; preserve them across
         // stale actor saves.
         if let Some(existing) = data.get(&session.id) {
-            if (existing.trigger.is_worker() || session.trigger.is_worker())
-                && (existing.trigger != session.trigger
-                    || existing.user.id != session.user.id
-                    || existing.channel != session.channel
-                    || existing.root_session_id != session.root_session_id
-                    || existing.lineage != session.lineage
-                    || existing.state.agent_id != session.state.agent_id
-                    || existing.state.agent_framework != session.state.agent_framework)
-            {
-                return Ok(());
+            if existing.trigger.has_fixed_binding() || session.trigger.has_fixed_binding() {
+                if !existing.same_binding(session) {
+                    return Ok(());
+                }
+                to_store.created_at = existing.created_at;
+                to_store.last_active = existing.last_active.max(session.last_active);
             }
             to_store.hidden = existing.hidden;
             to_store.pinned = existing.pinned;
@@ -308,6 +326,14 @@ impl SessionStore for MemorySessionStore {
         session_id: &SessionId,
         message: &ChatMessage,
     ) -> Result<i64> {
+        if message.requires_source_event() {
+            return Err(StorageError::Storage(
+                "missing source event evidence".into(),
+            ));
+        }
+        if message.from_user() {
+            self.deny_super_agent_session(session_id)?;
+        }
         if self.fail_appends.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(StorageError::Internal(anyhow::anyhow!(
                 "injected transcript append failure"
@@ -335,6 +361,12 @@ impl SessionStore for MemorySessionStore {
         source_event_id: &str,
         message: &ChatMessage,
     ) -> Result<SessionMessageAppendOutcome> {
+        self.deny_super_agent_session(session_id)?;
+        if message.requires_source_event() {
+            return Err(StorageError::Storage(
+                "missing source event evidence".into(),
+            ));
+        }
         if source_event_id.is_empty() {
             return Err(StorageError::Storage(
                 "source_event_id must not be empty".to_string(),
@@ -378,6 +410,32 @@ impl SessionStore for MemorySessionStore {
         })
     }
 
+    async fn append_super_agent_session_message(
+        &self,
+        _: &SessionId,
+        _: &baybo_store::session::SuperAgentSessionAppend,
+        _: &baybo_model::ChatMessage,
+    ) -> std::result::Result<baybo_store::SessionMessageAppendOutcome, baybo_store::StorageError>
+    {
+        Err(baybo_store::StorageError::Storage(
+            "SuperAgentSession requires a durable event log".into(),
+        ))
+    }
+
+    async fn super_agent_session_message_links(
+        &self,
+        _: &SessionId,
+        _: i64,
+        _: i64,
+    ) -> std::result::Result<
+        Vec<baybo_store::session::SuperAgentSessionMessageLink>,
+        baybo_store::StorageError,
+    > {
+        Err(baybo_store::StorageError::Storage(
+            "SuperAgentSession requires a durable event log".into(),
+        ))
+    }
+
     async fn find_message_ordinal_by_source_event_id(
         &self,
         session_id: &SessionId,
@@ -409,6 +467,7 @@ impl SessionStore for MemorySessionStore {
         created_at: DateTime<Utc>,
         platform_msg_id: &str,
     ) -> Result<i64> {
+        self.deny_super_agent_session(session_id)?;
         let mut guard = self.control_events.lock();
         let log = guard.entry(session_id.clone()).or_default();
         let seq = log.last().map(|e| e.seq + 1).unwrap_or(0);
@@ -582,7 +641,11 @@ impl SessionStore for MemorySessionStore {
             .iter()
             .filter_map(|(id, log)| {
                 let session = sessions.get(id);
-                if session.is_some_and(|s| s.trigger.is_worker() || s.trigger.is_issue_session()) {
+                if session.is_some_and(|s| {
+                    s.trigger.is_super_agent_session()
+                        || s.trigger.is_worker()
+                        || s.trigger.is_issue_session()
+                }) {
                     return None;
                 }
                 let watermark = cursors.get(id).copied();

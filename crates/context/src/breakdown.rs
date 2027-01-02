@@ -112,9 +112,11 @@ fn classify(message: &ChatMessage) -> ContextPart {
         MessageSource::Cron | MessageSource::CronNotification => ContextPart::Cron,
         // The child's errand plays the user-turn part in its session, and
         // that is what it should be billed/compressed as.
-        MessageSource::User | MessageSource::UserInterjection | MessageSource::SubagentSeed => {
-            ContextPart::User
-        }
+        MessageSource::WorkNotification => ContextPart::Assistant,
+        MessageSource::User
+        | MessageSource::UserInterjection
+        | MessageSource::SuperAgentInput
+        | MessageSource::SubagentSeed => ContextPart::User,
         // A board card handed to a run: framed and assembled by the board, not
         // typed by anyone, so not `User`. [`ContextPart::Agent`]'s own
         // definition — "task prompts, reminders, framing" — is what this is.

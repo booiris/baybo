@@ -46,7 +46,9 @@ struct WorkerTrigger {
 
 pub(super) fn encode(session: &Session) -> serde_json::Result<(&'static str, String)> {
     let json = match &session.trigger {
-        TriggerSource::User => SessionData::encode_with(session, &Empty {}),
+        TriggerSource::User | TriggerSource::SuperAgentSession => {
+            SessionData::encode_with(session, &Empty {})
+        }
         TriggerSource::Cron(cron) => SessionData::encode_with(session, cron),
         TriggerSource::SuperAgentWork { work_id } => {
             SessionData::encode_with(session, &WorkerTrigger { work_id: *work_id })
@@ -63,6 +65,9 @@ pub(super) fn trigger_kind(kind: &str) -> serde_json::Result<TriggerKind> {
 fn decode_data(kind: &str, json: &str) -> serde_json::Result<SessionData> {
     match trigger_kind(kind)? {
         TriggerKind::User => SessionData::decode_with(json, |Empty {}| TriggerSource::User),
+        TriggerKind::SuperAgentSession => {
+            SessionData::decode_with(json, |Empty {}| TriggerSource::SuperAgentSession)
+        }
         TriggerKind::Cron => SessionData::decode_with(json, TriggerSource::Cron),
         TriggerKind::Issue => SessionData::decode_with(json, TriggerSource::Issue),
         TriggerKind::SuperAgentWork => {

@@ -243,6 +243,12 @@ process is still alive, `TurnRecovery::on_actor_panic` performs the same repair
 for all non-terminal turns in the panicked session, using the actor task's crash time
 as the close time.
 
+### SuperAgentSession history
+
+An Actor append creates no Turn, Step or Span. Use the [history references](../sync-protocol.md#read-only-superagentsession)
+to follow a user row to its acceptance or an assistant row to its notification.
+Trace replay cannot advance the live SuperAgentSession subscription.
+
 ### Worker traces
 
 The [Worker](agent.md#native-worker) and its native children use the same

@@ -55,14 +55,15 @@ Duplicate delivery still loads the full row to check the original input.
 
 These are two different things, and the docs use the two names deliberately:
 
-- A **Turn** is the row in `turns`. Every externally-triggered unit of work a
-  session performs opens one — **including** `/compact` and cron-result
-  delivery. If it has a state machine and a trace subtree, it is a Turn.
+- A **Turn** is an execution with a row in `turns`, a state machine and a
+  trace subtree. This includes `/compact` and cron-result delivery.
+  The [SuperAgentSession Actor](agent.md#superagentsession-actor) appends
+  committed inputs and Work notifications directly to its transcript.
 - A **chat turn** is the subset that drives the `TurnState` projection and
   determines which replies `/stop` can interrupt. Full turns and lightweight
   queries both use `TurnInputKind::is_chat_turn()` for that decision.
 
-`is_chat_turn()` is **not** "produces a reply", and it is **not** "drives push":
+Chat classification, transcript writes and push eligibility are independent.
 
 | `TurnInputKind`        | chat turn (`is_chat_turn`) | appends a reply row                 | drives push |
 | ---------------------- | -------------------------- | ----------------------------------- | ----------- |
@@ -77,32 +78,16 @@ These are two different things, and the docs use the two names deliberately:
 | `SuperAgentRun`        | yes                        | private validated answer or question | no          |
 | `IssueRun`             | yes                        | yes                                 | no (issue runs report on their card) |
 
-- **Not "produces a reply".** `CronNotification` appends a durable assistant row
-  into the conversation that scheduled the one-shot — a real, user-visible
-  reply — and is still excluded, because it **runs no inference**: the reply was
-  already produced by the fire, so there is nothing in flight for a user to wait
-  on, nothing for `/stop` to interrupt, and no inference to resume
-  after a crash.
-- **Not "drives push".** The push dispatcher's set is `UserChat` + `Resume` +
-  `Cron` + `CronNotification` — it *includes* `CronNotification` (that appended row is
-  exactly what the user should be notified about) and *excludes* `Spawned` /
-  `SubagentNotification`.
+A cron notification carries a reply produced earlier and can trigger push
+after an assistant append. A spawned Turn can run inference and never pushes
+directly. SuperAgentSession pushes use the [committed assistant ordinal](gateway.md#read-only-superagentsession)
+independently of the Turn lifecycle bus.
 
-**The three subsets cross; they do not nest.** `Spawned` is a chat turn that
-never pushes; `CronNotification` pushes without being a chat turn; `Compact` is
-the only kind in none of the three. Reading one column off another — or
-open-coding an `input_kind` match where the chat-turn subset was meant — is the
-bug this section exists to prevent.
-
-`TurnInputKind::is_chat_turn` carries the rule and `Turn::is_chat_turn`
-delegates to it, so a display surface holding only the projected kind asks the
-same question as `/stop`. That matters because the trace viewer **numbers only
-chat turns**: a session with two messages and one compaction has three `turns`
-rows but rendered "Turn #3", disagreeing with the transcript the user had just
-read. The mirror of the rule lives in `app/web/src/types/trace.ts` (`isChatTurn`)
-and `crates/trace/tests/web_trace_types_sync.rs` pins the two together — it
-fails if the TS union gains a kind Rust lacks, or if the non-chat set stops
-matching.
+`Turn::is_chat_turn` delegates to `TurnInputKind::is_chat_turn`.
+The Web mirror in `app/web/src/types/trace.ts` uses the same classification.
+The trace tree labels every Turn in storage order, including maintenance
+and cron notifications. `crates/trace/tests/web_trace_types_sync.rs` checks the
+wire kinds and non-chat set.
 
 ### State machine
 
@@ -145,7 +130,13 @@ A turn is described along two independent axes, each with one source of truth �
 pub enum TurnInputKind { UserChat, Cron, CronNotification, Compact, Spawned, SubagentNotification, IssueRun, SuperAgentRun, Resume, AskSettlement }
 ```
 
-- **input kind** (`TurnInputKind`) — `Turn::input_kind()`, projected from `TurnInput`. `TurnInput` is a strongly typed payload enum whose variants line up 1:1 with `TurnInputKind`. `UserChat`, `Cron`, `Spawned`, `SubagentNotification`, `IssueRun`, `SuperAgentRun`, `Resume` and `AskSettlement` are chat turns; `Compact` (a foreground maintenance command, no reply) and `CronNotification` (the delivery of a one-shot cron fire's result into the conversation that scheduled it) are not — see the subset table above. `CronNotification` still opens a real turn: its `Completed { reply_ordinal }` edge is what drives the push dispatcher off the row it just appended, exactly as a user turn does. `Resume(ResumeInput { resumed_turn_id })` is the continuation of a turn whose asks were answered after its actor was gone, and the payload-free `AskSettlement` is a door's prelude that puts results for a session's unapplied asks on the transcript before the door's own turn (see [`human-ask.md`](human-ask.md#answering-a-dead-ask-the-resume-turn)); the link to the resumed turn rides the payload, not `parent_turn_id`.
+- **Input kind** comes from `Turn::input_kind()`. The payload variants
+  correspond one-to-one with `TurnInputKind`. The non-chat kinds are
+  `Compact` and `CronNotification`. A
+  `Resume(ResumeInput { resumed_turn_id })` continues a Turn whose asks
+  were answered after its Actor exited. The payload links the original
+  Turn. `AskSettlement` applies outstanding ask results before the
+  next Turn. See [resuming a Turn](human-ask.md#answering-a-dead-ask-the-resume-turn).
 - **origin** (`baybo_model::TriggerKind`, stored on `Turn.origin`) — the owning session's root trigger, recorded **as-is** at creation. It is *not* asserted against the payload: `/compact` can run inside a `User`-trigger session while carrying a `Compact` input. Subagent turns record their session's inherited root (`TriggerSource` has no spawned variant, so `session.trigger.kind()` never yields `TriggerKind::Spawned`).
 
 ### Kind-level predicates
@@ -223,7 +214,9 @@ codec. The stored input requires the complete Agent binding.
 `Turn::with_redacted_agent_grant` omits the Agent binding from the frozen
 request so a trace export cannot serve as a dispatch request. Status
 details, spawned child prompts and final results remain available for
-inspection. The scoped Worker resolves the deliverable for SuperAgentSession.
+inspection. The scheduler's result operation resolves the deliverable for
+SuperAgentSession. A question's sanitized text lives in the same structured
+output and is read separately through the Super Agent domain.
 `retain_execution` keeps the parent registration
 live until the last owned actor or Job has finished cleanup.
 

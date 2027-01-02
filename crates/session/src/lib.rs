@@ -9,16 +9,21 @@
 //! `baybo-storage` provides the sqlite implementations of the stores.
 
 mod error;
+mod history;
 mod manager;
 pub mod search;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub use baybo_store::session::{
+    DeliveryOrigin, SuperAgentSessionAppend, SuperAgentSessionMessageLink,
+};
 pub use baybo_store::{
     ActiveMessageRow, NewTokenAnchor, SessionFolderRow, SessionFolderStore,
     SessionMessageAppendOutcome, SessionStore, StoredMessage, TokenAnchor,
 };
 pub use error::SessionError;
+pub use history::{ChatHistory, HistoryMessage};
 pub use manager::SessionManager;
 pub type Result<T> = std::result::Result<T, SessionError>;

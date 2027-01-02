@@ -2195,6 +2195,12 @@ export interface components {
              */
             task?: string | null;
         };
+        /** @description Stable source of one SuperAgentSession ordinal. Echoes match a receipt by platform_msg_id. */
+        ChatSuperAgentSessionLink: {
+            question_id?: string | null;
+            source_event_id: string;
+            work_id?: string | null;
+        };
         /**
          * @description Response from `GET /v1/chat/sessions/{session_id}/sync` — the one
          *     forward-recovery pull. Full-fidelity on every path: rows carry work
@@ -2342,6 +2348,7 @@ export interface components {
              *     calls + results, mid-turn narration). Empty for `message` items.
              */
             steps?: components["schemas"]["ChatWorkStep"][];
+            super_agent_session?: null | components["schemas"]["ChatSuperAgentSessionLink"];
             /**
              * @description Plain text content, newline-joined when multiple text blocks
              *     were present. Empty when the message was media-only or for `work`
@@ -3646,7 +3653,7 @@ export interface components {
          *     label for the trace browser list view.
          * @enum {string}
          */
-        SessionKind: "user" | "cron" | "subagent" | "issue" | "super_agent_work";
+        SessionKind: "user" | "cron" | "subagent" | "issue" | "super_agent_work" | "super_agent_session";
         /** @description Request body for `PUT /v1/agents/{agent_id}/avatar`. */
         SetAgentAvatarRequest: {
             /**
@@ -3941,7 +3948,7 @@ export interface components {
          *     [`baybo_model::TriggerKind`]).
          * @enum {string}
          */
-        TurnOrigin: "user" | "cron" | "spawned" | "issue" | "super_agent_work";
+        TurnOrigin: "user" | "cron" | "spawned" | "issue" | "super_agent_work" | "super_agent_session";
         /**
          * @description Wire mirror of [`baybo_turn::TurnStatus`]. Carries the same payload
          *     the domain enum carries (cancel reason, partial-artifact span IDs);

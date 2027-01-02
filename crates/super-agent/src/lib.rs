@@ -2,6 +2,7 @@
 
 mod decision;
 mod error;
+pub mod super_agent_session;
 mod worker;
 
 use std::num::NonZeroU32;
@@ -15,18 +16,20 @@ use baybo_turn::TurnIdle;
 use chrono::{DateTime, Utc};
 
 pub use baybo_store::work::{
-    AgentGrant, Attempt, Decision, Deliverable, Failure, Grant, Question, WorkAccess, WorkSpec,
-    WorkState,
+    AgentGrant, Attempt, Decision, Deliverable, Failure, Grant, GrantDenial, Question, WorkAccess,
+    WorkSpec, WorkState,
 };
 pub use baybo_turn::{SuperAgentRunInput as ExecutionRequest, Verification};
-pub use decision::{Execution, Outcome, REPORT_VERSION, WorkerReport, authorized};
-pub use error::SuperAgentError;
+pub use decision::{Execution, Outcome, REPORT_VERSION, WorkerReport, authorized, check_grant};
+pub use error::{GrantError, SuperAgentError};
 pub use worker::WorkerOutput;
 
 use SuperAgentError as Error;
 use decision::conclude;
 
 type Result<T> = std::result::Result<T, SuperAgentError>;
+pub type GrantResult<T> = std::result::Result<T, GrantError>;
+pub type CurrentGrant = Arc<dyn Fn(WorkId) -> GrantResult<Grant> + Send + Sync>;
 const MAX_INPUTS: u64 = 64;
 const CANDIDATE_PAGE: u32 = 128;
 const MAX_CONFLICTS: usize = 16;

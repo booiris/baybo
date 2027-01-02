@@ -1,10 +1,22 @@
 use baybo_store::StorageError;
 use thiserror::Error;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum GrantError {
+    #[error("work policy temporarily unavailable")]
+    Unavailable,
+    #[error("work execution denied ({0:?})")]
+    Denied(crate::GrantDenial),
+}
+
 #[derive(Debug, Error)]
 pub enum SuperAgentError {
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error(transparent)]
+    Grant(#[from] GrantError),
+    #[error(transparent)]
+    Turn(#[from] baybo_turn::TurnError),
     #[error("invalid work specification")]
     InvalidSpec,
     #[error("work or source unavailable in this scope")]

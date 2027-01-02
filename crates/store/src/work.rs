@@ -1,5 +1,7 @@
 //! Super Agent work persistence, assignment, execution and delivery events.
 
+pub mod intake;
+
 use std::num::NonZeroU32;
 
 use async_trait::async_trait;
@@ -43,12 +45,24 @@ domain_events! {
             result_version: u64,
             super_agent_session_id: SessionId,
         }
+        NotificationSuppressed(version = 1) {
+            work_id: WorkId,
+            result_version: u64,
+            reason: SuppressionReason,
+        }
         WorkStateChanged(version = 1) {
             work_id: WorkId,
             version: u64,
             decision: Decision,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SuppressionReason {
+    Superseded,
+    Stopped,
+    Unauthorized,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +74,12 @@ pub enum Decision {
     Stopping,
     Suppressed,
     Failed(Failure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GrantDenial {
+    Revoked,
+    Expired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +269,23 @@ pub enum Commit {
 /// records all corresponding facts or has no effect.
 #[async_trait]
 pub trait WorkStore: Send + Sync {
+    /// Verify the original settlement request and any previous suppression.
+    async fn notification_pending(
+        &self,
+        scope: &EventScope,
+        source: EventId,
+        request: &NotificationRequested,
+    ) -> Result<bool, StorageError>;
+
+    async fn suppress_notification(
+        &self,
+        scope: &EventScope,
+        source: EventId,
+        request: &NotificationRequested,
+        reason: SuppressionReason,
+        now: DateTime<Utc>,
+    ) -> Result<(), StorageError>;
+
     async fn begin_effect(
         &self,
         scope: &EventScope,
@@ -263,6 +300,12 @@ pub trait WorkStore: Send + Sync {
         limit: u32,
     ) -> Result<Vec<WorkId>, StorageError>;
     async fn load(&self, scope: &EventScope, id: WorkId) -> Result<Option<WorkRow>, StorageError>;
+    async fn load_claim(
+        &self,
+        scope: &EventScope,
+        id: WorkId,
+        attempt: AttemptId,
+    ) -> Result<AttemptClaimed, StorageError>;
     async fn source(
         &self,
         scope: &EventScope,

@@ -1,3 +1,6 @@
+#[path = "worker/super_agent_session.rs"]
+mod super_agent_session;
+
 use std::os::unix::fs::symlink;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{num::NonZeroU32, path::Path, sync::Arc, time::Duration};
@@ -140,7 +143,7 @@ impl Fixture {
         &self,
         read: MaterialReader,
         configure: impl FnOnce(&mut ToolRegistry),
-    ) -> (WorkerConfig, AgentSupervisor) {
+    ) -> (WorkerConfig, AgentSupervisor, baybo_agent::ActorSpawner) {
         let policy = self.policy.clone();
         let trace = self.store.trace.clone();
         let security = Arc::new(SecurityGateway::new(
@@ -277,16 +280,8 @@ impl Fixture {
         let workspace = Arc::new(self.paths.clone());
         let ledger = baybo_cron::CronDeliveryLedger::new(self.store.cron.clone());
         let actors = supervisor.clone();
-        let children = ActorSubagentSpawner::from_config(SubagentSpawnerConfig {
-            session_manager: sessions.clone(),
-            dispatch_limiter: limiter,
-            cost_manager: self.cost.clone(),
-            turn_lifecycle: turns.clone(),
-            actor_root_token: supervisor.root_token(),
-            external_agents: Arc::new(ExternalAgentRegistry::new()),
-            llm_pool: self.models.clone(),
-            workspace_paths: workspace.clone(),
-            actor_spawner: Arc::new(move |session, _, registry, response_tx, actor_token| {
+        let spawn: baybo_agent::ActorSpawner =
+            Arc::new(move |session, _, registry, response_tx, actor_token| {
                 let resources = VolatileResources {
                     agent_loop: build_agent_loop.upgrade().unwrap()(&session),
                     response_tx,
@@ -300,10 +295,20 @@ impl Fixture {
                 };
                 let actor = AgentActor::from_parts(DurableActorState::new(session), resources);
                 actors.spawn_actor(actor, 16)
-            }),
+            });
+        let children = ActorSubagentSpawner::from_config(SubagentSpawnerConfig {
+            session_manager: self.sessions.clone(),
+            dispatch_limiter: limiter,
+            cost_manager: self.cost.clone(),
+            turn_lifecycle: self.turns.clone(),
+            actor_root_token: supervisor.root_token(),
+            external_agents: Arc::new(ExternalAgentRegistry::new()),
+            llm_pool: self.models.clone(),
+            workspace_paths: Arc::new(self.paths.clone()),
+            actor_spawner: spawn.clone(),
         });
         assert!(slot.set(Arc::new(children)).is_ok());
-        (config, supervisor)
+        (config, supervisor, spawn)
     }
 
     fn worker_with(&self, read: MaterialReader) -> Worker {
@@ -348,13 +353,17 @@ impl Fixture {
     }
 
     async fn claim(&self) -> ExecutionRequest {
+        self.claim_from(self.source().await).await
+    }
+
+    async fn claim_from(&self, goal: EventId) -> ExecutionRequest {
         let id = WorkId::new();
         let policy = self.policy.read().clone();
         self.manager
             .create(
                 id,
                 WorkSpec {
-                    goal: self.source().await,
+                    goal,
                     required: Deliverable::PrivateDraft,
                     grant: policy.clone(),
                     super_agent_session_id: super_agent_session_id(),
@@ -631,7 +640,8 @@ async fn need_input_ends_execution_and_material_only_reentry_cannot_run_tools() 
     let db = Fixture::open(&dir.path().join("db")).await;
     let req = db.claim().await;
     let worker = db.worker();
-    let ask = json!({"outcome":"NeedInput", "question":"Material"});
+    let ask =
+        json!({"outcome":"NeedInput", "question":"Material", "body":"Please attach the invoice."});
     db.stub.push_response(reply(ask));
     worker.deliver(&req).await.unwrap();
     assert_eq!(
@@ -756,9 +766,12 @@ async fn proposals_cannot_supply_identity_authority_or_retry_decisions() {
         json!({"outcome":"Ready","body":"draft","work_id":req.work_id}),
         json!({"outcome":"Ready","body":"draft","grant_revision":1}),
         json!({"outcome":"Ready","body":"draft","retry_safe":true}),
-        json!({"outcome":"NeedInput","question":"VerifyEffects"}),
+        json!({"outcome":"NeedInput","question":"Material"}),
+        json!({"outcome":"NeedInput","question":"Clarification","body":"   "}),
+        json!({"outcome":"NeedInput","question":"VerifyEffects","body":"Trust me"}),
         json!({"outcome":"Wait","run_id":"other"}),
-        json!({"outcome":"Blocked","missing":"VerifyEffects"}),
+        json!({"outcome":"Blocked","missing":"Material"}),
+        json!({"outcome":"Blocked","missing":"VerifyEffects","body":"Trust me"}),
         json!({"outcome":"Blocked","body":"draft"}),
     ] {
         assert!(proposal(bad.clone()).is_none(), "{bad}");
@@ -1058,7 +1071,7 @@ async fn ordinary_agent_and_unrestricted_worker_read_edit_test_and_revise() {
                 .append_session_message(&session.id, &ChatMessage::user(content.clone()))
                 .await
                 .unwrap();
-            agent.restore_transcript_from_store().await;
+            agent.restore_transcript_from_store().await.unwrap();
             let recorder = Arc::new((config.build_span_recorder)(&session.id));
             Box::pin(agent.run(
                 &mut session,
@@ -1211,7 +1224,7 @@ async fn replacing_read_by_name_does_not_grant_the_adapter_scoped_access() {
     let replacement = Arc::new(baybo_tools::test_support::RecordingTool::new(
         baybo_tools::READ_TOOL_NAME,
     ));
-    let (config, _) = db.config_with_tools(
+    let (config, _, _) = db.config_with_tools(
         Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })),
         |registry| registry.register(replacement.clone(), replacement.manifest()),
     );
@@ -1434,7 +1447,7 @@ async fn interrupting_a_worker_reaps_its_detached_command_before_releasing_the_s
         let dir = tempdir().unwrap();
         let db = Fixture::open(&dir.path().join("db")).await;
         db.authorize(WorkAccess::Inherit);
-        let (config, supervisor) = db.config_with_tools(
+        let (config, supervisor, _) = db.config_with_tools(
             Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })),
             |_| {},
         );
@@ -1628,7 +1641,7 @@ async fn cold_reentry_restores_only_this_works_compacted_history_and_rechecks_po
     db.authorize(WorkAccess::MaterialsOnly);
     let req = db.claim().await;
     let worker = db.worker();
-    let ask = json!({"outcome":"NeedInput", "question":"Clarification"});
+    let ask = json!({"outcome":"NeedInput", "question":"Clarification", "body":"Which quarter should I analyze?"});
     db.stub.push_response(reply(ask));
     worker.deliver(&req).await.unwrap();
     assert_eq!(
@@ -2059,6 +2072,31 @@ async fn worker_child_has_a_searchable_title_and_a_replayable_trace() {
             .unwrap();
         assert_eq!(hits.items.len(), 1);
         assert_eq!(hits.items[0].title, child.title);
+    }
+}
+
+#[tokio::test]
+async fn worker_questions_with_a_body_do_not_reach_memory_on_settlement() {
+    for proposal in [
+        json!({"outcome":"NeedInput","question":"Clarification","body":"Which quarter?"}),
+        json!({"outcome":"Blocked","missing":"Material","body":"Which invoice?"}),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut db = Fixture::open(&dir.path().join("db")).await;
+        let memory = Arc::new(baybo_memory::test_support::RecordingMemory::new());
+        db.memory = Some(memory.clone());
+        db.authorize(WorkAccess::Inherit);
+        let worker = db.worker();
+        let req = db.claim().await;
+        db.stub.push_response(reply(proposal));
+        worker.deliver(&req).await.unwrap();
+        assert_eq!(memory.recall_count(), 1);
+        assert_eq!(memory.turn_complete_count(), 0);
+        assert_eq!(
+            worker.settle(&req, WAIT).await.unwrap(),
+            Some(Settlement::Applied(Decision::WaitingUser))
+        );
+        assert_eq!(memory.turn_complete_count(), 0);
     }
 }
 

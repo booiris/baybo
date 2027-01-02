@@ -644,6 +644,7 @@ pub enum TurnOrigin {
     Spawned,
     Issue,
     SuperAgentWork,
+    SuperAgentSession,
 }
 
 impl From<baybo_model::TriggerKind> for TurnOrigin {
@@ -654,6 +655,7 @@ impl From<baybo_model::TriggerKind> for TurnOrigin {
             baybo_model::TriggerKind::Spawned => Self::Spawned,
             baybo_model::TriggerKind::Issue => Self::Issue,
             baybo_model::TriggerKind::SuperAgentWork => Self::SuperAgentWork,
+            baybo_model::TriggerKind::SuperAgentSession => Self::SuperAgentSession,
         }
     }
 }
@@ -941,6 +943,7 @@ pub enum SessionKind {
     Subagent,
     Issue,
     SuperAgentWork,
+    SuperAgentSession,
 }
 
 impl From<baybo_query::SessionKind> for SessionKind {
@@ -951,6 +954,7 @@ impl From<baybo_query::SessionKind> for SessionKind {
             baybo_query::SessionKind::Subagent => Self::Subagent,
             baybo_query::SessionKind::Issue => Self::Issue,
             baybo_query::SessionKind::SuperAgentWork => Self::SuperAgentWork,
+            baybo_query::SessionKind::SuperAgentSession => Self::SuperAgentSession,
         }
     }
 }
@@ -963,6 +967,7 @@ impl From<SessionKind> for baybo_query::SessionKind {
             SessionKind::Subagent => Self::Subagent,
             SessionKind::Issue => Self::Issue,
             SessionKind::SuperAgentWork => Self::SuperAgentWork,
+            SessionKind::SuperAgentSession => Self::SuperAgentSession,
         }
     }
 }

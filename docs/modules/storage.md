@@ -125,14 +125,14 @@ The conversation transcript lives in `session_messages` as a per-session
 `(session_id, ordinal)`, where `ordinal` is a dense, monotonic, per-session
 sequence assigned at append time (`MAX(ordinal) + 1`). Rows are never deleted
 or rewritten — this is user-facing core data (see the never-delete rule in the
-repo `CLAUDE.md`). Columns: `role`, `content` (serialized `ContentBlock`s),
-`created_at`, `source` (`MessageSource` — the provenance axis every framing and
-rendering decision keys on: `user`, `user_interjection`, `issue_brief`, `cron`,
-`cron_notification`, `recalled_memory`, `system_prompt_update`, `skill_listing`,
-`skills_update`, `subagent_seed`, `agent`. Role does not follow from it:
-`cron_notification` is the one assistant-role source besides `agent`, and
-`user_interjection` renders as a genuine user turn — `ChatMessage::from_user`
-matches it alongside `user`), `platform_msg_id` (client send idempotency key — sync-redelivery dedup, optimistic-row reconciliation, and the outbox durability point lookup), `source_event_id` (nullable durable idempotency key for internal replayable events), and `superseded_by`.
+repo `CLAUDE.md`). Each row carries `role`, `content` (serialized
+`ContentBlock`s), `created_at` and `source`. The [message sources](model.md#superagentsession-identity)
+include `super_agent_input` and `work_notification`. SQLite and
+`ChatMessage::from_user` use `MessageSource::HUMAN_AUTHORED` for human
+prompts, interjections and accepted inputs. `platform_msg_id` is the
+client key for send deduplication, optimistic reconciliation and outbox
+lookup. `source_event_id` is the nullable idempotency key for replayable
+events. `superseded_by` records compaction.
 
 Subscribed sends and outbox recovery look up the newest ordinal for a
 client key. The covering index `idx_session_messages_platform_msg_id` on
@@ -566,6 +566,41 @@ in existing Work notification payloads together before opening the database.
 Preserve IDs, positions, causes and subscription checkpoints. Verify that
 the append-only triggers are intact before committing the offline change.
 The runtime reads only the current schema.
+
+The Actor uses the acceptance event ID for a user row and the notification
+event ID for an assistant row. The unique per-session source key preserves
+the ordinal across retries. The [inbox](super-agent.md#superagentsession-inbox)
+uses an independent Event Log checkpoint. Root creation leaves a conflicting row
+untouched. A save against an existing fixed binding verifies its identity
+inside the write transaction and updates only state and activity. The
+new message sources use the existing text column.
+Ordinary user and interjection appends, unverified idempotent writes and
+Chat control events are rejected. Internal AgentLoop rows and compaction
+use the regular store paths. A superseded original still owns its source
+key, so retries recover the same display ordinal after compaction.
+
+[The checked append](../../crates/storage/src/sqlite/session/super_agent_session.rs)
+runs inside the same immediate transaction as ordinal assignment. It
+validates the stored binding, scoped source, message provenance and role.
+For owner inputs it decodes the original scoped `SuperAgentInputAccepted`
+event and verifies the receipt ID, owner, session and exact client key.
+The caller cannot select a producer, kind or schema version.
+For notifications it verifies the original v1 request and checks the live
+Work version, destination, owner and channel under the writer lock. A
+concurrent answer or stop forces a fresh domain decision. Only a new row
+updates activity. SuperAgentSession messages stay out of Chat search.
+
+`NotificationSuppressed` v1 records the original request as its cause
+and stores the Work ID, requested version and reason. Its deduplication
+key uses the source event ID. Suppression checks for a prior message in
+the same transaction. The reverse check happens before append. For history,
+one page query follows the source to the original state decision and
+`AttemptEnded` fact. The WaitingUser attempt ID remains the question
+reference even after an answer clears current state.
+For a current material or clarification question, the Work store resolves
+the original `AttemptClaimed` by scope, Work and question ID. The domain
+reads the sanitized body from the matching settled Turn. Question text
+stays out of the business log and Work columns.
 
 ### Business event log
 

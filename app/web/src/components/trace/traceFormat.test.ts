@@ -167,6 +167,16 @@ describe('turnInputText / turnOutputText — meta steps riding the turn', () => 
     return { turn_id: 'turn-1', session_id: 'sess-1', turn_status_kind: 'completed', turn_input_kind: kind, steps };
   }
 
+  it('uses the literal accepted input when an internal turn follows an owner receipt', () => {
+    const input: ChatMessage = { ...userMsg('/work-guide later'), source: 'super_agent_input' };
+    const t = trace([
+      replayStep('s1', { kind: 'llm_iteration' }, [
+        inlineLlmSpan('a', [userMsg('earlier'), input], 'Understood.'),
+      ]),
+    ]);
+    expect(turnInputText(t, [])).toBe('/work-guide later');
+  });
+
   // The title pass is spawned before the turn's first iteration, so its step
   // sorts first — reading "the turn's first LLM span" showed the prompt template
   // in the turn list and the turn-summary panel instead of the actual question.

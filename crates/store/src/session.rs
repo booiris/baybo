@@ -133,6 +133,37 @@ impl SessionMessageAppendOutcome {
     }
 }
 
+/// Evidence for a committed owner input or Work notification. The store checks the binding and current
+/// Work version inside the transaction that claims the source event.
+#[derive(Clone)]
+pub struct SuperAgentSessionAppend {
+    pub scope: baybo_model::event_log::EventScope,
+    pub owner: String,
+    pub source: baybo_model::EventId,
+    pub intent: SuperAgentSessionIntent,
+}
+
+#[derive(Clone)]
+pub enum SuperAgentSessionIntent {
+    Notification(crate::work::NotificationRequested),
+    Input,
+}
+
+pub struct SuperAgentSessionMessageLink {
+    pub ordinal: i64,
+    pub source: baybo_model::EventId,
+    pub origin: DeliveryOrigin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryOrigin {
+    SuperAgentInput,
+    WorkNotification {
+        work: baybo_model::WorkId,
+        question: Option<baybo_model::AttemptId>,
+    },
+}
+
 /// Persistence interface for sessions.
 ///
 /// `SessionId` is the caller-supplied opaque string (see
@@ -141,6 +172,8 @@ impl SessionMessageAppendOutcome {
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn get(&self, session_id: &SessionId) -> Result<Option<Session>>;
+    /// The first creator owns the binding. Losing a race must leave even mutable state intact.
+    async fn insert_if_absent(&self, session: &Session) -> Result<()>;
     /// On an existing row, preserve the agent binding and all fields
     /// owned by dedicated chat setters, even when the actor snapshot is stale.
     async fn save(&self, session: &Session) -> Result<()>;
@@ -314,6 +347,20 @@ pub trait SessionStore: Send + Sync {
         source_event_id: &str,
         message: &ChatMessage,
     ) -> Result<SessionMessageAppendOutcome>;
+
+    async fn append_super_agent_session_message(
+        &self,
+        session_id: &SessionId,
+        evidence: &SuperAgentSessionAppend,
+        message: &ChatMessage,
+    ) -> Result<SessionMessageAppendOutcome>;
+
+    async fn super_agent_session_message_links(
+        &self,
+        session_id: &SessionId,
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<SuperAgentSessionMessageLink>>;
 
     /// Look up the transcript row already claimed by a source-event id.
     async fn find_message_ordinal_by_source_event_id(

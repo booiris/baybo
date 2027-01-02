@@ -3587,3 +3587,169 @@ fn urlencoding_encode(raw: &str) -> String {
         })
         .collect()
 }
+
+#[tokio::test]
+async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_granting_chat_control() {
+    use baybo_gateway::auth::OWNER_USER_ID;
+    use baybo_model::event_log::{EventFact, EventScope};
+    use baybo_store::session::{SuperAgentSessionAppend, SuperAgentSessionIntent};
+    use baybo_store::work::intake::SuperAgentInputAccepted;
+
+    let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
+    let router = build_router(build_admin_state(&tg));
+    let sessions = &tg.deps.session_manager;
+    let id = SessionId::from("opaque-address");
+    let path = format!("/v1/chat/sessions/{id}");
+    sessions
+        .get_or_create_super_agent_session(&id, OWNER_USER_ID)
+        .await
+        .unwrap();
+    for hidden in [
+        ChatMessage::system(vec![ContentBlock::Text("system prompt".into())]),
+        ChatMessage::skill_listing(vec![ContentBlock::Text("tool hints".into())]),
+    ] {
+        sessions.append_session_message(&id, &hidden).await.unwrap();
+    }
+    let initial = get(&router, &format!("{path}/sync"), StatusCode::OK).await;
+    assert_eq!(initial["rows"], json!([]));
+    let append = async |key: &str| {
+        let scope = EventScope(OWNER_USER_ID.into());
+        let receipt_id = baybo_model::EventId::new();
+        let source = tg
+            .deps
+            .stores
+            .events
+            .publish_with_id_for_test(
+                receipt_id,
+                EventFact {
+                    scope: scope.clone(),
+                    dedup_key: key.into(),
+                    cause: None,
+                    occurred_at: chrono::Utc::now(),
+                    event: SuperAgentInputAccepted {
+                        receipt_id,
+                        owner: OWNER_USER_ID.into(),
+                        super_agent_session_id: id.clone(),
+                        client_event_id: key.into(),
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        let evidence = SuperAgentSessionAppend {
+            owner: OWNER_USER_ID.into(),
+            source,
+            scope,
+            intent: SuperAgentSessionIntent::Input,
+        };
+        let text =
+            ChatMessage::super_agent_input(vec![ContentBlock::Text("trip itinerary".into())])
+                .with_platform_msg_id(key);
+        let outcome = sessions
+            .append_super_agent_session_message(&id, &evidence, &text)
+            .await
+            .unwrap();
+        (source.to_string(), outcome.ordinal())
+    };
+    let (first, first_ordinal) = append("input-1").await;
+    let baseline = get(&router, &format!("{path}/sync"), StatusCode::OK).await;
+    assert_eq!(baseline["next_cursor"], first_ordinal);
+    assert_eq!(baseline["rows"].as_array().unwrap().len(), 1);
+    let row = &baseline["rows"][0];
+    assert_eq!(row["ordinal"], first_ordinal);
+    assert_eq!(row["platform_msg_id"], "input-1");
+    assert_eq!(row["super_agent_session"], json!({"source_event_id":first}));
+    let reply = ChatMessage::assistant(vec![ContentBlock::Text("A normal reply".into())]);
+    let reply_ordinal = sessions.append_session_message(&id, &reply).await.unwrap();
+    let (second, second_ordinal) = append("input-2").await;
+    let delta = get(
+        &router,
+        &format!("{path}/sync?since_ordinal={first_ordinal}"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(delta["next_cursor"], second_ordinal);
+    assert_eq!(delta["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(delta["rows"][0]["ordinal"], reply_ordinal);
+    assert_eq!(delta["rows"][0]["text"], "A normal reply");
+    assert!(delta["rows"][0].get("super_agent_session").is_none());
+    assert_eq!(
+        delta["rows"][1]["super_agent_session"]["source_event_id"],
+        second
+    );
+    let rebase = get(
+        &router,
+        &format!("{path}/sync?since_ordinal=-1&limit=1"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(rebase["rebased"], true);
+    assert_eq!(rebase["rows"], json!([delta["rows"][1]]));
+    let older = get(
+        &router,
+        &format!("{path}?before_ordinal={second_ordinal}"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(older["transcript"], json!([row, delta["rows"][0]]));
+    let found = get(
+        &router,
+        &format!("{path}/messages?platform_msg_id=input-2"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(found["ordinal"], second_ordinal);
+
+    let list = get(
+        &router,
+        "/v1/chat/sessions?include_hidden=true&include_cron=true",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(list["items"], json!([]));
+    let hits = get(
+        &router,
+        &format!("/v1/chat/search?q=itinerary&session_id={id}"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(hits["groups"], json!([]));
+    post(
+        &router,
+        "/v1/chat/sessions",
+        Body::from(json!({"session_id":id}).to_string()),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    put(
+        &router,
+        &format!("{path}/model"),
+        Body::from(r#"{"llm":"other"}"#),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    for op in ["read", "hide"] {
+        post(
+            &router,
+            &format!("/v1/chat/sessions/{op}"),
+            Body::from(json!({"session_ids":[id]}).to_string()),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    get(&router, &format!("{path}/subagents"), StatusCode::NOT_FOUND).await;
+    let other = SessionId::from("other-owner");
+    sessions
+        .get_or_create_super_agent_session(&other, "other")
+        .await
+        .unwrap();
+    for suffix in ["", "/sync", "/messages?platform_msg_id=x"] {
+        get(
+            &router,
+            &format!("/v1/chat/sessions/{other}{suffix}"),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+}

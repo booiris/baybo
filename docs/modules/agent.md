@@ -167,8 +167,11 @@ read tracker for each new claim. Seed the requested deliverable and
 [proposal format](super-agent.md#native-execution-and-step-06-handoff)
 in the root system message so trace replay and the model see the same
 instructions across compaction. The runtime binds identifiers from the
-claim. The final assistant row contains the validated, sanitized answer
-or typed outcome. NeedInput ends this Turn.
+claim. The final assistant row contains the validated, sanitized answer,
+specific question or typed outcome. NeedInput ends this Turn. For a validated
+body the loop can prepare a deferred memory write. Only `Worker::settle` runs
+it after `Applied(Completed)` and a live authorization check. Questions and
+superseded drafts never reach memory.
 SuperAgentSession delivery, titles, push and progress narration stay separate.
 
 The [execution context](#execution-context) rechecks authority at
@@ -181,8 +184,9 @@ tasks. Native children enter the same scope. Every provider call still
 passes the ordinary CostManager gate, including retries and compression.
 The root and its native children use the ordinary [Trace](trace.md)
 recorder, including model inputs, outputs, tool calls, errors and usage.
-Operators can inspect attempts before settlement. SuperAgentSession delivery and
-automatic memory writes still require a winning result.
+Operators can inspect attempts before settlement. Publishing a completed
+answer to SuperAgentSession and automatic memory writes require a winning result.
+Questions and failure notices follow their own settlement decisions.
 
 - **Inherit** uses the supplied Agent's registry, skills, memory, channel,
   approval policy and sandbox. Only a winning settlement can send the
@@ -501,6 +505,49 @@ Turn cannot be read, the waiter leaves the row for boot recovery. A
 successful read with no matching execution still permits the existing
 actor-exit diagnosis. Failed settlement writes retain the result and brief
 time and use Project's retry loop outside the driver lock.
+
+### SuperAgentSession Actor
+
+The [session inbox](super-agent.md#superagentsession-inbox) sends accepted
+inputs and Work notifications through the supervisor in event log order.
+SuperAgentSession and ordinary Chat share
+[`AgentActor::run`](../../crates/agent/src/actor/mod.rs) for transcript
+restoration, mailbox reads, cancellation and shutdown. Both an explicit
+stop and a mailbox disconnect cancel the actor's child tokens on exit.
+A failed transcript load stops the Actor before its first dispatch. The
+inbox receives no confirmation and retries the same event on a fresh Actor.
+Worker execution propagates the same error before appending its brief.
+`AgentMessage::allowed_for` checks the session trigger before input
+coalescing. The mailbox accepts `AgentMessage::SuperAgentSession` and
+`ActorStop` for this session. Ordinary Chat input cannot bypass intake.
+
+`dispatch_one` passes each [session event](../../crates/agent/src/actor/super_agent_session.rs)
+to the Actor. It verifies the owner and destination, looks up the source
+event ID before reading material, and appends directly to the transcript.
+For a new conversation, the AgentLoop [seeds its context](context.md#superagentsession-transcript)
+before the first message. Hidden prompt rows never trigger activity hints or push.
+The Actor verifies that the material reader returns the receipt's exact
+client key, destination, owner and event ID. Owner text uses the
+`super_agent_input` source and remains literal. Work notices use
+`work_notification`. Neither append opens a Turn. SessionManager owns binding, intake reads user material, and
+the Super Agent domain resolves notification eligibility and question text.
+The Actor holds an owner-scoped result reader bound to the running
+scheduler and uses its existing AgentLoop security gateway.
+
+This conversation can use the normal AgentLoop and context compaction.
+Gateway and the Actor reject direct Chat input. Once the inbox has recorded
+an accepted input, an internal caller can run a normal `UserChat` turn on
+that transcript without appending the input again. The inbox itself starts
+no Turn and expands no slash skills. [Step 09](../todo/work.md#implementation-plan)
+will route ambiguous input on this Actor after the user row is durable.
+It needs separate decision progress keyed by receipt.
+
+Each new inbox message triggers an owner-channel activity hint. Only new assistant
+rows publish their ordinal to the [push task](gateway.md#read-only-superagentsession).
+The Actor confirms the write or durable suppression through the one-shot
+reply. Closing the mailbox releases queued replies so the inbox can retry.
+A crash after commit can lose a wake-up. Recovery finds the original row
+without another broadcast or push.
 
 ### Actor-side slash commands
 

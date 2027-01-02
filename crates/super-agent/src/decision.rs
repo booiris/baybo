@@ -5,6 +5,7 @@ use baybo_store::work::{
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::{GrantDenial, GrantError};
 pub const REPORT_VERSION: u32 = 1;
 const MAX_BACKOFF_EXPONENT: u8 = 8;
 
@@ -42,23 +43,32 @@ impl WorkerReport {
         self.work_id == work && &self.session_id == session && self.attempt == active
     }
 
-    pub(crate) fn valid_proposal(&self, required: Deliverable, grant: &Grant) -> bool {
-        self.version == REPORT_VERSION
-            && self.grant_revision == grant.revision
-            && match &self.outcome {
-                Outcome::Ready {
-                    result,
-                    deliverable,
-                } => *result == self.attempt.turn_id && *deliverable == required,
-                Outcome::Wait { run_id } => Some(run_id) == grant.project_run.as_ref(),
-                Outcome::NeedInput {
-                    question: Question::VerifyEffects,
-                }
-                | Outcome::Blocked {
-                    missing: Some(Question::VerifyEffects),
-                } => false,
-                Outcome::NeedInput { .. } | Outcome::Blocked { .. } => true,
+    pub(crate) fn proposed_state(&self, required: Deliverable, grant: &Grant) -> Option<WorkState> {
+        if self.version != REPORT_VERSION || self.grant_revision != grant.revision {
+            return None;
+        }
+        match &self.outcome {
+            Outcome::Ready {
+                result,
+                deliverable,
+            } => (*result == self.attempt.turn_id && *deliverable == required)
+                .then_some(WorkState::Done { result: *result }),
+            Outcome::Wait { run_id } => {
+                (Some(run_id) == grant.project_run.as_ref()).then(|| WorkState::WaitingEvent {
+                    run_id: run_id.clone(),
+                })
             }
+            Outcome::NeedInput { question }
+            | Outcome::Blocked {
+                missing: Some(question),
+            } => (*question != Question::VerifyEffects).then_some(WorkState::WaitingUser {
+                question_id: self.attempt.attempt_id,
+                question: *question,
+            }),
+            Outcome::Blocked { missing: None } => Some(WorkState::Failed {
+                reason: Failure::Blocked,
+            }),
+        }
     }
 }
 
@@ -78,9 +88,24 @@ impl Execution {
 }
 
 pub fn authorized(grant: &Grant, current: &Grant, now: DateTime<Utc>) -> bool {
+    check_grant(grant, Ok(current), now).is_ok()
+}
+
+pub fn check_grant(
+    grant: &Grant,
+    current: Result<&Grant, GrantError>,
+    now: DateTime<Utc>,
+) -> Result<(), GrantError> {
+    if grant.expires_at <= now {
+        return Err(GrantError::Denied(GrantDenial::Expired));
+    }
+    let current = current?;
+    if current.expires_at <= now {
+        return Err(GrantError::Denied(GrantDenial::Expired));
+    }
     let frozen = &grant.agent;
     let live = &current.agent;
-    frozen.valid()
+    if frozen.valid()
         && frozen.owner == live.owner
         && frozen.profile == live.profile
         && frozen.channel == live.channel
@@ -88,9 +113,13 @@ pub fn authorized(grant: &Grant, current: &Grant, now: DateTime<Utc>) -> bool {
         && frozen.basis == live.basis
         && live.access.permits(frozen.access)
         && grant.revision == current.revision
-        && grant.expires_at.min(current.expires_at) > now
         && (!grant.private_draft || current.private_draft)
         && (grant.project_run.is_none() || grant.project_run == current.project_run)
+    {
+        Ok(())
+    } else {
+        Err(GrantError::Denied(GrantDenial::Revoked))
+    }
 }
 
 fn evaluate(
@@ -124,20 +153,9 @@ fn evaluate(
         }
         Execution::Report(report) => report,
     };
-    if !report.valid_proposal(spec.required, &spec.grant) {
-        return failed(Failure::InvalidReport);
-    }
-    match &report.outcome {
-        Outcome::Ready { result, .. } => WorkState::Done { result: *result },
-        Outcome::NeedInput { question }
-        | Outcome::Blocked {
-            missing: Some(question),
-        } => ask(*question),
-        Outcome::Wait { run_id } => WorkState::WaitingEvent {
-            run_id: run_id.clone(),
-        },
-        Outcome::Blocked { missing: None } => failed(Failure::Blocked),
-    }
+    report
+        .proposed_state(spec.required, &spec.grant)
+        .unwrap_or_else(|| failed(Failure::InvalidReport))
 }
 
 pub(crate) fn conclude(

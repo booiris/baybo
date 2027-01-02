@@ -2103,3 +2103,77 @@ async fn exercise_question_clients(channel: ChannelType) {
     shutdown.trigger();
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn super_agent_session_subscribe_allows_sync_but_rejects_single_slash_and_batch_input_before_echo()
+ {
+    let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
+    boot::install_channels(
+        &tg.deps.channel_registry,
+        &ChannelsConfig::default(),
+        &tg.deps.ask_channels,
+    )
+    .unwrap();
+    let id = baybo_model::SessionId::from("owner-conversation");
+    let sessions = &tg.deps.session_manager;
+    sessions
+        .get_or_create_super_agent_session(&id, OWNER_USER_ID)
+        .await
+        .unwrap();
+    let other = baybo_model::SessionId::from("other-owner");
+    sessions
+        .get_or_create_super_agent_session(&other, "other")
+        .await
+        .unwrap();
+    let shutdown = tg.shutdown.clone();
+    let mut incoming = tg.incoming_rx;
+    let (port, server) = start_admin_ws_server(&tg.deps, shutdown.clone())
+        .await
+        .unwrap();
+    let mut client = connect_register(port, &tg.deps.admin_token, ChannelType::owner())
+        .await
+        .unwrap();
+    send_frame(
+        &mut client,
+        Frame::Subscribe {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    expect_idle_subscribe_state(&mut client, id.as_str()).await;
+
+    let message = |key: &str, text: &str| WireMessage {
+        content: text.into(),
+        session_id: id.clone(),
+        user_id: WEB_OPERATOR_USER_ID.into(),
+        channel_type: ChannelType::owner(),
+        bot_id: String::new(),
+        attachments: Vec::new(),
+        platform_msg_id: key.into(),
+        role: MessageRole::User,
+        ordinal: None,
+    };
+    for frame in [
+        Frame::Message(message("1", "direct")),
+        Frame::Message(message("2", "/stop")),
+        Frame::Messages {
+            messages: vec![message("3", "batch")],
+        },
+        Frame::Subscribe { session_id: other },
+    ] {
+        send_frame(&mut client, frame).await.unwrap();
+        let reply = recv_frame(&mut client, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(
+            matches!(reply, Frame::Notice { ref level, .. } if level == "error"),
+            "{reply:?}"
+        );
+    }
+    assert!(incoming.try_recv().is_err());
+    assert_eq!(sessions.latest_session_ordinal(&id).await.unwrap(), None);
+    drop(client);
+    shutdown.trigger();
+    server.await.unwrap();
+}

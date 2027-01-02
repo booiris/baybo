@@ -19,6 +19,8 @@ mod security_pipeline;
 mod smoke;
 #[path = "streaming_safety.rs"]
 mod streaming_safety;
+#[path = "super_agent_session.rs"]
+mod super_agent_session;
 #[path = "tool_boundary.rs"]
 mod tool_boundary;
 #[path = "tool_concurrency.rs"]

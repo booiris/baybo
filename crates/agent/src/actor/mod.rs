@@ -10,6 +10,7 @@ pub mod router;
 mod runner;
 pub mod state;
 pub mod subagent;
+pub mod super_agent_session;
 pub mod supervisor;
 
 use std::sync::Arc;
@@ -68,8 +69,9 @@ pub struct BuiltinFireContext {
 }
 
 /// Messages that can be sent to an AgentActor.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum AgentMessage {
+    SuperAgentSession(Box<super_agent_session::SuperAgentSessionEvent>),
     /// A user sent a message.
     UserInput(Box<IncomingMessage>),
     /// A client-batched group of user messages for this session, delivered as
@@ -176,6 +178,16 @@ pub enum AgentMessage {
     ActorStop,
 }
 
+impl AgentMessage {
+    fn allowed_for(&self, trigger: &baybo_model::TriggerSource) -> bool {
+        match self {
+            Self::ActorStop => true,
+            Self::SuperAgentSession(_) => trigger.is_super_agent_session(),
+            _ => !trigger.is_super_agent_session(),
+        }
+    }
+}
+
 /// Where a cron fire's reply goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CronDelivery {
@@ -194,7 +206,8 @@ impl mailbox::Prioritized for AgentMessage {
     fn priority(&self) -> mailbox::MessagePriority {
         use mailbox::MessagePriority;
         match self {
-            AgentMessage::UserInput(_)
+            AgentMessage::SuperAgentSession(_)
+            | AgentMessage::UserInput(_)
             | AgentMessage::UserInputBatch(_)
             | AgentMessage::CronTrigger { .. }
             | AgentMessage::IssueRun { .. }
@@ -337,7 +350,7 @@ impl DurableActorState {
         manager: &baybo_session::SessionManager,
         context: &'static str,
     ) -> bool {
-        match manager.store().save(&self.session).await {
+        match manager.save_actor_state(&self.session).await {
             Ok(()) => true,
             Err(e) => {
                 warn!(
@@ -394,15 +407,16 @@ impl AgentActor {
         let session_id = self.durable.session.id.clone();
         info!(session_id = %session_id, "agent actor started");
 
-        // Cold-start hydration: pull any persisted transcript out of
-        // the store before processing the first message. No-ops for
-        // fresh sessions (cron fires, subagent spawns, brand-new
-        // user sessions) and for test harnesses that don't wire a
-        // store; failures log and fall through to an empty transcript.
-        self.volatile
+        if let Err(error) = self
+            .volatile
             .agent_loop
             .restore_transcript_from_store()
-            .await;
+            .await
+        {
+            warn!(%session_id, %error, "actor stopped before admission: transcript unavailable");
+            self.volatile.actor_token.cancel();
+            return;
+        }
 
         // Notification work uses a timer so a fire-and-forget result can be
         // reported while the session is otherwise idle. Inbound messages win
@@ -432,6 +446,11 @@ impl AgentActor {
                 debug!(session_id = %session_id, "actor is shutting down; dropping a queued message");
                 continue;
             }
+            // Input coalescing runs before dispatch_one and must obey the same admission rule.
+            if !msg.allowed_for(&self.durable.session.trigger) {
+                warn!(%session_id, "rejected mailbox message for this session type");
+                continue;
+            }
             match msg {
                 AgentMessage::ActorStop => {
                     debug!(session_id = %session_id, "actor stopping");
@@ -445,12 +464,6 @@ impl AgentActor {
                     // of the recency-ordered chat list.
                     self.persist_session_state_preserving_activity("actor_stop")
                         .await;
-                    // Cancelling our `actor_token` cascades into every
-                    // child we spawned — a subagent actor derives its
-                    // `actor_token` from ours via the parent context the
-                    // spawner threads through, so parent shutdown reaches
-                    // it with no explicit dispatch.
-                    self.volatile.actor_token.cancel();
                     break;
                 }
                 // Coalesce a leading run of NON-slash `UserInput`s already
@@ -523,6 +536,8 @@ impl AgentActor {
                 self.maybe_start_background_notification(&mailbox).await;
             }
         }
+        // The actor's children share its lifetime, including on mailbox disconnect.
+        self.volatile.actor_token.cancel();
         info!(session_id = %session_id, "agent actor stopped");
     }
 
@@ -533,6 +548,9 @@ impl AgentActor {
     async fn dispatch_one(&mut self, msg: AgentMessage) {
         let session_id = self.durable.session.id.clone();
         match msg {
+            AgentMessage::SuperAgentSession(request) => {
+                self.handle_super_agent_session_event(*request).await;
+            }
             AgentMessage::UserInput(incoming) => {
                 if let Err(e) = self.handle_user_input(*incoming).await {
                     if is_turn_cancelled(&e) {
@@ -1166,11 +1184,15 @@ impl AgentActor {
         let Some(ordinal) = pending.reply_ordinal else {
             return (String::new(), Vec::new());
         };
-        let rows = match self
-            .volatile
-            .session_manager
-            .history_since(&pending.fire_session_id, ordinal - 1, FIRE_REPLY_READ_LIMIT)
-            .await
+        let rows = match async {
+            self.volatile
+                .session_manager
+                .ordinary_history(&pending.fire_session_id)
+                .await?
+                .since(ordinal - 1, FIRE_REPLY_READ_LIMIT)
+                .await
+        }
+        .await
         {
             Ok(rows) => rows,
             Err(e) => {
@@ -1183,7 +1205,7 @@ impl AgentActor {
                 return (String::new(), Vec::new());
             }
         };
-        let Some((_, _, reply)) = rows.into_iter().find(|(ord, _, _)| *ord == ordinal) else {
+        let Some(reply) = rows.into_iter().find(|row| row.ordinal == ordinal) else {
             warn!(
                 fire_session_id = %pending.fire_session_id,
                 ordinal,
@@ -1194,7 +1216,7 @@ impl AgentActor {
 
         let mut text = String::new();
         let mut attachments = Vec::new();
-        for block in reply.content {
+        for block in reply.message.content {
             match block {
                 ContentBlock::Text(t) => {
                     if !text.is_empty() {
@@ -1753,6 +1775,27 @@ mod tests {
 
     fn user_input(body: &str) -> AgentMessage {
         AgentMessage::UserInput(Box::new(incoming(body)))
+    }
+
+    #[test]
+    fn super_agent_session_rejects_chat_and_background_messages_before_coalescing() {
+        use baybo_model::TriggerSource;
+
+        for msg in [
+            user_input("hello"),
+            user_input("/compact"),
+            AgentMessage::UserInputBatch(vec![incoming("one"), incoming("two")]),
+            AgentMessage::SetModel {
+                llm: None,
+                model: Some("other".into()),
+                effort: None,
+            },
+            AgentMessage::BackgroundJobLost("bg-1".into()),
+        ] {
+            assert!(msg.allowed_for(&TriggerSource::User));
+            assert!(!msg.allowed_for(&TriggerSource::SuperAgentSession));
+        }
+        assert!(AgentMessage::ActorStop.allowed_for(&TriggerSource::SuperAgentSession));
     }
 
     /// `MailboxInterjections` drains the leading run of non-slash `UserInput`s

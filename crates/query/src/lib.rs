@@ -187,6 +187,7 @@ pub enum SessionKind {
     /// the chat surface.
     Issue,
     SuperAgentWork,
+    SuperAgentSession,
 }
 
 fn derive_session_kind(session: &Session) -> SessionKind {
@@ -200,6 +201,7 @@ fn derive_session_kind(session: &Session) -> SessionKind {
     match session.trigger {
         baybo_model::TriggerSource::Cron(_) => SessionKind::Cron,
         baybo_model::TriggerSource::Issue(_) => SessionKind::Issue,
+        baybo_model::TriggerSource::SuperAgentSession => SessionKind::SuperAgentSession,
         baybo_model::TriggerSource::SuperAgentWork { .. } => SessionKind::SuperAgentWork,
         baybo_model::TriggerSource::User => SessionKind::User,
     }
@@ -1907,6 +1909,16 @@ mod tests {
         ) -> std::result::Result<Option<Session>, baybo_store::StorageError> {
             Ok(self.sessions.lock().get(id).cloned())
         }
+        async fn insert_if_absent(
+            &self,
+            session: &Session,
+        ) -> std::result::Result<(), baybo_store::StorageError> {
+            self.sessions
+                .lock()
+                .entry(session.id.clone())
+                .or_insert_with(|| session.clone());
+            Ok(())
+        }
         async fn save(
             &self,
             session: &Session,
@@ -2124,6 +2136,32 @@ mod tests {
                 .insert((id.clone(), source_event_id.to_string()), ordinal);
             Ok(baybo_store::SessionMessageAppendOutcome::Inserted { ordinal })
         }
+        async fn append_super_agent_session_message(
+            &self,
+            _: &SessionId,
+            _: &baybo_store::session::SuperAgentSessionAppend,
+            _: &baybo_model::ChatMessage,
+        ) -> std::result::Result<baybo_store::SessionMessageAppendOutcome, baybo_store::StorageError>
+        {
+            Err(baybo_store::StorageError::Storage(
+                "SuperAgentSession requires a durable event log".into(),
+            ))
+        }
+
+        async fn super_agent_session_message_links(
+            &self,
+            _: &SessionId,
+            _: i64,
+            _: i64,
+        ) -> std::result::Result<
+            Vec<baybo_store::session::SuperAgentSessionMessageLink>,
+            baybo_store::StorageError,
+        > {
+            Err(baybo_store::StorageError::Storage(
+                "SuperAgentSession requires a durable event log".into(),
+            ))
+        }
+
         async fn find_message_ordinal_by_source_event_id(
             &self,
             id: &SessionId,
