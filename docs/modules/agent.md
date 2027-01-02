@@ -569,10 +569,10 @@ A failed transcript load stops the Actor before its first dispatch. The
 inbox receives no confirmation and retries the same event on a fresh Actor.
 Worker execution propagates the same error before appending its brief.
 `AgentMessage::allowed_for` checks the session trigger before input
-coalescing. This session accepts only `AppendSuperAgentMessage`,
-`PrepareSuperAgentDecision` and `ActorStop`. Ordinary Chat input cannot bypass intake.
+coalescing. This session accepts only `AppendToSuperAgentTranscript`,
+`RequestSuperAgentDecision` and `ActorStop`. Ordinary Chat input cannot bypass intake.
 
-For [`AppendSuperAgentMessage`](../../crates/agent/src/actor/super_agent_session.rs),
+For [`AppendToSuperAgentTranscript`](../../crates/agent/src/actor/super_agent_session.rs),
 the Actor verifies the owner and destination, looks up the source
 event ID before reading material, and appends directly to the transcript.
 For a new conversation, the AgentLoop [seeds its context](context.md#superagentsession-transcript)
@@ -588,7 +588,7 @@ scheduler and uses its existing AgentLoop security gateway.
 
 Gateway and the Actor reject direct Chat input. The
 [foreground dispatcher](super-agent.md#foreground-routing) sends
-`PrepareSuperAgentDecision` with a bounded snapshot only after the owner
+`RequestSuperAgentDecision` with a bounded snapshot only after the owner
 row commits. The Actor verifies the owner
 and builds an [AgentLoop call](../../crates/agent/src/runtime/agent_loop/route.rs)
 with its selected model, reasoning effort, security gateway, cost attribution,

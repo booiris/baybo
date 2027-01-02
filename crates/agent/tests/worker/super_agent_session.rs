@@ -848,7 +848,7 @@ async fn mailbox_acceptance_without_a_write_cannot_move_the_checkpoint() {
         let request = mailbox.recv().await.unwrap();
         assert!(matches!(
             request,
-            baybo_agent::actor::AgentMessage::AppendSuperAgentMessage(_)
+            baybo_agent::actor::AgentMessage::AppendToSuperAgentTranscript(_)
         ));
         assert_eq!(
             rt.reader().pending(1).await.unwrap().events[0].reference,

@@ -243,7 +243,7 @@ impl SuperAgentSessionInbox {
             .get_or_create_super_agent_session(&target.session_id, &target.owner)
             .await?;
         let (reply, result) = oneshot::channel();
-        let message = AgentMessage::AppendSuperAgentMessage(Box::new(AppendRequest {
+        let message = AgentMessage::AppendToSuperAgentTranscript(Box::new(AppendRequest {
             reference,
             target: target.clone(),
             intent,
@@ -391,7 +391,7 @@ impl std::fmt::Debug for AppendRequest {
 }
 
 impl AgentActor {
-    pub(super) async fn append_super_agent_message(&mut self, request: AppendRequest) {
+    pub(super) async fn append_to_super_agent_transcript(&mut self, request: AppendRequest) {
         let AppendRequest {
             target,
             reference,
@@ -499,7 +499,7 @@ impl SuperAgentSessionInbox {
             .get_or_create_super_agent_session(&target.session_id, &target.owner)
             .await?;
         let (run, admission) = oneshot::channel();
-        let request = AgentMessage::PrepareSuperAgentDecision(Box::new(DecisionRequest {
+        let request = AgentMessage::RequestSuperAgentDecision(Box::new(DecisionRequest {
             owner: target.owner.clone(),
             route: RouteRequest {
                 context,
@@ -528,7 +528,7 @@ impl SuperAgentSessionInbox {
 }
 
 impl AgentActor {
-    pub(super) fn prepare_super_agent_decision(&mut self, request: DecisionRequest) {
+    pub(super) fn handle_super_agent_decision_request(&mut self, request: DecisionRequest) {
         let session = &self.durable.session;
         if request.run.is_closed() || !session.is_super_agent_session_for(&request.owner) {
             return;
