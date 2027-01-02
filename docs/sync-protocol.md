@@ -641,7 +641,10 @@ accepted slash-prefixed text as literal input across reconnects.
 | --- | --- |
 | `source_event_id` | Identify the accepted input (its receipt ID) or the Work notification request. |
 | `work_id` | Open the Work for a notification. For echoes, resolve all assigned Work IDs through the intake receipt. |
-| `question_id` | Identify the original question even after it has been answered. Check the current Work before answering with both IDs. |
+| `question_id` | Identify the original question and check whether it is still open on the Work. |
+
+Send replies through [`POST /v1/super-agent/inputs`](modules/gateway.md#super-agent-owner-api)
+with only `client_event_id` and `content`.
 
 For an echo, merge the optimistic input with the user row when
 `platform_msg_id == client_event_id`. Chat retains the exact UUID spelling
