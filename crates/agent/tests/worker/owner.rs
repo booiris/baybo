@@ -1,8 +1,6 @@
 use super::*;
-use baybo_agent::actor::super_agent_session::{
-    SuperAgentSessionConfig, SuperAgentSessionInbox, accepted_input_reader,
-};
-use baybo_agent::runtime::owner_material_reader;
+use baybo_agent::actor::super_agent_session::{SuperAgentSessionConfig, SuperAgentSessionInbox};
+use baybo_agent::runtime::{accepted_input_reader, owner_material_reader};
 use baybo_channels::{Channel, ChannelKind};
 use baybo_model::ChannelType;
 use baybo_model::event_log::EventPosition;

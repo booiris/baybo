@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
 use baybo_model::{ContentBlock, EventId, IssueRunId, Session, SessionId, TurnId, WorkId};
-use baybo_super_agent::intake::Intake;
 use baybo_super_agent::{
     Decision, Deliverable, ExecutionRequest, Grant, Settlement, SuperAgentManager, Verification,
     WorkState, WorkerOutput,
@@ -43,22 +42,6 @@ pub enum Material {
 /// conclusive. None stops the attempt before inference.
 pub type MaterialReader =
     Arc<dyn Fn(WorkId, Material) -> BoxFuture<'static, Option<String>> + Send + Sync>;
-
-/// Bind the Worker to the same owner and policy used for intake.
-pub fn owner_material_reader(intake: Intake) -> MaterialReader {
-    Arc::new(move |work, material| {
-        let intake = intake.clone();
-        Box::pin(async move {
-            match material {
-                Material::Input(id) => intake.read_input(work, id).await,
-                Material::Verification(proof) => intake.read_verification(work, &proof).await,
-                Material::ProjectSummary(_) => return None,
-            }
-            .ok()
-            .flatten()
-        })
-    })
-}
 
 pub struct WorkerConfig {
     pub manager: SuperAgentManager,
