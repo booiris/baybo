@@ -6,8 +6,8 @@ use baybo_model::ChannelType;
 use baybo_model::event_log::EventPosition;
 use baybo_store::work::{NotificationRequested, intake::SuperAgentInputAccepted};
 use baybo_super_agent::intake::{
-    ClientEventId, DEFAULT_LIMITS, EchoedInput, EffectEvidence, Intake, IntakeConfig, Receipt,
-    Routing, WorkAction, WorkStatus,
+    ClientEventId, DEFAULT_LIMITS, EchoedInput, EffectEvidence, Intake, IntakeConfig, IntakeLimits,
+    Receipt, Routing, WorkAction, WorkStatus,
     test_support::{create_work, echo},
 };
 use baybo_tools::{Tool, ToolContext, ToolOutput, test_support::EchoTool};
@@ -43,11 +43,15 @@ impl Tool for Pause {
 
 impl Fixture {
     pub(super) fn owner_intake(&mut self) -> Intake {
-        let policy = self.policy.clone();
-        self.intake_with_policy(Arc::new(move |_| Ok(policy.read().clone())))
+        self.intake_with_limits(DEFAULT_LIMITS)
     }
 
-    fn intake_with_policy(&mut self, current_grant: CurrentGrant) -> Intake {
+    pub(super) fn intake_with_limits(&mut self, limits: IntakeLimits) -> Intake {
+        let policy = self.policy.clone();
+        self.intake_with_policy(limits, Arc::new(move |_| Ok(policy.read().clone())))
+    }
+
+    fn intake_with_policy(&mut self, limits: IntakeLimits, current_grant: CurrentGrant) -> Intake {
         self.manager = SuperAgentManager::new(
             self.store.work.clone(),
             EventScope(format!("super-agent/fixture/{OWNER}")),
@@ -61,7 +65,7 @@ impl Fixture {
             manager: self.manager.clone(),
             owner: OWNER.into(),
             workspace: self.paths.root().to_owned(),
-            limits: DEFAULT_LIMITS,
+            limits,
             current_grant,
             attempt_limit: NonZeroU32::new(5).unwrap(),
             calls_per_attempt: NonZeroU32::new(self.calls).unwrap(),
@@ -95,7 +99,7 @@ async fn material_denial_survives_immediate_policy_restoration() {
     let mut db = Fixture::open(&dir.path().join("db")).await;
     let policy = db.policy.clone();
     let deny_once = Arc::new(AtomicBool::new(false));
-    let intake = db.intake_with_policy({
+    let intake = db.intake_with_policy(DEFAULT_LIMITS, {
         let deny_once = deny_once.clone();
         Arc::new(move |_| {
             if deny_once.swap(false, Ordering::AcqRel) {
@@ -127,7 +131,7 @@ async fn policy_pause_during_material_read_resumes_the_same_attempt() {
     let policy = db.policy.clone();
     let paused = Arc::new(AtomicBool::new(false));
     let unavailable = Arc::new(Notify::new());
-    let intake = db.intake_with_policy({
+    let intake = db.intake_with_policy(DEFAULT_LIMITS, {
         let paused = paused.clone();
         let unavailable = unavailable.clone();
         Arc::new(move |_| {

@@ -23,6 +23,7 @@ pub enum HandledAs {
     Clarification,
     Status,
     Changed,
+    AtCapacity,
     Unavailable,
     StopPrompt {
         work_id: WorkId,
@@ -146,6 +147,11 @@ domain_events! {
             disposition: InputDisposition,
             origin: DecisionOrigin,
         }
+        StopPromptDelivered(version = 1) {
+            receipt_id: EventId,
+            prompt: EventId,
+            ordinal: i64,
+        }
     }
 }
 
@@ -197,6 +203,12 @@ impl SuperAgentInputDecided {
     }
 }
 
+impl StopPromptDelivered {
+    pub fn key(prompt: EventId) -> String {
+        format!("stop-prompt:{prompt}")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EchoedInput {
@@ -208,6 +220,12 @@ pub struct InputSnapshot {
     pub ordinal: Option<i64>,
     pub decision: Option<SuperAgentInputDecided>,
     pub assignments: Vec<(WorkInputAssigned, WorkRow)>,
+}
+
+pub struct RouteWindow {
+    pub incomplete: bool,
+    pub work: Vec<WorkRow>,
+    pub stop_prompt: Option<EventId>,
 }
 
 #[derive(Clone, Copy)]

@@ -316,7 +316,7 @@ async fn split_and_supplements_survive_restart_with_disjoint_worker_requests() {
 }
 
 #[tokio::test]
-async fn confirmed_stop_recovers_before_action_and_after_action_without_retargeting() {
+async fn confirmed_stop_commits_with_cancellation_before_dispatch_or_reply() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let calls = script(root, |ctx| match ctx["input"].as_str().unwrap() {
@@ -350,8 +350,21 @@ async fn confirmed_stop_recovers_before_action_and_after_action_without_retarget
     gateway.shutdown().await;
     let gateway = Gateway::start(root).await;
     let confirm = gateway.send("确认停掉周报").await;
-    gateway.routed(&confirm, "handled").await;
+    wait_for(|| {
+        count(
+            &db,
+            "SELECT count(*) FROM turns WHERE kind='super_agent_route' AND status_kind='completed'",
+        ) == 3
+    })
+    .await;
     gateway.shutdown().await;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM event_log WHERE kind='SuperAgentInputDecided'"
+        ),
+        2
+    );
     assert_eq!(
         count(&db, "SELECT count(*) FROM work_items WHERE state='Queued'"),
         2
@@ -359,17 +372,24 @@ async fn confirmed_stop_recovers_before_action_and_after_action_without_retarget
     db.execute_batch("DROP TRIGGER hold_stop").unwrap();
     db.execute_batch(BLOCK_REPLY).unwrap();
     let gateway = Gateway::start(root).await;
-    wait_for(|| {
+    gateway.routed(&confirm, "handled").await;
+    assert_eq!(
+        gateway.routed(&a, "assigned").await["work"][0]["progress"]["state"],
+        "cancelled"
+    );
+    db.execute_batch("DROP TRIGGER hold_claim").unwrap();
+    gateway.pause_dispatch(false).await;
+    wait_for(|| count(&db, "SELECT count(*) FROM work_items WHERE state='Done'") == 1).await;
+    gateway.shutdown().await;
+    assert_eq!(
         count(
             &db,
-            "SELECT count(*) FROM work_items WHERE state='Cancelled'",
-        ) == 1
-    })
-    .await;
-    gateway.shutdown().await;
+            "SELECT count(*) FROM event_log WHERE kind='AttemptClaimed'"
+        ),
+        1
+    );
     assert_eq!(replies(&db), 1);
-    db.execute_batch("DROP TRIGGER hold_reply; DROP TRIGGER hold_claim")
-        .unwrap();
+    db.execute_batch("DROP TRIGGER hold_reply").unwrap();
     let gateway = Gateway::start(root).await;
     wait_for(|| {
         replies(&db) == 2 && count(&db, "SELECT count(*) FROM work_items WHERE state='Done'") == 1
@@ -691,6 +711,9 @@ async fn ambiguous_invalid_or_mixed_proposals_cannot_mutate_work_or_approve_tool
         "写周报，并整理会议纪要" => split(),
         "停一下那个" => json!({"kind":"stop","target":1}),
         "把那个改一下" => json!({"kind":"assign","actions":[{"kind":"supplement","target":1,"text":"把那个改一下"}]}),
+        "周报隐去客户名，纪要按时间排序" => json!({"kind":"assign","actions":[
+            {"kind":"supplement","target":target(ctx,"纪要"),"reference":"纪要","text":"周报隐去客户名"},
+            {"kind":"supplement","target":target(ctx,"周报"),"reference":"周报","text":"纪要按时间排序"}]}),
         "停周报并写月报" => json!({"kind":"stop","target":1,"actions":[{"kind":"create","text":"写月报"}]}),
         "确认" => json!({"kind":"confirm_stop","target":1}),
         "停周报" => json!({"kind":"stop","reference":"周报","target":target(ctx,"周报")}),
@@ -710,6 +733,7 @@ async fn ambiguous_invalid_or_mixed_proposals_cannot_mutate_work_or_approve_tool
     for (index, text) in [
         "停一下那个",
         "把那个改一下",
+        "周报隐去客户名，纪要按时间排序",
         "停周报并写月报",
         "确认",
         "停周报",
@@ -742,7 +766,7 @@ async fn ambiguous_invalid_or_mixed_proposals_cannot_mutate_work_or_approve_tool
         2
     );
     gateway.shutdown().await;
-    assert_eq!(calls.lock().len(), 12);
+    assert_eq!(calls.lock().len(), 13);
 }
 
 #[tokio::test]

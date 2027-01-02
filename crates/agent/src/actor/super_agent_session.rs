@@ -469,7 +469,7 @@ impl AgentActor {
     }
 }
 
-type RouteFuture = BoxFuture<'static, Result<()>>;
+type RouteFuture = BoxFuture<'static, Result<Option<baybo_turn::TurnSpec>>>;
 
 pub struct RouteEvent {
     owner: String,
@@ -495,7 +495,7 @@ impl SuperAgentSessionInbox {
         context: route::Context,
         attempt: u8,
         shutdown: CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<Option<baybo_turn::TurnSpec>> {
         let target = &self.target;
         let session = self
             .sessions

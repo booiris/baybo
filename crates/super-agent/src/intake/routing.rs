@@ -189,6 +189,16 @@ impl Intake {
             for (row, _) in &writes {
                 self.authorize(row)?;
             }
+        } else if let Some(HandledAs::Stop {
+            work_id, version, ..
+        }) = decision.reply()
+        {
+            let mut row = self.owned(work_id).await?;
+            if row.version != version {
+                return Err(Error::Conflict);
+            }
+            let change = SuperAgentManager::plan_stop(&mut row).ok_or(Error::Conflict)?;
+            writes.push((row, change));
         }
         match self
             .config

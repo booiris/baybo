@@ -29,7 +29,7 @@ impl AgentLoop {
         recorder: Arc<SpanRecorder>,
         cancel: CancellationToken,
         route: RouteRequest,
-    ) -> BoxFuture<'static, anyhow::Result<()>> {
+    ) -> BoxFuture<'static, anyhow::Result<Option<TurnSpec>>> {
         self.refresh_active_llm();
         let bound = self.context_manager.session_id() == &session.id;
         let mut call = RouteCall {
@@ -58,15 +58,18 @@ impl AgentLoop {
                 ChatMessage::system(vec![ContentBlock::Text(route::INSTRUCTIONS.into())]),
                 ChatMessage::user(vec![ContentBlock::Text(payload)]),
             ];
-            scope::with_turn_id(
-                &turns,
-                id,
-                call.cancel.clone(),
-                spec,
-                |turn_id| async move { Ok((call.run(&recorder, turn_id, &input).await?, ())) },
-            )
-            .await?;
-            Ok(())
+            let mut admitted = false;
+            let run =
+                scope::with_turn_id(&turns, id, call.cancel.clone(), spec.clone(), |turn_id| {
+                    admitted = true;
+                    async move { Ok((call.run(&recorder, turn_id, &input).await?, ())) }
+                })
+                .await;
+            // Only the insert winner can attest to local exit after a failed terminal write.
+            match run {
+                Err(_) if admitted => Ok(Some(spec)),
+                other => other.map(|_| None),
+            }
         })
     }
 }

@@ -31,8 +31,9 @@ an exact quote of the relevant instructions in clarification.
 
 Resolve references from confirmed links. Never select by recency or list order. When
 several tasks could take a supplement, answer or stop, add "reference", a distinctive
-phrase from BOTH input and that task's goal (for example "周报"). Clarify uncertain or
-unavailable targets. Never reopen finished tasks.
+phrase from BOTH input and that task's goal (for example "周报"). In a batch each
+supplement or answer must include its own reference in its quoted text. Clarify
+uncertain or unavailable targets. Never reopen finished tasks.
 
 Use {"kind":"stop","target":1} to ask for confirmation of one unambiguous stop.
 Use {"kind":"confirm_stop","target":1} only for an explicit affirmative answer to the
@@ -96,15 +97,21 @@ impl Context {
         self.work.get(target.checked_sub(1)?)
     }
 
-    fn named(&self, target: usize, reference: Option<&str>) -> Option<&Summary> {
+    fn named(
+        &self,
+        target: usize,
+        reference: Option<&str>,
+        text: &str,
+        single: bool,
+    ) -> Option<&Summary> {
         let item = self.item(target)?;
         let mut open = self.work.iter().filter(|w| !w.view.status.is_terminal());
-        if reference.is_none() && !self.more_work && open.clone().count() == 1 {
+        if single && reference.is_none() && !self.more_work && open.clone().count() == 1 {
             return Some(item);
         }
         let phrase = reference?.trim();
         if phrase.chars().count() < 2
-            || !self.input.contains(phrase)
+            || !text.contains(phrase)
             || !item.goal.contains(phrase)
             || open.any(|other| other.target != target && other.goal.contains(phrase))
         {
@@ -144,7 +151,9 @@ impl Context {
                     prior,
                     reference,
                 } => {
-                    let w = &self.named(target, reference.as_deref())?.view;
+                    let w = &self
+                        .named(target, reference.as_deref(), &text, single)?
+                        .view;
                     if !w.authorized
                         || !matches!(w.status, WorkStatus::Running | WorkStatus::Queued { .. })
                     {
@@ -170,8 +179,8 @@ impl Context {
                         .filter(|item| item.question.is_some())
                         .nth(1)
                         .is_some();
-                    let w = if multiple || reference.is_some() || self.more_work {
-                        self.named(target, reference.as_deref())?
+                    let w = if !single || multiple || reference.is_some() || self.more_work {
+                        self.named(target, reference.as_deref(), &text, single)?
                     } else {
                         self.item(target)?
                     };
@@ -278,7 +287,7 @@ impl Context {
             _ if self.incomplete => Some(Plan::reply(HandledAs::Clarification, GAP)),
             Proposal::Assign { actions } => self.assignment(actions),
             Proposal::Stop { target, reference } => {
-                let item = self.named(target, reference.as_deref())?;
+                let item = self.named(target, reference.as_deref(), &self.input, true)?;
                 let w = &item.view;
                 if w.status.is_terminal() || matches!(w.status, WorkStatus::Stopping) {
                     return None;

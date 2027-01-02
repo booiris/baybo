@@ -243,7 +243,7 @@ impl WorkStore for SqliteWorkStore {
         session: &SessionId,
         echo: EchoedInput,
         limit: u32,
-    ) -> Result<(bool, Vec<WorkRow>), StorageError> {
+    ) -> Result<RouteWindow, StorageError> {
         let (scope, owner, session) = (scope.clone(), owner.to_owned(), session.clone());
         self.pool.interact("work.route_window", move |conn| {
             let tx = conn.transaction()?;
@@ -270,7 +270,11 @@ impl WorkStore for SqliteWorkStore {
                 SuperAgentInputAccepted::PRODUCER, SuperAgentInputAccepted::KIND, echo.source.position.0,
                 echo.ordinal, limit])?)?;
             restore_denials(&tx, &mut rows)?;
-            Ok((gap, rows))
+            Ok(RouteWindow {
+                incomplete: gap,
+                work: rows,
+                stop_prompt: intake::visible_stop_prompt(&tx, &scope, &session, echo.source.id, echo.ordinal)?,
+            })
         }).await
     }
 
@@ -377,12 +381,12 @@ impl WorkStore for SqliteWorkStore {
         scope: &EventScope,
         input: &SuperAgentInputAccepted,
         decision: &SuperAgentInputDecided,
-        assignments: Vec<(WorkRow, WorkChange)>,
+        changes: Vec<(WorkRow, WorkChange)>,
         open_limit: u32,
         now: DateTime<Utc>,
     ) -> Result<Commit, StorageError> {
         let (scope, input, decision) = (scope.clone(), input.clone(), decision.clone());
-        let writes: Vec<_> = assignments
+        let writes: Vec<_> = changes
             .into_iter()
             .map(|(row, change)| Write::new(row, change, now))
             .collect();
@@ -638,9 +642,8 @@ impl WorkStore for SqliteWorkStore {
         self.pool
             .interact_write("work.commit", move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let outcome = write.save(&tx)?;
+                let outcome = write.apply(&tx)?;
                 if outcome == Commit::Saved {
-                    write.publish(&tx)?;
                     tx.commit()?;
                 }
                 Ok(outcome)
@@ -672,7 +675,7 @@ impl Write {
         }
     }
 
-    fn save(&self, tx: &Transaction<'_>) -> anyhow::Result<Commit> {
+    fn apply(&self, tx: &Transaction<'_>) -> anyhow::Result<Commit> {
         let row = &self.row;
         let id = row.id.to_string();
         let scope = &row.scope.0;
@@ -758,6 +761,7 @@ impl Write {
             WorkChange::End { attempt, .. } => columns::end_attempt(tx, row, attempt)?,
         };
         Ok(if changed == 1 {
+            self.publish(tx)?;
             Commit::Saved
         } else {
             Commit::Stale

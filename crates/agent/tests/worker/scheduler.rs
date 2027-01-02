@@ -6,7 +6,10 @@ use baybo_agent::runtime::scheduler::{RunningScheduler, WorkScheduler};
 use baybo_channels::{Channel, ChannelKind};
 use baybo_model::{AttemptId, ChannelType, TriggerKind, TurnId, event_log::EventPosition};
 use baybo_store::work::{AttemptClaimed, NotificationRequested, work_subject};
-use baybo_super_agent::intake::{Intake, Routing, WorkAction, test_support::create_work};
+use baybo_super_agent::intake::{
+    DEFAULT_LIMITS, HandledAs, Intake, IntakeLimits, Routing, WorkAction, route,
+    test_support::create_work,
+};
 use baybo_tools::{Tool, ToolContext, ToolOutput, test_support::EchoTool};
 use baybo_turn::{SpawnedInput, TurnInput, TurnLifecycle, TurnSpec, TurnStart};
 use serde_json::Value;
@@ -1680,6 +1683,28 @@ async fn start_routing(
     (bound.start_owner(inbox, intake.clone()), supervisor, pushes)
 }
 
+async fn paused_routing(
+    db: &Fixture,
+    intake: &Intake,
+) -> (RunningScheduler, AgentSupervisor, broadcast::Receiver<i64>) {
+    let running = start_routing(
+        db,
+        intake,
+        owner_material_reader(intake.clone()),
+        watch::channel(true).1,
+    )
+    .await;
+    running.0.control.set_dispatch_enabled(false);
+    running
+}
+
+async fn queue_report(db: &Fixture, intake: &Intake) -> WorkId {
+    db.stub.push_response(reply(
+        json!({"kind":"assign","actions":[{"kind":"create","text":"写周报"}]}),
+    ));
+    create_through_route(intake, "写周报").await
+}
+
 async fn create_through_route(intake: &Intake, text: &str) -> WorkId {
     let a = intake
         .accept(uuid::Uuid::new_v4(), text.into())
@@ -1704,9 +1729,227 @@ async fn create_through_route(intake: &Intake, text: &str) -> WorkId {
     .unwrap()
 }
 
+async fn handled(intake: &Intake, receipt: EventId) -> HandledAs {
+    timeout(WAIT, async {
+        loop {
+            if let Routing::Decided(d) = intake.routing(receipt).await.unwrap() {
+                return d.reply().unwrap();
+            }
+            sleep(SCAN).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_late_echo_cannot_confirm_a_prompt_delivered_after_acceptance() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = Fixture::open(&path).await;
+    let intake = db.owner_intake();
+    let (scheduler, supervisor, mut pushes) = paused_routing(&db, &intake).await;
+    let id = queue_report(&db, &intake).await;
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.execute_batch(
+        r#"CREATE TRIGGER hold_prompt BEFORE INSERT ON event_log
+        WHEN NEW.kind='StopPromptDelivered' BEGIN SELECT RAISE(ABORT,'hold prompt'); END;"#,
+    )
+    .unwrap();
+    db.stub
+        .push_response(reply(json!({"kind":"stop","target":1})));
+    let ask = intake
+        .accept(uuid::Uuid::new_v4(), "停止周报".into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        handled(&intake, ask.receipt_id).await,
+        HandledAs::StopPrompt { .. }
+    ));
+    sql.execute_batch(
+        r#"CREATE TRIGGER hold_echo BEFORE INSERT ON session_messages
+        WHEN NEW.source='super_agent_input' BEGIN SELECT RAISE(ABORT,'hold echo'); END;"#,
+    )
+    .unwrap();
+    db.stub
+        .push_response(reply(json!({"kind":"confirm_stop","target":1})));
+    let early = intake
+        .accept(uuid::Uuid::new_v4(), "确认".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        intake.routing(early.receipt_id).await.unwrap(),
+        Routing::AwaitingEcho
+    );
+    assert!(pushes.try_recv().is_err());
+    sql.execute_batch("DROP TRIGGER hold_prompt").unwrap();
+    timeout(WAIT, pushes.recv()).await.unwrap().unwrap();
+    sql.execute_batch("DROP TRIGGER hold_echo").unwrap();
+    assert_eq!(
+        handled(&intake, early.receipt_id).await,
+        HandledAs::Clarification
+    );
+    assert!(matches!(
+        db.manager.snapshot(id).await.unwrap().state,
+        WorkState::Queued { .. }
+    ));
+    let requests = db.stub.captured_requests();
+    let [ContentBlock::Text(input)] = requests[2].messages.last().unwrap().content.as_slice()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(input).unwrap()["work"][0]["confirmable"],
+        false
+    );
+    scheduler.shutdown(Instant::now() + WAIT).await;
+    supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn full_intake_settles_rejections_without_blocking_a_targeted_stop() {
+    let dir = tempdir().unwrap();
+    let mut db = Fixture::open(&dir.path().join("db")).await;
+    let intake = db.intake_with_limits(IntakeLimits {
+        open_work: 1,
+        pending_per_work: 1,
+        ..DEFAULT_LIMITS
+    });
+    let (scheduler, supervisor, mut pushes) = paused_routing(&db, &intake).await;
+    let id = queue_report(&db, &intake).await;
+    for (text, action) in [
+        ("写月报", json!({"kind":"create","text":"写月报"})),
+        (
+            "周报只写一页",
+            json!({"kind":"supplement","target":1,"text":"周报只写一页"}),
+        ),
+    ] {
+        db.stub
+            .push_response(reply(json!({"kind":"assign","actions":[action]})));
+        let receipt = intake
+            .accept(uuid::Uuid::new_v4(), text.into())
+            .await
+            .unwrap();
+        timeout(WAIT, pushes.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            handled(&intake, receipt.receipt_id).await,
+            HandledAs::AtCapacity
+        );
+    }
+    for (text, proposal) in [
+        ("停止周报", json!({"kind":"stop","target":1})),
+        ("确认", json!({"kind":"confirm_stop","target":1})),
+    ] {
+        db.stub.push_response(reply(proposal));
+        intake
+            .accept(uuid::Uuid::new_v4(), text.into())
+            .await
+            .unwrap();
+        timeout(WAIT, pushes.recv()).await.unwrap().unwrap();
+    }
+    let work = db.manager.snapshot(id).await.unwrap();
+    assert_eq!(work.state, WorkState::Cancelled);
+    assert_eq!(work.input_seq, 1);
+    assert_eq!(intake.page(None, 2).await.unwrap().items.len(), 1);
+    assert_eq!(db.stub.captured_requests().len(), 5);
+    scheduler.shutdown(Instant::now() + WAIT).await;
+    supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn route_recovers_local_exit_after_failed_terminal_writes_without_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = Fixture::open(&path).await;
+    let intake = db.owner_intake();
+    let (scheduler, supervisor, mut pushes) = paused_routing(&db, &intake).await;
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.execute_batch(
+        r#"CREATE TRIGGER fail_terminal BEFORE UPDATE ON turns
+        WHEN NEW.status_kind IN ('completed','cancelled','failed')
+        BEGIN SELECT RAISE(ABORT,'hold terminal write'); END;"#,
+    )
+    .unwrap();
+    for text in ["未提交", "已重试"] {
+        db.stub
+            .push_response(reply(json!({"kind":"reply","text":text})));
+    }
+    let receipt = intake
+        .accept(uuid::Uuid::new_v4(), "你好".into())
+        .await
+        .unwrap();
+    let first = route::turn_id(receipt.receipt_id, 1);
+    timeout(WAIT, async {
+        while db.stub.captured_requests().is_empty() || db.turns.is_execution_tracked(&first) {
+            sleep(SCAN).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!db.turns.get(&first).await.unwrap().unwrap().is_terminal());
+    sql.execute_batch("DROP TRIGGER fail_terminal").unwrap();
+    timeout(WAIT, pushes.recv()).await.unwrap().unwrap();
+    assert!(matches!(
+        db.turns.get(&first).await.unwrap().unwrap().status,
+        TurnStatus::Cancelled(_)
+    ));
+    let Routing::Decided(d) = intake.routing(receipt.receipt_id).await.unwrap() else {
+        panic!()
+    };
+    assert!(matches!(
+        d.origin,
+        intake::DecisionOrigin::Route { attempt: 2, .. }
+    ));
+    queue_report(&db, &intake).await;
+    assert_eq!(db.stub.captured_requests().len(), 3);
+    scheduler.shutdown(Instant::now() + WAIT).await;
+    supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn an_untracked_route_without_proof_of_local_exit_is_left_alone() {
+    let dir = tempdir().unwrap();
+    let mut db = Fixture::open(&dir.path().join("db")).await;
+    let intake = db.owner_intake();
+    let echo = db.echoed(&intake, "尚未完成").await;
+    let context = intake.route_context(echo, vec![], false).await.unwrap();
+    let id = route::turn_id(echo.source.id, 1);
+    let spec = TurnSpec {
+        session_id: intake.super_agent_session_id().clone(),
+        origin: TriggerKind::SuperAgentSession,
+        parent_turn_id: None,
+        input: TurnInput::SuperAgentRoute(context.request(1).unwrap().0),
+    };
+    let start = db
+        .turns
+        .begin_turn(id, spec, &Default::default())
+        .await
+        .unwrap();
+    assert!(matches!(start, TurnStart::Started(_)));
+    drop(start);
+    assert!(!db.turns.is_execution_tracked(&id));
+
+    let (scheduler, supervisor, mut pushes) = paused_routing(&db, &intake).await;
+    db.stub
+        .push_response(reply(json!({"kind":"reply","text":"你好"})));
+    let next = intake
+        .accept(uuid::Uuid::new_v4(), "你好".into())
+        .await
+        .unwrap();
+    timeout(WAIT, pushes.recv()).await.unwrap().unwrap();
+    assert_eq!(handled(&intake, next.receipt_id).await, HandledAs::Reply);
+    assert!(!db.turns.get(&id).await.unwrap().unwrap().is_terminal());
+    assert_eq!(
+        intake.routing(echo.source.id).await.unwrap(),
+        Routing::Ready(echo)
+    );
+    assert_eq!(db.stub.captured_requests().len(), 1);
+    scheduler.shutdown(Instant::now() + WAIT).await;
+    supervisor.shutdown_all().await;
+}
+
 #[tokio::test]
 async fn unavailable_notice_policy_does_not_block_a_new_route_or_replay_its_push() {
-    use baybo_super_agent::intake::route;
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
     let mut db = Fixture::open(&path).await;
@@ -1867,16 +2110,7 @@ async fn authorization_lost_after_decision_withholds_guarded_reply_and_keeps_own
         .accept(uuid::Uuid::new_v4(), "再解释一下".into())
         .await
         .unwrap();
-    timeout(WAIT, async {
-        while !matches!(
-            intake.routing(b.receipt_id).await.unwrap(),
-            Routing::Decided(_)
-        ) {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(handled(&intake, b.receipt_id).await, HandledAs::Reply);
     scheduler.shutdown(Instant::now() + WAIT).await;
     supervisor.shutdown_all().await;
     assert!(pushes.try_recv().is_err());

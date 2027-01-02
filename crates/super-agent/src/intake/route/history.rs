@@ -2,6 +2,7 @@
 use super::*;
 use baybo_model::ContentBlock;
 use baybo_session::{DeliveryOrigin, HistoryMessage};
+use baybo_store::work::intake::RouteWindow;
 
 fn state(status: WorkStatus) -> &'static str {
     match status {
@@ -27,7 +28,11 @@ impl Intake {
         refresh_status: bool,
     ) -> Result<Context> {
         let input = self.read_pending(echo).await?.text;
-        let (mut incomplete, mut rows) = self
+        let RouteWindow {
+            mut incomplete,
+            work: mut rows,
+            stop_prompt,
+        } = self
             .config
             .manager
             .store
@@ -124,7 +129,9 @@ impl Intake {
                     }
                     if last_user == Some(receipt) {
                         match d.reply() {
-                            Some(HandledAs::StopPrompt { work_id, version }) => {
+                            Some(HandledAs::StopPrompt { work_id, version })
+                                if stop_prompt == Some(link.source) =>
+                            {
                                 pending_stop = Some((work_id, version, link.source))
                             }
                             Some(HandledAs::Clarification) => prior_receipt = Some(receipt),

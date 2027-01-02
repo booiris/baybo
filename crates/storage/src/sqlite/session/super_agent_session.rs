@@ -1,23 +1,24 @@
 use anyhow::{Result, ensure};
 use baybo_model::{
-    AttemptId, ChatMessage, ContentBlock, MessageSource, Role, SessionId, TriggerKind,
+    AttemptId, ChatMessage, ContentBlock, EventId, MessageSource, Role, SessionId, TriggerKind,
+    event_log::EventFact,
 };
 use baybo_store::event_log::Event;
 use baybo_store::session::{
     DeliveryOrigin, SuperAgentSessionAppend, SuperAgentSessionIntent, SuperAgentSessionMessageLink,
 };
 use baybo_store::work::intake::{
-    DecisionOrigin, HandledAs, ReplyEvidence, SuperAgentInputAccepted, SuperAgentInputDecided,
-    content_digest,
+    DecisionOrigin, HandledAs, ReplyEvidence, StopPromptDelivered, SuperAgentInputAccepted,
+    SuperAgentInputDecided, content_digest,
 };
 use baybo_store::work::{
     AttemptEnded, Decision, NotificationRequested, WorkCompleted, WorkStateChanged,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, params};
 
 use super::{SESSION, SESSION_COLUMNS};
 use crate::sqlite::{
-    event_log::{EVENT, event_by_id},
+    event_log::{EVENT, append_in_tx, event_by_id},
     row::RowDecoder,
     super_agent,
 };
@@ -49,11 +50,12 @@ pub(in crate::sqlite) fn check_binding(conn: &Connection, id: &str, owner: &str)
     Ok(())
 }
 
-pub(super) fn check_super_agent_session_append(
-    conn: &Connection,
+pub(super) fn validate_and_record_delivery(
+    conn: &Transaction<'_>,
     id: &str,
     evidence: &SuperAgentSessionAppend,
     message: &ChatMessage,
+    inserted: Option<i64>,
 ) -> Result<()> {
     check_binding(conn, id, &evidence.owner)?;
     ensure!(
@@ -155,6 +157,26 @@ pub(super) fn check_super_agent_session_append(
                 _ => false,
             };
             ensure!(valid, "mismatched route reply");
+            // An acceptance can precede the prompt even when its echo follows it.
+            if let Some(ordinal) = inserted
+                && matches!(decision.reply(), Some(HandledAs::StopPrompt { .. }))
+            {
+                append_in_tx(
+                    conn,
+                    EventId::new(),
+                    &EventFact {
+                        scope: scope.clone(),
+                        dedup_key: StopPromptDelivered::key(source),
+                        cause: Some(source),
+                        occurred_at: chrono::Utc::now(),
+                        event: StopPromptDelivered {
+                            receipt_id: *receipt,
+                            prompt: source,
+                            ordinal,
+                        },
+                    },
+                )?;
+            }
         }
         SuperAgentSessionIntent::Input => {
             let event = event_by_id(conn, scope, source)?

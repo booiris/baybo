@@ -594,8 +594,11 @@ with its selected model, reasoning effort, security gateway, cost attribution,
 recorder, lifecycle and child cancellation token. The dispatcher owns the
 future. The mailbox remains available during the 12-second model budget.
 One attempt has one billed call, no tools, no approvals and no transcript
-write. Shutdown cancels the call and drains the Turn. Decisions and
-delivery progress recover independently.
+write. Shutdown cancels the call and drains the Turn. If the terminal
+write fails after local execution, the dispatcher keeps the admitted
+Turn specification across scans. It verifies identity and exit before
+recovering the Turn. An untracked row alone cannot authorize recovery.
+Decisions and delivery progress recover independently.
 
 Each new inbox message triggers an owner-channel activity hint. Only new assistant
 rows publish their ordinal to the [push task](gateway.md#read-only-superagentsession).

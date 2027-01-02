@@ -123,6 +123,10 @@ The [main Actor](agent.md#superagentsession-actor) admits one read-only
 and attempt number. On restart, recover orphan Turns first. Reuse a
 completed plan when the decision transaction failed. Failed or cancelled
 attempts retry after one and two seconds from their durable end times.
+If a terminal write fails, the dispatcher retains the exact request for
+an attempt it started locally until it observes a durable outcome. Only
+after the local call exits, with no tracked execution or children, can it
+recover that matching Turn and apply the same retry limit.
 The third failure settles with a retry message. An unavailable database,
 missing material or temporarily unavailable grant can leave a receipt
 pending. Retrying the business commit reuses the same output. A crash
@@ -146,16 +150,22 @@ targets require a distinctive quote shared by the message and goal.
 - **Progress** renders domain statuses. A version race refreshes the snapshot
   within the same attempt limit. A refresh may only report progress.
 - **Assignments** reference ordered, disjoint UTF-8 byte ranges in owner
-  material. One follow-up may include a verified quote from the immediately
-  preceding clarified request. The Worker reads its own excerpts through
-  the frozen assignment range. A late answer cannot move to a new question.
+  material. In a batch, each answer or supplement must identify its target
+  within its own excerpt. One follow-up may include a verified quote from
+  the immediately preceding clarified request. The Worker reads its own
+  excerpts through the frozen assignment range. A late answer cannot move
+  to a new question. Hitting the open Work or pending input limit settles
+  the whole receipt with a capacity notice and leaves all items unchanged.
 - **Stop** is exclusive. A displayed confirmation prompt binds one Work ID
-  and version. The confirmation must follow it without an intervening
-  visible source. SQLite rechecks that evidence under the writer lock.
-  The new decision is the durable request to call `WorkControl::stop`.
-  A retry addresses that same ID even after permission revocation.
-  `Stopping` keeps its slot until exit. The final acknowledgement distinguishes
-  cancellation from a natural terminal result and promises no rollback.
+  and version. The prompt must commit to the transcript before the
+  confirmation is accepted and remain the last visible source before its
+  echo. SQLite rechecks both orders under the writer lock. The confirmation
+  decision and Work transition commit together. Queued or waiting Work
+  becomes `Cancelled` immediately. Running Work becomes `Stopping` and keeps
+  its slot until exit. The scheduler can finish stopping it independently
+  of reply delivery. The inbox can also call `WorkControl::stop` on that
+  same ID after revocation. Acknowledgement requires a terminal state
+  and promises no rollback.
 
 Invalid, mixed or unsupported proposals yield a clarification. Stale targets
 and denied changes yield a safe response without partial writes. The decision
