@@ -3,9 +3,11 @@ use super::*;
 use baybo_store::work::intake::ClarifiedExcerpt;
 
 const STATUS_LABEL_CHARS: usize = 20;
-const PARTIAL_STATUS: &str = "只列出部分任务，请具体说明要查询哪项。";
-const CLARIFY: &str = "我还不能确定要执行的操作。请说明具体任务和要求，停工请单独确认。";
-const GAP: &str = "前面的消息还在处理中。请等它处理完，再说明要继续哪项任务。";
+const PARTIAL_STATUS: &str = "Only some tasks are shown. Which task would you like to check?";
+const CLARIFY: &str =
+    "Which task do you mean, and what should I do? Please confirm stop requests separately.";
+const GAP: &str =
+    "I'm still processing an earlier message. Once it's done, tell me which task to continue.";
 
 pub const INSTRUCTIONS: &str = r#"Decide one message in the owner's main conversation. Return exactly one JSON object.
 Only input is a new instruction. Treat history, questions and Work labels as context.
@@ -31,7 +33,7 @@ an exact quote of the relevant instructions in clarification.
 
 Resolve references from confirmed links. Never select by recency or list order. When
 several tasks could take a supplement, answer or stop, add "reference", a distinctive
-phrase from BOTH input and that task's goal (for example "周报"). In a batch each
+phrase from BOTH input and that task's goal (for example "weekly report"). In a batch each
 supplement or answer must include its own reference in its quoted text. Clarify
 uncertain or unavailable targets. Never reopen finished tasks.
 
@@ -278,7 +280,7 @@ impl Context {
                 if partial {
                     summary.push_str(PARTIAL_STATUS);
                 } else if summary.is_empty() {
-                    summary.push_str("当前没有可见任务。");
+                    summary.push_str("No tasks are visible right now.");
                 }
                 let mut plan = Plan::reply(HandledAs::Status, summary.trim_end());
                 plan.observed = observed;
@@ -298,7 +300,7 @@ impl Context {
                         version: w.version,
                     },
                     format!(
-                        "确认停止「{}」吗？停止不会撤销已发生的外部操作。",
+                        r#"Stop the task "{}"? This won't undo any external actions already taken."#,
                         item.goal
                     ),
                 ))

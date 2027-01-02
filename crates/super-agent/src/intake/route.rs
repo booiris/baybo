@@ -17,13 +17,14 @@ const LABEL_CHARS: usize = 96;
 const HISTORY_CHARS: usize = 512;
 const MAX_ACTIONS: usize = 8;
 const MAX_REPLY_BYTES: usize = 4096;
-const CANCELLED: &str = "已停止该任务。已发生的外部操作不会自动撤销。";
-const FINISHED: &str = "该任务已经结束，原有结果保持不变。";
-const WITHHELD: &str = "相关任务的读取权限已变更，无法显示这次回复。";
-const CHANGED: &str = "任务或问题已经变化，未执行这次操作。请核对当前进度后再说明你的要求。";
-const AT_CAPACITY: &str =
-    "任务或待处理消息已达上限，本次请求未执行。请等已有任务处理完或停止部分任务后重新发送。";
-const UNAVAILABLE: &str = "暂时无法理解这条消息，没有派发或停止任务。请稍后重试。";
+const CANCELLED: &str =
+    "The task has stopped. This does not undo any external actions already taken.";
+const FINISHED: &str = "The task had already ended. Its result is unchanged.";
+const WITHHELD: &str = "I can't show this reply because your access to a related task has changed.";
+const CHANGED: &str = "The task or question has changed. I couldn't apply your request. Check its status and try again.";
+const AT_CAPACITY: &str = "Too many open tasks or pending messages. Wait for a task to finish or stop one, then try again.";
+const UNAVAILABLE: &str =
+    "I couldn't process this message. No tasks were started or stopped. Please try again later.";
 
 #[derive(Serialize)]
 struct Summary {

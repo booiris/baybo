@@ -6,17 +6,17 @@ use baybo_store::work::intake::RouteWindow;
 
 fn state(status: WorkStatus) -> &'static str {
     match status {
-        WorkStatus::Queued { .. } => "排队中",
-        WorkStatus::Running => "执行中",
+        WorkStatus::Queued { .. } => "Queued",
+        WorkStatus::Running => "Running",
         WorkStatus::WaitingUser {
             question: Some((_, Question::VerifyEffects)),
-        } => "等待独立核实外部操作",
-        WorkStatus::WaitingUser { .. } => "等待用户补充",
-        WorkStatus::WaitingEvent => "等待事件",
-        WorkStatus::Stopping => "正在停止",
-        WorkStatus::Cancelled { .. } => "已停止",
-        WorkStatus::Failed { .. } => "失败",
-        WorkStatus::Done { .. } => "已完成",
+        } => "Awaiting independent verification of external actions",
+        WorkStatus::WaitingUser { .. } => "Waiting for your input",
+        WorkStatus::WaitingEvent => "Waiting for an event",
+        WorkStatus::Stopping => "Stopping",
+        WorkStatus::Cancelled { .. } => "Stopped",
+        WorkStatus::Failed { .. } => "Failed",
+        WorkStatus::Done { .. } => "Completed",
     }
 }
 
