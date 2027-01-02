@@ -321,6 +321,16 @@ pub trait WorkStore: Send + Sync {
         after: Option<WorkId>,
         limit: u32,
     ) -> Result<Vec<WorkRow>, StorageError>;
+    /// Owner commitments originating before both bounds and any missing predecessor.
+    async fn route_window(
+        &self,
+        scope: &EventScope,
+        owner: &str,
+        session: &SessionId,
+        echo: EchoedInput,
+        limit: u32,
+    ) -> Result<(bool, Vec<WorkRow>), StorageError>;
+
     /// One snapshot of the echo, decision and assignments in publication order.
     async fn input_snapshot(
         &self,

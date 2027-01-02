@@ -1,83 +1,29 @@
-//! Run the Gateway in an isolated test process with a fixed sequence of domain decisions.
-use std::path::Path;
+//! Recovery through the real Gateway CLI and a local model.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::{Json, Router, routing::post};
-use baybo_super_agent::intake::WorkAction;
 use reqwest::StatusCode;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-use super::{BoundOwnerWork, WorkAccess, WorkId};
-#[path = "../../../tests/owner_work/gateway.rs"]
-mod gateway;
-use gateway::{DISPATCH, Gateway, WAIT, configure, wait_for};
+use super::INPUTS;
+use super::gateway::{DISPATCH, Gateway, WAIT, configure, wait_for};
+use super::routes::{completion, route};
 
-const INPUTS: &str = "/v1/super-agent/inputs";
-const CHILD: &str = "runtime::work::dispatch_tests::gateway_process";
-
-tokio::task_local! {
-    static CREATIONS: [Option<WorkAccess>; 4];
-}
-
-#[tokio::test]
-#[ignore = "child of the isolated Gateway tests"]
-async fn gateway_process() {
-    if std::env::var("FIXTURE_MODEL_KEY").as_deref() != Ok("local-test") {
-        return;
+fn creation(ctx: Value, restricted: bool) -> Json<Value> {
+    let mut action = json!({"kind":"create","text":ctx["input"]});
+    if restricted {
+        action["access"] = json!("materials_only");
     }
-    let actions = [None, Some(WorkAccess::MaterialsOnly), None, None];
-    CREATIONS
-        .scope(
-            actions,
-            crate::gateway_cmd::run(baybo_cli::cli::GatewayCmd::Start),
-        )
-        .await
-        .unwrap();
-}
-
-pub(super) fn seed(bound: &BoundOwnerWork) {
-    let Ok(actions) = CREATIONS.try_with(|actions| *actions) else {
-        return;
-    };
-    let intake = bound.api.intake.clone();
-    let control = bound.scheduler.control();
-    tokio::spawn(async move {
-        for access in actions {
-            let input = loop {
-                if let Some(input) = intake
-                    .pending_inputs(Default::default(), 1)
-                    .await
-                    .unwrap()
-                    .pop()
-                {
-                    break input;
-                }
-                sleep(Duration::from_millis(10)).await;
-            };
-            let action = WorkAction::Create {
-                work_id: WorkId::new(),
-                access,
-            };
-            intake.assign_input(input, vec![action]).await.unwrap();
-            control.wake();
-        }
-    });
+    completion(json!({"kind":"assign","actions":[action]}))
 }
 
 impl Gateway {
-    async fn start(root: &Path) -> Self {
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command.args(["--exact", CHILD, "--ignored", "--nocapture"]);
-        Self::spawn(root, command).await
-    }
-
     async fn create(&self, input: &Value) -> Value {
         let receipt = self.request(INPUTS, Some(input)).await;
         assert_eq!(receipt["work_ids"], json!([]));
@@ -103,6 +49,9 @@ async fn gateway_recovers_a_committed_turn_and_an_unacknowledged_reply_exactly_o
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |Json(request): Json<Value>| async move {
+            if let Some(ctx) = route(&request) {
+                return creation(ctx, false);
+            }
             count.fetch_add(1, Ordering::SeqCst);
             assert!(request["messages"].to_string().contains("review the plan"));
             Json(json!({
@@ -269,6 +218,10 @@ async fn disconnected_mcp_holds_only_the_call_that_needs_it() {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |Json(request): Json<Value>| async move {
+            if let Some(ctx) = route(&request) {
+                let restricted = ctx["input"] == "summarize these materials without tools";
+                return creation(ctx, restricted);
+            }
             let messages = request["messages"].to_string();
             let mut message =
                 json!({"role":"assistant","content":r#"{"outcome":"Ready","body":"finished"}"#});
@@ -314,7 +267,13 @@ async fn disconnected_mcp_holds_only_the_call_that_needs_it() {
         .unwrap()
     };
     for restricted in [true, false] {
-        let receipt = gateway.create(&submit("summarize these materials")).await;
+        let receipt = gateway
+            .create(&submit(if restricted {
+                "summarize these materials without tools"
+            } else {
+                "summarize these materials"
+            }))
+            .await;
         let id = receipt["work_ids"][0].as_str().unwrap();
         wait_for(|| done(id)).await;
         let status = gateway

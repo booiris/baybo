@@ -2314,6 +2314,7 @@ export interface components {
         /** @description Stable source of one SuperAgentSession ordinal. Echoes match a receipt by platform_msg_id. */
         ChatSuperAgentSessionLink: {
             question_id?: string | null;
+            receipt_id?: string | null;
             source_event_id: string;
             work_id?: string | null;
         };
@@ -4103,7 +4104,7 @@ export interface components {
          * @description Wire mirror of [`baybo_turn::TurnInputKind`] — what payload fed the turn.
          * @enum {string}
          */
-        TurnInputKind: "user_chat" | "cron" | "cron_notification" | "compact" | "spawned" | "subagent_notification" | "issue_run" | "super_agent_run" | "resume" | "ask_settlement";
+        TurnInputKind: "user_chat" | "cron" | "cron_notification" | "compact" | "spawned" | "subagent_notification" | "issue_run" | "super_agent_route" | "super_agent_run" | "resume" | "ask_settlement";
         /**
          * @description Wire mirror of a turn's origin (the owning session's root trigger,
          *     [`baybo_model::TriggerKind`]).

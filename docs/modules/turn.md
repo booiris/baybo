@@ -60,7 +60,7 @@ These are two different things, and the docs use the two names deliberately:
 - A **Turn** is an execution with a row in `turns`, a state machine and a
   trace subtree. This includes `/compact` and cron-result delivery.
   The [SuperAgentSession Actor](agent.md#superagentsession-actor) appends
-  committed inputs and Work notifications directly to its transcript.
+  committed inputs, decision replies and Work notifications directly to its transcript.
 - A **chat turn** is the subset that drives the `TurnState` projection and
   determines which replies `/stop` can interrupt. Full turns and lightweight
   queries both use `TurnInputKind::is_chat_turn()` for that decision.
@@ -77,6 +77,7 @@ Chat classification, transcript writes and push eligibility are independent.
 | `CronNotification`     | no                         | yes                                 | yes         |
 | `Compact`              | no                         | no                                  | no          |
 | `AskSettlement`        | yes                        | no                                  | no          |
+| `SuperAgentRoute`      | yes                        | no                                  | no          |
 | `SuperAgentRun`        | yes                        | private validated answer or question | no          |
 | `IssueRun`             | yes                        | yes                                 | no (issue runs report on their card) |
 
@@ -129,7 +130,7 @@ A turn is described along two independent axes, each with one source of truth â€
 ```rust
 // input kind â€” what payload fed the turn; a projection of TurnInput.
 // The wire tag of TurnInput lives in `turns.kind`.
-pub enum TurnInputKind { UserChat, Cron, CronNotification, Compact, Spawned, SubagentNotification, IssueRun, SuperAgentRun, Resume, AskSettlement }
+pub enum TurnInputKind { UserChat, Cron, CronNotification, Compact, Spawned, SubagentNotification, IssueRun, SuperAgentRoute, SuperAgentRun, Resume, AskSettlement }
 ```
 
 - **Input kind** comes from `Turn::input_kind()`. The payload variants
@@ -151,6 +152,7 @@ Three predicates live on `TurnInputKind`, each the one home for its question:
 | `Resume`               | yes            | yes           | yes              |
 | `AskSettlement`        | yes            | yes           | no               |
 | `SubagentNotification` | yes            | yes           | no               |
+| `SuperAgentRoute`      | yes            | no            | no               |
 | `SuperAgentRun`        | yes            | no            | no               |
 | `IssueRun`             | yes            | yes           | no               |
 | `Compact`              | no             | yes           | no               |
@@ -208,12 +210,21 @@ Agent code uses the [scope helpers](agent.md#turn-execution-and-redelivery).
 Once inserted, even a pending row blocks a second execution. Recovery
 settles orphan rows and never hands their IDs to a new owner.
 
+The [owner dispatcher](super-agent.md#foreground-routing) creates a
+`super_agent_route` Turn with origin `SuperAgentSession` and no parent.
+`SuperAgentRouteInput` identifies the accepted event, its position, user
+ordinal, attempt number and digest of the bounded snapshot including local
+candidate bindings. The structured terminal output repeats this input and
+stores the validated plan. The decision can recover this output before
+another call. Trace queries omit the private plan. Receipt, echo and
+assistant delivery use no extra Turns.
+
 The [native Worker](agent.md#native-worker) uses
 `SuperAgentRunInput`, also exported as `baybo_super_agent::ExecutionRequest`.
 Its `turn_spec()` pairs the frozen claim with `SuperAgentWork` and no
 parent. Storage uses `super_agent_run` and the existing typed payload
 codec. The stored input requires the complete Agent binding.
-`Turn::with_redacted_agent_grant` omits the Agent binding from the frozen
+`Turn::redacted_for_trace` omits the Agent binding from the frozen
 request so a trace export cannot serve as a dispatch request. Status
 details, spawned child prompts and final results remain available for
 inspection. The scheduler's result operation resolves the deliverable for

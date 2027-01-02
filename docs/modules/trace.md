@@ -246,7 +246,11 @@ as the close time.
 ### SuperAgentSession history
 
 An Actor append creates no Turn, Step or Span. Use the [history references](../sync-protocol.md#read-only-superagentsession)
-to follow a user row to its acceptance or an assistant row to its notification.
+to follow a user row to its acceptance or an assistant row to its decision
+or Work notification. Each `SuperAgentRoute` attempt has a single LLM step
+and records model and token accounting. Its span omits the prompt, owner
+text, reasoning and proposal. The private structured Turn result stays
+out of trace exports.
 Trace replay cannot advance the live SuperAgentSession subscription.
 
 ### Worker traces

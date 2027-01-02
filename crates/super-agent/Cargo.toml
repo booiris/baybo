@@ -7,10 +7,10 @@ edition.workspace = true
 doctest = false
 
 [features]
-test-support = ["dep:baybo-session"]
+test-support = []
 
 [dependencies]
-baybo-session = { workspace = true, optional = true }
+baybo-session = { workspace = true }
 baybo-model = { workspace = true }
 baybo-store = { workspace = true }
 baybo-turn = { workspace = true }

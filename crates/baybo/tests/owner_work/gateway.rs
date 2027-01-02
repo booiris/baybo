@@ -14,6 +14,8 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+// A cold CLI may have to page in the embedded assets while workspace tests link.
+const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const WAIT: Duration = Duration::from_secs(20);
 pub(super) const DISPATCH: &str = "/v1/super-agent/dispatch";
 
@@ -40,7 +42,7 @@ impl Gateway {
             .spawn(&mut command, "owner work test")
             .unwrap();
         let mut lines = BufReader::new(process.take_stdout().unwrap()).lines();
-        let (url, token) = timeout(WAIT, async {
+        let (url, token) = timeout(BOOT_TIMEOUT, async {
             let mut url = None;
             while let Some(line) = lines.next_line().await.unwrap() {
                 if let Some(address) = line.strip_prefix("Web dashboard: ") {
@@ -102,6 +104,20 @@ impl Gateway {
 
     pub(super) async fn shutdown(mut self) {
         assert!(self.process.shutdown(WAIT).await.unwrap().success());
+    }
+
+    pub(super) async fn cancel_work(&self, id: &str) -> Value {
+        self.client
+            .post(format!("{}/v1/super-agent/work/{id}/cancel", self.url))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
     }
 
     pub(super) async fn pause_dispatch(&self, paused: bool) {

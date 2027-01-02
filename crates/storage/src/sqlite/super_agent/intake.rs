@@ -306,6 +306,65 @@ pub(super) fn decide(
     if lookup_for(tx, scope, SuperAgentInputDecided::PRODUCER, key.clone())?.is_some() {
         return Ok(Commit::Stale);
     }
+    if let DecisionOrigin::Route { turn_id, .. } = &decision.origin {
+        let present: bool = tx.query_row(
+            r#"SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2
+                AND kind='super_agent_route' AND origin='super_agent_session'
+                AND CASE WHEN ?3 THEN status_kind IN ('failed','cancelled')
+                         ELSE status_kind='completed' END)"#,
+            params![
+                turn_id.to_string(),
+                input.super_agent_session_id.as_str(),
+                matches!(decision.reply(), Some(HandledAs::Unavailable))
+            ],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(present, "missing terminal routing turn");
+    }
+    if let Some(
+        kind @ (HandledAs::StopPrompt { work_id, version }
+        | HandledAs::Stop {
+            work_id, version, ..
+        }),
+    ) = decision.reply()
+    {
+        let current: bool = tx.query_row(
+            r#"SELECT EXISTS(SELECT 1 FROM work_items WHERE scope=?1 AND grant_owner=?2 AND
+               super_agent_session_id=?3 AND grant_channel=?4 AND work_id=?5 AND version=?6)"#,
+            params![
+                scope.0,
+                input.owner,
+                input.super_agent_session_id.as_str(),
+                ChannelType::OWNER,
+                work_id.to_string(),
+                i64::try_from(version)?
+            ],
+            |row| row.get(0),
+        )?;
+        if !current {
+            return Ok(Commit::Stale);
+        }
+        if let HandledAs::Stop { prompt, .. } = kind {
+            let event = event_by_id(tx, scope, prompt)?
+                .ok_or_else(|| anyhow::anyhow!("missing stop question"))?;
+            let request: SuperAgentInputDecided = decode(&event)?;
+            let visible: bool=tx.query_row(
+                r#"SELECT EXISTS(SELECT 1 FROM session_messages m
+                WHERE m.session_id=?1 AND m.source_event_id=?2 AND m.ordinal<?3
+                  AND m.source=?4 AND m.role='assistant' AND m.compaction_inserted=0
+                  AND NOT EXISTS (SELECT 1 FROM session_messages later
+                    WHERE later.session_id=m.session_id AND later.ordinal>m.ordinal AND later.ordinal<?3
+                      AND later.compaction_inserted=0 AND later.source_event_id IS NOT NULL))"#,
+                params![input.super_agent_session_id.as_str(),prompt.to_string(),decision.ordinal,
+                    baybo_model::MessageSource::SuperAgentReply.as_str()], |row|row.get(0))?;
+            if !visible
+                || !request.matches_source(&event)
+                || request.reply() != Some(HandledAs::StopPrompt { work_id, version })
+            {
+                return Ok(Commit::Stale);
+            }
+        }
+    }
     let creates = writes
         .iter()
         .filter(|write| matches!(write.change, WorkChange::Create(_)))

@@ -639,8 +639,9 @@ accepted slash-prefixed text as literal input across reconnects.
 
 | Field | How to use it |
 | --- | --- |
-| `source_event_id` | Identify the accepted input (its receipt ID) or the Work notification request. |
-| `work_id` | Open the Work for a notification. For echoes, resolve all assigned Work IDs through the intake receipt. |
+| `source_event_id` | Identify the acceptance on a user row, the winning decision on a direct reply, or the Work notification request. |
+| `receipt_id` | On a direct assistant reply, link back to the original user acceptance. The assistant source is distinct. |
+| `work_id` | Open the Work for a notification, stop prompt or stop acknowledgement. For echoes, resolve all assigned Work IDs through the intake receipt. |
 | `question_id` | Identify the original question and check whether it is still open on the Work. |
 
 Send replies through [`POST /v1/super-agent/inputs`](modules/gateway.md#super-agent-owner-api)
@@ -654,6 +655,9 @@ Display the assistant row's sanitized question text. Use the current Work's
 question kind to distinguish material requests, clarification and verification
 of external changes. A receipt confirms acceptance. A user row confirms
 the transcript write. Decisions and assignments have independent progress.
+A `handled` receipt may still await delivery. Merge by the original ordinal
+across rebase and reconnect. Only a newly inserted assistant row signals
+push. A delayed retry may appear after a newer row.
 
 Recover the receipt, assignment, queue state, cancellation, current question,
 progress, verification and artifacts through the authenticated Super Agent

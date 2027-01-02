@@ -373,6 +373,8 @@ pub enum WorkStepKind {
 pub struct ChatSuperAgentSessionLink {
     pub source_event_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question_id: Option<String>,
@@ -1593,12 +1595,17 @@ impl From<SuperAgentSessionMessageLink> for ChatSuperAgentSessionLink {
     fn from(link: SuperAgentSessionMessageLink) -> Self {
         let (work_id, question_id) = match link.origin {
             DeliveryOrigin::SuperAgentInput => (None, None),
+            DeliveryOrigin::SuperAgentReply { work, .. } => (work.map(|id| id.to_string()), None),
             DeliveryOrigin::WorkNotification { work, question } => {
                 (Some(work.to_string()), question.map(|id| id.to_string()))
             }
         };
         Self {
             source_event_id: link.source.to_string(),
+            receipt_id: match link.origin {
+                DeliveryOrigin::SuperAgentReply { receipt, .. } => Some(receipt.to_string()),
+                _ => None,
+            },
             work_id,
             question_id,
         }

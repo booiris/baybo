@@ -88,8 +88,10 @@ pub struct AcceptedInput {
 struct AssignedInput {
     input: SuperAgentInputAccepted,
     assignment: WorkInputAssigned,
+    position: EventPosition,
     row: WorkRow,
     disposition: InputDisposition,
+    excerpt: Option<Excerpt>,
 }
 
 fn matches_assignment(
@@ -118,7 +120,7 @@ fn matches_assignment(
 }
 
 impl Intake {
-    fn view(&self, row: WorkRow) -> WorkView {
+    pub(super) fn view(&self, row: WorkRow) -> WorkView {
         let authorized = self.authorize(&row).is_ok();
         let status = match row.state {
             WorkState::Queued { retry_at } => WorkStatus::Queued { retry_at },
@@ -266,7 +268,9 @@ impl Intake {
             .await?;
         let actions = match &snapshot.decision {
             Some(decision) => {
-                if !super::routing::valid(&decision.disposition) {
+                if !super::routing::valid(&decision.disposition)
+                    || !super::route::valid_origin(decision)
+                {
                     return Err(Error::InvalidRange);
                 }
                 decision.disposition.actions()
@@ -305,7 +309,7 @@ impl Intake {
     }
 
     async fn assigned(&self, work: WorkId, source: EventId) -> Result<Option<AssignedInput>> {
-        let Some((_, input)) = self.accepted_event(source).await? else {
+        let Some((event, input)) = self.accepted_event(source).await? else {
             return Ok(None);
         };
         let snapshot = self.snapshot(&input).await?;
@@ -315,8 +319,14 @@ impl Intake {
         Ok(snapshot
             .assignments
             .into_iter()
-            .find(|(_, row)| row.id == work)
-            .map(|(assignment, row)| AssignedInput {
+            .enumerate()
+            .find(|(_, (_, row))| row.id == work)
+            .map(|(index, (assignment, row))| AssignedInput {
+                position: event.position,
+                excerpt: match decision.origin {
+                    DecisionOrigin::Route { excerpts, .. } => excerpts.get(index).copied(),
+                    DecisionOrigin::Trusted => None,
+                },
                 input,
                 assignment,
                 row,
@@ -330,6 +340,8 @@ impl Intake {
             input,
             assignment,
             row,
+            excerpt,
+            position,
             ..
         }) = self.assigned(work, source).await?
         else {
@@ -344,7 +356,7 @@ impl Intake {
         {
             return Ok(None);
         }
-        self.text(&row, &input).await
+        self.text(&row, &input, excerpt, position).await
     }
 
     pub async fn read_verification(
@@ -356,6 +368,8 @@ impl Intake {
             input,
             assignment,
             row,
+            excerpt: None,
+            position,
             disposition:
                 InputDisposition::Assigned {
                     actions,
@@ -386,12 +400,59 @@ impl Intake {
             EffectEvidence::ConfirmedNotApplied => "Owner confirmed the effect did not occur.",
         };
         Ok(self
-            .text(&row, &input)
+            .text(&row, &input, None, position)
             .await?
             .map(|text| format!("{label} {text}")))
     }
 
-    async fn text(&self, row: &WorkRow, input: &SuperAgentInputAccepted) -> Result<Option<String>> {
+    pub(super) async fn route_goal(&self, row: &WorkRow) -> Result<String> {
+        let assigned = self
+            .assigned(row.id, row.spec.goal)
+            .await?
+            .ok_or(Error::InvalidRange)?;
+        let text = self.material(assigned.input).await?.text;
+        self.excerpt(&text, assigned.excerpt, assigned.position)
+            .await
+    }
+
+    pub(super) async fn excerpt(
+        &self,
+        text: &str,
+        excerpt: Option<Excerpt>,
+        position: EventPosition,
+    ) -> Result<String> {
+        let Some(range) = excerpt else {
+            return Ok(text.to_owned());
+        };
+        let current = text
+            .get(range.start..range.end)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(Error::InvalidRange)?;
+        let Some(prior) = range.prior else {
+            return Ok(current.to_owned());
+        };
+        let (source, input, routing) = self.routing_state(prior.receipt).await?;
+        if source.position >= position
+            || !matches!(routing, Routing::Decided(d) if d.reply() == Some(HandledAs::Clarification))
+        {
+            return Err(Error::InvalidRange);
+        }
+        let material = self.material(input).await?;
+        let earlier = material
+            .text
+            .get(prior.start..prior.end)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(Error::InvalidRange)?;
+        Ok(format!("{earlier}\n{current}"))
+    }
+
+    async fn text(
+        &self,
+        row: &WorkRow,
+        input: &SuperAgentInputAccepted,
+        excerpt: Option<Excerpt>,
+        position: EventPosition,
+    ) -> Result<Option<String>> {
         self.authorize(row)?;
         let text = self
             .config
@@ -399,6 +460,10 @@ impl Intake {
             .store
             .read_input(self.scope(), input)
             .await?;
+        let text = match text {
+            Some(text) => Some(self.excerpt(&text, excerpt, position).await?),
+            None => None,
+        };
         self.authorize(row)?;
         Ok(text)
     }

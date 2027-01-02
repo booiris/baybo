@@ -89,7 +89,8 @@ Worker sessions have neither form of access. The board and Cron use
 The [SuperAgentSession Actor](agent.md#superagentsession-actor) uses
 `append_super_agent_session_message` with committed event evidence.
 Tail and difference reads pair typed messages with their original receipt,
-Work and question references by ordinal before rendering. A missing or
+decision, Work and question references by ordinal before rendering. An
+assistant decision reply has its own source event and links to the acceptance. A missing or
 mismatched reference fails the page. Ordinary replies have no reference.
 Reaping an idle Actor leaves the binding, message ordinals and delivery
 checkpoint in SQLite.
@@ -139,7 +140,8 @@ Its mailbox serializes user input, cron triggers, subagent work, background
 completions, control messages and SuperAgentSession events. The
 [shared actor loop](agent.md#superagentsession-actor) checks each message
 before batching Chat input. SuperAgentSession handles accepted owner inputs,
-Work notifications and actor shutdown. SQLite assigns ordinals in the insert and enforces one
+route admission, decision replies, Work notifications and actor shutdown.
+SQLite assigns ordinals in the insert and enforces one
 row per durable source key. It rechecks the binding and Work version inside
 the [SuperAgentSession write transaction](storage.md#superagentsession-delivery-evidence), since
 other domains can change while the Actor is awaiting storage.

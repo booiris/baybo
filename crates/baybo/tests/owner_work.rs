@@ -1,6 +1,10 @@
-//! The actual CLI, with the model offline and no dispatcher for owner messages.
+//! The production CLI with isolated offline and scripted providers.
+#[path = "owner_work/dispatch_tests.rs"]
+mod dispatch_tests;
 #[path = "owner_work/gateway.rs"]
 mod gateway;
+#[path = "owner_work/routes.rs"]
+mod routes;
 
 use std::path::Path;
 
@@ -59,9 +63,15 @@ async fn offline_gateway_recovers_inputs_before_echo_after_append_and_after_ack(
             "SELECT count(*) FROM event_checkpoints WHERE consumer='super-agent-session'",
         )
     };
-    let assert_idle = || {
+    let assert_no_decision = || {
         assert_eq!(count(&db, "SELECT count(*) FROM work_items"), 0);
-        assert_eq!(count(&db, "SELECT count(*) FROM turns"), 0);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM turns WHERE kind != 'super_agent_route'"
+            ),
+            0
+        );
         assert_eq!(
             count(
                 &db,
@@ -112,17 +122,21 @@ async fn offline_gateway_recovers_inputs_before_echo_after_append_and_after_ack(
         gateway.pending(receipt).await;
     }
     gateway.shutdown().await;
-    assert_idle();
+    assert_no_decision();
     assert_eq!(echoes(), 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM turns"), 0);
     assert_eq!(count(&db, "SELECT count(*) FROM event_log"), 2);
+    // Isolate echo recovery from the offline model exhausting its retry budget across boots.
     db.execute_batch(
         r#"DROP TRIGGER hold_echo;
+           CREATE TRIGGER hold_decision BEFORE INSERT ON event_log
+           WHEN NEW.kind='SuperAgentInputDecided' BEGIN SELECT RAISE(ABORT,'hold decision'); END;
            CREATE TRIGGER hold_ack BEFORE INSERT ON event_checkpoints
            WHEN NEW.consumer='super-agent-session' BEGIN SELECT RAISE(ABORT,'lost ack'); END;"#,
     )
     .unwrap();
     let gateway = Gateway::start(root).await;
-    wait_for(|| echoes() == 1).await;
+    wait_for(|| echoes() == 2).await;
     let retry = json!({"client_event_id":key, "content":first["content"]});
     assert_eq!(gateway.request(INPUTS, Some(&retry)).await, one);
     let first_row = gateway.request(&sync, None).await["rows"][0].clone();
@@ -133,7 +147,7 @@ async fn offline_gateway_recovers_inputs_before_echo_after_append_and_after_ack(
     );
     gateway.pending(&one).await;
     gateway.shutdown().await;
-    assert_idle();
+    assert_no_decision();
     assert_eq!(acknowledged(), 0);
     db.execute_batch("DROP TRIGGER hold_ack").unwrap();
 
@@ -165,5 +179,5 @@ async fn offline_gateway_recovers_inputs_before_echo_after_append_and_after_ack(
     );
     gateway.shutdown().await;
     assert_eq!(echoes(), 2);
-    assert_idle();
+    assert_no_decision();
 }

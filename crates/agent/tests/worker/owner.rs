@@ -219,6 +219,7 @@ async fn inbox_recovers_committed_owner_input_after_restart_and_grant_expiry() {
             manager: db.manager.clone(),
             current_grant: Arc::new(|_| panic!("owner input needs no Worker grant")),
             read_result: Arc::new(|_, _| panic!("no result")),
+            read_reply: Arc::new(|_| panic!("no route")),
             supervisor: supervisor.clone(),
             spawn,
             channel: Arc::new(Channel::new(

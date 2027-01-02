@@ -569,8 +569,8 @@ A failed transcript load stops the Actor before its first dispatch. The
 inbox receives no confirmation and retries the same event on a fresh Actor.
 Worker execution propagates the same error before appending its brief.
 `AgentMessage::allowed_for` checks the session trigger before input
-coalescing. The mailbox accepts `AgentMessage::SuperAgentSession` and
-`ActorStop` for this session. Ordinary Chat input cannot bypass intake.
+coalescing. The mailbox accepts `AgentMessage::SuperAgentSession`,
+`SuperAgentRoute` and `ActorStop` for this session. Ordinary Chat input cannot bypass intake.
 
 `dispatch_one` passes each [session event](../../crates/agent/src/actor/super_agent_session.rs)
 to the Actor. It verifies the owner and destination, looks up the source
@@ -580,20 +580,22 @@ before the first message. Hidden prompt rows never trigger activity hints or pus
 The runtime supplies a `SuperAgentSessionInputReader` to the inbox. The
 Actor verifies that the returned receipt matches the accepted event,
 including the client key, destination, owner and event ID. Owner text uses the
-`super_agent_input` source and remains literal. Work notices use
-`work_notification`. Neither append opens a Turn. SessionManager owns binding, intake reads user material, and
+`super_agent_input` source and remains literal. Direct answers use
+`super_agent_reply` and Work notices use `work_notification`. Appending opens no Turn. SessionManager owns binding, intake reads user material, and
 the Super Agent domain resolves notification eligibility and question text.
 The Actor holds an owner-scoped result reader bound to the running
 scheduler and uses its existing AgentLoop security gateway.
 
-This conversation can use the normal AgentLoop and context compaction.
-Gateway and the Actor reject direct Chat input. Once the inbox has recorded
-an accepted input, an internal caller can run a normal `UserChat` turn on
-that transcript without appending the input again. The inbox itself starts
-no Turn and expands no slash skills. [09B](../todo/work.md#implementation-plan)
-will route owner messages on this Actor after the user row is durable.
-[Decision progress](super-agent.md#recovering-and-deciding-an-input) is
-keyed by receipt independently of the inbox checkpoint.
+Gateway and the Actor reject direct Chat input. The
+[foreground dispatcher](super-agent.md#foreground-routing) submits a bounded
+snapshot only after the owner row commits. The Actor verifies the owner
+and builds an [AgentLoop call](../../crates/agent/src/runtime/agent_loop/route.rs)
+with its selected model, reasoning effort, security gateway, cost attribution,
+recorder, lifecycle and child cancellation token. The dispatcher owns the
+future. The mailbox remains available during the 12-second model budget.
+One attempt has one billed call, no tools, no approvals and no transcript
+write. Shutdown cancels the call and drains the Turn. Decisions and
+delivery progress recover independently.
 
 Each new inbox message triggers an owner-channel activity hint. Only new assistant
 rows publish their ordinal to the [push task](gateway.md#read-only-superagentsession).

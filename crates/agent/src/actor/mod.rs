@@ -72,6 +72,7 @@ pub struct BuiltinFireContext {
 #[derive(Debug)]
 pub enum AgentMessage {
     SuperAgentSession(Box<super_agent_session::SuperAgentSessionEvent>),
+    SuperAgentRoute(Box<super_agent_session::RouteEvent>),
     /// A user sent a message.
     UserInput(Box<IncomingMessage>),
     /// A client-batched group of user messages for this session, delivered as
@@ -182,7 +183,9 @@ impl AgentMessage {
     fn allowed_for(&self, trigger: &baybo_model::TriggerSource) -> bool {
         match self {
             Self::ActorStop => true,
-            Self::SuperAgentSession(_) => trigger.is_super_agent_session(),
+            Self::SuperAgentSession(_) | Self::SuperAgentRoute(_) => {
+                trigger.is_super_agent_session()
+            }
             _ => !trigger.is_super_agent_session(),
         }
     }
@@ -207,6 +210,7 @@ impl mailbox::Prioritized for AgentMessage {
         use mailbox::MessagePriority;
         match self {
             AgentMessage::SuperAgentSession(_)
+            | AgentMessage::SuperAgentRoute(_)
             | AgentMessage::UserInput(_)
             | AgentMessage::UserInputBatch(_)
             | AgentMessage::CronTrigger { .. }
@@ -548,6 +552,7 @@ impl AgentActor {
     async fn dispatch_one(&mut self, msg: AgentMessage) {
         let session_id = self.durable.session.id.clone();
         match msg {
+            AgentMessage::SuperAgentRoute(event) => self.handle_route(*event),
             AgentMessage::SuperAgentSession(request) => {
                 self.handle_super_agent_session_event(*request).await;
             }

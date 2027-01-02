@@ -307,6 +307,7 @@ pub(super) fn rehydrate_message(
         MessageSource::User => ChatMessage::user(content),
         MessageSource::UserInterjection => ChatMessage::user_interjection(content),
         MessageSource::SuperAgentInput => ChatMessage::super_agent_input(content),
+        MessageSource::SuperAgentReply => ChatMessage::super_agent_reply(content),
         MessageSource::WorkNotification => ChatMessage::work_notification(content),
         MessageSource::Cron => ChatMessage::cron_fire(content),
         MessageSource::IssueBrief => ChatMessage::issue_brief(content),

@@ -90,6 +90,7 @@ impl Runtime {
             sessions: db.sessions.clone(),
             manager: db.manager.clone(),
             current_grant,
+            read_reply: Arc::new(|_| panic!("no route")),
             read_result: Arc::new(move |owner, id| {
                 assert_eq!(owner, OWNER);
                 let results = results.clone();
@@ -671,16 +672,15 @@ async fn missing_policy_is_retryable_and_never_accepted_as_revocation() {
     .await;
     let req = rt.db.claim().await;
     rt.settle(&req, ready()).await;
+    let notice = rt.replay().await.last().unwrap().clone();
+    let later = rt.accept(OWNER, CLIENT).await;
     let log = rt.replay().await;
     assert!(rt.inbox.process_page(LIMIT).await.is_err());
     assert_eq!(rt.replay().await, log);
-    assert_eq!(
-        rt.reader().pending(1).await.unwrap().events[0],
-        *log.last().unwrap()
-    );
-    assert!(rt.active().await.is_empty());
+    assert_eq!(rt.reader().pending(1).await.unwrap().events[0], notice);
+    assert_eq!(rt.links().await[0].source, later.id);
     rt.process().await;
-    assert_eq!(rt.messages_after_prompt().await.len(), 1);
+    assert_eq!(rt.messages_after_prompt().await.len(), 2);
     rt.supervisor.shutdown_all().await;
 }
 
@@ -794,7 +794,8 @@ async fn unknown_versions_and_corrupt_payloads_block_only_the_session_inbox() {
         assert_eq!(page.events[0].reference, bad);
         assert_eq!(rt.replay().await, log);
         assert_eq!(other.pending(LIMIT).await.unwrap().events, log);
-        assert!(rt.supervisor.is_empty());
+        assert_eq!(rt.links().await.len(), 1);
+        rt.supervisor.shutdown_all().await;
     }
 }
 
@@ -1202,7 +1203,7 @@ async fn uncertain_effects_ask_for_verification_without_reading_a_model_draft() 
 }
 
 #[tokio::test]
-async fn unavailable_result_blocks_without_suppressing() {
+async fn unavailable_result_retries_without_blocking_new_input() {
     let dir = tempdir().unwrap();
     let unavailable = Arc::new(AtomicBool::new(true));
     let fail = unavailable.clone();
@@ -1219,20 +1220,19 @@ async fn unavailable_result_blocks_without_suppressing() {
     .await;
     let req = rt.db.claim().await;
     rt.settle(&req, ready()).await;
+    let notice = rt.replay().await.last().unwrap().clone();
+    let later = rt.accept(OWNER, CLIENT).await;
     let log = rt.replay().await;
     let (_, mut replies) = rt.inbox.subscribe_replies();
     assert!(unavailable.load(Ordering::SeqCst));
     assert!(rt.inbox.process_page(LIMIT).await.is_err());
     assert_eq!(rt.replay().await, log);
-    assert_eq!(
-        rt.reader().pending(1).await.unwrap().events[0],
-        *log.last().unwrap()
-    );
-    assert!(rt.active().await.is_empty());
+    assert_eq!(rt.reader().pending(1).await.unwrap().events[0], notice);
+    assert_eq!(rt.links().await[0].source, later.id);
     assert!(replies.try_recv().is_err());
     rt.process().await;
-    assert_eq!(replies.try_recv().unwrap(), rt.links().await[0].ordinal);
-    assert_eq!(rt.messages_after_prompt().await.len(), 1);
+    assert_eq!(replies.try_recv().unwrap(), rt.links().await[1].ordinal);
+    assert_eq!(rt.messages_after_prompt().await.len(), 2);
     rt.supervisor.shutdown_all().await;
 }
 
@@ -1712,4 +1712,50 @@ async fn project_event_cannot_authorize_an_owner_echo() {
         result.is_err(),
         "an IssueRunSettled event was accepted as a receipt: {result:?}"
     );
+}
+
+#[tokio::test]
+async fn a_pinned_checkpoint_allows_later_pages_and_catches_up_without_a_second_echo() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let rt = Runtime::open(&path).await;
+    rt.db
+        .sessions
+        .get_or_create_super_agent_session(&super_agent_session_id(), OWNER)
+        .await
+        .unwrap();
+    let first = rt.accept(OWNER, CLIENT).await;
+    let conn = Connection::open(&path).unwrap();
+    fail_ack(&conn, first.position);
+    for _ in 0..LIMIT {
+        rt.db.source().await;
+    }
+    let last = rt.accept(OWNER, SECOND_CLIENT).await;
+    let wake = tokio::sync::Notify::new();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let observe = async {
+        while rt.links().await.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            rt.reader().pending(1).await.unwrap().events[0].reference,
+            first
+        );
+        conn.execute_batch("DROP TRIGGER fail_ack").unwrap();
+        wake.notify_one();
+        while rt.reader().pending(1).await.unwrap().checkpoint != last.position {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        shutdown.cancel();
+    };
+    tokio::time::timeout(WAIT * 2, async {
+        tokio::join!(rt.inbox.run(&wake, WAIT, shutdown.clone()), observe)
+    })
+    .await
+    .unwrap();
+    let links = rt.links().await;
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].source, first.id);
+    assert_eq!(links[1].source, last.id);
+    rt.supervisor.shutdown_all().await;
 }

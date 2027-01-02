@@ -6,11 +6,11 @@ use baybo_agent::runtime::scheduler::{RunningScheduler, WorkScheduler};
 use baybo_channels::{Channel, ChannelKind};
 use baybo_model::{AttemptId, ChannelType, TriggerKind, TurnId, event_log::EventPosition};
 use baybo_store::work::{AttemptClaimed, NotificationRequested, work_subject};
-use baybo_super_agent::intake::{Routing, WorkAction, test_support::create_work};
+use baybo_super_agent::intake::{Intake, Routing, WorkAction, test_support::create_work};
 use baybo_tools::{Tool, ToolContext, ToolOutput, test_support::EchoTool};
 use baybo_turn::{SpawnedInput, TurnInput, TurnLifecycle, TurnSpec, TurnStart};
 use serde_json::Value;
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, broadcast, watch};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -1650,4 +1650,271 @@ async fn open_turn_without_a_local_admission_cannot_be_recovered_by_elapsed_time
     );
     assert!(db.stub.captured_requests().is_empty());
     scheduler.shutdown(Instant::now() + WAIT).await;
+}
+
+async fn start_routing(
+    db: &Fixture,
+    intake: &Intake,
+    read: MaterialReader,
+    policy: watch::Receiver<bool>,
+) -> (RunningScheduler, AgentSupervisor, broadcast::Receiver<i64>) {
+    let (config, supervisor, spawn) = db.config_with_tools(read, |_| {});
+    let bound = WorkScheduler::new(config)
+        .with_scan_interval(SCAN)
+        .bind(&CancellationToken::new(), policy);
+    let inbox = bound
+        .subscribe_session(
+            &db.store.events,
+            intake,
+            supervisor.clone(),
+            spawn,
+            Arc::new(Channel::new(
+                ChannelType::owner(),
+                ChannelKind::Subscribed,
+                None,
+            )),
+        )
+        .await
+        .unwrap();
+    let (_, pushes) = inbox.subscribe_replies();
+    (bound.start_owner(inbox, intake.clone()), supervisor, pushes)
+}
+
+async fn create_through_route(intake: &Intake, text: &str) -> WorkId {
+    let a = intake
+        .accept(uuid::Uuid::new_v4(), text.into())
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        loop {
+            if let [id] = intake
+                .receipt(a.receipt_id)
+                .await
+                .unwrap()
+                .receipt
+                .work_ids
+                .as_slice()
+            {
+                break *id;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn unavailable_notice_policy_does_not_block_a_new_route_or_replay_its_push() {
+    use baybo_super_agent::intake::route;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = Fixture::open(&path).await;
+    let intake = db.owner_intake();
+    let (scheduler, supervisor, mut first_pushes) = start_routing(
+        &db,
+        &intake,
+        owner_material_reader(intake.clone()),
+        watch::channel(true).1,
+    )
+    .await;
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.execute_batch(
+        r#"CREATE TRIGGER hold_notice BEFORE INSERT ON session_messages
+        WHEN NEW.source='work_notification' BEGIN SELECT RAISE(ABORT,'hold notice'); END;"#,
+    )
+    .unwrap();
+    db.stub.push_response(reply(
+        json!({"kind":"assign","actions":[{"kind":"create","text":"写周报"}]}),
+    ));
+    db.stub.push_response(reply(ready()));
+    db.stub
+        .push_response(reply(json!({"kind":"reply","text":"收到问候"})));
+    let work = create_through_route(&intake, "写周报").await;
+    db.done(work).await;
+    // Drain the original Actor before lifting the insert barrier. Its prepared
+    // notification could already have passed the live grant check.
+    scheduler.shutdown(Instant::now() + WAIT).await;
+    supervisor.shutdown_all().await;
+    assert!(first_pushes.try_recv().is_err());
+    sql.execute_batch("DROP TRIGGER hold_notice").unwrap();
+    let (ready_policy, policy) = watch::channel(false);
+    let (scheduler, supervisor, mut pushes) =
+        start_routing(&db, &intake, owner_material_reader(intake.clone()), policy).await;
+    let b = intake
+        .accept(uuid::Uuid::new_v4(), "你好".into())
+        .await
+        .unwrap();
+    let pushed = timeout(WAIT, pushes.recv()).await.unwrap().unwrap();
+    let reply_ordinal: i64 = sql
+        .query_row(
+            "SELECT ordinal FROM session_messages WHERE source='super_agent_reply'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pushed, reply_ordinal);
+    assert!(
+        matches!(intake.routing(b.receipt_id).await.unwrap(), Routing::Decided(d)
+        if d.reply() == Some(baybo_super_agent::intake::HandledAs::Reply))
+    );
+    let trace = db
+        .query()
+        .load_turn_trace(&route::turn_id(b.receipt_id, 1))
+        .await
+        .unwrap();
+    assert!(trace.turn.final_result.is_none());
+    assert_eq!(trace.steps.len(), 1);
+    let spans = format!("{:?}", trace.steps[0].spans);
+    for text in ["你好", "收到问候", "写周报", PRIVATE, "private thinking"] {
+        assert!(!spans.contains(text));
+    }
+    ready_policy.send(true).unwrap();
+    let delivered = timeout(WAIT, pushes.recv()).await.unwrap().unwrap();
+    assert!(delivered > reply_ordinal);
+    scheduler.shutdown(Instant::now() + WAIT).await;
+    supervisor.shutdown_all().await;
+    assert!(pushes.try_recv().is_err());
+    assert_eq!(db.stub.captured_requests().len(), 3);
+}
+
+#[tokio::test]
+async fn full_worker_pool_still_routes_status_and_confirmed_stop_for_queued_c() {
+    let dir = tempdir().unwrap();
+    let mut db = Fixture::open(&dir.path().join("db")).await;
+    let intake = db.owner_intake();
+    let read: MaterialReader = Arc::new(|_, _| Box::pin(std::future::pending()));
+    let (scheduler, supervisor, mut pushes) =
+        start_routing(&db, &intake, read, watch::channel(true).1).await;
+    let mut ids = Vec::new();
+    for text in ["写周报", "整理会议纪要", "拟定日程"] {
+        db.stub.push_response(reply(
+            json!({"kind":"assign","actions":[{"kind":"create","text":text}]}),
+        ));
+        let id = create_through_route(&intake, text).await;
+        if ids.len() < 2 {
+            db.wait_for(id, |s| matches!(s, WorkState::Running { .. }))
+                .await;
+        }
+        ids.push(id);
+    }
+    assert!(matches!(
+        db.manager.snapshot(ids[2]).await.unwrap().state,
+        WorkState::Queued { .. }
+    ));
+    for (text, proposal) in [
+        ("进度如何", json!({"kind":"status","targets":[]})),
+        (
+            "停一下日程",
+            json!({"kind":"stop","reference":"日程","target":1}),
+        ),
+        ("确认", json!({"kind":"confirm_stop","target":1})),
+    ] {
+        db.stub.push_response(reply(proposal));
+        intake
+            .accept(uuid::Uuid::new_v4(), text.into())
+            .await
+            .unwrap();
+        timeout(WAIT, pushes.recv()).await.unwrap().unwrap();
+    }
+    assert_eq!(
+        db.manager.snapshot(ids[2]).await.unwrap().state,
+        WorkState::Cancelled
+    );
+    assert!(db.attempt_events(ids[2]).await.0.is_empty());
+    for id in &ids[..2] {
+        assert!(matches!(
+            db.manager.snapshot(*id).await.unwrap().state,
+            WorkState::Running { .. }
+        ));
+        scheduler.control.stop(OWNER, *id, WAIT).await.unwrap();
+    }
+    scheduler.shutdown(Instant::now() + WAIT).await;
+    supervisor.shutdown_all().await;
+    assert_eq!(db.stub.captured_requests().len(), 6);
+}
+
+#[tokio::test]
+async fn authorization_lost_after_decision_withholds_guarded_reply_and_keeps_owner_stop() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = Fixture::open(&path).await;
+    let intake = db.owner_intake();
+    let (scheduler, supervisor, mut pushes) = start_routing(
+        &db,
+        &intake,
+        owner_material_reader(intake.clone()),
+        watch::channel(true).1,
+    )
+    .await;
+    db.stub.push_response(reply(
+        json!({"kind":"assign","actions":[{"kind":"create","text":"写周报"}]}),
+    ));
+    db.stub.push_response(reply(
+        json!({"outcome":"NeedInput","question":"Material","body":"私密的提问"}),
+    ));
+    let id = create_through_route(&intake, "写周报").await;
+    timeout(WAIT, pushes.recv()).await.unwrap().unwrap();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.execute_batch(
+        r#"CREATE TRIGGER hold_reply BEFORE INSERT ON session_messages
+        WHEN NEW.source='super_agent_reply' BEGIN SELECT RAISE(ABORT,'hold'); END;"#,
+    )
+    .unwrap();
+    db.stub
+        .push_response(reply(json!({"kind":"reply","text":"未交付的私密回答"})));
+    let b = intake
+        .accept(uuid::Uuid::new_v4(), "再解释一下".into())
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        while !matches!(
+            intake.routing(b.receipt_id).await.unwrap(),
+            Routing::Decided(_)
+        ) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    scheduler.shutdown(Instant::now() + WAIT).await;
+    supervisor.shutdown_all().await;
+    assert!(pushes.try_recv().is_err());
+    db.policy.write().revision += 1;
+    sql.execute_batch("DROP TRIGGER hold_reply").unwrap();
+    let (scheduler, supervisor, mut pushes) = start_routing(
+        &db,
+        &intake,
+        owner_material_reader(intake.clone()),
+        watch::channel(true).1,
+    )
+    .await;
+    timeout(WAIT, pushes.recv()).await.unwrap().unwrap();
+    let rows = db
+        .sessions
+        .load_active_session_messages(intake.super_agent_session_id())
+        .await
+        .unwrap();
+    let last = format!("{:?}", rows.last().unwrap());
+    assert!(last.contains("权限已变更") && !last.contains("私密"));
+    for (text, proposal) in [
+        ("停周报", json!({"kind":"stop","target":1})),
+        ("确认", json!({"kind":"confirm_stop","target":1})),
+    ] {
+        db.stub.push_response(reply(proposal));
+        intake
+            .accept(uuid::Uuid::new_v4(), text.into())
+            .await
+            .unwrap();
+        timeout(WAIT, pushes.recv()).await.unwrap().unwrap();
+    }
+    assert_eq!(
+        db.manager.snapshot(id).await.unwrap().state,
+        WorkState::Cancelled
+    );
+    for call in &db.stub.captured_requests()[3..] {
+        assert!(!format!("{:?}", call.messages).contains("私密"));
+    }
+    scheduler.shutdown(Instant::now() + WAIT).await;
+    supervisor.shutdown_all().await;
 }

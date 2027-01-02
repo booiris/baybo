@@ -4,14 +4,14 @@
 tracks commitments across Turns. The [SQLite adapter](storage.md#super-agent-work)
 persists each transition. Each owner has one **SuperAgentSession** per
 instance. This is the owner's long-lived main Agent conversation. Its
-current responsibilities are recording accepted inputs, questions, results
-and public failures. Each Work has a separate Worker session for execution.
+Actor records inputs, makes short routing decisions, asks questions and
+delivers answers, results and public failures. Each Work has a separate Worker session for execution.
 
 The [implementation plan](../todo/work.md#implementation-plan) covers
 intake, Work, native execution and ordered delivery.
 [Cron](cron.md#durable-handoff-to-super-agent) can commit a targeted alarm
 to the log. The resident Gateway starts [owner intake](#owner-intake),
-the [scheduler](#gateway-scheduling) and the [session inbox](#superagentsession-inbox)
+the [dispatcher](#foreground-routing), [scheduler](#gateway-scheduling) and [session inbox](#superagentsession-inbox)
 together under its workspace lock. Project issues
 retain their own lifecycle and [Task](task.md) remains a session checklist.
 
@@ -70,7 +70,7 @@ Acceptance and echo require no execution grant, Worker slot, model or Turn.
 ### Recovering and deciding an input
 
 The [routing operations](../../crates/super-agent/src/intake/routing.rs)
-are internal to the service. 09B will drive them after the user row commits.
+are internal to the service. A durable owner echo makes the receipt eligible.
 
 1. `routing(receipt_id)` distinguishes `AwaitingEcho`, `Ready(EchoedInput)`
    and `Decided`. A ready input binds the **acceptance** event ID and log
@@ -85,19 +85,19 @@ are internal to the service. 09B will drive them after the user row commits.
 3. `read_pending(echo)` verifies the reference and reloads scoped material
    while the receipt is ready. A Worker needs a committed assignment to
    read any input. Neither reading nor replay performs a decision.
-4. `handle_input(echo, HandledAs::Reply | HandledAs::Clarification)` records
-   a zero-Work outcome. 09B owns reply generation, durable linkage to a
-   reply and idempotent delivery. No HTTP operation can write a decision.
-5. `assign_input(echo, actions)` commits a nonempty ordered batch with
-   distinct Work IDs. Use stable IDs for `Create`. `Supplement` and `Answer`
-   require the observed Work version. An answer must match the current
-   question ID. Check ownership, workspace, live grants, limits and the
-   action against current state. Only the trusted `confirm_effect` operation
-   accepts conclusive evidence for `VerifyEffects`. Message text and model
-   proposals never count as confirmation.
+4. [`settle_route`](../../crates/super-agent/src/intake/route.rs) reloads
+   the attempt from TurnLifecycle. It checks the session, trigger, parent,
+   receipt, acceptance position, ordinal, attempt and stored context digest.
+   Only a valid completed plan or a bounded failure response can settle.
+5. An assignment batch contains up to eight actions on distinct items.
+   Create IDs derive from the receipt and action index. Supplement requires
+   the observed version. Answer additionally requires the displayed current
+   question ID. The domain checks owner, workspace, live grants, budget and
+   state for the whole batch. Only trusted `confirm_effect` evidence can
+   answer `VerifyEffects`. Tool approval uses its separate protocol.
 
 One transaction checks the original receipt and ordinal, applies conditional
-Work changes, publishes ordered assignments and records the v1
+Work changes, publishes ordered assignments and records the v2
 `SuperAgentInputDecided` fact with cause `receipt_id` and key
 `decide:{receipt_id}`. Reuse the same ordered actions on retry. An identical
 decision returns its receipt even if the Work has advanced. A different
@@ -109,6 +109,59 @@ replanning. Signal the scheduler after a successful assignment.
 snapshot. The API exposes `pending` until a decision commits, `handled` for
 zero Work and `assigned` for ordered Work links. A mismatch fails the read.
 Execution, delivery and live authorization have separate progress.
+
+### Foreground routing
+
+The [Dispatcher](../../crates/agent/src/runtime/scheduler/dispatcher.rs)
+owns one foreground slot per bound owner. It scans at boot, on the Actor's
+echo signal and every five seconds. The inbox has its own wake. Pausing
+Worker dispatch leaves intake, decisions and confirmed stops available.
+No model call runs on an empty scan.
+
+The [main Actor](agent.md#superagentsession-actor) admits one read-only
+`SuperAgentRoute` per attempt. A deterministic Turn ID binds a receipt
+and attempt number. On restart, recover orphan Turns first. Reuse a
+completed plan when the decision transaction failed. Failed or cancelled
+attempts retry after one and two seconds from their durable end times.
+The third failure settles with a retry message. An unavailable database,
+missing material or temporarily unavailable grant can leave a receipt
+pending. Retrying the business commit reuses the same output. A crash
+before Turn completion can require another provider call.
+
+The input is the exact sanitized owner message. The model sees up to 24
+prior transcript rows before this ordinal and up to 64 scoped Work labels,
+unfinished first, with acceptance positions and echo ordinals before this
+message. It sees local target numbers, owner-authored labels, visible state,
+and current authorized ordinary questions. Worker drafts, result bodies and
+effect evidence stay private. A truncated history, missing target or ambiguous
+reference calls for clarification. A missing earlier acceptance or decision
+allows an independent reply or status but blocks a dependent change. The
+model cannot supply IDs, grants, evidence or versions. Multiple possible
+targets require a distinctive quote shared by the message and goal.
+
+- **Reply and clarification** use the sanitized text in the winning Turn.
+  The decision records its digest and any required Work access. Delivery
+  rechecks protected reads. An explicit denial permits only a fixed access
+  notice. A transient failure retains the original obligation.
+- **Progress** renders domain statuses. A version race refreshes the snapshot
+  within the same attempt limit. A refresh may only report progress.
+- **Assignments** reference ordered, disjoint UTF-8 byte ranges in owner
+  material. One follow-up may include a verified quote from the immediately
+  preceding clarified request. The Worker reads its own excerpts through
+  the frozen assignment range. A late answer cannot move to a new question.
+- **Stop** is exclusive. A displayed confirmation prompt binds one Work ID
+  and version. The confirmation must follow it without an intervening
+  visible source. SQLite rechecks that evidence under the writer lock.
+  The new decision is the durable request to call `WorkControl::stop`.
+  A retry addresses that same ID even after permission revocation.
+  `Stopping` keeps its slot until exit. The final acknowledgement distinguishes
+  cancellation from a natural terminal result and promises no rollback.
+
+Invalid, mixed or unsupported proposals yield a clarification. Stale targets
+and denied changes yield a safe response without partial writes. The decision
+event is the unique assistant source for zero-assignment outcomes. Work
+notifications use their own source IDs. A committed assistant ordinal
+survives acknowledgement loss and never triggers another route.
 
 ### Runtime wiring for step 06
 
@@ -137,7 +190,7 @@ the scheduler. `WorkScheduler::bind` creates the private Worker and returns a
 control handle before any claim. `BoundScheduler::subscribe_session` checks
 the owner and scope, subscribes to the event log and validates the session
 through SessionManager. The Gateway registers [reply pushes](gateway.md#read-only-superagentsession)
-before starting the inbox and Worker scheduler. Only then does it install
+before starting the inbox, foreground dispatcher and Worker scheduler. Only then does it install
 `SuperAgentApi` in `GatewayDeps.super_agent`. A binding failure keeps these
 endpoints unavailable and leaves unrelated Gateway services running.
 
@@ -532,10 +585,10 @@ and shared log contracts.
 ## SuperAgentSession inbox
 
 [SuperAgentSessionInbox](../../crates/agent/src/actor/super_agent_session.rs)
-feeds two kinds of committed events to the same [Actor](agent.md#superagentsession-actor).
-An accepted input supplies the user message. A `NotificationRequested` from
-Work settlement supplies a question, result or public failure. The Actor
-writes each directly to the transcript in log order without opening a Turn.
+feeds three kinds of committed events to the same [Actor](agent.md#superagentsession-actor).
+Acceptance supplies the user message. A zero-assignment decision supplies a
+reply. A Work notification supplies a question, result or public failure.
+The Actor appends each directly to the transcript without opening a Turn.
 
 The [runtime binding](#runtime-wiring-for-step-06) supplies
 `accepted_input_reader`, the scheduler's manager and live policy,
@@ -544,10 +597,10 @@ The Gateway subscribes to new assistant ordinals before the initial
 scan so a result recovered at boot can trigger a push.
 
 Each manager clone shares the session consumer's dedicated `Notify`.
-A successful input commit, a settlement that requests delivery or a
+An input or decision commit, a settlement that requests delivery or a
 queued denial signals it. A policy readiness transition also wakes a
 paused inbox. Its independent five-second scan recovers a lost hint.
-`RunningScheduler` owns both tasks. They share a shutdown token and
+`RunningScheduler` owns the inbox, foreground dispatcher and Worker tasks. They share a shutdown token and
 drain before the Gateway stops Actors.
 
 - **Intake (07A)** uses the same opaque `SessionId` for the inbox
@@ -567,17 +620,19 @@ drain before the Gateway stops Actors.
   live policy is unavailable.
 - **Client (08)** uses the [read-only SuperAgentSession sync contract](../sync-protocol.md#read-only-superagentsession).
   Keep Work status and receipt state in their own queries.
-- **Routing (09B)** will run the main session's ordinary AgentLoop using
+- **Routing (09B)** runs the main session's AgentLoop using
   [ready inputs](#recovering-and-deciding-an-input). A crash between append
   and decision leaves that receipt ready. Work notices never start a route.
 
 The subscription uses the manager's scope, consumer `super-agent-session`
-and version 1. It walks `pending(limit)` in log order. Unrelated producers
-and kinds can advance the checkpoint. An unknown version, mismatched subject,
-invalid payload, conflicting destination or failed read blocks this consumer
-at that row. Each acknowledgement compares the previous checkpoint with
-the actual next position, including across scope gaps. A lost comparison
-discards the remaining page and reads again. Replay is read-only.
+and version 1. It walks `pending_after` in log order with a two-second
+budget per event. A failed delivery or acknowledgement pins the contiguous
+checkpoint. A transient scan position allows later pages to proceed. Each
+write deduplicates by source. At the end of the scan or after restart,
+resume from the durable checkpoint and retry the gap. Each acknowledgement
+compares the previous checkpoint with the actual next position, including
+across scope gaps. A lost comparison discards the remaining page. Replay
+is read-only.
 
 [SuperAgentManager::super_agent_session_notice](../../crates/super-agent/src/super_agent_session.rs)
 checks the original notification, Work version, destination, owner, channel
@@ -613,10 +668,8 @@ cover replay and failure at the Actor boundary. The
 [two-slot test](../../crates/agent/tests/worker/scheduler.rs) connects real
 intake, execution, cancellation and session delivery. Run
 `cargo nextest run -p baybo --test owner_work` for the
-[CLI test](../../crates/baybo/tests/owner_work.rs). Four Gateway boots on one
-temporary database cover a failed commit, delayed echo, lost acknowledgement
-and restart after delivery with the model offline. Run
-`cargo nextest run -p baybo --bin baybo -E 'test(dispatch_tests::)'` for
-[execution recovery](../../crates/baybo/src/runtime/work/dispatch_tests.rs).
-Only that isolated test process supplies fixed domain decisions. It checks
-settlement, response ordinals, local model call counts and MCP recovery.
+[CLI tests](../../crates/baybo/tests/owner_work.rs). They start the production
+Gateway on temporary SQLite databases. The [loopback model](../../crates/baybo/tests/owner_work/routes.rs)
+exercises decisions, recovery, exact Worker material, cancellation and
+assistant ordinals. [Execution recovery](../../crates/baybo/tests/owner_work/dispatch_tests.rs)
+uses the same path for settlement, lost acknowledgements and MCP reconnects.

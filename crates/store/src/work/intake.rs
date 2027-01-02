@@ -1,6 +1,6 @@
 //! Owner input facts. The acceptance event ID is also the durable receipt ID.
 use baybo_model::event_log::EventSubject;
-use baybo_model::{AttemptId, ChannelType, EventId, SessionId, WorkId};
+use baybo_model::{AttemptId, ChannelType, EventId, SessionId, TurnId, WorkId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -21,6 +21,18 @@ pub enum EffectEvidence {
 pub enum HandledAs {
     Reply,
     Clarification,
+    Status,
+    Changed,
+    Unavailable,
+    StopPrompt {
+        work_id: WorkId,
+        version: u64,
+    },
+    Stop {
+        work_id: WorkId,
+        version: u64,
+        prompt: EventId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +84,52 @@ impl InputDisposition {
     }
 }
 
+/// Byte ranges in the verified owner material, in assignment order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Excerpt {
+    pub start: usize,
+    pub end: usize,
+    pub prior: Option<ClarifiedExcerpt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClarifiedExcerpt {
+    pub receipt: EventId,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ReplyEvidence {
+    Text {
+        digest: String,
+    },
+    Guarded {
+        digest: String,
+        work: Vec<WorkId>,
+        denied: String,
+    },
+    Stop {
+        cancelled: String,
+        finished: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum DecisionOrigin {
+    Route {
+        turn_id: TurnId,
+        attempt: u8,
+        excerpts: Vec<Excerpt>,
+        reply: Option<ReplyEvidence>,
+    },
+    Trusted,
+}
+
 domain_events! {
     "intake", receipt_subject(receipt_id) {
         SuperAgentInputAccepted(version = 1) {
@@ -82,10 +140,11 @@ domain_events! {
             material_id: Uuid,
             content_digest: String,
         }
-        SuperAgentInputDecided(version = 1) {
+        SuperAgentInputDecided(version = 2) {
             receipt_id: EventId,
             ordinal: i64,
             disposition: InputDisposition,
+            origin: DecisionOrigin,
         }
     }
 }
@@ -122,12 +181,24 @@ impl SuperAgentInputAccepted {
 }
 
 impl SuperAgentInputDecided {
+    pub fn reply(&self) -> Option<HandledAs> {
+        match (&self.disposition, &self.origin) {
+            (InputDisposition::Handled(kind), DecisionOrigin::Route { .. }) => Some(*kind),
+            _ => None,
+        }
+    }
+
+    pub fn matches_source(&self, event: &LoggedEvent) -> bool {
+        event.cause == Some(self.receipt_id) && event.dedup_key == Self::key(self.receipt_id)
+    }
+
     pub fn key(receipt: EventId) -> String {
         format!("decide:{receipt}")
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EchoedInput {
     pub source: baybo_model::event_log::EventRef,
     pub ordinal: i64,

@@ -9,8 +9,8 @@ on demand through the ordinary Agent loop with
 Step 06 starts [scheduling and recovery](../modules/super-agent.md#gateway-scheduling)
 automatically in the resident Gateway. Step 07 supplies owner queries and the
 session inbox. [09A](../modules/super-agent.md#owner-intake) accepts natural
-language messages and recovers pending decisions. 09B adds the Dispatcher
-independently of the Web interface.
+language messages and recovers pending decisions. [09B](../modules/super-agent.md#foreground-routing)
+runs the Dispatcher independently of the Web interface.
 
 This plan covers work that spans turns, the first Super Agent execution contract
 and the order of delivery for one workspace, one long-running Gateway and SQLite.
@@ -195,8 +195,8 @@ events on the same SQLite connection. Send wake-ups only after commit.
    which appends a single user row. No Work, execution grant or Turn is needed.
 2. **Decide and assign.** [Scan ready receipts](../modules/super-agent.md#recovering-and-deciding-an-input)
    by acceptance position independently of the inbox cursor. Require a verified
-   user ordinal and check for a committed decision before inference. 09B will
-   use `SuperAgentRoute` to resolve references or request clarification. Check
+   user ordinal and check for a committed decision before inference. 09B uses
+   `SuperAgentRoute` to resolve references or request clarification. Check
    target ownership, permissions, versions, questions and limits. Commit
    `SuperAgentInputDecided` together with any changes and `WorkInputAssigned`
    facts. Assign stable IDs and preserve action order. Wake the scheduler only
@@ -458,9 +458,9 @@ The Actor appends owner inputs and authorized Work notifications idempotently.
   on both sides of the user append. Recover late echoes and reuse committed
   decisions. Generate the OpenAPI contract and Web client types.
 
-**09B Natural language Dispatcher** depends on 09A and can run before 08.
+**09B Natural language Dispatcher** runs on 09A independently of 08.
 
-- Add a bounded `SuperAgentRoute` on the main Actor for [structured decisions](super-agent.md#routing-rules-and-model-decisions).
+- Run a bounded `SuperAgentRoute` on the main Actor for [structured decisions](super-agent.md#routing-rules-and-model-decisions).
   Support replies, clarification, one or more new items, additions, answers
   to current questions and confirmed targeted stops. Keep authorization,
   approval and external effect verification outside model control.
