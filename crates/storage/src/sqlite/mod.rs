@@ -144,94 +144,6 @@ fn restrict_db_permissions(path: &std::path::Path) {
     }
 }
 
-/// One additive column migration.
-///
-/// Split into parts rather than held as a DDL string because sqlite has no
-/// `ADD COLUMN IF NOT EXISTS`, and the obvious alternative — run the `ALTER`,
-/// swallow errors whose text contains `"duplicate column name"` — makes a
-/// message string load-bearing. That check silently stops matching if sqlite
-/// rewords it, and cannot tell an already-applied migration from a broken one.
-struct AddColumn {
-    table: &'static str,
-    column: &'static str,
-    /// Type and constraints, i.e. everything after the column name.
-    definition: &'static str,
-}
-
-impl AddColumn {
-    /// Every field is a compile-time literal from [`ADD_COLUMNS`], so
-    /// interpolating them into the DDL carries no injection surface — sqlite
-    /// takes no bind parameters in `ALTER TABLE`.
-    fn apply(&self, conn: &rusqlite::Connection) -> anyhow::Result<()> {
-        let Self {
-            table,
-            column,
-            definition,
-        } = *self;
-        if has_column(conn, table, column)? {
-            return Ok(());
-        }
-        conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
-            [],
-        )
-        .map_err(|e| anyhow::anyhow!("migration `{table}.{column}` failed: {e}"))?;
-        Ok(())
-    }
-}
-
-/// `table_xinfo` rather than `table_info`: the latter omits VIRTUAL generated
-/// columns entirely, so `steps.turn_id` — a generated column — would read as
-/// absent and every guard keyed on it would silently take the wrong branch.
-fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> anyhow::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1) WHERE name = ?2)",
-        rusqlite::params![table, column],
-        |row| row.get(0),
-    )
-    .map_err(|e| anyhow::anyhow!("failed to inspect {table}.{column}: {e}"))
-}
-
-// Development builds created an empty work_items before Worker dispatch existed.
-// No default can safely supply authority to an existing experimental Work.
-const ADD_COLUMNS: &[AddColumn] = &[
-    AddColumn {
-        table: "work_items",
-        column: "grant_owner",
-        definition: "TEXT NOT NULL",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "grant_profile",
-        definition: "TEXT NOT NULL",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "grant_channel",
-        definition: "TEXT NOT NULL",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "grant_workspace",
-        definition: "TEXT NOT NULL",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "grant_basis",
-        definition: "TEXT NOT NULL",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "grant_access",
-        definition: "TEXT NOT NULL CHECK (grant_access IN ('Inherit','ReadOnly','MaterialsOnly','Deny'))",
-    },
-    AddColumn {
-        table: "work_items",
-        column: "effect_turn",
-        definition: "TEXT",
-    },
-];
-
 /// Pool of sqlite connections.
 ///
 /// Cheap to clone (the state is one `Arc`) and shared by every store. Callers
@@ -1523,11 +1435,6 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("failed to initialize sqlite schema: {e}"))?;
 
-    // Keep new columns in both the CREATE statement above and this migration
-    // list: fresh databases use the baseline, existing databases use ALTER.
-    for migration in ADD_COLUMNS {
-        migration.apply(conn)?;
-    }
     conn.prepare(&format!(
         "SELECT {} FROM sessions LIMIT 0",
         session::SESSION_COLUMNS
@@ -1535,9 +1442,6 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("invalid session schema, expected split session rows: {e}"))?;
     payload::install_refcount_triggers(conn)?;
 
-    // Views, indexes, and triggers are installed after migrations so future
-    // entries may add columns that these objects reference. `IF NOT EXISTS`
-    // keeps subsequent boots read-only with respect to existing definitions.
     conn.execute_batch(
         "CREATE VIEW IF NOT EXISTS session_messages_read AS
          SELECT sm.session_id,
@@ -2230,80 +2134,6 @@ mod tests {
 
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, DB_FILE_MODE, "reopen must re-tighten, got {mode:o}");
-    }
-
-    /// `init_db` runs on every open, so each migration is attempted many times
-    /// over a database's life. Both halves — add when missing, skip when
-    /// present — have to hold.
-    #[tokio::test]
-    async fn add_column_migration_adds_once_then_becomes_a_noop() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let pool = SqlitePool::open(dir.path().join("m.db"))
-            .await
-            .expect("open");
-
-        let migration = AddColumn {
-            table: "legacy",
-            column: "added_later",
-            definition: "TEXT NOT NULL DEFAULT 'seed'",
-        };
-
-        pool.interact_write("test.migrate", move |conn| {
-            conn.execute("CREATE TABLE legacy (id INTEGER PRIMARY KEY)", [])?;
-            conn.execute("INSERT INTO legacy (id) VALUES (1)", [])?;
-
-            migration.apply(conn).expect("first apply adds the column");
-            migration.apply(conn).expect("second apply is a no-op");
-            migration.apply(conn).expect("and stays one");
-
-            // The pre-existing row picked up the default rather than being lost.
-            let seeded: String =
-                conn.query_row("SELECT added_later FROM legacy WHERE id = 1", [], |r| {
-                    r.get(0)
-                })?;
-            assert_eq!(seeded, "seed");
-
-            // Exactly one column was added, not one per apply.
-            let count: i64 = conn.query_row(
-                "SELECT count(*) FROM pragma_table_info('legacy') WHERE name = 'added_later'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(count, 1, "column added more than once");
-            Ok(())
-        })
-        .await
-        .expect("migration interact");
-    }
-    /// A migration naming a missing table is a programming error in
-    /// [`ADD_COLUMNS`], not a benign already-applied case, and must surface as
-    /// one.
-    #[tokio::test]
-    async fn add_column_migration_surfaces_a_missing_table() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let pool = SqlitePool::open(dir.path().join("m.db"))
-            .await
-            .expect("open");
-
-        let migration = AddColumn {
-            table: "no_such_table",
-            column: "whatever",
-            definition: "TEXT",
-        };
-
-        let err = pool
-            .interact_write("test.migrate", move |conn| {
-                migration
-                    .apply(conn)
-                    .map_err(|e| StorageError::Storage(e.to_string()))?;
-                Ok(())
-            })
-            .await
-            .expect_err("missing table must not be swallowed");
-        assert!(
-            err.to_string().contains("no_such_table"),
-            "error should name the table, got {err}"
-        );
     }
 
     /// Guards against a fallback that also compares the presented token against

@@ -10,7 +10,7 @@ use axum::extract::{
 use axum::http::{StatusCode, request::Parts};
 use baybo_model::WorkId;
 use baybo_super_agent::intake::{Intake, MAX_TEXT_BYTES, WorkStatus};
-use baybo_super_agent::{GrantError, SuperAgentError, WorkSnapshot};
+use baybo_super_agent::{SuperAgentError, WorkSnapshot};
 use futures::future::BoxFuture;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -34,7 +34,6 @@ pub type StopWork = Arc<
 #[derive(Clone)]
 pub struct SuperAgentApi {
     pub intake: Intake,
-    pub wake: Arc<dyn Fn() + Send + Sync>,
     pub stop: StopWork,
     pub dispatch: Arc<dyn Fn(Option<DispatchPause>) -> WorkDispatchStatus + Send + Sync>,
 }
@@ -79,17 +78,10 @@ fn error(err: SuperAgentError) -> Rejection {
     match err {
         SuperAgentError::NotFound => reject(StatusCode::NOT_FOUND, "work or receipt not found"),
         SuperAgentError::InvalidRequest => bad_request(),
-        SuperAgentError::Denied | SuperAgentError::Grant(GrantError::Denied(_)) => {
-            reject(StatusCode::FORBIDDEN, "work access denied")
-        }
         SuperAgentError::InputConflict => reject(
             StatusCode::CONFLICT,
             "client_event_id already used for a different request",
         ),
-        SuperAgentError::BudgetExhausted => reject(StatusCode::CONFLICT, &err.to_string()),
-        SuperAgentError::InvalidInput => {
-            reject(StatusCode::CONFLICT, "work state or question changed")
-        }
         SuperAgentError::Full => reject(
             StatusCode::TOO_MANY_REQUESTS,
             "owner intake capacity exhausted",
@@ -181,12 +173,10 @@ async fn get_super_agent_session(api: SuperAgentApi) -> Json<SuperAgentSessionAd
     post, path="/super-agent/inputs", tag="super-agent",
     request_body = SuperAgentInput,
     responses(
-        (status=202, description="Input durably accepted. Execution may still be queued.", body=InputReceipt),
-        (status=400, description="Invalid input or target", body=ErrorBody),
+        (status=202, description="Owner message durably accepted", body=InputReceipt),
+        (status=400, description="Invalid input or unexpected field", body=ErrorBody),
         (status=401, description="Unauthorized"),
-        (status=403, description="Denied by live or accepted policy", body=ErrorBody),
-        (status=404, description="Unknown target", body=ErrorBody),
-        (status=409, description="Key conflict, outdated target state or insufficient execution budget", body=ErrorBody),
+        (status=409, description="Client event ID reused with different content", body=ErrorBody),
         (status=413, description="Request or text too large", body=ErrorBody),
         (status=429, description="Intake capacity exhausted", body=ErrorBody),
         (status=503, description="Intake unavailable", body=ErrorBody),
@@ -195,17 +185,20 @@ async fn get_super_agent_session(api: SuperAgentApi) -> Json<SuperAgentSessionAd
 async fn accept_input(
     api: SuperAgentApi,
     State(state): State<AdminState>,
-    body: Result<Json<SuperAgentInput>, JsonRejection>,
+    body: Result<Json<InputObject>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<InputReceipt>)> {
     let large = || reject(StatusCode::PAYLOAD_TOO_LARGE, "input too large");
-    let Json(input) = body.map_err(|err| {
+    let Json(InputObject(input)) = body.map_err(|err| {
         if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
             large()
         } else {
             bad_request()
         }
     })?;
-    let (key, intent, content) = input.into_parts()?;
+    let SuperAgentInput {
+        client_event_id,
+        content,
+    } = input;
     if content.len() > MAX_TEXT_BYTES {
         return Err(large());
     }
@@ -222,7 +215,7 @@ async fn accept_input(
     }
     let receipt = api
         .intake
-        .accept(key, intent, text, || (api.wake)())
+        .accept(client_event_id, text)
         .await
         .map_err(error)?;
     Ok((
@@ -235,7 +228,7 @@ async fn accept_input(
     get, path="/super-agent/inputs/{receipt_id}", tag="super-agent",
     params(("receipt_id"=String, Path, description="Acceptance event ID")),
     responses(
-        (status=200, description="Pending or assigned receipt and all associated Work in assignment order", body=InputProgress),
+        (status=200, description="Pending, handled or assigned receipt and all associated Work in assignment order", body=InputProgress),
         (status=400, description="Invalid receipt ID", body=ErrorBody),
         (status=401, description="Unauthorized"),
         (status=404, description="Unknown receipt", body=ErrorBody),
@@ -243,12 +236,12 @@ async fn accept_input(
     )
 )]
 async fn get_input(api: SuperAgentApi, Path(id): Path<String>) -> ApiResult<Json<InputProgress>> {
-    let (receipt, work) = api
+    let progress = api
         .intake
         .receipt(id.parse().map_err(|_| bad_request())?)
         .await
         .map_err(error)?;
-    Ok(Json(InputProgress::new(receipt, work, &api.intake)))
+    Ok(Json(InputProgress::new(progress, &api.intake)))
 }
 
 #[utoipa::path(

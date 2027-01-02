@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use baybo_model::event_log::{EventPosition, EventScope};
 use baybo_model::{AgentProfileId, AttemptId, ChannelType, EventId, WorkId};
+use baybo_session::SessionManager;
 use baybo_storage::Store;
 use baybo_store::event_log::{Event, LoggedEvent};
-use baybo_store::work::intake::{InputCommit, SuperAgentInputAccepted, content_digest};
+use baybo_store::work::intake::SuperAgentInputAccepted;
 use baybo_store::work::{NotificationRequested, WorkInputAssigned};
+use baybo_super_agent::intake::test_support::{create_work, echo};
 use baybo_super_agent::intake::*;
 use baybo_super_agent::*;
 use chrono::Utc;
@@ -17,7 +19,6 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 const OWNER: &str = "owner";
-const NEW: InputIntent = InputIntent::New { access: None };
 const NOTE: &str = "Private note for the first assignment";
 
 struct Fixture {
@@ -25,7 +26,7 @@ struct Fixture {
     manager: SuperAgentManager,
     intake: Intake,
     revision: Arc<AtomicU64>,
-    wakes: Arc<AtomicU64>,
+    sessions: SessionManager,
     grant: Grant,
 }
 
@@ -55,7 +56,7 @@ impl Fixture {
             private_draft: false,
         };
         let revision = Arc::new(AtomicU64::new(1));
-        let wakes = Arc::new(AtomicU64::new(0));
+        let sessions = SessionManager::new(store.session.clone(), store.session_folder.clone());
         let intake = Intake::from_config(IntakeConfig {
             manager: manager.clone(),
             owner: owner.to_owned(),
@@ -81,21 +82,38 @@ impl Fixture {
             manager,
             intake,
             revision,
-            wakes,
+            sessions,
             grant,
         }
     }
 
-    async fn accept(
-        &self,
-        key: Uuid,
-        intent: InputIntent,
-        text: String,
-    ) -> Result<Receipt, SuperAgentError> {
+    async fn echo(&self, receipt: &Receipt) -> EchoedInput {
+        echo(&self.intake, &self.sessions, receipt.receipt_id).await
+    }
+
+    async fn ready(&self, text: &str) -> EchoedInput {
+        let receipt = self
+            .intake
+            .accept(Uuid::new_v4(), text.into())
+            .await
+            .unwrap();
+        self.echo(&receipt).await
+    }
+
+    async fn create(&self) -> Receipt {
         self.intake
-            .accept(key, intent, text, || {
-                self.wakes.fetch_add(1, Ordering::SeqCst);
-            })
+            .assign_input(self.ready(NOTE).await, vec![create_work()])
+            .await
+            .unwrap()
+    }
+
+    async fn supplement(&self, work_id: WorkId) -> Result<Receipt, SuperAgentError> {
+        let version = self.manager.snapshot(work_id).await?.version;
+        self.intake
+            .assign_input(
+                self.ready(NOTE).await,
+                vec![WorkAction::Supplement { work_id, version }],
+            )
             .await
     }
 
@@ -104,12 +122,6 @@ impl Fixture {
         self.intake
             .read_accepted_input(event.reference, &input)
             .await
-    }
-
-    async fn submit(&self, intent: InputIntent) -> Receipt {
-        self.accept(Uuid::new_v4(), intent, NOTE.into())
-            .await
-            .unwrap()
     }
 
     async fn claim(&self, work: WorkId) -> ExecutionRequest {
@@ -138,7 +150,7 @@ impl Fixture {
 async fn restored_policy_does_not_reauthorize_a_denied_receipt_or_pending_notice() {
     let dir = tempdir().unwrap();
     let db = Fixture::open(&dir.path().join("db")).await;
-    let receipt = db.submit(NEW).await;
+    let receipt = db.create().await;
     let id = receipt.work_ids[0];
     let revoked: CurrentGrant = Arc::new(|_| Err(GrantError::Denied(GrantDenial::Revoked)));
     db.manager
@@ -150,7 +162,7 @@ async fn restored_policy_does_not_reauthorize_a_denied_receipt_or_pending_notice
         .receipt(receipt.receipt_id)
         .await
         .unwrap()
-        .1
+        .work
         .remove(0);
     assert!(!view.authorized);
     assert!(!db.intake.work(id).await.unwrap().authorized);
@@ -195,41 +207,48 @@ async fn concurrent_duplicates_share_a_receipt_and_reopen_before_session_append(
     let b = Fixture::open(&path).await;
     let key = Uuid::new_v4();
     let (first, second) = tokio::join!(
-        a.accept(key, NEW, NOTE.into()),
-        b.accept(key, NEW, NOTE.into())
+        a.intake.accept(key, NOTE.into()),
+        b.intake.accept(key, NOTE.into())
     );
     let receipt = first.unwrap();
     assert_eq!(second.unwrap(), receipt);
-    assert_eq!(
-        a.wakes.load(Ordering::SeqCst) + b.wakes.load(Ordering::SeqCst),
-        1
-    );
     let events = a.history().await;
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 1);
     let original = events[0]
         .decode::<SuperAgentInputAccepted>()
         .unwrap()
         .unwrap();
-    let assignment = events[1].decode::<WorkInputAssigned>().unwrap().unwrap();
     assert_eq!(events[0].reference.id, receipt.receipt_id);
-    assert_eq!(assignment.source_event_id, receipt.receipt_id);
-    assert_eq!(assignment.input_seq, 1);
     assert_eq!(original.client_event_id, key.to_string());
     assert_eq!(original.owner, OWNER);
     assert_eq!(
         original.super_agent_session_id,
         *a.intake.super_agent_session_id()
     );
-    assert_eq!(receipt.work_ids, [assignment.work_id]);
-    assert_eq!(events[1].cause, Some(receipt.receipt_id));
+    assert!(receipt.work_ids.is_empty());
+    assert_eq!(
+        a.intake.routing(receipt.receipt_id).await.unwrap(),
+        Routing::AwaitingEcho
+    );
+    assert!(
+        a.intake
+            .pending_inputs(EventPosition::default(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let usage = a.intake.material_usage().await.unwrap();
     assert_eq!(usage.count - usage.unreferenced_count, 1);
     assert_eq!(usage.bytes - usage.unreferenced_bytes, NOTE.len() as u64);
     drop((a, b));
     let cold = Fixture::open(&path).await;
-    assert_eq!(cold.accept(key, NEW, NOTE.into()).await.unwrap(), receipt);
+    assert_eq!(cold.intake.accept(key, NOTE.into()).await.unwrap(), receipt);
     assert_eq!(
-        cold.intake.receipt(receipt.receipt_id).await.unwrap().0,
+        cold.intake
+            .receipt(receipt.receipt_id)
+            .await
+            .unwrap()
+            .receipt,
         receipt
     );
     let approved = cold.read(&events[0]).await.unwrap();
@@ -241,14 +260,7 @@ async fn concurrent_duplicates_share_a_receipt_and_reopen_before_session_append(
         approved.super_agent_session_id,
         original.super_agent_session_id
     );
-    assert!(
-        cold.intake
-            .read_accepted_input(events[1].reference, &original)
-            .await
-            .is_err()
-    );
     assert_eq!(cold.history().await, events);
-    assert_eq!(cold.wakes.load(Ordering::SeqCst), 0);
     assert_eq!(cold.intake.material_usage().await.unwrap(), usage);
 
     let conn = Connection::open(&path).unwrap();
@@ -258,6 +270,25 @@ async fn concurrent_duplicates_share_a_receipt_and_reopen_before_session_append(
     for forbidden in [NOTE, &token, "sha256:", "blob_id", "/v1/blobs/"] {
         assert!(!payload.contains(forbidden));
     }
+    let stored: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({
+            "receipt_id": receipt.receipt_id,
+            "client_event_id": key,
+            "owner": OWNER,
+            "super_agent_session_id": cold.intake.super_agent_session_id(),
+            "material_id": original.material_id,
+            "content_digest": original.content_digest,
+        })
+    );
+    assert_eq!(SuperAgentInputAccepted::VERSION, 1);
+    let input = cold.echo(&receipt).await;
+    let receipt = cold
+        .intake
+        .assign_input(input, vec![create_work()])
+        .await
+        .unwrap();
     let claim = cold.claim(receipt.work_ids[0]).await;
     assert_eq!(claim.goal, receipt.receipt_id);
     assert_eq!(
@@ -284,60 +315,30 @@ async fn concurrent_duplicates_share_a_receipt_and_reopen_before_session_append(
 }
 
 #[tokio::test]
-async fn conflicting_submissions_and_changed_targets_cannot_replace_the_winner() {
+async fn conflicting_submissions_cannot_replace_the_winner() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
     let a = Fixture::open(&path).await;
     let b = Fixture::open(&path).await;
     let key = Uuid::new_v4();
     let (first, second) = tokio::join!(
-        a.accept(key, NEW, "first".into()),
-        b.accept(key, NEW, "second".into())
+        a.intake.accept(key, "first".into()),
+        b.intake.accept(key, "second".into())
     );
     let (receipt, text) = match (first, second) {
         (Ok(winner), Err(SuperAgentError::InputConflict)) => (winner, "first"),
         (Err(SuperAgentError::InputConflict), Ok(winner)) => (winner, "second"),
         other => panic!("unexpected race outcome {other:?}"),
     };
-    let follow = InputIntent::FollowUp {
-        work_id: receipt.work_ids[0],
-    };
-    for changed in [
-        InputIntent::New {
-            access: Some(WorkAccess::ReadOnly),
-        },
-        follow,
-    ] {
-        assert!(matches!(
-            a.accept(key, changed, text.into()).await,
-            Err(SuperAgentError::InputConflict)
-        ));
-    }
-    assert_eq!(a.history().await.len(), 2);
+    assert_eq!(a.history().await.len(), 1);
     assert_eq!(a.read(&a.history().await[0]).await.unwrap().text, text);
+    assert_eq!(a.intake.accept(key, text.into()).await.unwrap(), receipt);
     let key = Uuid::new_v4();
     let (one, two) = tokio::join!(
-        a.accept(key, follow, text.into()),
-        b.accept(key, follow, text.into())
+        a.intake.accept(key, text.into()),
+        b.intake.accept(key, text.into())
     );
     assert_eq!(one.unwrap(), two.unwrap());
-    let other = a.submit(NEW).await;
-    assert!(matches!(
-        a.accept(
-            key,
-            InputIntent::FollowUp {
-                work_id: other.work_ids[0]
-            },
-            text.into()
-        )
-        .await,
-        Err(SuperAgentError::InputConflict)
-    ));
-    assert_eq!(
-        a.intake.work(receipt.work_ids[0]).await.unwrap().input_seq,
-        2
-    );
-    assert_eq!(a.intake.work(other.work_ids[0]).await.unwrap().input_seq, 1);
     let events = a.history().await;
     let inputs: Vec<_> = events
         .iter()
@@ -362,27 +363,26 @@ async fn failed_last_append_rolls_back_everything_and_charges_unreferenced_bytes
     .await;
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(&format!(
-        "CREATE TRIGGER reject_assignment BEFORE INSERT ON event_log WHEN NEW.kind='{}' BEGIN SELECT RAISE(ABORT,'test failure'); END;",
-        WorkInputAssigned::KIND
+        "CREATE TRIGGER reject_acceptance BEFORE INSERT ON event_log WHEN NEW.kind='{}' BEGIN SELECT RAISE(ABORT,'test failure'); END;",
+        SuperAgentInputAccepted::KIND
     )).unwrap();
     let key = Uuid::new_v4();
     assert!(matches!(
-        db.accept(key, NEW, NOTE.into()).await,
+        db.intake.accept(key, NOTE.into()).await,
         Err(SuperAgentError::Storage(_))
     ));
     assert!(db.history().await.is_empty());
     assert!(db.intake.page(None, 10).await.unwrap().items.is_empty());
-    assert_eq!(db.wakes.load(Ordering::SeqCst), 0);
     assert_eq!(
         db.intake.material_usage().await.unwrap().unreferenced_bytes,
         NOTE.len() as u64
     );
-    conn.execute_batch("DROP TRIGGER reject_assignment")
+    conn.execute_batch("DROP TRIGGER reject_acceptance")
         .unwrap();
-    let receipt = db.accept(key, NEW, NOTE.into()).await.unwrap();
-    assert_eq!(db.accept(key, NEW, NOTE.into()).await.unwrap(), receipt);
+    let receipt = db.intake.accept(key, NOTE.into()).await.unwrap();
+    assert_eq!(db.intake.accept(key, NOTE.into()).await.unwrap(), receipt);
     assert!(matches!(
-        db.accept(Uuid::new_v4(), NEW, "X".into()).await,
+        db.intake.accept(Uuid::new_v4(), "X".into()).await,
         Err(SuperAgentError::Full)
     ));
     let usage = db.intake.material_usage().await.unwrap();
@@ -410,7 +410,7 @@ async fn intake_replaces_damaged_shared_bytes_before_issuing_a_receipt() {
         .unwrap();
     std::fs::write(&file, vec![b'!'; NOTE.len()]).unwrap();
 
-    let receipt = db.submit(NEW).await;
+    let receipt = db.create().await;
     drop(db);
     let cold = Fixture::open(&path).await;
     assert_eq!(
@@ -454,21 +454,19 @@ async fn failed_blob_install_leaves_no_receipt_or_work_and_can_be_retried() {
     std::fs::create_dir(&file).unwrap();
     let key = Uuid::new_v4();
     assert!(matches!(
-        db.accept(key, NEW, NOTE.into()).await,
+        db.intake.accept(key, NOTE.into()).await,
         Err(SuperAgentError::Storage(_))
     ));
     assert!(db.history().await.is_empty());
     assert!(db.intake.page(None, 1).await.unwrap().items.is_empty());
-    assert_eq!(db.wakes.load(Ordering::SeqCst), 0);
     assert_eq!(
         db.intake.material_usage().await.unwrap().unreferenced_count,
         1
     );
     std::fs::remove_dir(&file).unwrap();
-    let receipt = db.accept(key, NEW, NOTE.into()).await.unwrap();
-    assert_eq!(db.accept(key, NEW, NOTE.into()).await.unwrap(), receipt);
+    let receipt = db.intake.accept(key, NOTE.into()).await.unwrap();
+    assert_eq!(db.intake.accept(key, NOTE.into()).await.unwrap(), receipt);
     assert_eq!(db.read(&db.history().await[0]).await.unwrap().text, NOTE);
-    assert_eq!(db.wakes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -482,7 +480,7 @@ async fn material_quota_and_usage_isolate_scopes_with_a_shared_prefix() {
     };
     let parent = Fixture::scoped(&path, "用户", limits).await;
     let nested = Fixture::scoped(&path, "用户:b", limits).await;
-    nested.submit(NEW).await;
+    nested.create().await;
     let empty = parent.intake.material_usage().await.unwrap();
     assert_eq!(
         (
@@ -493,13 +491,13 @@ async fn material_quota_and_usage_isolate_scopes_with_a_shared_prefix() {
         ),
         (0, 0, 0, 0)
     );
-    parent.submit(NEW).await;
+    parent.create().await;
     for db in [&parent, &nested] {
         let usage = db.intake.material_usage().await.unwrap();
         assert_eq!((usage.count, usage.bytes), (1, NOTE.len() as u64));
         assert_eq!((usage.unreferenced_count, usage.unreferenced_bytes), (0, 0));
         assert!(matches!(
-            db.accept(Uuid::new_v4(), NEW, NOTE.into()).await,
+            db.intake.accept(Uuid::new_v4(), NOTE.into()).await,
             Err(SuperAgentError::Full)
         ));
         assert_eq!(db.read(&db.history().await[0]).await.unwrap().text, NOTE);
@@ -513,9 +511,14 @@ async fn owner_scope_and_claim_range_protect_identical_materials() {
     let db = Fixture::open(&path).await;
     let foreign = Fixture::scoped(&path, "other", DEFAULT_LIMITS).await;
     let key = Uuid::new_v4();
-    let a = db.accept(key, NEW, NOTE.into()).await.unwrap();
-    let b = db.submit(NEW).await;
-    let other = foreign.accept(key, NEW, NOTE.into()).await.unwrap();
+    let pending = db.intake.accept(key, NOTE.into()).await.unwrap();
+    let a = db
+        .intake
+        .assign_input(db.echo(&pending).await, vec![create_work()])
+        .await
+        .unwrap();
+    let b = db.create().await;
+    let other = foreign.intake.accept(key, NOTE.into()).await.unwrap();
     assert_ne!(a, other);
     assert_ne!(
         db.intake.super_agent_session_id(),
@@ -532,24 +535,26 @@ async fn owner_scope_and_claim_range_protect_identical_materials() {
     ));
     let history = db.history().await;
     assert!(foreign.read(&history[0]).await.is_err());
+    let foreign_echo = foreign.echo(&other).await;
     assert!(matches!(
         foreign
-            .accept(
-                Uuid::new_v4(),
-                InputIntent::FollowUp {
-                    work_id: a.work_ids[0]
-                },
-                NOTE.into()
+            .intake
+            .assign_input(
+                foreign_echo,
+                vec![WorkAction::Supplement {
+                    work_id: a.work_ids[0],
+                    version: 1
+                }]
             )
             .await,
         Err(SuperAgentError::NotFound)
     ));
+    assert!(matches!(
+        db.intake.read_pending(foreign_echo).await,
+        Err(SuperAgentError::NotFound)
+    ));
     let claim = db.claim(a.work_ids[0]).await;
-    let extra = db
-        .submit(InputIntent::FollowUp {
-            work_id: a.work_ids[0],
-        })
-        .await;
+    let extra = db.supplement(a.work_ids[0]).await.unwrap();
     for id in [
         b.receipt_id,
         other.receipt_id,
@@ -578,19 +583,12 @@ async fn owner_scope_and_claim_range_protect_identical_materials() {
     ));
     assert_eq!(db.read(&history[0]).await.unwrap().text, NOTE);
     assert!(matches!(
-        db.accept(
-            Uuid::new_v4(),
-            InputIntent::FollowUp {
-                work_id: a.work_ids[0]
-            },
-            NOTE.into()
-        )
-        .await,
+        db.supplement(a.work_ids[0]).await,
         Err(SuperAgentError::Grant(GrantError::Denied(
             GrantDenial::Revoked
         )))
     ));
-    assert_eq!(db.accept(key, NEW, NOTE.into()).await.unwrap(), a);
+    assert_eq!(db.intake.accept(key, NOTE.into()).await.unwrap(), a);
     assert!(
         db.manager
             .stop(a.work_ids[0], OWNER, Utc::now())
@@ -606,16 +604,20 @@ async fn only_current_attested_answer_crosses_frozen_batch_even_after_restart() 
     let path = dir.path().join("db");
     let db = Fixture::open(&path).await;
     let other = Fixture::open(&path).await;
-    let id = db
-        .submit(InputIntent::New {
-            access: Some(WorkAccess::MaterialsOnly),
-        })
+    let id = WorkId::new();
+    db.intake
+        .assign_input(
+            db.ready(NOTE).await,
+            vec![WorkAction::Create {
+                work_id: id,
+                access: Some(WorkAccess::MaterialsOnly),
+            }],
+        )
         .await
-        .work_ids[0];
+        .unwrap();
     let first = db.claim(id).await;
-    let follow = InputIntent::FollowUp { work_id: id };
     for _ in 0..64 {
-        db.submit(follow).await;
+        db.supplement(id).await.unwrap();
     }
     assert_eq!(db.manager.running_request(id).await.unwrap(), first);
     assert_eq!(
@@ -632,33 +634,57 @@ async fn only_current_attested_answer_crosses_frozen_batch_even_after_restart() 
         Settlement::Applied(Decision::WaitingUser)
     );
     let question = first.attempt.attempt_id;
-    let answer = |question_id, evidence| InputIntent::Answer {
-        work_id: id,
-        question_id,
-        evidence,
-    };
-    let evidence = Some(EffectEvidence::ConfirmedApplied);
+    let version = db.manager.snapshot(id).await.unwrap().version;
+    let input = db.ready("verified in the ledger").await;
+    let evidence = EffectEvidence::ConfirmedApplied;
     for invalid in [
-        follow,
-        answer(AttemptId::new(), evidence),
-        answer(question, None),
+        WorkAction::Supplement {
+            work_id: id,
+            version,
+        },
+        WorkAction::Answer {
+            work_id: id,
+            version,
+            question_id: question,
+        },
     ] {
         assert!(matches!(
-            db.accept(Uuid::new_v4(), invalid, NOTE.into()).await,
+            db.intake.assign_input(input, vec![invalid]).await,
             Err(SuperAgentError::InvalidInput)
         ));
     }
-    let key = Uuid::new_v4();
-    let reply = answer(question, evidence);
+    assert!(matches!(
+        db.intake
+            .confirm_effect(input, id, version, AttemptId::new(), evidence)
+            .await,
+        Err(SuperAgentError::InvalidInput)
+    ));
     let (a, b) = tokio::join!(
-        db.accept(key, reply, "verified in the ledger".into()),
-        other.accept(key, reply, "verified in the ledger".into())
+        db.intake
+            .confirm_effect(input, id, version, question, evidence),
+        other
+            .intake
+            .confirm_effect(input, id, version, question, evidence),
     );
     let receipt = a.unwrap();
     assert_eq!(b.unwrap(), receipt);
     assert!(matches!(
-        db.accept(Uuid::new_v4(), reply, NOTE.into()).await,
-        Err(SuperAgentError::InvalidInput)
+        db.intake
+            .confirm_effect(db.ready(NOTE).await, id, version, question, evidence)
+            .await,
+        Err(SuperAgentError::Conflict)
+    ));
+    assert!(matches!(
+        db.intake
+            .confirm_effect(
+                input,
+                id,
+                version,
+                question,
+                EffectEvidence::ConfirmedNotApplied
+            )
+            .await,
+        Err(SuperAgentError::DecisionConflict)
     ));
     drop((db, other));
     let db = Fixture::open(&path).await;
@@ -729,9 +755,11 @@ async fn capacity_is_atomic_across_pools_and_never_blocks_queries_or_stop() {
     };
     let a = Fixture::scoped(&path, OWNER, limits).await;
     let b = Fixture::scoped(&path, OWNER, limits).await;
+    let first = a.ready(NOTE).await;
+    let second = b.ready(NOTE).await;
     let (one, two) = tokio::join!(
-        a.accept(Uuid::new_v4(), NEW, NOTE.into()),
-        b.accept(Uuid::new_v4(), NEW, NOTE.into())
+        a.intake.assign_input(first, vec![create_work()]),
+        b.intake.assign_input(second, vec![create_work()])
     );
     let id = match (one, two) {
         (Ok(receipt), Err(SuperAgentError::Full)) | (Err(SuperAgentError::Full), Ok(receipt)) => {
@@ -739,12 +767,8 @@ async fn capacity_is_atomic_across_pools_and_never_blocks_queries_or_stop() {
         }
         other => panic!("open work race: {other:?}"),
     };
-    let follow = InputIntent::FollowUp { work_id: id };
-    a.submit(follow).await;
-    assert!(matches!(
-        b.accept(Uuid::new_v4(), follow, NOTE.into()).await,
-        Err(SuperAgentError::Full)
-    ));
+    a.supplement(id).await.unwrap();
+    assert!(matches!(b.supplement(id).await, Err(SuperAgentError::Full)));
     assert_eq!(b.intake.work(id).await.unwrap().input_seq, 2);
     assert!(
         b.manager
@@ -753,7 +777,7 @@ async fn capacity_is_atomic_across_pools_and_never_blocks_queries_or_stop() {
             .unwrap()
             .is_none()
     );
-    let next = a.submit(NEW).await;
+    let next = a.create().await;
     let page = a.intake.page(None, 1).await.unwrap();
     let page2 = b.intake.page(page.next_cursor, 1).await.unwrap();
     assert!(page.next_cursor.is_some() && page2.next_cursor.is_none());
@@ -782,42 +806,16 @@ async fn unassigned_receipt_survives_restart_and_later_links_several_work_items(
     let path = dir.path().join("db");
     let db = Fixture::open(&path).await;
     let key = Uuid::new_v4();
-    let input = SuperAgentInputAccepted {
-        receipt_id: EventId::new(),
-        client_event_id: key.to_string(),
-        owner: OWNER.into(),
-        super_agent_session_id: db.intake.super_agent_session_id().clone(),
-        intent: NEW,
-        material_id: Uuid::new_v4(),
-        content_digest: content_digest(NOTE),
-    };
-    let scope = db.intake.scope();
-    let store = &db.store.work;
-    let no_capacity = IntakeLimits {
-        open_work: 0,
-        ..DEFAULT_LIMITS
-    };
-    assert!(matches!(
-        store
-            .stage_input(scope, &input, NOTE.into(), 0, no_capacity)
-            .await
-            .unwrap(),
-        InputCommit::Saved
-    ));
-    assert!(matches!(
-        store
-            .accept(scope, &input, vec![], no_capacity, Utc::now())
-            .await
-            .unwrap(),
-        InputCommit::Saved
-    ));
+    let accepted = db.intake.accept(key, NOTE.into()).await.unwrap();
     drop(db);
 
     let db = Fixture::open(&path).await;
-    let id = input.receipt_id;
-    let (pending, work) = db.intake.receipt(id).await.unwrap();
-    assert!(pending.work_ids.is_empty() && work.is_empty());
-    assert_eq!(db.accept(key, NEW, NOTE.into()).await.unwrap(), pending);
+    let id = accepted.receipt_id;
+    let progress = db.intake.receipt(id).await.unwrap();
+    assert_eq!(progress.state, InputState::Pending);
+    let pending = progress.receipt;
+    assert!(pending.work_ids.is_empty() && progress.work.is_empty());
+    assert_eq!(db.intake.accept(key, NOTE.into()).await.unwrap(), pending);
     assert!(
         db.manager
             .candidates(Utc::now(), None)
@@ -829,41 +827,49 @@ async fn unassigned_receipt_survives_restart_and_later_links_several_work_items(
     assert_eq!(events.len(), 1);
     let accepted = db.read(&events[0]).await.unwrap();
     assert_eq!(accepted.text, NOTE);
-    assert_eq!(accepted.client_event_id, input.client_event_id);
+    assert_eq!(accepted.client_event_id, key.to_string());
 
     let mut ids = [WorkId::new(), WorkId::new()];
     ids.sort_by(|a, b| b.cmp(a));
+    let actions = ids
+        .map(|work_id| WorkAction::Create {
+            work_id,
+            access: None,
+        })
+        .to_vec();
     for work_id in ids {
         assert!(db.intake.read_input(work_id, id).await.unwrap().is_none());
-        db.manager
-            .create(
-                work_id,
-                WorkSpec {
-                    goal: id,
-                    required: Deliverable::Summary,
-                    grant: db.grant.clone(),
-                    super_agent_session_id: accepted.super_agent_session_id.clone(),
-                    notify: true,
-                    attempt_limit: 2,
-                    calls_per_attempt: NonZeroU32::MIN,
-                    retry_limit: 0,
-                },
-                Utc::now(),
-            )
+    }
+    let echo = db.echo(&pending).await;
+    let assigned = db.intake.assign_input(echo, actions.clone()).await.unwrap();
+    drop(db);
+    let db = Fixture::open(&path).await;
+    assert_eq!(
+        db.intake.assign_input(echo, actions).await.unwrap(),
+        assigned
+    );
+    assert!(
+        db.intake
+            .pending_inputs(EventPosition::default(), 1)
             .await
-            .unwrap();
+            .unwrap()
+            .is_empty()
+    );
+    for work_id in ids {
         db.claim(work_id).await;
         assert_eq!(
             db.intake.read_input(work_id, id).await.unwrap().as_deref(),
             Some(NOTE)
         );
     }
-    let (assigned, work) = db.intake.receipt(id).await.unwrap();
+    let progress = db.intake.receipt(id).await.unwrap();
+    assert_eq!(progress.state, InputState::Assigned);
+    assert_eq!(progress.receipt, assigned);
+    let work = progress.work;
     assert_eq!(assigned.receipt_id, pending.receipt_id);
     assert_eq!(assigned.work_ids, ids);
     assert_eq!(work.iter().map(|w| w.work_id).collect::<Vec<_>>(), ids);
-    assert_eq!(db.accept(key, NEW, NOTE.into()).await.unwrap(), assigned);
-    assert_eq!(db.wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(db.intake.accept(key, NOTE.into()).await.unwrap(), assigned);
     assert_eq!(db.intake.material_usage().await.unwrap().count, 1);
     assert_eq!(
         db.history()
@@ -876,17 +882,23 @@ async fn unassigned_receipt_survives_restart_and_later_links_several_work_items(
 }
 
 #[tokio::test]
-async fn session_reader_requires_the_original_fact_and_targeted_input_cannot_be_reassigned() {
+async fn session_reader_requires_the_original_fact_and_decided_input_cannot_be_reassigned() {
     let dir = tempdir().unwrap();
     let db = Fixture::open(&dir.path().join("db")).await;
-    let a = db.submit(NEW).await.work_ids[0];
-    let b = db.submit(NEW).await.work_ids[0];
-    let follow = db.submit(InputIntent::FollowUp { work_id: a }).await;
+    let a = db.create().await.work_ids[0];
+    let b = db.create().await.work_ids[0];
+    let follow = db.supplement(a).await.unwrap();
     let restricted = db
-        .submit(InputIntent::New {
-            access: Some(WorkAccess::MaterialsOnly),
-        })
-        .await;
+        .intake
+        .assign_input(
+            db.ready(NOTE).await,
+            vec![WorkAction::Create {
+                work_id: WorkId::new(),
+                access: Some(WorkAccess::MaterialsOnly),
+            }],
+        )
+        .await
+        .unwrap();
     for source in [follow.receipt_id, restricted.receipt_id] {
         assert!(matches!(
             db.manager.assign(b, source, Utc::now()).await,
@@ -980,9 +992,10 @@ async fn grant_is_bound_to_the_allocated_id_and_rechecked_before_commit() {
         })
         .unwrap();
         let key = Uuid::new_v4();
-        let result = intake
-            .accept(key, NEW, NOTE.into(), || assert!(!revoke))
-            .await;
+        let accepted = intake.accept(key, NOTE.into()).await.unwrap();
+        let input = db.echo(&accepted).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let result = intake.assign_input(input, vec![create_work()]).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         if revoke {
             assert!(matches!(
@@ -991,15 +1004,15 @@ async fn grant_is_bound_to_the_allocated_id_and_rechecked_before_commit() {
                     GrantDenial::Revoked
                 )))
             ));
-            assert!(db.history().await.is_empty());
-            assert_eq!(intake.material_usage().await.unwrap().unreferenced_count, 1);
+            assert_eq!(
+                db.intake.routing(accepted.receipt_id).await.unwrap(),
+                Routing::Ready(input)
+            );
+            assert_eq!(intake.material_usage().await.unwrap().unreferenced_count, 0);
         } else {
             let receipt = result.unwrap();
             assert_eq!(receipt.work_ids, [*first_id.get().unwrap()]);
-            let same = intake
-                .accept(key, NEW, NOTE.into(), || panic!("duplicate wake"))
-                .await
-                .unwrap();
+            let same = intake.accept(key, NOTE.into()).await.unwrap();
             assert_eq!(same, receipt);
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
@@ -1010,7 +1023,7 @@ async fn grant_is_bound_to_the_allocated_id_and_rechecked_before_commit() {
 async fn session_address_only_depends_on_the_trusted_instance_and_owner_scope() {
     let dir = tempdir().unwrap();
     let db = Fixture::open(&dir.path().join("db")).await;
-    let receipt = db.submit(NEW).await;
+    let receipt = db.create().await;
     let rebind = |manager, workspace| {
         Intake::from_config(IntakeConfig {
             manager,
@@ -1069,7 +1082,7 @@ async fn verification_narrows_only_confirmed_writes_and_survives_reopen_and_foll
         let dir = tempdir().unwrap();
         let path = dir.path().join("db");
         let db = Fixture::open(&path).await;
-        let id = db.submit(NEW).await.work_ids[0];
+        let id = db.create().await.work_ids[0];
         let first = db.claim(id).await;
         db.manager.begin_effect(&first).await.unwrap();
         db.manager
@@ -1082,15 +1095,19 @@ async fn verification_narrows_only_confirmed_writes_and_survives_reopen_and_foll
             )
             .await
             .unwrap();
-        db.submit(InputIntent::Answer {
-            work_id: id,
-            question_id: first.attempt.attempt_id,
-            evidence: Some(evidence),
-        })
-        .await;
+        db.intake
+            .confirm_effect(
+                db.ready(NOTE).await,
+                id,
+                db.manager.snapshot(id).await.unwrap().version,
+                first.attempt.attempt_id,
+                evidence,
+            )
+            .await
+            .unwrap();
         drop(db);
         let cold = Fixture::open(&path).await;
-        cold.submit(InputIntent::FollowUp { work_id: id }).await;
+        cold.supplement(id).await.unwrap();
         let next = cold.claim(id).await;
         assert_eq!(next.grant.agent.access, expected);
         assert_eq!(
@@ -1105,7 +1122,7 @@ async fn cancellation_preserves_an_outstanding_effect_warning_even_after_revocat
     for waiting in [true, false] {
         let dir = tempdir().unwrap();
         let db = Fixture::open(&dir.path().join("db")).await;
-        let id = db.submit(NEW).await.work_ids[0];
+        let id = db.create().await.work_ids[0];
         let first = db.claim(id).await;
         db.manager.begin_effect(&first).await.unwrap();
         if waiting {
@@ -1141,4 +1158,241 @@ async fn cancellation_preserves_an_outstanding_effect_warning_even_after_revocat
             }
         );
     }
+}
+
+#[tokio::test]
+async fn pending_pages_revisit_late_echoes_and_skip_notices_and_durable_decisions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let start = EventPosition::default();
+    let late = db
+        .intake
+        .accept(Uuid::new_v4(), "late".into())
+        .await
+        .unwrap();
+    let reference = db.history().await[0].reference;
+    let forged = EchoedInput {
+        source: reference,
+        ordinal: 0,
+    };
+    assert!(db.intake.read_pending(forged).await.is_err());
+    assert!(
+        db.intake
+            .handle_input(forged, HandledAs::Reply)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.intake
+            .assign_input(forged, vec![create_work()])
+            .await
+            .is_err()
+    );
+    let first = db.ready("first").await;
+    let work = db.create().await.work_ids[0];
+    let request = db.claim(work).await;
+    assert!(
+        db.manager
+            .assign(work, late.receipt_id, Utc::now())
+            .await
+            .is_err()
+    );
+    assert!(
+        db.intake
+            .read_input(work, late.receipt_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db.manager
+        .settle(
+            work,
+            request.attempt,
+            Execution::InvalidReport,
+            &db.grant,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.history()
+            .await
+            .last()
+            .unwrap()
+            .decode::<NotificationRequested>()
+            .unwrap()
+            .is_some()
+    );
+    let second = db.ready("second").await;
+    assert_eq!(db.intake.pending_inputs(start, 1).await.unwrap(), [first]);
+    assert_eq!(
+        db.intake
+            .pending_inputs(first.source.position, 1)
+            .await
+            .unwrap(),
+        [second]
+    );
+    assert!(
+        db.intake
+            .pending_inputs(second.source.position, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for size in [0, MAX_PAGE_SIZE + 1] {
+        assert!(matches!(
+            db.intake.pending_inputs(start, size).await,
+            Err(SuperAgentError::InvalidRequest)
+        ));
+    }
+    let late = db.echo(&late).await;
+    assert!(late.ordinal > second.ordinal);
+    assert!(late.source.position < first.source.position);
+    let before = db.history().await;
+    for _ in 0..2 {
+        assert_eq!(
+            db.intake.pending_inputs(start, 3).await.unwrap(),
+            [late, first, second]
+        );
+        assert_eq!(db.intake.read_pending(late).await.unwrap().text, "late");
+    }
+    assert_eq!(db.history().await, before);
+    assert!(
+        db.intake
+            .read_pending(EchoedInput {
+                ordinal: first.ordinal,
+                ..late
+            })
+            .await
+            .is_err()
+    );
+    let other = Fixture::open(&path).await;
+    let (one, two) = tokio::join!(
+        db.intake.handle_input(first, HandledAs::Reply),
+        other.intake.handle_input(first, HandledAs::Reply),
+    );
+    assert_eq!(one.unwrap(), two.unwrap());
+    db.intake
+        .handle_input(second, HandledAs::Clarification)
+        .await
+        .unwrap();
+    drop((db, other));
+
+    let cold = Fixture::open(&path).await;
+    let before = cold.history().await;
+    for (input, outcome) in [
+        (first, HandledAs::Reply),
+        (second, HandledAs::Clarification),
+    ] {
+        let id = input.source.id;
+        let progress = cold.intake.receipt(id).await.unwrap();
+        assert_eq!(progress.state, InputState::Handled);
+        assert!(progress.work.is_empty() && progress.receipt.work_ids.is_empty());
+        let Routing::Decided(decision) = cold.intake.routing(id).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(decision.disposition, InputDisposition::Handled(outcome));
+        assert_eq!(decision.ordinal, input.ordinal);
+        let facts: Vec<_> = before.iter().filter(|e| e.cause == Some(id)).collect();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(
+            facts[0]
+                .decode::<SuperAgentInputDecided>()
+                .unwrap()
+                .unwrap(),
+            decision
+        );
+        assert!(cold.intake.read_pending(input).await.is_err());
+        cold.intake.handle_input(input, outcome).await.unwrap();
+        let mut wrong_position = input;
+        wrong_position.source.position.0 += 1;
+        assert!(matches!(
+            cold.intake.handle_input(wrong_position, outcome).await,
+            Err(SuperAgentError::InvalidInput)
+        ));
+        assert!(matches!(
+            cold.intake.assign_input(input, vec![create_work()]).await,
+            Err(SuperAgentError::DecisionConflict)
+        ));
+    }
+    assert!(matches!(
+        cold.intake
+            .handle_input(first, HandledAs::Clarification)
+            .await,
+        Err(SuperAgentError::DecisionConflict)
+    ));
+    assert_eq!(cold.intake.pending_inputs(start, 10).await.unwrap(), [late]);
+    assert_eq!(cold.history().await, before);
+}
+
+#[tokio::test]
+async fn decision_and_all_assignments_commit_once_or_roll_back_together() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let other = Fixture::open(&path).await;
+    let id = db.create().await.work_ids[0];
+    let echo = db.ready(NOTE).await;
+    let existing = db.manager.snapshot(id).await.unwrap();
+    let new = create_work();
+    let supplement = WorkAction::Supplement {
+        work_id: id,
+        version: existing.version,
+    };
+    let actions = vec![new, supplement];
+    for invalid in [
+        vec![],
+        vec![new, new],
+        vec![
+            new,
+            WorkAction::Supplement {
+                work_id: id,
+                version: existing.version + 1,
+            },
+        ],
+    ] {
+        assert!(db.intake.assign_input(echo, invalid).await.is_err());
+    }
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER reject_decision BEFORE INSERT ON event_log WHEN NEW.kind='{}' BEGIN SELECT RAISE(ABORT,'decision failed'); END;",
+        SuperAgentInputDecided::KIND
+    )).unwrap();
+    let before = db.history().await;
+    assert!(matches!(
+        db.intake.assign_input(echo, actions.clone()).await,
+        Err(SuperAgentError::Storage(_))
+    ));
+    assert_eq!(db.history().await, before);
+    assert_eq!(db.manager.snapshot(id).await.unwrap(), existing);
+    assert!(db.manager.snapshot(new.work_id()).await.is_err());
+    assert_eq!(
+        db.intake.routing(echo.source.id).await.unwrap(),
+        Routing::Ready(echo)
+    );
+    conn.execute_batch("DROP TRIGGER reject_decision").unwrap();
+    let (a, b) = tokio::join!(
+        db.intake.assign_input(echo, actions.clone()),
+        other.intake.assign_input(echo, actions.clone())
+    );
+    assert_eq!(a.unwrap(), b.unwrap());
+    assert_eq!(db.manager.snapshot(id).await.unwrap().input_seq, 2);
+    let assigned: Vec<_> = db
+        .history()
+        .await
+        .into_iter()
+        .filter(|e| e.cause == Some(echo.source.id))
+        .filter_map(|e| e.decode::<WorkInputAssigned>().unwrap())
+        .map(|fact| (fact.work_id, fact.input_seq))
+        .collect();
+    assert_eq!(assigned, [(new.work_id(), 1), (id, 2)]);
+    assert!(matches!(
+        db.intake.assign_input(echo, vec![supplement, new]).await,
+        Err(SuperAgentError::DecisionConflict)
+    ));
+    assert!(matches!(
+        db.intake.handle_input(echo, HandledAs::Reply).await,
+        Err(SuperAgentError::DecisionConflict)
+    ));
 }

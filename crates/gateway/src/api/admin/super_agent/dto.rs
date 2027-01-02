@@ -1,31 +1,18 @@
 use baybo_super_agent::intake::{
-    ClientEventId, EffectEvidence, InputIntent, Intake, Receipt, WorkStatus, WorkView,
+    ClientEventId, InputState, Intake, Receipt, ReceiptProgress, WorkStatus, WorkView,
 };
 use baybo_super_agent::{Deliverable, Failure, Question, WorkAccess};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
-use super::{ApiResult, bad_request};
-
-#[derive(Deserialize, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum SuperAgentAccess {
     Inherit,
     ReadOnly,
     MaterialsOnly,
     Deny,
-}
-
-impl From<SuperAgentAccess> for WorkAccess {
-    fn from(value: SuperAgentAccess) -> Self {
-        match value {
-            SuperAgentAccess::Inherit => Self::Inherit,
-            SuperAgentAccess::ReadOnly => Self::ReadOnly,
-            SuperAgentAccess::MaterialsOnly => Self::MaterialsOnly,
-            SuperAgentAccess::Deny => Self::Deny,
-        }
-    }
 }
 
 impl From<WorkAccess> for SuperAgentAccess {
@@ -41,97 +28,35 @@ impl From<WorkAccess> for SuperAgentAccess {
 
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WorkRestrictions {
-    access: SuperAgentAccess,
+pub(super) struct SuperAgentInput {
+    #[schema(value_type = Uuid)]
+    pub client_event_id: ClientEventId,
+    pub content: String,
 }
 
-#[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub(super) struct FollowUpTarget {
-    work_id: String,
-}
+// Serde also accepts a positional array for a derived struct. Only named
+// fields belong on this wire, and duplicate keys must reach the struct visitor.
+pub(super) struct InputObject(pub SuperAgentInput);
 
-#[derive(Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum OwnerEvidence {
-    ConfirmedApplied,
-    ConfirmedNotApplied,
-}
+impl<'de> Deserialize<'de> for InputObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = InputObject;
 
-#[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub(super) struct AnswerTarget {
-    work_id: String,
-    question_id: String,
-    /// Required only for verify_effects. Describe the observation in content.
-    evidence: Option<OwnerEvidence>,
-}
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an owner message object")
+            }
 
-#[derive(Deserialize, ToSchema)]
-#[serde(tag = "intent", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum SuperAgentInput {
-    New {
-        #[schema(value_type = Uuid)]
-        client_event_id: ClientEventId,
-        content: String,
-        restrictions: Option<WorkRestrictions>,
-    },
-    FollowUp {
-        #[schema(value_type = Uuid)]
-        client_event_id: ClientEventId,
-        content: String,
-        target: FollowUpTarget,
-    },
-    Answer {
-        #[schema(value_type = Uuid)]
-        client_event_id: ClientEventId,
-        content: String,
-        target: AnswerTarget,
-    },
-}
-
-impl SuperAgentInput {
-    pub(super) fn into_parts(self) -> ApiResult<(ClientEventId, InputIntent, String)> {
-        Ok(match self {
-            Self::New {
-                client_event_id,
-                content,
-                restrictions,
-            } => (
-                client_event_id,
-                InputIntent::New {
-                    access: restrictions.map(|r| r.access.into()),
-                },
-                content,
-            ),
-            Self::FollowUp {
-                client_event_id,
-                content,
-                target,
-            } => (
-                client_event_id,
-                InputIntent::FollowUp {
-                    work_id: target.work_id.parse().map_err(|_| bad_request())?,
-                },
-                content,
-            ),
-            Self::Answer {
-                client_event_id,
-                content,
-                target,
-            } => (
-                client_event_id,
-                InputIntent::Answer {
-                    work_id: target.work_id.parse().map_err(|_| bad_request())?,
-                    question_id: target.question_id.parse().map_err(|_| bad_request())?,
-                    evidence: target.evidence.map(|value| match value {
-                        OwnerEvidence::ConfirmedApplied => EffectEvidence::ConfirmedApplied,
-                        OwnerEvidence::ConfirmedNotApplied => EffectEvidence::ConfirmedNotApplied,
-                    }),
-                },
-                content,
-            ),
-        })
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                SuperAgentInput::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(InputObject)
+            }
+        }
+        deserializer.deserialize_map(Object)
     }
 }
 
@@ -153,7 +78,7 @@ pub(super) struct SuperAgentSessionAddress {
 struct ReceiptDetails {
     receipt_id: String,
     super_agent_session_id: String,
-    /// In assignment order. Empty while a decision is pending.
+    /// In assignment order. Use the progress state to distinguish pending from handled.
     work_ids: Vec<String>,
 }
 
@@ -193,6 +118,7 @@ impl InputReceipt {
 #[serde(rename_all = "snake_case")]
 enum RoutingState {
     Pending,
+    Handled,
     Assigned,
 }
 
@@ -205,12 +131,17 @@ pub(super) struct InputProgress {
 }
 
 impl InputProgress {
-    pub(super) fn new(receipt: Receipt, work: Vec<WorkView>, intake: &Intake) -> Self {
+    pub(super) fn new(progress: ReceiptProgress, intake: &Intake) -> Self {
+        let ReceiptProgress {
+            receipt,
+            state,
+            work,
+        } = progress;
         Self {
-            state: if receipt.work_ids.is_empty() {
-                RoutingState::Pending
-            } else {
-                RoutingState::Assigned
+            state: match state {
+                InputState::Pending => RoutingState::Pending,
+                InputState::Handled => RoutingState::Handled,
+                InputState::Assigned => RoutingState::Assigned,
             },
             details: ReceiptDetails::new(receipt, intake),
             work: work.into_iter().map(Into::into).collect(),

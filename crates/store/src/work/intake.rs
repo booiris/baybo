@@ -4,7 +4,7 @@ use baybo_model::{AttemptId, ChannelType, EventId, SessionId, WorkId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{WorkAccess, WorkRow};
+use super::{WorkAccess, WorkInputAssigned, WorkRow};
 use crate::event_log::{LoggedEvent, domain_events};
 
 fn receipt_subject(receipt_id: &EventId) -> EventSubject {
@@ -18,26 +18,56 @@ pub enum EffectEvidence {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "intent", deny_unknown_fields)]
-pub enum InputIntent {
-    New {
+pub enum HandledAs {
+    Reply,
+    Clarification,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum WorkAction {
+    Create {
+        work_id: WorkId,
         access: Option<WorkAccess>,
     },
-    FollowUp {
+    Supplement {
         work_id: WorkId,
+        version: u64,
     },
     Answer {
         work_id: WorkId,
+        version: u64,
         question_id: AttemptId,
-        evidence: Option<EffectEvidence>,
     },
 }
 
-impl InputIntent {
-    pub fn target(self) -> Option<WorkId> {
+impl WorkAction {
+    pub fn work_id(self) -> WorkId {
         match self {
-            Self::New { .. } => None,
-            Self::FollowUp { work_id } | Self::Answer { work_id, .. } => Some(work_id),
+            Self::Create { work_id, .. }
+            | Self::Supplement { work_id, .. }
+            | Self::Answer { work_id, .. } => work_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum InputDisposition {
+    Handled(HandledAs),
+    Assigned {
+        actions: Vec<WorkAction>,
+        // Only a trusted verification can supply evidence, for one answer.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        verification: Option<EffectEvidence>,
+    },
+}
+
+impl InputDisposition {
+    pub fn actions(&self) -> &[WorkAction] {
+        match self {
+            Self::Handled(_) => &[],
+            Self::Assigned { actions, .. } => actions,
         }
     }
 }
@@ -49,18 +79,18 @@ domain_events! {
             client_event_id: String,
             owner: String,
             super_agent_session_id: SessionId,
-            intent: InputIntent,
             material_id: Uuid,
             content_digest: String,
+        }
+        SuperAgentInputDecided(version = 1) {
+            receipt_id: EventId,
+            ordinal: i64,
+            disposition: InputDisposition,
         }
     }
 }
 
 impl SuperAgentInputAccepted {
-    pub fn matches_target(&self, source: EventId, session: &SessionId, owner: &str) -> bool {
-        self.receipt_id == source && self.matches_recipient(session, owner)
-    }
-
     pub fn matches_recipient(&self, session: &SessionId, owner: &str) -> bool {
         self.super_agent_session_id == *session
             && self.owner == owner
@@ -84,18 +114,29 @@ impl SuperAgentInputAccepted {
                 .is_ok_and(|id| !id.is_nil() && source.dedup_key == Self::key(id))
     }
 
-    pub fn permits_assignment(&self, row: &WorkRow) -> bool {
+    pub fn matches_work(&self, row: &WorkRow) -> bool {
         let agent = &row.spec.grant.agent;
         self.matches_recipient(&row.spec.super_agent_session_id, &agent.owner)
             && agent.channel == ChannelType::owner()
-            && self.intent.target().is_none_or(|id| id == row.id)
-            && match self.intent {
-                InputIntent::New {
-                    access: Some(limit),
-                } => limit.permits(agent.access),
-                _ => true,
-            }
     }
+}
+
+impl SuperAgentInputDecided {
+    pub fn key(receipt: EventId) -> String {
+        format!("decide:{receipt}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EchoedInput {
+    pub source: baybo_model::event_log::EventRef,
+    pub ordinal: i64,
+}
+
+pub struct InputSnapshot {
+    pub ordinal: Option<i64>,
+    pub decision: Option<SuperAgentInputDecided>,
+    pub assignments: Vec<(WorkInputAssigned, WorkRow)>,
 }
 
 #[derive(Clone, Copy)]
@@ -118,7 +159,6 @@ pub struct MaterialUsage {
 pub enum InputCommit {
     Saved,
     Existing(SuperAgentInputAccepted),
-    Stale,
     Full,
 }
 

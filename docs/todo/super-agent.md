@@ -1,8 +1,10 @@
 # Super Agent design proposal
 
-**Status.** [Super Agent work](../modules/super-agent.md) implements state and
-storage with a test executor. The service and user interfaces below remain
-proposals.
+**Status.** The resident Gateway runs [owner intake, scheduling, native
+Workers and the session inbox](../modules/super-agent.md). 09A records
+messages and exposes pending decisions. 09B will interpret them through the
+main Actor and dispatch Work. Neither server step depends on the Web UI.
+Watches and scheduled reporting remain proposals.
 
 **Run Super Agent as a persistent dispatch service in the Gateway.**
 The user interacts with one assistant. It remembers commitments, acts on agreed
@@ -43,11 +45,10 @@ The owner has confirmed the `Asia/Shanghai` time zone.
 | 18:00 | The original deadline arrives. | Suppress the reminder because the run ended. If it were still running, remind once and keep watching. Success would close the watch silently. |
 
 Ordinary Chat remains available for a conversation in one context. Super Agent
-always accepts the next message. It offers **New work**, **Reference work**
-and **Stop** alongside natural language. Above the chronological conversation,
-show only **Needs my decision**, **In progress** and **Waiting for a condition**.
-Each result includes a title, source and reply reference. The owner never needs
-to choose an executor or switch execution sessions.
+uses one natural language composer for every message, including additions,
+answers, status questions and stops. A read-only panel shows commitments
+and links to questions and results. Selection only affects browsing.
+Ambiguous references prompt a clarification in the conversation.
 
 For example, A might report, “Run 3 of Mobile #42 failed. The log shows that
 the test process timed out. It doesn’t identify which test hung. I cancelled
@@ -91,9 +92,8 @@ flowchart TB
     P["Project run change"] --> I
     I -->|External events| G{"Match subscriptions"}
     G -->|Known target| M["SuperAgentManager"]
-    T -->|Explicit action| M
     I -->|Accepted inputs and Work notices in order| H["SuperAgentSession Actor"]
-    H -->|After appending ambiguous owner input| D["Brief Dispatcher decision"]
+    H -->|After a verified owner echo| D["Brief Dispatcher decision"]
     D -->|Structured proposal| M
     M -->|Start or continue| Q["Ordered inputs per item"]
     Q --> A["Worker A"]
@@ -105,10 +105,9 @@ flowchart TB
 ```
 
 - **Intake** authenticates, sanitizes and deduplicates. Return a receipt once
-  SQLite commits, then wake the scheduler. Network, model, approval and Worker
-  waits happen after commit. A scan picks up missed signals when the in-memory
-  channel fills. The Actor appends accepted inputs and authorized notifications
-  directly. Only owner inputs can require a routing decision.
+  SQLite commits and signal the inbox. The Actor appends accepted inputs
+  and authorized notifications directly. Only owner inputs need decisions.
+  Scans recover missed signals. Assignment can then wake the scheduler.
 - **Dispatcher** reads bounded SuperAgentSession context and current work summaries for a
   time-limited structured decision. It can answer short questions, clarify,
   start or continue work and propose subscriptions. It has no shell, general
@@ -129,21 +128,25 @@ flowchart TB
 sequenceDiagram
     participant U as User
     participant I as Intake
+    participant S as Main session
     participant D as Dispatcher
     participant A as Worker A
     participant B as Worker B
     U->>I: Request A
-    I-->>U: Commit and return receipt A
-    I-->>D: Wake
-    D-->>A: Start A
+    I-->>U: Receipt A after commit
+    I-->>S: Echo A once
+    S-->>D: Ready receipt A and ordinal
+    D-->>A: Assign A
     U->>I: Request B
-    I-->>U: Commit and return receipt B
-    I-->>D: Wake
-    D-->>B: Start B
+    I-->>U: Receipt B after commit
+    I-->>S: Echo B once
+    S-->>D: Ready receipt B and ordinal
+    D-->>B: Assign B
     U->>I: Stop A
-    I-->>U: Cancellation recorded
-    I-->>D: Wake cancellation handler
-    D-->>A: Cancel the targeted execution
+    I-->>U: Receipt after commit
+    I-->>S: Echo once
+    S-->>D: Ready receipt and ordinal
+    D-->>A: Cancel after confirming the target
     B-->>D: Submit draft
     D-->>U: Draft from B
     A-->>D: Execution exited
@@ -151,10 +154,9 @@ sequenceDiagram
 ```
 
 “Received” guarantees that the receipt can recover the input. “Queued,”
-“Started” and “Watching” each require separate evidence. Users can submit,
-inspect and cancel even when models are unavailable, all Workers are busy or
-a question has been waiting two days. Substantive answers remain subject to
-model and queue latency.
+“Started” and “Watching” each require separate evidence. Intake, queries
+and targeted cancellation remain available when models are offline or all
+Workers are busy. Conversational decisions may wait for inference.
 
 The Gateway allows up to 42 concurrent Work items per owner. Plan for one
 foreground decision slot. When automatic work is introduced, let it occupy
@@ -186,37 +188,29 @@ help locate context without forwarding it or expanding access.
 
 ### Routing rules and model decisions
 
-1. Verify source, owner binding and visibility. Limit size, sanitize and remove
-   self-generated echoes. Save source time, arrival sequence, references and a
-   payload digest for new events. Record reasons for drops and suppression.
-   Keep sensitive bodies out of logs.
-2. Route stops, queries, answers with IDs and explicit new work deterministically.
-   Queue complete new requests immediately. Replay returns the original result.
-   Reject different content under the same idempotency key.
-3. Route explicit references and subscription matches directly to the item’s
-   queue. Running work consumes additions at a safe boundary, initially the
-   next Turn. A matching condition can wake waiting work. Ordinary context
-   updates leave execution and permissions unchanged. Refer replies spanning
-   multiple items or seeking broader access back to the Dispatcher at most once.
-4. Send unassigned owner text for a short decision. Initially, external events
-   can reach only authorized subscriptions. Skip unmatched events. Batch
-   automatic events on one topic while retaining member IDs. Keep independent
-   owner requests separate. Allow only
-   `Reply | Clarify | Start | Continue | Watch | ProposeStop | Ignore`.
-   `ProposeStop` requires the user to confirm a specific target. Only automatic
-   candidates may be silently ignored. On invalid output, timeout or ambiguity,
-   preserve the request and offer retry or target selection. Never guess what
-   to cancel.
-5. Reread affected work, subscriptions and grant versions before commit.
-   Stops, policy changes and concurrent additions invalidate stale proposals.
-   Decide again from current state. Persist actions by `(event_id, action_index)`
-   for direct replay. A single message can create multiple independent items,
-   each traceable to its source.
+1. Authenticate and sanitize at the Gateway. Keep the first UUID spelling
+   for chat reconciliation and reject changed content for a committed key.
+   Keep sensitive bodies out of the Event Log and diagnostics.
+2. Use [pending receipts](../modules/super-agent.md#recovering-and-deciding-an-input)
+   after the user row is durable. Validate the scoped acceptance, source event
+   and ordinal again before inference. Each owner message is independent.
+   Assistant notifications and delivery retries cannot start a decision.
+3. In 09B, give the main Actor bounded conversation context and current Work
+   summaries. Request a short structured proposal. Answer a question directly,
+   clarify an ambiguous reference, start one or more items, add context,
+   answer a current question or confirm a specific stop. Never infer tool
+   approval, a permission expansion or evidence of external effects.
+4. Recheck affected Work, versions, owner, permission and questions. Commit
+   the ordered actions and decision together. Reuse a committed decision on
+   restart. Stale proposals need a fresh read. Recover response delivery and
+   any outstanding stop separately. Preserve the input through outages.
+5. Future external events may reach authorized subscriptions directly.
+   Unmatched events cannot start new Work. Keep owner requests separate
+   from any batching of automatic events.
 
-For example, “Stop that one for now” offers A and B when both are running.
-Choosing A submits a precise stop directly. “Also write my weekly report”
-can create B even after a discussion about A. Similar titles only suggest
-candidates.
+For example, “Stop that one for now” requires clarification when both A and
+B could be meant. The owner can reply “the weekly report” in the same
+composer. A selection in the Work panel cannot resolve that ambiguity.
 
 ### Proactive follow-up
 
@@ -344,7 +338,7 @@ Business IDs connect Work to SuperAgentSession. Each has its own context and
 uses [Session](../modules/session.md) for single-Actor writes and cold recovery.
 SuperAgentSession is the owner's long-lived main Agent conversation. It
 appends messages directly and keeps their original ordinals through context
-compaction. Use the same Actor and AgentLoop for routing in step 09.
+compaction. Use the same Actor and AgentLoop for routing in step 09B.
 Workers and their children use ordinary context compaction and the Agent's
 [Trace](../modules/trace.md#worker-traces) recording, secret masking and
 replay. An operator can inspect drafts, failed attempts and tool calls
@@ -388,7 +382,7 @@ Use the same model selection, multi-step reasoning, tool execution, recovery,
 skills, memory, MCP, subagents and background Jobs. Keep dispatch and SuperAgentSession
 delivery separate. Avoid maintaining a second tool registry or inference loop.
 
-`Effective scope = Agent scope at acceptance ∩ Work restrictions ∩ current Agent scope`
+`Effective scope = Agent scope at Work creation ∩ Work restrictions ∩ current Agent scope`
 
 An omitted dimension adds no limit. Explicit denial blocks the action.
 [Normal policy](../permission.md), resource ownership, trust, channel rules,
@@ -402,7 +396,7 @@ overrides a Work restriction.
 | Draft a report from three notes | Only those notes and a private draft | Refine the draft without reading other notes, updating shared memory or sending it. |
 
 - **Authority.** Record the principal, policy basis and version, extra limits,
-  expiry and budget at acceptance. Freeze the scope for each attempt. Recheck
+  expiry and budget at Work creation. Freeze the scope for each attempt. Recheck
   before context or material reads, every model and tool call, result writes
   and delivery. Revocation blocks affected actions and requests cancellation.
   A later policy expansion requires explicit owner authorization and a new
@@ -447,10 +441,10 @@ Follow the [intake through delivery protocol](work.md#from-intake-to-delivery).
 The server resolves `super_agent_session_id` from the trusted owner scope.
 The `SuperAgentInputAccepted` event ID doubles as the receipt ID and the
 source of one user message. Return a receipt only after `accept` commits.
-Fail explicitly if the database cannot accept writes. Track routing by receipt
-ID. A crash after the user row commits can leave the decision outstanding.
-Resume the decision after finding the existing row. Reuse a committed decision
-or a durable obligation to handle it later.
+A failed commit returns an error. After the append, the receipt remains
+pending until `SuperAgentInputDecided` records the user ordinal and outcome.
+A new scan can find an earlier late echo. Recovery is independent of the
+session inbox checkpoint. Committed decisions survive reply loss.
 
 **Input before echo.** A receipt may precede the SuperAgentSession message. For text without
 a durable source, use [blob storage](../../crates/storage/src/sqlite/blob.rs)
@@ -461,7 +455,7 @@ an authorized material read. Events and receipts carry credential-free
 references. Concurrent submissions under one key use the first committed
 reference. A failed event commit after a successful material write may leave
 unreferenced data. Track its count and size against quotas. File writes and
-event commits cannot guarantee atomicity across storage media. Step 07 must
+event commits cannot guarantee atomicity across storage media. The inbox must
 recover original input after an immediate restart between receipt and SuperAgentSession append.
 
 **Cross-domain handoff.** Follow the [project execution path](../../crates/agent/src/actor/router/issue.rs)
@@ -522,21 +516,15 @@ their own identity or an arbitrary reply destination.
 | Relative path | Contract |
 | --- | --- |
 | `GET /session` | Resolve the stable `super_agent_session_id` for the authenticated owner. |
-| `POST /inputs` | Accept `{client_event_id, intent, content, target?, restrictions?}`. Support explicit `new / follow_up / answer` and add `auto` with natural language routing. Follow-ups must reference Work and answers must also reference the current question. Return `202 {receipt_id, super_agent_session_id, state, work_ids}` after commit. The list can be empty while routing is pending. |
-| `GET /inputs/{receipt_id}` | Return `pending` or `assigned` with `work_ids` and current Work summaries. Later routing can add clarification or a failure reason. |
+| `POST /inputs` | Require exactly `{client_event_id, content}`. After commit return 202 with `receipt_id`, `super_agent_session_id`, `state: accepted` and `work_ids`. First acceptance has no assignments. |
+| `GET /inputs/{receipt_id}` | Read `pending`, `handled` or `assigned` with ordered `work_ids` and corresponding `work` summaries. Only a committed decision can end pending status. |
 | `GET /work`, `GET /work/{id}` | Provide a paginated overview and details including trigger, state, latest progress, next condition, outstanding question and artifacts. |
 | `POST /work/{id}/cancel` | Stop the specified item idempotently. Return stopped, stopping or the existing terminal outcome. |
 
-For `new`, optional `restrictions` can only narrow access. Resolve and persist
-the effective scope on the server and show it in Work details. A changed
-restriction under the same receipt key conflicts. Follow-ups and answers
-leave authorization unchanged.
-
-Once proactive follow-up is available, explicit `new` can supply a typed watch
-condition with a confirmed target run, optional deadline, time zone and reporting
-preference. Revalidate target and authorization on the server. Return pending
-registration or active status. Users can create and revoke watches even with
-natural language routing disabled.
+Use the [generated owner contract](../modules/gateway.md#super-agent-owner-api)
+for every message. A retry keeps the original key and body. Both a pending
+input and a handled reply can have empty arrays. The server resolves target
+references and checks current authorization before any Work changes.
 
 SuperAgentSession history uses [chat sync](../sync-protocol.md) ordering and recovery.
 Offer owners a read-only subscription. Send all requests through the API above.
@@ -548,14 +536,13 @@ a detected gap. On overload or unavailability, retry with the same request ID.
 
 Evaluate user-visible behavior in three phases. The [implementation plan](work.md#implementation-plan)
 places shared storage, execution and recovery tests in the relevant earlier PRs.
-Explicit actions can ship before natural language routing.
 
-1. **Continuous intake.** The resident Gateway enables explicit intake,
-   SuperAgentSession, native Agent Workers, queries, referenced follow-ups
-   and targeted cancellation. Connect the web owner entry point to these
-   operations. Make A hang indefinitely and submit B while it
-   runs. B must finish independently. Fill all slots and verify C still receives
-   a receipt and can be cancelled while queued.
+1. **Continuous intake.** Verify 09A through a temporary Gateway. Submit
+   two messages and recover both receipts and both echoes across a restart.
+   Without 09B they stay pending. Test 09B independently of Web, then combine
+   it with 08A, 08B and 09A for the first trial. While A is blocked, submit B
+   and let it finish. Fill all slots and verify C still receives a receipt.
+   Confirm a stop for A without affecting another item.
 2. **Proactive behavior.** Add watches for specific runs, one-time deadline
    checks, recurring briefs, watch previews, muting and budgets. Replay the
    opening scenario with a virtual clock. Cover time zone changes, repeated

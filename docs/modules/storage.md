@@ -437,16 +437,10 @@ time was never recorded, use the Turn creation time as an approximation.
 Update both inline and payload-backed inputs, preserving sub-microsecond
 precision. Old readers reject the added field.
 
-`init_db` applies `ADD_COLUMNS` before installing views, indexes and triggers.
-Add future columns to both the
-table definition and the list. `AddColumn::apply` uses `pragma_table_xinfo`
-so repeated opens also recognize generated columns.
-
-If a change requires more than an additive column, add an explicit,
-transactional, self-disarming pass to `init_db` and test it against the
-exact pre-change schema. Serde field names
-and enum tags inside `data` blobs are part of the schema. Changing one requires
-migrating the blob in the same transaction.
+Keep the current schema in the table definitions in `init_db`. Check which
+layouts have shipped before introducing a migration. Test any required
+transactional conversion against the deployed layout. Include serialized
+field names and enum tags when reviewing changes to stored data.
 
 ### Transaction boundaries
 
@@ -492,7 +486,7 @@ storage, including payload offloading.
 
 Each `work_items` row requires `grant_owner`, `grant_profile`, `grant_channel`,
 `grant_workspace`, `grant_basis` and `grant_access`. The row holds both
-the accepted authority and the current attempt's retry evidence.
+the authority frozen at Work creation and the current attempt's retry evidence.
 The nullable `effect_turn` marks the latest attempt to cross an effectful
 adapter boundary. A conditional write requires that exact Running Turn.
 A crash after marking and before execution therefore requires verification
@@ -506,15 +500,6 @@ clears the outstanding marker atomically with the answer and can narrow
 `grant_access` from `Inherit` to `ReadOnly`. Cancelling a waiting verification
 or stopping the active marked attempt retains the marker for the public
 warning. Older attempts cannot flag a later unrelated cancellation.
-
-Version 0.2.1 shipped without this table. For development databases with
-an empty earlier table, `ADD_COLUMNS` adds these seven columns on open.
-Required authority has no default. A populated experimental table missing
-these bindings cannot open automatically. Stop writers and back up the
-database before converting it offline. Preserve the exact accepted binding,
-effect marker and frozen Turn inputs, including offloaded payloads. Check
-private results against the [report format](super-agent.md#native-execution-and-step-06-handoff).
-If the original binding cannot be recovered, require fresh owner authorization.
 
 [`SqliteWorkStore`](../../crates/storage/src/sqlite/super_agent.rs) implements
 [`WorkStore`](../../crates/store/src/work.rs) for [Super Agent](super-agent.md).
@@ -564,8 +549,8 @@ failure code. The same transaction appends `WorkExecutionDenied` v1,
 and creates no attempt. Loading a permission failure looks up the scoped
 `denied:<work_id>:<version>` fact to recover `Revoked` or `Expired` and any
 attempt requiring verification. The same lookup applies to a single Work,
-the owner list and the assignments for a receipt. Older permission failures have no such
-detail. This requires no migration or new table. Temporary unavailability
+the owner list and the assignments for a receipt. A missing denial fact
+fails the read. Temporary unavailability
 leaves the Work state and notification history untouched.
 
 `WorkStore::latest_answer` reads the latest `WaitingUser` decision before
@@ -580,8 +565,8 @@ This uses existing version 1 events and needs no schema change or backfill.
 
 ### Owner inputs and Blob quota
 
-[Explicit intake](super-agent.md#explicit-owner-intake) uses the existing
-`blobs`, `event_log` and `work_items` tables. See [delivery evidence](#superagentsession-delivery-evidence) for the owner session column and earlier development builds.
+[Owner intake](super-agent.md#owner-intake) uses the existing
+`blobs`, `event_log`, `session_messages` and `work_items` tables.
 
 [The adapter](../../crates/storage/src/sqlite/super_agent/intake.rs)
 checks the producer key before staging and again under the acceptance writer
@@ -604,17 +589,24 @@ stay in the adapter. Reads require one matching metadata row, a valid token,
 nonempty UTF-8 and a matching digest. Physical files can be shared by
 several capabilities for the same content.
 
-After staging, another immediate transaction rechecks the actual number of
-creations, applies all conditional Work writes and appends
-`SuperAgentInputAccepted` followed by zero or more `WorkInputAssigned` facts.
-A stale version or failed append rolls back the entire batch. The domain
-can retry with the same staged material. The acceptance event ID serves
-as the receipt ID. `idx_event_log_cause` on `(scope, cause_id, seq)`
-locates assignments in log order. Their Work subjects join current rows
-in the same scope. A missing or inconsistent row fails the read so it
-cannot masquerade as a pending routing decision. The session writer reads
-the acceptance directly. No separate receipt, delivery or history table
-is required.
+After staging, an immediate transaction rechecks the UUID and commits
+`SuperAgentInputAccepted` alone. Its event ID is the receipt ID. The
+[session writer](#superagentsession-delivery-evidence) appends the user
+row with this `source_event_id`. A pending page joins scoped acceptance
+events to user rows in the bound session and excludes decisions before
+applying the limit. Each pass can recover a late echo regardless of the
+session consumer's checkpoint.
+
+A separate immediate transaction verifies the receipt and user ordinal,
+checks open Work capacity, applies versioned changes and publishes
+`WorkInputAssigned` facts in action order. The final `SuperAgentInputDecided`
+records the ordinal and the chosen disposition, including a reply or
+clarification with no Work. Its scoped producer key admits one decision per
+receipt. A stale write or failed append rolls back the decision and all
+changes. Both types of fact reference the receipt as their cause.
+`idx_event_log_cause` on `(scope, cause_id, seq)` locates the assignments.
+One read transaction loads the decision, assignments and current Work rows.
+Missing or inconsistent links fail the read.
 
 A failed file write, interrupted request or losing race may leave reserved
 metadata without a receipt. `Intake::material_usage` compares the indexed
@@ -634,12 +626,6 @@ their own due and active filters.
 `work_items.super_agent_session_id` identifies the owner's conversation.
 `work_items.session_id` identifies the Worker. The `NotificationRequested`
 v1 payload carries the same `super_agent_session_id` as the Work.
-For databases created by earlier development builds, stop writers and back
-up the database. Rename the destination column and the corresponding key
-in existing Work notification payloads together before opening the database.
-Preserve IDs, positions, causes and subscription checkpoints. Verify that
-the append-only triggers are intact before committing the offline change.
-The runtime reads only the current schema.
 
 The Actor uses the acceptance event ID for a user row and the notification
 event ID for an assistant row. The unique per-session source key preserves
@@ -902,7 +888,7 @@ CREATE TRIGGER IF NOT EXISTS agent_profiles_team_is_insert_only
     BEGIN SELECT RAISE(ABORT, '…'); END;
 ```
 
-This policy trigger earns its place by guarding the one column a *human* typed into prose that is already stored: `@dev-1` in a comment resolves through this row and nothing else. It fires on the value, not on the column being mentioned, so a write-back of the same membership passes and `remove_from_team`'s `deleted_at` stamp never touches it. It is installed after the migration loop so a future additive migration may introduce a column used by an index or trigger before that schema object is created.
+This policy trigger earns its place by guarding the one column a *human* typed into prose that is already stored: `@dev-1` in a comment resolves through this row and nothing else. It fires on the value, not on the column being mentioned, so a write-back of the same membership passes and `remove_from_team`'s `deleted_at` stamp never touches it.
 
 It is also half of an invariant that SQL alone cannot hold. The display name the handle was derived from is frozen in the same way and for the same reason, but it is a line in the agent's own `IDENTITY.md` — there is no name column here to constrain, deliberately (see [`agent-profiles.md`](agent-profiles.md)). That half is enforced inside the one writer of that file in each crate that has one; this is the half a trigger can keep.
 

@@ -142,7 +142,9 @@ intake reader into the Worker. The scheduler binds SuperAgentSession
 using the same supervisor and Actor spawner as the router. Its inbox
 reads committed inputs through intake and winning results through
 `WorkControl`. The push dispatcher subscribes before the inbox starts.
-Only a successful binding installs the API in `GatewayDeps`.
+Only a successful binding installs the API in `GatewayDeps`. A new receipt
+signals the inbox. The Worker scheduler scans assigned Work independently.
+No model or routing loop starts on submission.
 
 The [scheduler](super-agent.md#gateway-scheduling) subscribes before its
 first scan. An unreadable MCP policy or a binding reload delays authorized

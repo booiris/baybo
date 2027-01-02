@@ -1,5 +1,3 @@
-use baybo_model::AttemptId;
-use baybo_model::event_log::EventRef;
 use baybo_store::work::WorkInputAssigned;
 
 use super::*;
@@ -57,12 +55,66 @@ pub struct WorkPage {
     pub next_cursor: Option<WorkId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputState {
+    Pending,
+    Handled,
+    Assigned,
+}
+
+pub struct ReceiptProgress {
+    pub receipt: Receipt,
+    pub state: InputState,
+    pub work: Vec<WorkView>,
+}
+
+impl Receipt {
+    pub(super) fn from_snapshot(receipt_id: EventId, snapshot: &InputSnapshot) -> Self {
+        Self {
+            receipt_id,
+            work_ids: snapshot.assignments.iter().map(|(_, row)| row.id).collect(),
+        }
+    }
+}
+
 pub struct AcceptedInput {
     pub receipt_id: EventId,
     pub owner: String,
     pub super_agent_session_id: SessionId,
     pub client_event_id: String,
     pub text: String,
+}
+
+struct AssignedInput {
+    input: SuperAgentInputAccepted,
+    assignment: WorkInputAssigned,
+    row: WorkRow,
+    disposition: InputDisposition,
+}
+
+fn matches_assignment(
+    input: &SuperAgentInputAccepted,
+    action: WorkAction,
+    assignment: &WorkInputAssigned,
+    row: &WorkRow,
+) -> bool {
+    if !input.matches_work(row)
+        || action.work_id() != row.id
+        || assignment.work_id != row.id
+        || assignment.source_event_id != input.receipt_id
+    {
+        return false;
+    }
+    match action {
+        WorkAction::Create { access, .. } => {
+            row.spec.goal == input.receipt_id
+                && assignment.input_seq == 1
+                && access.is_none_or(|limit| limit.permits(row.spec.grant.agent.access))
+        }
+        WorkAction::Supplement { version, .. } | WorkAction::Answer { version, .. } => {
+            row.version > version && assignment.input_seq > 1 && row.spec.goal != input.receipt_id
+        }
+    }
 }
 
 impl Intake {
@@ -151,7 +203,7 @@ impl Intake {
         Ok(())
     }
 
-    async fn accepted_event(
+    pub(super) async fn accepted_event(
         &self,
         id: EventId,
     ) -> Result<Option<(EventRef, SuperAgentInputAccepted)>> {
@@ -185,6 +237,10 @@ impl Intake {
         if stored != reference || &input != expected {
             return Err(Error::InvalidRange);
         }
+        self.material(input).await
+    }
+
+    pub(super) async fn material(&self, input: SuperAgentInputAccepted) -> Result<AcceptedInput> {
         let text = self
             .config
             .manager
@@ -201,70 +257,82 @@ impl Intake {
         })
     }
 
-    pub(super) async fn assigned_work(
-        &self,
-        input: &SuperAgentInputAccepted,
-    ) -> Result<(Receipt, Vec<WorkRow>)> {
-        let receipt_id = input.receipt_id;
-        let rows = self
+    pub(super) async fn snapshot(&self, input: &SuperAgentInputAccepted) -> Result<InputSnapshot> {
+        let snapshot = self
             .config
             .manager
             .store
-            .assigned_work(self.scope(), receipt_id)
+            .input_snapshot(self.scope(), input)
             .await?;
-        if rows.iter().any(|row| !input.permits_assignment(row)) {
+        let actions = match &snapshot.decision {
+            Some(decision) => {
+                if !super::routing::valid(&decision.disposition) {
+                    return Err(Error::InvalidRange);
+                }
+                decision.disposition.actions()
+            }
+            None => &[],
+        };
+        if actions.len() != snapshot.assignments.len()
+            || !actions
+                .iter()
+                .zip(&snapshot.assignments)
+                .all(|(action, (assignment, row))| {
+                    matches_assignment(input, *action, assignment, row)
+                })
+        {
             return Err(Error::InvalidRange);
         }
-        let work_ids = rows.iter().map(|row| row.id).collect();
-        Ok((
-            Receipt {
-                receipt_id,
-                work_ids,
-            },
-            rows,
-        ))
+        Ok(snapshot)
     }
 
-    pub async fn receipt(&self, id: EventId) -> Result<(Receipt, Vec<WorkView>)> {
+    pub async fn receipt(&self, id: EventId) -> Result<ReceiptProgress> {
         let (_, input) = self.accepted_event(id).await?.ok_or(Error::NotFound)?;
-        let (receipt, rows) = self.assigned_work(&input).await?;
-        Ok((
-            receipt,
-            rows.into_iter().map(|row| self.view(row)).collect(),
-        ))
+        let snapshot = self.snapshot(&input).await?;
+        Ok(ReceiptProgress {
+            receipt: Receipt::from_snapshot(id, &snapshot),
+            state: match snapshot.decision.map(|d| d.disposition) {
+                None => InputState::Pending,
+                Some(InputDisposition::Handled(_)) => InputState::Handled,
+                Some(InputDisposition::Assigned { .. }) => InputState::Assigned,
+            },
+            work: snapshot
+                .assignments
+                .into_iter()
+                .map(|(_, row)| self.view(row))
+                .collect(),
+        })
     }
 
-    async fn assigned(
-        &self,
-        work: WorkId,
-        source: EventId,
-    ) -> Result<Option<(SuperAgentInputAccepted, WorkInputAssigned, WorkRow)>> {
+    async fn assigned(&self, work: WorkId, source: EventId) -> Result<Option<AssignedInput>> {
         let Some((_, input)) = self.accepted_event(source).await? else {
             return Ok(None);
         };
-        let Some(assignment) = self
-            .config
-            .manager
-            .store
-            .assignment(self.scope(), work, source)
-            .await?
-        else {
+        let snapshot = self.snapshot(&input).await?;
+        let Some(decision) = snapshot.decision else {
             return Ok(None);
         };
-        let row = self.owned(work).await?;
-        if !input.permits_assignment(&row)
-            || assignment.source_event_id != source
-            || assignment.work_id != work
-            || assignment.input_seq > row.input_seq
-        {
-            return Ok(None);
-        }
-        Ok(Some((input, assignment, row)))
+        Ok(snapshot
+            .assignments
+            .into_iter()
+            .find(|(_, row)| row.id == work)
+            .map(|(assignment, row)| AssignedInput {
+                input,
+                assignment,
+                row,
+                disposition: decision.disposition,
+            }))
     }
 
     /// Read only the goal and assignments visible to the currently running attempt.
     pub async fn read_input(&self, work: WorkId, source: EventId) -> Result<Option<String>> {
-        let Some((input, assignment, row)) = self.assigned(work, source).await? else {
+        let Some(AssignedInput {
+            input,
+            assignment,
+            row,
+            ..
+        }) = self.assigned(work, source).await?
+        else {
             return Ok(None);
         };
         let WorkState::Running { active } = row.state else {
@@ -284,20 +352,24 @@ impl Intake {
         work: WorkId,
         proof: &Verification,
     ) -> Result<Option<String>> {
-        let Some((input, assignment, row)) =
-            self.assigned(work, proof.answer.source_event_id).await?
+        let Some(AssignedInput {
+            input,
+            assignment,
+            row,
+            disposition:
+                InputDisposition::Assigned {
+                    actions,
+                    verification: Some(evidence),
+                },
+        }) = self.assigned(work, proof.answer.source_event_id).await?
         else {
             return Ok(None);
         };
-        let InputIntent::Answer {
-            work_id,
-            question_id,
-            evidence: Some(evidence),
-        } = input.intent
-        else {
-            return Ok(None);
-        };
-        if work_id != work || question_id != proof.question_id || assignment != proof.answer {
+        if !matches!(actions.as_slice(), [WorkAction::Answer { work_id, question_id, .. }] if *work_id == work && *question_id == proof.question_id)
+            || assignment != proof.answer
+            || (evidence == EffectEvidence::ConfirmedApplied
+                && row.spec.grant.agent.access == WorkAccess::Inherit)
+        {
             return Ok(None);
         }
         let WorkState::Running { active } = row.state else {

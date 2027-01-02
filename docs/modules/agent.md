@@ -144,8 +144,9 @@ passes in the same factory, security gateway, session manager and Turn
 lifecycle used for cold actors. `WorkerConfig::recovery` supplies both
 the lifecycle and single-Turn recovery. The Worker stays private. Assembly imports
 `WorkerConfig`, `MaterialReader` and `Material` from `runtime::scheduler`.
-Intake and the session inbox share clones of `WorkControl` for post-commit wakes,
-owner status, bounded stops, authorization checks and restricted results.
+The owner API and session inbox use `WorkControl` for status, bounded stops,
+authorization checks and restricted results. Acceptance signals only the inbox.
+The caller that commits an assignment can wake the scheduler.
 The Gateway binds the Worker before recovery starts.
 `BoundScheduler::subscribe_session` supplies the session with the Worker's
 owner, manager, policy and result operation. The inbox runs independently
@@ -589,9 +590,10 @@ This conversation can use the normal AgentLoop and context compaction.
 Gateway and the Actor reject direct Chat input. Once the inbox has recorded
 an accepted input, an internal caller can run a normal `UserChat` turn on
 that transcript without appending the input again. The inbox itself starts
-no Turn and expands no slash skills. [Step 09](../todo/work.md#implementation-plan)
-will route ambiguous input on this Actor after the user row is durable.
-It needs separate decision progress keyed by receipt.
+no Turn and expands no slash skills. [09B](../todo/work.md#implementation-plan)
+will route owner messages on this Actor after the user row is durable.
+[Decision progress](super-agent.md#recovering-and-deciding-an-input) is
+keyed by receipt independently of the inbox checkpoint.
 
 Each new inbox message triggers an owner-channel activity hint. Only new assistant
 rows publish their ordinal to the [push task](gateway.md#read-only-superagentsession).

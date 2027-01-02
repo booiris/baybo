@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use baybo_model::event_log::{EventFact, EventScope};
+use baybo_model::event_log::{EventFact, EventPosition, EventScope};
 use baybo_model::{AttemptId, ChannelType, EventId, SessionId, WorkId};
 use baybo_store::event_log::{Event, LoggedEvent};
 use baybo_store::work::intake::*;
@@ -67,15 +67,19 @@ fn denial_key(id: WorkId, version: u64) -> String {
     format!("denied:{id}:{version}")
 }
 
-fn restore_denials(conn: &Connection, rows: &mut [WorkRow]) -> anyhow::Result<()> {
+fn restore_denials<'a>(
+    conn: &Connection,
+    rows: impl IntoIterator<Item = &'a mut WorkRow>,
+) -> anyhow::Result<()> {
     for row in rows {
         if matches!(
             row.state,
             WorkState::Failed {
                 reason: Failure::Permission
             }
-        ) && let Some(event) = lookup(conn, &row.scope, denial_key(row.id, row.version))?
-        {
+        ) {
+            let event = lookup(conn, &row.scope, denial_key(row.id, row.version))?
+                .ok_or_else(|| anyhow::anyhow!("missing work denial"))?;
             let fact: WorkExecutionDenied = decode(&event)?;
             anyhow::ensure!(
                 fact.work_id == row.id && fact.version == row.version,
@@ -232,30 +236,33 @@ impl WorkStore for SqliteWorkStore {
             .await
     }
 
-    async fn accepted(
+    async fn input_snapshot(
         &self,
         scope: &EventScope,
-        key: Uuid,
-    ) -> Result<Option<SuperAgentInputAccepted>, StorageError> {
-        let scope = scope.clone();
+        input: &SuperAgentInputAccepted,
+    ) -> Result<InputSnapshot, StorageError> {
+        let (scope, input) = (scope.clone(), input.clone());
         self.pool
-            .interact("work.accepted", move |conn| {
-                intake::accepted(conn, &scope, key)
+            .interact("work.input_snapshot", move |conn| {
+                let tx = conn.transaction()?;
+                intake::snapshot(&tx, &scope, &input)
             })
             .await
     }
 
-    async fn assigned_work(
+    async fn pending_inputs(
         &self,
         scope: &EventScope,
-        source: EventId,
-    ) -> Result<Vec<WorkRow>, StorageError> {
-        let scope = scope.clone();
+        owner: &str,
+        session: &SessionId,
+        after: EventPosition,
+        limit: u32,
+    ) -> Result<Vec<EchoedInput>, StorageError> {
+        let (scope, owner, session) = (scope.clone(), owner.to_owned(), session.clone());
         self.pool
-            .interact("work.assigned_work", move |conn| {
-                let mut rows = intake::assigned_work(conn, &scope, source)?;
-                restore_denials(conn, &mut rows)?;
-                Ok(rows)
+            .interact("work.pending_inputs", move |conn| {
+                let tx = conn.transaction()?;
+                intake::pending(&tx, &scope, &owner, &session, after, limit)
             })
             .await
     }
@@ -269,31 +276,40 @@ impl WorkStore for SqliteWorkStore {
             .await
     }
 
-    async fn stage_input(
+    async fn accept(
         &self,
         scope: &EventScope,
         input: &SuperAgentInputAccepted,
         text: String,
-        planned_creates: u32,
         limits: IntakeLimits,
     ) -> Result<InputCommit, StorageError> {
         let (scope, input) = (scope.clone(), input.clone());
+        let staged = input.clone();
+        let staging_scope = scope.clone();
         let size = text.len() as u64;
         let digest = content_digest(&text);
         let outcome = self
             .pool
-            .interact_write("work.stage_input", move |conn| {
-                anyhow::ensure!(digest == input.content_digest, "inconsistent input digest");
+            .interact_write("work.reserve_input", move |conn| {
+                anyhow::ensure!(digest == staged.content_digest, "inconsistent input digest");
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let outcome = intake::reserve(&tx, &scope, &input, size, planned_creates, limits)?;
+                let outcome = intake::reserve(&tx, &staging_scope, &staged, size, limits)?;
                 tx.commit()?;
                 Ok(outcome)
             })
             .await?;
-        if matches!(outcome, InputCommit::Saved) {
-            self.blobs.write_reserved(text, intake::MIME).await?;
+        if !matches!(outcome, InputCommit::Saved) {
+            return Ok(outcome);
         }
-        Ok(outcome)
+        self.blobs.write_reserved(text, intake::MIME).await?;
+        self.pool
+            .interact_write("work.accept", move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let outcome = intake::accept(&tx, &scope, input.clone())?;
+                tx.commit()?;
+                Ok(outcome)
+            })
+            .await
     }
 
     async fn read_input(
@@ -318,25 +334,26 @@ impl WorkStore for SqliteWorkStore {
         }
     }
 
-    async fn accept(
+    async fn decide_input(
         &self,
         scope: &EventScope,
         input: &SuperAgentInputAccepted,
+        decision: &SuperAgentInputDecided,
         assignments: Vec<(WorkRow, WorkChange)>,
-        limits: IntakeLimits,
+        open_limit: u32,
         now: DateTime<Utc>,
-    ) -> Result<InputCommit, StorageError> {
-        let scope = scope.clone();
+    ) -> Result<Commit, StorageError> {
+        let (scope, input, decision) = (scope.clone(), input.clone(), decision.clone());
         let writes: Vec<_> = assignments
             .into_iter()
             .map(|(row, change)| Write::new(row, change, now))
             .collect();
-        let input = input.clone();
         self.pool
-            .interact_write("work.accept", move |conn| {
+            .interact_write("work.decide_input", move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let outcome = intake::accept(&tx, &scope, input.clone(), &writes, limits, now)?;
-                if matches!(outcome, InputCommit::Saved) {
+                let outcome =
+                    intake::decide(&tx, &scope, &input, &decision, &writes, open_limit, now)?;
+                if outcome == Commit::Saved {
                     tx.commit()?;
                 }
                 Ok(outcome)

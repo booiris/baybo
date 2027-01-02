@@ -6,7 +6,11 @@ edition.workspace = true
 [lib]
 doctest = false
 
+[features]
+test-support = ["dep:baybo-session"]
+
 [dependencies]
+baybo-session = { workspace = true, optional = true }
 baybo-model = { workspace = true }
 baybo-store = { workspace = true }
 baybo-turn = { workspace = true }
@@ -19,6 +23,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+baybo-super-agent = { workspace = true, features = ["test-support"] }
+baybo-session = { workspace = true }
 baybo-storage = { workspace = true, features = ["test-support"] }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }

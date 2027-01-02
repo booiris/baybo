@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) const MIME: &str = "text/plain; charset=utf-8";
 
-pub(super) fn accepted(
+fn accepted(
     conn: &Connection,
     scope: &EventScope,
     key: Uuid,
@@ -21,11 +21,11 @@ pub(super) fn accepted(
     Ok(Some(saved))
 }
 
-pub(super) fn assigned_work(
+fn assigned_work(
     conn: &Connection,
     scope: &EventScope,
     source: EventId,
-) -> anyhow::Result<Vec<WorkRow>> {
+) -> anyhow::Result<Vec<(WorkInputAssigned, WorkRow)>> {
     let mut stmt = conn.prepare(
         r#"SELECT e.*, w.* FROM event_log e
            LEFT JOIN work_items w ON w.scope=e.scope AND w.work_id=e.subject_id
@@ -43,7 +43,7 @@ pub(super) fn assigned_work(
                 assignment.input_seq <= work.input_seq,
                 "inconsistent assignment sequence"
             );
-            Ok(work)
+            Ok((assignment, work))
         },
     }
     .complete(stmt.query(params![
@@ -119,38 +119,15 @@ pub(super) fn usage(conn: &Connection, scope: &EventScope) -> anyhow::Result<Mat
     })
 }
 
-fn admission(
-    tx: &Transaction<'_>,
-    scope: &EventScope,
-    input: &SuperAgentInputAccepted,
-    limits: IntakeLimits,
-    creates: u32,
-) -> anyhow::Result<Option<InputCommit>> {
-    if let Some(saved) = accepted(tx, scope, input.client_uuid()?)? {
-        return Ok(Some(InputCommit::Existing(saved)));
-    }
-    if creates > 0 {
-        let open: u32 = tx.query_row(
-            "SELECT count(*) FROM work_items WHERE scope=?1 AND state NOT IN ('Done','Failed','Cancelled')",
-            [&scope.0], |row| row.get(0),
-        )?;
-        if creates > limits.open_work.saturating_sub(open) {
-            return Ok(Some(InputCommit::Full));
-        }
-    }
-    Ok(None)
-}
-
 pub(super) fn reserve(
     tx: &Transaction<'_>,
     scope: &EventScope,
     input: &SuperAgentInputAccepted,
     size: u64,
-    planned_creates: u32,
     limits: IntakeLimits,
 ) -> anyhow::Result<InputCommit> {
-    if let Some(existing) = admission(tx, scope, input, limits, planned_creates)? {
-        return Ok(existing);
+    if let Some(saved) = accepted(tx, scope, input.client_uuid()?)? {
+        return Ok(InputCommit::Existing(saved));
     }
     let (lower, upper, width) = uploader_range(scope)?;
     let (count, bytes): (u32, i64) = tx.query_row(
@@ -178,35 +155,15 @@ pub(super) fn accept(
     tx: &Transaction<'_>,
     scope: &EventScope,
     input: SuperAgentInputAccepted,
-    assignments: &[Write],
-    limits: IntakeLimits,
-    now: DateTime<Utc>,
 ) -> anyhow::Result<InputCommit> {
-    let creates = assignments
-        .iter()
-        .filter(|write| matches!(write.change, WorkChange::Create(_)))
-        .count()
-        .try_into()?;
-    if let Some(existing) = admission(tx, scope, &input, limits, creates)? {
-        return Ok(existing);
+    if let Some(saved) = accepted(tx, scope, input.client_uuid()?)? {
+        return Ok(InputCommit::Existing(saved));
     }
     let receipt = input.receipt_id;
     anyhow::ensure!(
         material(tx, &uploader(scope, &input))?.is_some(),
         "missing staged input"
     );
-    for write in assignments {
-        let row = &write.row;
-        anyhow::ensure!(
-            row.scope == *scope
-                && input.permits_assignment(row)
-                && matches!(write.change, WorkChange::Create(id) | WorkChange::Wake(id) | WorkChange::Assign(id) if id == receipt),
-            "inconsistent input assignment"
-        );
-        if write.save(tx)? != Commit::Saved {
-            return Ok(InputCommit::Stale);
-        }
-    }
     append_in_tx(
         tx,
         receipt,
@@ -214,12 +171,180 @@ pub(super) fn accept(
             scope: scope.clone(),
             dedup_key: SuperAgentInputAccepted::key(input.client_uuid()?),
             cause: None,
-            occurred_at: now,
+            occurred_at: Utc::now(),
             event: input,
         },
     )?;
-    for write in assignments {
+    Ok(InputCommit::Saved)
+}
+
+fn checked_ordinal(
+    row: &rusqlite::Row<'_>,
+    input: &SuperAgentInputAccepted,
+) -> anyhow::Result<i64> {
+    anyhow::ensure!(
+        row.get::<_, String>("role")? == baybo_model::Role::User.as_str()
+            && row.get::<_, String>("source")?
+                == baybo_model::MessageSource::SuperAgentInput.as_str()
+            && row.get::<_, String>("platform_msg_id")? == input.client_event_id
+            && !row.get::<_, bool>("compaction_inserted")?,
+        "invalid input echo"
+    );
+    Ok(row.get("ordinal")?)
+}
+
+fn echo_ordinal(conn: &Connection, input: &SuperAgentInputAccepted) -> anyhow::Result<Option<i64>> {
+    let session = input.super_agent_session_id.as_str();
+    let mut stmt = conn.prepare(
+        r#"SELECT ordinal, role, source, platform_msg_id, compaction_inserted
+           FROM session_messages WHERE session_id=?1 AND source_event_id=?2"#,
+    )?;
+    let mut rows = stmt.query(params![session, input.receipt_id.to_string()])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    crate::sqlite::session::super_agent_session::check_binding(conn, session, &input.owner)?;
+    Ok(Some(checked_ordinal(row, input)?))
+}
+
+pub(super) fn pending(
+    conn: &Connection,
+    scope: &EventScope,
+    owner: &str,
+    session: &SessionId,
+    after: EventPosition,
+    limit: u32,
+) -> anyhow::Result<Vec<EchoedInput>> {
+    let mut stmt = conn.prepare(
+        r#"SELECT e.*, m.ordinal, m.role, m.source, m.platform_msg_id, m.compaction_inserted
+           FROM event_log e
+           JOIN session_messages m ON m.session_id=?1 AND m.source_event_id=e.event_id
+           WHERE e.scope=?2 AND e.producer=?3 AND e.kind=?4 AND e.seq>?5
+             AND NOT EXISTS (SELECT 1 FROM event_log d WHERE d.scope=e.scope
+                   AND d.cause_id=e.event_id AND d.producer=?6 AND d.kind=?7)
+           ORDER BY e.seq LIMIT ?8"#,
+    )?;
+    let mut rows = stmt.query(params![
+        session.as_str(),
+        scope.0,
+        SuperAgentInputAccepted::PRODUCER,
+        SuperAgentInputAccepted::KIND,
+        after.0,
+        SuperAgentInputDecided::PRODUCER,
+        SuperAgentInputDecided::KIND,
+        limit
+    ])?;
+    let mut pending = Vec::new();
+    while let Some(row) = rows.next()? {
+        let event = (EVENT.decode)(row)?;
+        let input: SuperAgentInputAccepted = decode(&event)?;
+        anyhow::ensure!(
+            input.matches_source(&event) && input.matches_recipient(session, owner),
+            "inconsistent input receipt"
+        );
+        pending.push(EchoedInput {
+            source: event.reference,
+            ordinal: checked_ordinal(row, &input)?,
+        });
+    }
+    if !pending.is_empty() {
+        crate::sqlite::session::super_agent_session::check_binding(conn, session.as_str(), owner)?;
+    }
+    Ok(pending)
+}
+
+pub(super) fn snapshot(
+    conn: &Connection,
+    scope: &EventScope,
+    input: &SuperAgentInputAccepted,
+) -> anyhow::Result<InputSnapshot> {
+    let id = input.receipt_id;
+    let ordinal = echo_ordinal(conn, input)?;
+    let decision = if let Some(event) = lookup_for(
+        conn,
+        scope,
+        SuperAgentInputDecided::PRODUCER,
+        SuperAgentInputDecided::key(id),
+    )? {
+        let decision: SuperAgentInputDecided = decode(&event)?;
+        anyhow::ensure!(
+            event.cause == Some(id)
+                && decision.receipt_id == id
+                && Some(decision.ordinal) == ordinal,
+            "inconsistent input decision"
+        );
+        Some(decision)
+    } else {
+        None
+    };
+    let mut assignments = assigned_work(conn, scope, id)?;
+    restore_denials(conn, assignments.iter_mut().map(|(_, row)| row))?;
+    Ok(InputSnapshot {
+        ordinal,
+        decision,
+        assignments,
+    })
+}
+
+pub(super) fn decide(
+    tx: &Transaction<'_>,
+    scope: &EventScope,
+    input: &SuperAgentInputAccepted,
+    decision: &SuperAgentInputDecided,
+    writes: &[Write],
+    open_limit: u32,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Commit> {
+    let receipt = input.receipt_id;
+    anyhow::ensure!(
+        decision.receipt_id == receipt
+            && accepted(tx, scope, input.client_uuid()?)?.as_ref() == Some(input)
+            && echo_ordinal(tx, input)? == Some(decision.ordinal),
+        "missing receipt or user echo"
+    );
+    let key = SuperAgentInputDecided::key(receipt);
+    if lookup_for(tx, scope, SuperAgentInputDecided::PRODUCER, key.clone())?.is_some() {
+        return Ok(Commit::Stale);
+    }
+    let creates = writes
+        .iter()
+        .filter(|write| matches!(write.change, WorkChange::Create(_)))
+        .count();
+    if creates > 0 {
+        let open: u32 = tx.query_row(
+            "SELECT count(*) FROM work_items WHERE scope=?1 AND state NOT IN ('Done','Failed','Cancelled')",
+            [&scope.0], |row| row.get(0),
+        )?;
+        if u32::try_from(creates)? > open_limit.saturating_sub(open) {
+            return Ok(Commit::AtCapacity);
+        }
+    }
+    let actions = decision.disposition.actions();
+    anyhow::ensure!(actions.len() == writes.len(), "missing input assignments");
+    for (write, action) in writes.iter().zip(actions) {
+        let row = &write.row;
+        anyhow::ensure!(
+            row.scope == *scope
+                && input.matches_work(row)
+                && row.id == action.work_id()
+                && matches!(write.change, WorkChange::Create(id) | WorkChange::Wake(id) | WorkChange::Assign(id) if id == receipt),
+            "inconsistent input assignment"
+        );
+        if write.save(tx)? != Commit::Saved {
+            return Ok(Commit::Stale);
+        }
         write.publish(tx)?;
     }
-    Ok(InputCommit::Saved)
+    append_in_tx(
+        tx,
+        EventId::new(),
+        &EventFact {
+            scope: scope.clone(),
+            dedup_key: key,
+            cause: Some(receipt),
+            occurred_at: now,
+            event: decision.clone(),
+        },
+    )?;
+    Ok(Commit::Saved)
 }

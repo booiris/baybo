@@ -1903,11 +1903,6 @@ export interface components {
              */
             until: string;
         };
-        AnswerTarget: {
-            evidence?: null | components["schemas"]["OwnerEvidence"];
-            question_id: string;
-            work_id: string;
-        };
         /** @enum {string} */
         ApnsEnvironmentRequest: "sandbox" | "production";
         /**
@@ -2908,9 +2903,6 @@ export interface components {
         FolderList: {
             items: components["schemas"]["FolderDto"][];
         };
-        FollowUpTarget: {
-            work_id: string;
-        };
         /** @description Request body for `POST /v1/chat/sessions/hide`. */
         HideManyRequest: {
             /**
@@ -3650,8 +3642,6 @@ export interface components {
          */
         OfferOutcome: "accepted" | "declined:auth" | "declined:stale" | "declined:replayed" | "declined:over_cap" | "declined:unbound";
         /** @enum {string} */
-        OwnerEvidence: "confirmed_applied" | "confirmed_not_applied";
-        /** @enum {string} */
         PreflightDecision: "run" | "skip" | "error" | "timeout" | "denied" | "unavailable" | "invalid_workdir";
         PreflightResult: {
             decision: components["schemas"]["PreflightDecision"];
@@ -3723,7 +3713,7 @@ export interface components {
         ReceiptDetails: {
             receipt_id: string;
             super_agent_session_id: string;
-            /** @description In assignment order. Empty while a decision is pending. */
+            /** @description In assignment order. Use the progress state to distinguish pending from handled. */
             work_ids: string[];
         };
         /** @enum {string} */
@@ -3782,7 +3772,7 @@ export interface components {
             decision: components["schemas"]["ApprovalDecisionDto"];
         };
         /** @enum {string} */
-        RoutingState: "pending" | "assigned";
+        RoutingState: "pending" | "handled" | "assigned";
         /**
          * @description Where a run is. `queued` and `running` are the unfinished states — a
          *     card showing either is a card being worked.
@@ -3999,23 +3989,6 @@ export interface components {
             /** Format: uuid */
             client_event_id: string;
             content: string;
-            /** @enum {string} */
-            intent: "new";
-            restrictions?: null | components["schemas"]["WorkRestrictions"];
-        } | {
-            /** Format: uuid */
-            client_event_id: string;
-            content: string;
-            /** @enum {string} */
-            intent: "follow_up";
-            target: components["schemas"]["FollowUpTarget"];
-        } | {
-            /** Format: uuid */
-            client_event_id: string;
-            content: string;
-            /** @enum {string} */
-            intent: "answer";
-            target: components["schemas"]["AnswerTarget"];
         };
         SuperAgentSessionAddress: {
             super_agent_session_id: string;
@@ -4353,9 +4326,6 @@ export interface components {
         };
         /** @enum {string} */
         WorkQuestionKind: "material" | "clarification" | "verify_effects";
-        WorkRestrictions: {
-            access: components["schemas"]["SuperAgentAccess"];
-        };
         /**
          * @description Kind of a reconstructed [`ChatWorkStep`] — serialized as
          *     `"reasoning"` / `"prose"` / `"tool"` / `"status"`.
@@ -9782,7 +9752,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Input durably accepted. Execution may still be queued. */
+            /** @description Owner message durably accepted */
             202: {
                 headers: {
                     [name: string]: unknown;
@@ -9791,7 +9761,7 @@ export interface operations {
                     "application/json": components["schemas"]["InputReceipt"];
                 };
             };
-            /** @description Invalid input or target */
+            /** @description Invalid input or unexpected field */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -9807,25 +9777,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Denied by live or accepted policy */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorBody"];
-                };
-            };
-            /** @description Unknown target */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorBody"];
-                };
-            };
-            /** @description Key conflict, outdated target state or insufficient execution budget */
+            /** @description Client event ID reused with different content */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -9875,7 +9827,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Pending or assigned receipt and all associated Work in assignment order */
+            /** @description Pending, handled or assigned receipt and all associated Work in assignment order */
             200: {
                 headers: {
                     [name: string]: unknown;

@@ -365,10 +365,7 @@ impl Fixture {
     }
 
     async fn enqueue_at(&self, now: DateTime<Utc>) -> WorkId {
-        self.enqueue_from(self.source().await, now).await
-    }
-
-    async fn enqueue_from(&self, goal: EventId, now: DateTime<Utc>) -> WorkId {
+        let goal = self.source().await;
         let id = WorkId::new();
         let policy = self.policy.read().clone();
         self.manager
@@ -392,11 +389,7 @@ impl Fixture {
     }
 
     async fn claim(&self) -> ExecutionRequest {
-        self.claim_from(self.source().await).await
-    }
-
-    async fn claim_from(&self, goal: EventId) -> ExecutionRequest {
-        let id = self.enqueue_from(goal, Utc::now()).await;
+        let id = self.enqueue().await;
         let policy = self.policy.read().clone();
         self.manager
             .claim(id, &policy, Utc::now())
