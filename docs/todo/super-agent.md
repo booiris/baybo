@@ -440,7 +440,9 @@ general automation management API.
 ### Write order
 
 Follow the [intake through delivery protocol](work.md#from-intake-to-delivery).
-SuperAgentSession has a stable session ID. Return a receipt only after `accept` commits.
+The server resolves `super_agent_session_id` from the trusted owner scope.
+The `SuperAgentInputAccepted` event ID doubles as the receipt ID and the
+source of one user message. Return a receipt only after `accept` commits.
 Fail explicitly if the database cannot accept writes. Track routing by receipt
 ID. A crash after the user row commits can leave the decision outstanding.
 Resume the decision after finding the existing row. Reuse a committed decision
@@ -515,8 +517,9 @@ their own identity or an arbitrary reply destination.
 
 | Relative path | Contract |
 | --- | --- |
-| `POST /inputs` | Accept `{client_event_id, intent, content, target?, restrictions?}`. Support explicit `new / follow_up / answer` and add `auto` with natural language routing. Follow-ups must reference Work and answers must also reference the current question. Return `202 {receipt_id, state, work_ids}` after commit. The list can be empty while routing is pending. |
-| `GET /inputs/{receipt_id}` | Return routing outcome, clarification, associated items or failure reason. |
+| `GET /session` | Resolve the stable `super_agent_session_id` for the authenticated owner. |
+| `POST /inputs` | Accept `{client_event_id, intent, content, target?, restrictions?}`. Support explicit `new / follow_up / answer` and add `auto` with natural language routing. Follow-ups must reference Work and answers must also reference the current question. Return `202 {receipt_id, super_agent_session_id, state, work_ids}` after commit. The list can be empty while routing is pending. |
+| `GET /inputs/{receipt_id}` | Return `pending` or `assigned` with `work_ids` and current Work summaries. Later routing can add clarification or a failure reason. |
 | `GET /work`, `GET /work/{id}` | Provide a paginated overview and details including trigger, state, latest progress, next condition, outstanding question and artifacts. |
 | `POST /work/{id}/cancel` | Stop the specified item idempotently. Return stopped, stopping or the existing terminal outcome. |
 

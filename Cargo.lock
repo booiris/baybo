@@ -705,6 +705,7 @@ dependencies = [
  "baybo-skills",
  "baybo-storage",
  "baybo-store",
+ "baybo-super-agent",
  "baybo-tools",
  "baybo-trace",
  "baybo-turn",
@@ -1174,7 +1175,9 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "ulid",
  "unicode-normalization",
+ "uuid",
  "zstd",
 ]
 
@@ -1233,9 +1236,11 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

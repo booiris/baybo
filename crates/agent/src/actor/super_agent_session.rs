@@ -28,7 +28,7 @@ pub const SUPER_AGENT_SESSION_CONSUMER: &str = "super-agent-session";
 pub const SUPER_AGENT_SESSION_SUBSCRIPTION_VERSION: u32 = 1;
 const PAGE_SIZE: usize = 64;
 
-/// Intake resolves the accepted input by its receipt event, under current owner permissions.
+/// The committed receipt and the owner's verified message for that event.
 pub struct SuperAgentSessionInput {
     pub receipt: SuperAgentInputAccepted,
     pub text: String,

@@ -1610,6 +1610,8 @@ fn init_db(conn: &mut rusqlite::Connection) -> anyhow::Result<()> {
              ON event_log(scope, seq);
          CREATE INDEX IF NOT EXISTS idx_event_log_subject
              ON event_log(scope, subject_kind, subject_id, seq);
+         CREATE INDEX IF NOT EXISTS idx_event_log_cause
+             ON event_log(scope, cause_id, seq) WHERE cause_id IS NOT NULL;
          CREATE TRIGGER IF NOT EXISTS event_log_no_update BEFORE UPDATE ON event_log
              BEGIN SELECT RAISE(ABORT, 'event_log is append-only'); END;
          CREATE TRIGGER IF NOT EXISTS event_log_no_delete BEFORE DELETE ON event_log

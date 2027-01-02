@@ -1,32 +1,50 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use baybo_model::event_log::{EventFact, EventScope};
-use baybo_model::{AttemptId, EventId, WorkId};
-use baybo_store::StorageError;
+use baybo_model::{AttemptId, ChannelType, EventId, SessionId, WorkId};
 use baybo_store::event_log::{Event, LoggedEvent};
+use baybo_store::work::intake::*;
 use baybo_store::work::*;
+use baybo_store::{BlobStore, StorageError};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use uuid::Uuid;
 
-use super::SqlitePool;
 use super::event_log::{EVENT, append_in_tx, event_by_id};
 use super::row::RowDecoder;
 use super::time::to_us;
+use super::{SqliteBlobStore, SqlitePool};
 
 mod columns;
+mod intake;
 use columns::WORK;
 
 pub struct SqliteWorkStore {
     pool: SqlitePool,
+    blobs: Arc<SqliteBlobStore>,
 }
 
 impl SqliteWorkStore {
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: SqlitePool, blobs: Arc<SqliteBlobStore>) -> Self {
+        Self { pool, blobs }
     }
 }
 
 fn assignment_key(id: WorkId, source: EventId) -> String {
     format!("input:{id}:{source}")
+}
+
+fn checked_assignment(event: &LoggedEvent, id: WorkId) -> anyhow::Result<WorkInputAssigned> {
+    let assignment: WorkInputAssigned = decode(event)?;
+    anyhow::ensure!(
+        assignment.work_id == id
+            && assignment.input_seq > 0
+            && event.cause == Some(assignment.source_event_id)
+            && event.dedup_key == assignment_key(id, assignment.source_event_id),
+        "inconsistent work assignment"
+    );
+    Ok(assignment)
 }
 
 fn claim_key(id: WorkId, attempt: AttemptId) -> String {
@@ -50,9 +68,18 @@ fn lookup(
     scope: &EventScope,
     key: String,
 ) -> anyhow::Result<Option<LoggedEvent>> {
+    lookup_for(conn, scope, WorkInputAssigned::PRODUCER, key)
+}
+
+fn lookup_for(
+    conn: &Connection,
+    scope: &EventScope,
+    producer: &str,
+    key: String,
+) -> anyhow::Result<Option<LoggedEvent>> {
     let mut stmt =
         conn.prepare("SELECT * FROM event_log WHERE scope=?1 AND producer=?2 AND dedup_key=?3")?;
-    EVENT.optional(stmt.query(params![scope.0, WorkInputAssigned::PRODUCER, key])?)
+    EVENT.optional(stmt.query(params![scope.0, producer, key])?)
 }
 
 fn decode<E: Event>(event: &LoggedEvent) -> anyhow::Result<E> {
@@ -144,6 +171,149 @@ impl WorkStore for SqliteWorkStore {
             tx.commit()?;
             Ok(())
         }).await
+    }
+
+    async fn page(
+        &self,
+        scope: &EventScope,
+        owner: &str,
+        super_agent_session_id: &SessionId,
+        after: Option<WorkId>,
+        limit: u32,
+    ) -> Result<Vec<WorkRow>, StorageError> {
+        let (scope, owner, super_agent_session_id) = (
+            scope.clone(),
+            owner.to_owned(),
+            super_agent_session_id.clone(),
+        );
+        self.pool
+            .interact("work.page", move |conn| {
+                let mut stmt = conn.prepare(
+                    r#"SELECT * FROM work_items
+                       WHERE scope=?1 AND grant_owner=?2 AND super_agent_session_id=?3
+                         AND grant_channel=?4 AND work_id>?5
+                       ORDER BY work_id LIMIT ?6"#,
+                )?;
+                WORK.complete(stmt.query(params![
+                    scope.0,
+                    owner,
+                    super_agent_session_id.as_str(),
+                    ChannelType::OWNER,
+                    after.map(|id| id.to_string()).unwrap_or_default(),
+                    limit,
+                ])?)
+            })
+            .await
+    }
+
+    async fn accepted(
+        &self,
+        scope: &EventScope,
+        key: Uuid,
+    ) -> Result<Option<SuperAgentInputAccepted>, StorageError> {
+        let scope = scope.clone();
+        self.pool
+            .interact("work.accepted", move |conn| {
+                intake::accepted(conn, &scope, key)
+            })
+            .await
+    }
+
+    async fn assigned_work(
+        &self,
+        scope: &EventScope,
+        source: EventId,
+    ) -> Result<Vec<WorkRow>, StorageError> {
+        let scope = scope.clone();
+        self.pool
+            .interact("work.assigned_work", move |conn| {
+                intake::assigned_work(conn, &scope, source)
+            })
+            .await
+    }
+
+    async fn material_usage(&self, scope: &EventScope) -> Result<MaterialUsage, StorageError> {
+        let scope = scope.clone();
+        self.pool
+            .interact("work.material_usage", move |conn| {
+                intake::usage(conn, &scope)
+            })
+            .await
+    }
+
+    async fn stage_input(
+        &self,
+        scope: &EventScope,
+        input: &SuperAgentInputAccepted,
+        text: String,
+        planned_creates: u32,
+        limits: IntakeLimits,
+    ) -> Result<InputCommit, StorageError> {
+        let (scope, input) = (scope.clone(), input.clone());
+        let size = text.len() as u64;
+        let digest = content_digest(&text);
+        let outcome = self
+            .pool
+            .interact_write("work.stage_input", move |conn| {
+                anyhow::ensure!(digest == input.content_digest, "inconsistent input digest");
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let outcome = intake::reserve(&tx, &scope, &input, size, planned_creates, limits)?;
+                tx.commit()?;
+                Ok(outcome)
+            })
+            .await?;
+        if matches!(outcome, InputCommit::Saved) {
+            self.blobs.write_reserved(text, intake::MIME).await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn read_input(
+        &self,
+        scope: &EventScope,
+        input: &SuperAgentInputAccepted,
+    ) -> Result<Option<String>, StorageError> {
+        let owner = intake::uploader(scope, input);
+        let Some(id) = self
+            .pool
+            .interact("work.material", move |conn| intake::material(conn, &owner))
+            .await?
+        else {
+            return Ok(None);
+        };
+        match self.blobs.get(&id).await {
+            Ok(bytes) => Ok(String::from_utf8(bytes)
+                .ok()
+                .filter(|s| !s.trim().is_empty() && content_digest(s) == input.content_digest)),
+            Err(StorageError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn accept(
+        &self,
+        scope: &EventScope,
+        input: &SuperAgentInputAccepted,
+        assignments: Vec<(WorkRow, WorkChange)>,
+        limits: IntakeLimits,
+        now: DateTime<Utc>,
+    ) -> Result<InputCommit, StorageError> {
+        let scope = scope.clone();
+        let writes: Vec<_> = assignments
+            .into_iter()
+            .map(|(row, change)| Write::new(row, change, now))
+            .collect();
+        let input = input.clone();
+        self.pool
+            .interact_write("work.accept", move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let outcome = intake::accept(&tx, &scope, input.clone(), &writes, limits, now)?;
+                if matches!(outcome, InputCommit::Saved) {
+                    tx.commit()?;
+                }
+                Ok(outcome)
+            })
+            .await
     }
 
     async fn begin_effect(
@@ -244,7 +414,7 @@ impl WorkStore for SqliteWorkStore {
             .interact("work.assignment", move |conn| {
                 lookup(conn, &scope, assignment_key(id, source))?
                     .as_ref()
-                    .map(decode)
+                    .map(|event| checked_assignment(event, id))
                     .transpose()
             })
             .await
@@ -378,14 +548,7 @@ impl WorkStore for SqliteWorkStore {
         change: WorkChange,
         now: DateTime<Utc>,
     ) -> Result<Commit, StorageError> {
-        let write = Write {
-            row,
-            change,
-            now,
-            primary: EventId::new(),
-            conclusion: EventId::new(),
-            notification: EventId::new(),
-        };
+        let write = Write::new(row, change, now);
         self.pool
             .interact_write("work.commit", move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -410,6 +573,17 @@ struct Write {
 }
 
 impl Write {
+    fn new(row: WorkRow, change: WorkChange, now: DateTime<Utc>) -> Self {
+        Self {
+            row,
+            change,
+            now,
+            primary: EventId::new(),
+            conclusion: EventId::new(),
+            notification: EventId::new(),
+        }
+    }
+
     fn save(&self, tx: &Transaction<'_>) -> anyhow::Result<Commit> {
         let row = &self.row;
         let id = row.id.to_string();

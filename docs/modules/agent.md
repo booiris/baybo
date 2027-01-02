@@ -159,6 +159,15 @@ touching either or writing control events. For a running Work,
 records `Stopping` before cancellation and waits for confirmed exit before
 releasing the execution slot.
 
+[`baybo_agent::runtime::intake::owner_material_reader`](super-agent.md#runtime-wiring-for-step-06)
+adapts the scoped intake to `WorkerConfig.read_material`. It returns no text for
+foreign, revoked, missing or inconsistent input, verification or unsupported
+project references. The Worker re-applies inbound sanitization.
+The [runtime adapters](../../crates/agent/src/runtime/intake.rs) also expose
+[`baybo_agent::runtime::intake::accepted_input_reader`](super-agent.md#session-consumer-for-step-07b)
+for the owner's own messages. It reads a committed acceptance before
+assignment and after execution authorization expires.
+
 The brief contains verification evidence first, then the goal, ordered
 inputs and any granted project summary. Read the verification answer once
 even if it also belongs to the batch. The Agent's context window and
@@ -526,8 +535,9 @@ to the Actor. It verifies the owner and destination, looks up the source
 event ID before reading material, and appends directly to the transcript.
 For a new conversation, the AgentLoop [seeds its context](context.md#superagentsession-transcript)
 before the first message. Hidden prompt rows never trigger activity hints or push.
-The Actor verifies that the material reader returns the receipt's exact
-client key, destination, owner and event ID. Owner text uses the
+The runtime supplies a `SuperAgentSessionInputReader` to the inbox. The
+Actor verifies that the returned receipt matches the accepted event,
+including the client key, destination, owner and event ID. Owner text uses the
 `super_agent_input` source and remains literal. Work notices use
 `work_notification`. Neither append opens a Turn. SessionManager owns binding, intake reads user material, and
 the Super Agent domain resolves notification eligibility and question text.

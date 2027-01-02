@@ -17,6 +17,8 @@ pub enum SuperAgentError {
     Grant(#[from] GrantError),
     #[error(transparent)]
     Turn(#[from] baybo_turn::TurnError),
+    #[error("input exceeds the remaining execution budget")]
+    BudgetExhausted,
     #[error("invalid work specification")]
     InvalidSpec,
     #[error("work or source unavailable in this scope")]
@@ -33,4 +35,10 @@ pub enum SuperAgentError {
     StaleAttempt,
     #[error("work changed repeatedly, retry the operation")]
     Contended,
+    #[error("input key already used for another request")]
+    InputConflict,
+    #[error("owner intake capacity exhausted")]
+    Full,
+    #[error("invalid owner request")]
+    InvalidRequest,
 }

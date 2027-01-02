@@ -1448,6 +1448,102 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/super-agent/inputs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["accept_input"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/super-agent/inputs/{receipt_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_input"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/super-agent/session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_super_agent_session"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/super-agent/work": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_work"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/super-agent/work/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_work"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/super-agent/work/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["cancel_work"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/tools": {
         parameters: {
             query?: never;
@@ -1786,6 +1882,11 @@ export interface components {
              * @description Exclusive upper bound used for the aggregation (UTC).
              */
             until: string;
+        };
+        AnswerTarget: {
+            evidence?: null | components["schemas"]["OwnerEvidence"];
+            question_id: string;
+            work_id: string;
         };
         /** @enum {string} */
         ApnsEnvironmentRequest: "sandbox" | "production";
@@ -2784,6 +2885,9 @@ export interface components {
         FolderList: {
             items: components["schemas"]["FolderDto"][];
         };
+        FollowUpTarget: {
+            work_id: string;
+        };
         /** @description Request body for `POST /v1/chat/sessions/hide`. */
         HideManyRequest: {
             /**
@@ -2822,6 +2926,13 @@ export interface components {
         HiredByDto: {
             handle: string;
             id: string;
+        };
+        InputProgress: components["schemas"]["ReceiptDetails"] & {
+            state: components["schemas"]["RoutingState"];
+            work: components["schemas"]["SuperAgentWork"][];
+        };
+        InputReceipt: components["schemas"]["ReceiptDetails"] & {
+            state: components["schemas"]["ReceiptState"];
         };
         /**
          * @description A file on a card — on its description, or on one comment.
@@ -3516,6 +3627,8 @@ export interface components {
          */
         OfferOutcome: "accepted" | "declined:auth" | "declined:stale" | "declined:replayed" | "declined:over_cap" | "declined:unbound";
         /** @enum {string} */
+        OwnerEvidence: "confirmed_applied" | "confirmed_not_applied";
+        /** @enum {string} */
         PreflightDecision: "run" | "skip" | "error" | "timeout" | "denied" | "unavailable" | "invalid_workdir";
         PreflightResult: {
             decision: components["schemas"]["PreflightDecision"];
@@ -3584,6 +3697,14 @@ export interface components {
             provider: "fcm";
             token: string;
         };
+        ReceiptDetails: {
+            receipt_id: string;
+            super_agent_session_id: string;
+            /** @description In assignment order. Empty while a decision is pending. */
+            work_ids: string[];
+        };
+        /** @enum {string} */
+        ReceiptState: "accepted";
         /** @description Request body for `POST /v1/push/register`. */
         RegisterPushRequest: {
             /**
@@ -3637,6 +3758,8 @@ export interface components {
         ResolveApprovalRequest: {
             decision: components["schemas"]["ApprovalDecisionDto"];
         };
+        /** @enum {string} */
+        RoutingState: "pending" | "assigned";
         /**
          * @description Where a run is. `queued` and `running` are the unfinished states — a
          *     card showing either is a card being worked.
@@ -3846,6 +3969,48 @@ export interface components {
             done: number;
             /** Format: int64 */
             total: number;
+        };
+        /** @enum {string} */
+        SuperAgentAccess: "inherit" | "read_only" | "materials_only" | "deny";
+        SuperAgentInput: {
+            /** Format: uuid */
+            client_event_id: string;
+            content: string;
+            /** @enum {string} */
+            intent: "new";
+            restrictions?: null | components["schemas"]["WorkRestrictions"];
+        } | {
+            /** Format: uuid */
+            client_event_id: string;
+            content: string;
+            /** @enum {string} */
+            intent: "follow_up";
+            target: components["schemas"]["FollowUpTarget"];
+        } | {
+            /** Format: uuid */
+            client_event_id: string;
+            content: string;
+            /** @enum {string} */
+            intent: "answer";
+            target: components["schemas"]["AnswerTarget"];
+        };
+        SuperAgentSessionAddress: {
+            super_agent_session_id: string;
+        };
+        SuperAgentWork: {
+            access: components["schemas"]["SuperAgentAccess"];
+            authorized: boolean;
+            /** Format: int64 */
+            consumed_seq: number;
+            /** Format: int64 */
+            input_seq: number;
+            progress: components["schemas"]["WorkProgress"];
+            /** Format: int32 */
+            remaining: number;
+            trigger_event_id: string;
+            /** Format: int64 */
+            version: number;
+            work_id: string;
         };
         /** @description One member of a project's team. */
         TeamMemberDto: {
@@ -4112,6 +4277,49 @@ export interface components {
              */
             max_parallel_issue_runs?: number | null;
             name: string;
+        };
+        /** @enum {string} */
+        WorkDeliverable: "summary" | "private_draft";
+        /** @enum {string} */
+        WorkFailure: "invalid_report" | "permission" | "budget" | "blocked" | "retry_limit";
+        WorkProgress: {
+            /** Format: date-time */
+            retry_at: string;
+            /** @enum {string} */
+            state: "queued";
+        } | {
+            /** @enum {string} */
+            state: "running";
+        } | {
+            question?: null | components["schemas"]["WorkQuestion"];
+            /** @enum {string} */
+            state: "waiting_user";
+        } | {
+            /** @enum {string} */
+            state: "waiting_event";
+        } | {
+            /** @enum {string} */
+            state: "stopping";
+        } | {
+            deliverable?: null | components["schemas"]["WorkDeliverable"];
+            /** @enum {string} */
+            state: "done";
+        } | {
+            reason: components["schemas"]["WorkFailure"];
+            /** @enum {string} */
+            state: "failed";
+        } | {
+            /** @enum {string} */
+            state: "cancelled";
+        };
+        WorkQuestion: {
+            kind: components["schemas"]["WorkQuestionKind"];
+            question_id: string;
+        };
+        /** @enum {string} */
+        WorkQuestionKind: "material" | "clarification" | "verify_effects";
+        WorkRestrictions: {
+            access: components["schemas"]["SuperAgentAccess"];
         };
         /**
          * @description Kind of a reconstructed [`ChatWorkStep`] — serialized as
@@ -9432,6 +9640,373 @@ export interface operations {
             };
             /** @description Internal error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    accept_input: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SuperAgentInput"];
+            };
+        };
+        responses: {
+            /** @description Input durably accepted. Execution may still be queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InputReceipt"];
+                };
+            };
+            /** @description Invalid input or target */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Denied by live or accepted policy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown target */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Key conflict, outdated target state or insufficient execution budget */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Request or text too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Intake capacity exhausted */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Intake unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_input: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Acceptance event ID */
+                receipt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pending or assigned receipt and all associated Work in assignment order */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InputProgress"];
+                };
+            };
+            /** @description Invalid receipt ID */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown receipt */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Intake unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_super_agent_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stable read-only conversation for the authenticated owner */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuperAgentSessionAddress"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session binding unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_work: {
+        parameters: {
+            query?: {
+                cursor?: string;
+                /** @description Page size from 1 to 100. Defaults to 30. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description All states in Work ID order */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: {
+                            access: components["schemas"]["SuperAgentAccess"];
+                            authorized: boolean;
+                            /** Format: int64 */
+                            consumed_seq: number;
+                            /** Format: int64 */
+                            input_seq: number;
+                            progress: components["schemas"]["WorkProgress"];
+                            /** Format: int32 */
+                            remaining: number;
+                            trigger_event_id: string;
+                            /** Format: int64 */
+                            version: number;
+                            work_id: string;
+                        }[];
+                        next_cursor?: string | null;
+                    };
+                };
+            };
+            /** @description Invalid cursor or page size */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Intake unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_work: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Work ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current progress and permitted references */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuperAgentWork"];
+                };
+            };
+            /** @description Invalid ID */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown work */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Intake unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    cancel_work: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Work ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Durable stopping, cancelled or terminal state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuperAgentWork"];
+                };
+            };
+            /** @description Invalid ID or unexpected body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown work */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Stop not yet confirmed. Retry by ID. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

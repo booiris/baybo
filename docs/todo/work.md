@@ -187,8 +187,8 @@ events on the same SQLite connection. Send wake-ups only after commit.
    and target. Restricted material needs a [recoverable reference](super-agent.md#write-order).
    Record `SuperAgentInputAccepted` before returning its event ID as the receipt.
    Reuse the receipt for an identical request and reject conflicting content.
-   Assign targeted additions in the same transaction. Stops and queries bypass
-   the model. A receipt can lack a `work_id` while a decision is pending.
+   Assign explicit requests in the same transaction. Stops and queries bypass
+   the model. A pending receipt has an empty `work_ids` array.
 2. **Route and assign.** The Actor appends each accepted input once. For
    ambiguous text, start routing after this append and check for committed
    decisions by `(event_id, action_index)` on restart.

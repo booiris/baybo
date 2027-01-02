@@ -67,6 +67,7 @@ use crate::{GatewayError, Result};
 /// originals so the same managers can be shared with the router / TUI
 /// / cron loop.
 pub struct GatewayDeps {
+    pub super_agent: Option<crate::api::admin::super_agent::SuperAgentApi>,
     pub video_posters: Arc<crate::channel::VideoPosters>,
     pub config: Arc<BayboConfig>,
     /// Path to the on-disk `baybo.json` the gateway was loaded from, if
@@ -158,6 +159,8 @@ pub struct GatewayDeps {
 /// State shared with admin TCP handlers. Cheap to clone.
 #[derive(Clone)]
 pub struct AdminState {
+    pub super_agent: Option<crate::api::admin::super_agent::SuperAgentApi>,
+    pub security_gateway: Arc<baybo_agent::SecurityGateway>,
     pub config: Arc<BayboConfig>,
     pub config_path: Option<PathBuf>,
     pub session_manager: Arc<SessionManager>,
@@ -236,6 +239,8 @@ impl AdminState {
             deps.stores.cost.clone(),
         ));
         Self {
+            super_agent: deps.super_agent.clone(),
+            security_gateway: Arc::clone(&deps.security_gateway),
             config: Arc::clone(&deps.config),
             config_path: deps.config_path.clone(),
             session_manager: Arc::clone(&deps.session_manager),

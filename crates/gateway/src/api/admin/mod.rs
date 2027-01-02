@@ -17,6 +17,7 @@ pub mod projects;
 pub mod push;
 pub mod skills;
 pub mod status;
+pub mod super_agent;
 pub mod tools;
 pub mod traces;
 pub mod turns;
@@ -69,6 +70,7 @@ pub(crate) fn validate_llm_pin(
         (name = "tools", description = "Registered tool manifests"),
         (name = "channels", description = "Registered channel plugins"),
         (name = "chat", description = "Web and device chat sessions"),
+        (name = "super-agent", description = "Owner input receipts and work control"),
         (name = "push", description = "Direct-mode device push registration"),
         (name = "mobile", description = "Paired devices' live legs and direct carriers"),
         (name = "llm", description = "Configured LLM provider"),
@@ -97,6 +99,7 @@ pub fn v1_router_and_spec() -> (Router<AdminState>, OpenApiDoc) {
         .merge(tools::routes())
         .merge(channels::routes())
         .merge(chat::routes())
+        .merge(super_agent::routes())
         .merge(push::routes())
         .merge(mobile::routes())
         .merge(llm::routes())

@@ -67,7 +67,8 @@ impl Store {
         };
         let blob_root = parent_dir.join(baybo_workspace::paths::BLOBS_SUBDIR);
         let pool = sqlite::SqlitePool::open(path).await?;
-        let blob = sqlite::SqliteBlobStore::open(pool.clone(), &blob_root).await?;
+        let blob =
+            std::sync::Arc::new(sqlite::SqliteBlobStore::open(pool.clone(), &blob_root).await?);
         let agent_profile = sqlite::SqliteAgentProfileStore::open(pool.clone()).await?;
         Ok(Self {
             session: std::sync::Arc::new(sqlite::SqliteSessionStore::new(pool.clone())),
@@ -95,9 +96,9 @@ impl Store {
             agent_profile: std::sync::Arc::new(agent_profile),
             deck: std::sync::Arc::new(sqlite::SqliteDeckCardStore::new(pool.clone())),
             project: std::sync::Arc::new(sqlite::SqliteProjectStore::new(pool.clone())),
-            blob: std::sync::Arc::new(blob),
+            blob: blob.clone(),
             human_ask: std::sync::Arc::new(sqlite::SqliteHumanAskStore::new(pool.clone())),
-            work: std::sync::Arc::new(sqlite::SqliteWorkStore::new(pool.clone())),
+            work: std::sync::Arc::new(sqlite::SqliteWorkStore::new(pool.clone(), blob)),
             events: sqlite::SqliteEventLog::new(pool),
         })
     }

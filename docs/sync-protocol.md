@@ -612,11 +612,11 @@ constraint, and a capability-gated migration.
 ## Read-only SuperAgentSession
 
 The authenticated Super Agent service owns one stable SuperAgentSession ID per
-instance and owner. Intake must make that resolved ID discoverable in its
-owner response or bootstrap data. This baseline has no public intake or
-discovery endpoint yet. Clients must use the returned address unchanged.
-The ordinary Chat list, name prefixes, hidden flags and Worker session IDs
-cannot identify SuperAgentSession.
+instance and owner. Read `super_agent_session_id` from
+[`GET /v1/super-agent/session`](modules/gateway.md#super-agent-owner-api)
+or an intake receipt and use the address unchanged. The endpoint returns
+503 until the runtime is bound. The ordinary Chat list, name prefixes,
+hidden flags and Worker session IDs cannot identify SuperAgentSession.
 
 Once the server has bound the address, the owner can use the existing v2
 history endpoints under `/v1/chat/sessions/{id}`.
@@ -644,7 +644,9 @@ accepted slash-prefixed text as literal input across reconnects.
 | `question_id` | Identify the original question even after it has been answered. Check the current Work before answering with both IDs. |
 
 For an echo, merge the optimistic input with the user row when
-`platform_msg_id == client_event_id`. Use that same key to find the receipt.
+`platform_msg_id == client_event_id`. Chat retains the exact UUID spelling
+of the first accepted input. Use that spelling for point lookups even if
+a later retry changed case. The echo's `source_event_id` is the receipt ID.
 Display the assistant row's sanitized question text. Use the current Work's
 question kind to distinguish material requests, clarification and verification
 of external changes. A receipt confirms acceptance. A user row confirms
