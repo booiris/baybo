@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use baybo_super_agent::intake::Intake;
+use baybo_super_agent::{GrantDenial, GrantError, SuperAgentError};
 
 use crate::actor::super_agent_session::{SuperAgentSessionInput, SuperAgentSessionInputReader};
 use crate::runtime::worker::{Material, MaterialReader};
@@ -26,13 +27,17 @@ pub fn owner_material_reader(intake: Intake) -> MaterialReader {
     Arc::new(move |work, material| {
         let intake = intake.clone();
         Box::pin(async move {
-            match material {
+            let result = match material {
                 Material::Input(id) => intake.read_input(work, id).await,
                 Material::Verification(proof) => intake.read_verification(work, &proof).await,
-                Material::ProjectSummary(_) => return None,
+                Material::ProjectSummary(_) => return Ok(None),
+            };
+            match result {
+                Ok(text) => Ok(text),
+                Err(SuperAgentError::Grant(error)) => Err(error),
+                Err(SuperAgentError::Denied) => Err(GrantError::Denied(GrantDenial::Revoked)),
+                Err(_) => Ok(None),
             }
-            .ok()
-            .flatten()
         })
     })
 }

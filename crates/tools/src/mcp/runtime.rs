@@ -1,17 +1,29 @@
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub struct McpRuntime {
     cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
+    policy_ready: watch::Receiver<bool>,
 }
 
 impl McpRuntime {
-    pub(crate) fn new(cancel: CancellationToken, task: JoinHandle<()>) -> Self {
+    pub(crate) fn new(
+        cancel: CancellationToken,
+        task: JoinHandle<()>,
+        policy_ready: watch::Receiver<bool>,
+    ) -> Self {
         Self {
             cancel,
             task: Some(task),
+            policy_ready,
         }
+    }
+
+    /// The configured source policy has loaded and passed validation.
+    pub fn policy_ready(&self) -> watch::Receiver<bool> {
+        self.policy_ready.clone()
     }
 
     pub async fn shutdown(&mut self, deadline: tokio::time::Instant) {
@@ -50,7 +62,7 @@ mod tests {
             worker_cancel.cancelled().await;
             let _ = cleaned_tx.send(());
         });
-        let mut runtime = McpRuntime::new(cancel, task);
+        let mut runtime = McpRuntime::new(cancel, task, watch::channel(true).1);
 
         runtime
             .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(1))
@@ -64,7 +76,7 @@ mod tests {
     async fn shutdown_aborts_a_task_at_the_deadline() {
         let cancel = CancellationToken::new();
         let task = tokio::spawn(std::future::pending());
-        let mut runtime = McpRuntime::new(cancel, task);
+        let mut runtime = McpRuntime::new(cancel, task, watch::channel(true).1);
 
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -85,7 +97,7 @@ mod tests {
             worker_cancel.cancelled().await;
             let _ = cancelled_tx.send(());
         });
-        let runtime = McpRuntime::new(cancel, task);
+        let runtime = McpRuntime::new(cancel, task, watch::channel(true).1);
 
         drop(runtime);
 

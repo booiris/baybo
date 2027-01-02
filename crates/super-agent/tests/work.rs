@@ -1,5 +1,6 @@
 use std::num::NonZeroU32;
 use std::path::Path;
+use std::sync::Arc;
 
 use baybo_model::event_log::{EventFact, EventPosition, EventScope};
 use baybo_model::{
@@ -10,7 +11,7 @@ use baybo_store::event_log::{Event, LoggedEvent};
 use baybo_store::project::{IssueRunOutcome, IssueRunSettled};
 use baybo_store::work::{
     AttemptClaimed, AttemptEnded, Commit, NotificationRequested, WorkChange, WorkCompleted,
-    WorkInputAssigned, work_subject,
+    WorkExecutionDenied, WorkInputAssigned, WorkStateChanged, work_subject,
 };
 use baybo_super_agent::*;
 use baybo_turn::TurnIdle;
@@ -145,6 +146,117 @@ fn ready(req: &ExecutionRequest) -> Execution {
 
 fn facts<E: Event>(history: &[LoggedEvent]) -> Vec<E> {
     history.iter().filter_map(|e| e.decode().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn last_attempt_retains_effect_verification_and_cannot_spend_an_answer() {
+    for outcome in [
+        Execution::UncertainEffects,
+        Execution::RetrySafe,
+        Execution::InvalidReport,
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Fixture::open(&path).await;
+        let id = WorkId::new();
+        let mut task = spec(db.source("goal").await);
+        task.attempt_limit = 1;
+        db.manager.create(id, task, NOW).await.unwrap();
+        db.manager
+            .assign(id, db.source("extra").await, NOW)
+            .await
+            .unwrap();
+        let req = db.claim(id).await;
+        if outcome != Execution::UncertainEffects {
+            db.manager.begin_effect(&req).await.unwrap();
+        }
+        assert!(matches!(
+            db.manager.assign(id, db.source("late").await, NOW).await,
+            Err(SuperAgentError::BudgetExhausted)
+        ));
+        let question_id = req.attempt.attempt_id;
+        assert_eq!(
+            db.manager
+                .settle(id, req.attempt, outcome, &grant(), NOW)
+                .await
+                .unwrap(),
+            Settlement::Applied(Decision::WaitingUser)
+        );
+        drop(db);
+
+        let db = Fixture::open(&path).await;
+        let state = db.manager.snapshot(id).await.unwrap();
+        assert_eq!(
+            (state.remaining, state.input_seq, state.consumed_seq),
+            (0, 2, 0)
+        );
+        assert_eq!(
+            state.state,
+            WorkState::WaitingUser {
+                question_id,
+                question: Question::VerifyEffects
+            }
+        );
+        assert!(matches!(
+            db.manager
+                .answer(id, question_id, db.source("answer").await, NOW)
+                .await,
+            Err(SuperAgentError::BudgetExhausted)
+        ));
+        assert_eq!(db.manager.snapshot(id).await.unwrap(), state);
+        assert!(db.manager.candidates(NOW, None).await.unwrap().is_empty());
+        assert!(db.manager.claim(id, &grant(), NOW).await.unwrap().is_none());
+        let history = db.history(id).await;
+        assert_eq!(facts::<AttemptClaimed>(&history).len(), 1);
+        assert_eq!(facts::<NotificationRequested>(&history).len(), 1);
+        assert_eq!(
+            facts::<WorkStateChanged>(&history)[0].decision,
+            Decision::WaitingUser
+        );
+    }
+}
+
+#[tokio::test]
+async fn expired_execution_preserves_uncertainty_and_releases_capacity_across_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let id = db.create("goal").await;
+    let request = db.claim(id).await;
+    db.manager.begin_effect(&request).await.unwrap();
+    let expiry = request.grant.expires_at;
+    assert_eq!(
+        db.manager
+            .settle(id, request.attempt, Execution::RetrySafe, &grant(), expiry)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::Failed(Failure::Permission))
+    );
+    drop(db);
+    let db = Fixture::open(&path).await;
+    let snapshot = db.manager.owner_snapshot(id, OWNER).await.unwrap();
+    assert_eq!(
+        snapshot.denial,
+        Some(ExecutionDenial {
+            reason: GrantDenial::Expired,
+            verify_effects: Some(request.attempt.attempt_id)
+        })
+    );
+    assert_eq!(snapshot.consumed_seq, 0);
+    assert!(db.manager.owner_snapshot(id, "someone else").await.is_err());
+    assert_eq!(
+        db.manager
+            .settle(id, request.attempt, ready(&request), &grant(), NOW)
+            .await
+            .unwrap(),
+        Settlement::Duplicate(Decision::Failed(Failure::Permission))
+    );
+    let history = db.history(id).await;
+    assert_eq!(facts::<WorkExecutionDenied>(&history).len(), 1);
+    assert_eq!(facts::<NotificationRequested>(&history).len(), 1);
+    assert!(facts::<WorkCompleted>(&history).is_empty());
+    let other = db.create("other").await;
+    db.claim(other).await;
 }
 
 #[tokio::test]
@@ -466,6 +578,88 @@ async fn only_current_answer_and_matching_run_wake_waiters() {
     let source = db.source("watched").await;
     m.assign(id, source, NOW).await.unwrap();
     assert_eq!(db.claim(id).await.inputs[0].source_event_id, source);
+}
+
+#[tokio::test]
+async fn expired_execution_authority_does_not_cancel_waiting_intent() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let id = db.create("goal").await;
+    let req = db.claim(id).await;
+    let run_id = IssueRunId::from("watched");
+    let wait = report(
+        &req,
+        Outcome::Wait {
+            run_id: run_id.clone(),
+        },
+    );
+    db.manager
+        .settle(id, req.attempt, wait, &grant(), NOW)
+        .await
+        .unwrap();
+    drop(db);
+
+    let db = Fixture::open(&path).await;
+    let m = &db.manager;
+    let unavailable: CurrentGrant = Arc::new(|_| Err(GrantError::Unavailable));
+    assert!(matches!(
+        m.authorized_snapshot(id, OWNER, &unavailable).await,
+        Err(SuperAgentError::Grant(GrantError::Denied(
+            GrantDenial::Expired
+        )))
+    ));
+    assert!(m.candidates(Utc::now(), None).await.unwrap().is_empty());
+    assert_eq!(
+        m.owner_snapshot(id, OWNER).await.unwrap().state,
+        WorkState::WaitingEvent { run_id }
+    );
+    m.stop(id, OWNER, Utc::now()).await.unwrap();
+    assert_eq!(
+        m.owner_snapshot(id, OWNER).await.unwrap().state,
+        WorkState::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn queued_denial_and_notification_commit_together_without_claiming() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let id = db.create("goal").await;
+    let m = &db.manager;
+    let before = m.snapshot(id).await.unwrap();
+    let initial = db.history(id).await;
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        r#"CREATE TRIGGER reject BEFORE INSERT ON event_log
+        WHEN NEW.kind='WorkExecutionDenied' BEGIN SELECT RAISE(ABORT,'injected'); END;"#,
+    )
+    .unwrap();
+    let unavailable: CurrentGrant = Arc::new(|_| Err(GrantError::Unavailable));
+    assert!(
+        m.reconcile_queued(id, OWNER, &unavailable, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(m.snapshot(id).await.unwrap(), before);
+    assert_eq!(db.history(id).await, initial);
+    conn.execute_batch("DROP TRIGGER reject").unwrap();
+    for _ in 0..2 {
+        assert!(
+            m.reconcile_queued(id, OWNER, &unavailable, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let after = m.snapshot(id).await.unwrap();
+    assert_eq!(after.denial.unwrap().reason, GrantDenial::Expired);
+    assert_eq!(after.remaining, before.remaining);
+    let history = db.history(id).await;
+    assert!(facts::<AttemptClaimed>(&history).is_empty());
+    assert_eq!(facts::<WorkExecutionDenied>(&history).len(), 1);
+    assert_eq!(facts::<NotificationRequested>(&history).len(), 1);
 }
 
 #[tokio::test]

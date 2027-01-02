@@ -58,6 +58,7 @@ fn running() -> (WorkRow, WorkerReport) {
         remaining: 1,
         retries: 0,
         effect_turn: None,
+        denial: None,
         state: WorkState::Running { active: attempt },
     };
     (row, report)
@@ -110,7 +111,14 @@ fn malformed_reports_cannot_complete_or_escalate() {
     ] {
         let mut copy = row.clone();
         assert_eq!(
-            conclude(&mut copy, report.attempt, &result, grant, NOW).unwrap(),
+            conclude(
+                &mut copy,
+                report.attempt,
+                &result,
+                SettlementGrant::Snapshot(grant),
+                NOW
+            )
+            .unwrap(),
             Decision::Failed(Failure::InvalidReport)
         );
         assert_eq!(copy.consumed_seq, row.consumed_seq);
@@ -150,7 +158,7 @@ fn wrong_identity_and_range_do_not_settle() {
                 &mut row,
                 report.attempt,
                 &Execution::Report(invalid),
-                &before.spec.grant,
+                SettlementGrant::Snapshot(&before.spec.grant),
                 NOW
             )
             .is_err()
@@ -169,7 +177,7 @@ fn retry_and_grant_limits_fail_closed() {
             &mut row.clone(),
             attempt,
             &Execution::Report(report),
-            &grant,
+            SettlementGrant::Snapshot(&grant),
             grant.expires_at
         )
         .unwrap(),
@@ -181,7 +189,7 @@ fn retry_and_grant_limits_fail_closed() {
             &mut row.clone(),
             attempt,
             &Execution::RetrySafe,
-            &grant,
+            SettlementGrant::Snapshot(&grant),
             NOW
         )
         .unwrap(),
@@ -190,7 +198,14 @@ fn retry_and_grant_limits_fail_closed() {
     row.retries = 0;
     row.remaining = 0;
     assert_eq!(
-        conclude(&mut row, attempt, &Execution::RetrySafe, &grant, NOW).unwrap(),
+        conclude(
+            &mut row,
+            attempt,
+            &Execution::RetrySafe,
+            SettlementGrant::Snapshot(&grant),
+            NOW
+        )
+        .unwrap(),
         Decision::Failed(Failure::Budget)
     );
     assert_eq!(row.consumed_seq, attempt.after_seq);
@@ -212,7 +227,7 @@ fn blocker_requires_user_action_or_fails() {
                 &mut row.clone(),
                 report.attempt,
                 &execution,
-                &row.spec.grant,
+                SettlementGrant::Snapshot(&row.spec.grant),
                 NOW
             )
             .unwrap(),

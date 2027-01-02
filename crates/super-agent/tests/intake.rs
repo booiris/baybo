@@ -134,6 +134,59 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn restored_policy_does_not_reauthorize_a_denied_receipt_or_pending_notice() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let receipt = db.submit(NEW).await;
+    let id = receipt.work_ids[0];
+    let revoked: CurrentGrant = Arc::new(|_| Err(GrantError::Denied(GrantDenial::Revoked)));
+    db.manager
+        .reconcile_queued(id, OWNER, &revoked, true)
+        .await
+        .unwrap();
+    let view = db
+        .intake
+        .receipt(receipt.receipt_id)
+        .await
+        .unwrap()
+        .1
+        .remove(0);
+    assert!(!view.authorized);
+    assert!(!db.intake.work(id).await.unwrap().authorized);
+    assert!(!db.intake.page(None, 10).await.unwrap().items[0].authorized);
+    assert_eq!(
+        view.status,
+        WorkStatus::Failed {
+            reason: Failure::Permission,
+            needs_effect_verification: false,
+        }
+    );
+    let history = db.history().await;
+    let event = history.last().unwrap();
+    let notice = event.decode::<NotificationRequested>().unwrap().unwrap();
+    let delivery = db
+        .manager
+        .super_agent_session_notice(
+            event.reference.id,
+            &notice,
+            db.intake.super_agent_session_id(),
+            OWNER,
+            Ok(&db.grant),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert!(delivery.is_none());
+    assert!(
+        !db.store
+            .work
+            .notification_pending(db.intake.scope(), event.reference.id, &notice)
+            .await
+            .unwrap()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_duplicates_share_a_receipt_and_reopen_before_session_append() {
     let dir = tempdir().unwrap();
@@ -707,7 +760,9 @@ async fn capacity_is_atomic_across_pools_and_never_blocks_queries_or_stop() {
     assert!(page.items[0].work_id < page2.items[0].work_id);
     assert_eq!(
         a.intake.work(id).await.unwrap().status,
-        WorkStatus::Cancelled
+        WorkStatus::Cancelled {
+            needs_effect_verification: false
+        }
     );
     assert!(matches!(
         b.intake.work(next.work_ids[0]).await.unwrap().status,
@@ -1003,4 +1058,87 @@ async fn session_address_only_depends_on_the_trusted_instance_and_owner_scope() 
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn verification_narrows_only_confirmed_writes_and_survives_reopen_and_followup() {
+    for (evidence, expected) in [
+        (EffectEvidence::ConfirmedApplied, WorkAccess::ReadOnly),
+        (EffectEvidence::ConfirmedNotApplied, WorkAccess::Inherit),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Fixture::open(&path).await;
+        let id = db.submit(NEW).await.work_ids[0];
+        let first = db.claim(id).await;
+        db.manager.begin_effect(&first).await.unwrap();
+        db.manager
+            .settle(
+                id,
+                first.attempt,
+                Execution::RetrySafe,
+                &db.grant,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        db.submit(InputIntent::Answer {
+            work_id: id,
+            question_id: first.attempt.attempt_id,
+            evidence: Some(evidence),
+        })
+        .await;
+        drop(db);
+        let cold = Fixture::open(&path).await;
+        cold.submit(InputIntent::FollowUp { work_id: id }).await;
+        let next = cold.claim(id).await;
+        assert_eq!(next.grant.agent.access, expected);
+        assert_eq!(
+            cold.manager.begin_effect(&next).await.is_ok(),
+            expected == WorkAccess::Inherit
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancellation_preserves_an_outstanding_effect_warning_even_after_revocation() {
+    for waiting in [true, false] {
+        let dir = tempdir().unwrap();
+        let db = Fixture::open(&dir.path().join("db")).await;
+        let id = db.submit(NEW).await.work_ids[0];
+        let first = db.claim(id).await;
+        db.manager.begin_effect(&first).await.unwrap();
+        if waiting {
+            db.manager
+                .settle(
+                    id,
+                    first.attempt,
+                    Execution::RetrySafe,
+                    &db.grant,
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+        }
+        db.revision.fetch_add(1, Ordering::SeqCst);
+        if let Some(request) = db.manager.stop(id, OWNER, Utc::now()).await.unwrap() {
+            db.manager
+                .confirm_exit(
+                    id,
+                    request.attempt,
+                    baybo_turn::TurnIdle::Exited,
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+        }
+        let view = db.intake.work(id).await.unwrap();
+        assert!(!view.authorized);
+        assert_eq!(
+            view.status,
+            WorkStatus::Cancelled {
+                needs_effect_verification: true
+            }
+        );
+    }
 }

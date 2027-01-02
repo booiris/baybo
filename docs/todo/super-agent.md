@@ -156,8 +156,9 @@ inspect and cancel even when models are unavailable, all Workers are busy or
 a question has been waiting two days. Substantive answers remain subject to
 model and queue latency.
 
-Start with one foreground decision slot and two Worker slots. Automatic work
-can occupy at most one Worker, leaving capacity for owner requests. Control
+The Gateway allows up to 42 concurrent Work items per owner. Plan for one
+foreground decision slot. When automatic work is introduced, let it occupy
+at most one Worker, leaving capacity for owner requests. Control
 operations bypass inference and act directly on domain state. Prioritize
 owner input in the foreground and decide in arrival order within each topic.
 Rotate automatic candidates across sources and raise priority with age. Limit
@@ -219,8 +220,11 @@ candidates.
 
 ### Proactive follow-up
 
-Initially store watch conditions, grants, budget, delivery preferences and
-expiry on the work item. Subscriptions route events to existing work. Cron
+Keep watch conditions, scope, budget, delivery preferences and the owner's
+chosen watch lifetime independent of the execution grant. The current
+[24-hour grant](../modules/super-agent.md#authorization-lifecycle) can expire
+while the owner still wants a watch. Preserve that intent and obtain fresh
+authority before another execution. Subscriptions route events to existing work. Cron
 determines timing. Show scope, time zone, next trigger and the stop action
 at creation. Require owner confirmation for long-lived watches and wider
 permissions. The model can suggest watching again but cannot enable permanent
@@ -546,9 +550,10 @@ Evaluate user-visible behavior in three phases. The [implementation plan](work.m
 places shared storage, execution and recovery tests in the relevant earlier PRs.
 Explicit actions can ship before natural language routing.
 
-1. **Continuous intake.** Start disabled by default. Deliver the web owner
-   entry point, SuperAgentSession, native Agent Workers, work queries, referenced follow-ups
-   and targeted cancellation. Make A hang indefinitely and submit B while it
+1. **Continuous intake.** The resident Gateway enables explicit intake,
+   SuperAgentSession, native Agent Workers, queries, referenced follow-ups
+   and targeted cancellation. Connect the web owner entry point to these
+   operations. Make A hang indefinitely and submit B while it
    runs. B must finish independently. Fill all slots and verify C still receives
    a receipt and can be cancelled while queued.
 2. **Proactive behavior.** Add watches for specific runs, one-time deadline

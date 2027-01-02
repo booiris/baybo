@@ -79,7 +79,7 @@ impl Runtime {
         let db = Fixture::open(path).await;
         db.policy.write().agent.channel = ChannelType::owner();
         let (config, supervisor, spawn) = db.config_with_tools(
-            Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })),
+            Arc::new(|_, _| Box::pin(async { Ok(Some(MATERIAL.into())) })),
             |_| {},
         );
         let current_grant = config.current_grant.clone();
@@ -90,16 +90,11 @@ impl Runtime {
             owner: OWNER.to_owned(),
             sessions: db.sessions.clone(),
             manager: db.manager.clone(),
-            current_grant: Arc::new(move |id| Ok(current_grant(id))),
+            current_grant,
             read_result: Arc::new(move |owner, id| {
                 assert_eq!(owner, OWNER);
                 let results = results.clone();
-                Box::pin(async move {
-                    results.result(id).await.map_err(|err| {
-                        err.downcast::<SuperAgentError>()
-                            .unwrap_or(SuperAgentError::NotFound)
-                    })
-                })
+                Box::pin(async move { results.result(id).await })
             }),
             supervisor: supervisor.clone(),
             spawn,

@@ -9,8 +9,9 @@ use baybo_agent::actor::AgentActor;
 use baybo_agent::agent_loop::AgentLoopConfig;
 use baybo_agent::external_agent::ExternalAgentRegistry;
 use baybo_agent::recovery::TurnRecovery;
+use baybo_agent::runtime::scheduler::{Material, MaterialReader, WorkerConfig};
 use baybo_agent::runtime::subagent_spawner::{ActorSubagentSpawner, SubagentSpawnerConfig};
-use baybo_agent::runtime::worker::{Delivery, Material, MaterialReader, Worker, WorkerConfig};
+use baybo_agent::runtime::test_support::{Delivery, Worker};
 use baybo_agent::state::{DurableActorState, VolatileResources};
 use baybo_agent::{
     AgentLoop, AgentSupervisor, BackgroundJobManager, LlmClientPool, LlmPoolHandle,
@@ -40,7 +41,7 @@ use baybo_tools::{
 use baybo_trace::{SpanKind, SpanRecorder};
 use baybo_turn::{TurnError, TurnIdle, TurnInputKind, TurnOutput, TurnStatus};
 use baybo_workspace::WorkspacePaths;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde_json::json;
 use tempfile::tempdir;
@@ -48,6 +49,8 @@ use tokio::sync::mpsc;
 
 #[path = "worker/owner.rs"]
 mod owner;
+#[path = "worker/scheduler.rs"]
+mod scheduler;
 
 const WAIT: Duration = Duration::from_secs(2);
 const OWNER: &str = "owner";
@@ -100,6 +103,10 @@ struct Fixture {
 
 impl Fixture {
     async fn open(path: &Path) -> Self {
+        Self::with_limit(path, NonZeroU32::MIN).await
+    }
+
+    async fn with_limit(path: &Path, limit: NonZeroU32) -> Self {
         let store = Store::open(path).await.unwrap();
         let cost = CostManager::new(store.cost.clone(), Default::default(), Default::default());
         let stub = Arc::new(StubLlm::new());
@@ -117,11 +124,7 @@ impl Fixture {
                 store.session.clone(),
                 store.session_folder.clone(),
             )),
-            manager: SuperAgentManager::new(
-                store.work.clone(),
-                EventScope(OWNER.into()),
-                NonZeroU32::MIN,
-            ),
+            manager: SuperAgentManager::new(store.work.clone(), EventScope(OWNER.into()), limit),
             turns: Arc::new(baybo_turn::TurnLifecycle::new(store.turn.clone())),
             models: Arc::new(RwLock::new(pool(&stub, &cost))),
             store,
@@ -229,7 +232,7 @@ impl Fixture {
         let memory = self.memory.clone();
         let config = WorkerConfig {
             manager: self.manager.clone(),
-            turns: self.turns.clone(),
+            recovery: TurnRecovery::new(self.store.trace.clone(), self.turns.clone()),
             sessions: self.sessions.clone(),
             owner: OWNER.into(),
             security: security.clone(),
@@ -273,8 +276,8 @@ impl Fixture {
             build_span_recorder: Arc::new(move |id| {
                 SpanRecorder::new(id.clone(), OWNER.into(), trace.clone(), Default::default())
             }),
-            current_grant: Arc::new(move |_| policy.read().clone()),
-            read_material: read,
+            current_grant: Arc::new(move |_| Ok(policy.read().clone())),
+            read_material: Some(read),
         };
         let build_agent_loop = Arc::downgrade(&config.build_agent_loop);
         let build_span_recorder = config.build_span_recorder.clone();
@@ -319,7 +322,9 @@ impl Fixture {
     }
 
     fn worker(&self) -> Worker {
-        self.worker_with(Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })))
+        self.worker_with(Arc::new(|_, _| {
+            Box::pin(async { Ok(Some(MATERIAL.into())) })
+        }))
     }
 
     async fn has_effect(&self, request: &ExecutionRequest) -> bool {
@@ -355,11 +360,15 @@ impl Fixture {
             .id
     }
 
-    async fn claim(&self) -> ExecutionRequest {
-        self.claim_from(self.source().await).await
+    async fn enqueue(&self) -> WorkId {
+        self.enqueue_at(Utc::now()).await
     }
 
-    async fn claim_from(&self, goal: EventId) -> ExecutionRequest {
+    async fn enqueue_at(&self, now: DateTime<Utc>) -> WorkId {
+        self.enqueue_from(self.source().await, now).await
+    }
+
+    async fn enqueue_from(&self, goal: EventId, now: DateTime<Utc>) -> WorkId {
         let id = WorkId::new();
         let policy = self.policy.read().clone();
         self.manager
@@ -368,17 +377,27 @@ impl Fixture {
                 WorkSpec {
                     goal,
                     required: Deliverable::PrivateDraft,
-                    grant: policy.clone(),
+                    grant: policy,
                     super_agent_session_id: super_agent_session_id(),
                     notify: true,
                     attempt_limit: 3,
                     calls_per_attempt: NonZeroU32::new(self.calls).unwrap(),
                     retry_limit: 1,
                 },
-                Utc::now(),
+                now,
             )
             .await
             .unwrap();
+        id
+    }
+
+    async fn claim(&self) -> ExecutionRequest {
+        self.claim_from(self.source().await).await
+    }
+
+    async fn claim_from(&self, goal: EventId) -> ExecutionRequest {
+        let id = self.enqueue_from(goal, Utc::now()).await;
+        let policy = self.policy.read().clone();
         self.manager
             .claim(id, &policy, Utc::now())
             .await
@@ -412,7 +431,12 @@ async fn large_material_uses_the_configured_agent_context_window() {
     let model = Arc::new(StubLlm::new().with_model_info(info));
     *db.models.write() = pool(&model, &db.cost);
     let worker = db.worker_with(Arc::new(|_, _| {
-        Box::pin(async { Some(format!("{}end of document", "review notes\n".repeat(6000))) })
+        Box::pin(async {
+            Ok(Some(format!(
+                "{}end of document",
+                "review notes\n".repeat(6000)
+            )))
+        })
     }));
     let req = db.claim().await;
     model.push_response(reply(ready()));
@@ -625,7 +649,7 @@ async fn forged_material_and_revocation_cannot_reach_inference() {
         assert_eq!(work, id);
         assert_eq!(object, Material::Input(goal));
         policy.write().revision += 1;
-        Box::pin(async { Some(MATERIAL.into()) })
+        Box::pin(async { Ok(Some(MATERIAL.into())) })
     }));
     assert!(worker.deliver(&forged).await.is_err());
     assert!(db.turns.get(&req.attempt.turn_id).await.unwrap().is_none());
@@ -899,7 +923,7 @@ async fn wider_policy_cannot_add_a_project_and_late_input_keeps_the_draft_privat
     let goal = req.goal;
     let worker = db.worker_with(Arc::new(move |_, material| {
         assert_eq!(material, Material::Input(goal));
-        Box::pin(async { Some(MATERIAL.into()) })
+        Box::pin(async { Ok(Some(MATERIAL.into())) })
     }));
     db.stub.push_response(reply(ready()));
     worker.deliver(&req).await.unwrap();
@@ -967,7 +991,7 @@ async fn verification_precedes_the_batch_even_beyond_its_upper_bound() {
                     assert!(evidence.is_some());
                     Some(MATERIAL)
                 };
-                Box::pin(async move { response.map(str::to_owned) })
+                Box::pin(async move { Ok(response.map(str::to_owned)) })
             }
         }));
         db.stub.push_response(reply(ready()));
@@ -1059,7 +1083,9 @@ async fn ordinary_agent_and_unrestricted_worker_read_edit_test_and_revise() {
             json!({"file_path":path,"old_string":"intermediate","new_string":"final"}),
         );
         db.stub.push_response(reply(ready()));
-        let config = db.config(Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })));
+        let config = db.config(Arc::new(|_, _| {
+            Box::pin(async { Ok(Some(MATERIAL.into())) })
+        }));
         let session_id = if ordinary {
             let channel = baybo_model::ChannelType::tui();
             let user = baybo_model::User {
@@ -1228,7 +1254,7 @@ async fn replacing_read_by_name_does_not_grant_the_adapter_scoped_access() {
         baybo_tools::READ_TOOL_NAME,
     ));
     let (config, _, _) = db.config_with_tools(
-        Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })),
+        Arc::new(|_, _| Box::pin(async { Ok(Some(MATERIAL.into())) })),
         |registry| registry.register(replacement.clone(), replacement.manifest()),
     );
     let worker = Worker::from_config(config);
@@ -1317,27 +1343,29 @@ async fn failed_turn_reopens_for_verification_after_write_but_retries_after_nati
         drop(db);
         let db = Fixture::open(&path).await;
         *db.policy.write() = req.grant.clone();
-        let worker = db.worker();
-        assert_eq!(worker.deliver(&req).await.unwrap(), Delivery::Terminal);
-        let expected = if effect {
-            Decision::WaitingUser
-        } else {
-            Decision::Queued
-        };
-        assert_eq!(
-            worker.settle(&req, WAIT).await.unwrap(),
-            Some(Settlement::Applied(expected))
-        );
+        let scheduler = db.schedule();
+        let recovered = db
+            .wait_for(req.work_id, |state| {
+                !matches!(state, WorkState::Running { .. })
+            })
+            .await;
         if effect {
             assert!(matches!(
-                db.manager.snapshot(req.work_id).await.unwrap().state,
+                recovered.state,
                 WorkState::WaitingUser {
                     question: Question::VerifyEffects,
                     ..
                 }
             ));
+        } else {
+            assert!(
+                matches!(recovered.state, WorkState::Queued { retry_at } if retry_at > Utc::now())
+            );
         }
+        assert_eq!(recovered.remaining, 2);
+        assert_eq!(db.attempt_events(req.work_id).await.0.len(), 1);
         assert!(db.stub.captured_requests().is_empty());
+        scheduler.shutdown(tokio::time::Instant::now() + WAIT).await;
     }
 }
 
@@ -1451,7 +1479,7 @@ async fn interrupting_a_worker_reaps_its_detached_command_before_releasing_the_s
         let db = Fixture::open(&dir.path().join("db")).await;
         db.authorize(WorkAccess::Inherit);
         let (config, supervisor, _) = db.config_with_tools(
-            Arc::new(|_, _| Box::pin(async { Some(MATERIAL.into()) })),
+            Arc::new(|_, _| Box::pin(async { Ok(Some(MATERIAL.into())) })),
             |_| {},
         );
         let worker = Worker::from_config(config);
@@ -1771,21 +1799,20 @@ async fn startup_recovery_never_replays_an_orphan_after_a_real_write() {
             .unwrap(),
         TurnIdle::Exited
     );
-    let worker = db.worker();
-    assert_eq!(worker.deliver(&req).await.unwrap(), Delivery::Terminal);
-    assert_eq!(
-        worker.settle(&req, WAIT).await.unwrap(),
-        Some(Settlement::Applied(Decision::WaitingUser))
-    );
+    let scheduler = db.schedule();
     assert!(matches!(
-        db.manager.snapshot(req.work_id).await.unwrap().state,
+        db.wait_for(req.work_id, |s| matches!(s, WorkState::WaitingUser { .. }))
+            .await
+            .state,
         WorkState::WaitingUser {
             question: Question::VerifyEffects,
             ..
         }
     ));
+    assert_eq!(db.attempt_events(req.work_id).await.0.len(), 1);
     assert_eq!(std::fs::read_to_string(file).unwrap(), "once\n");
     assert!(db.stub.captured_requests().is_empty());
+    scheduler.shutdown(tokio::time::Instant::now() + WAIT).await;
 }
 
 #[tokio::test]

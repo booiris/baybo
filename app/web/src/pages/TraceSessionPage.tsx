@@ -977,6 +977,12 @@ function TurnSummaryPanel({
                   ? ' • loading…'
                   : ` • ${formatDuration(durMs)}`}
             </div>
+            {summary.turn_input_kind === 'super_agent_run' && (
+              <p className="mt-1 text-xs text-ink-soft">
+                Cancelling this turn interrupts one attempt. The Work may retry.
+                Cancel the Work in Personal Agent to stop future attempts.
+              </p>
+            )}
             {interjectionCount > 0 && (
               <div
                 title="This turn folded in mid-turn user message(s) (steering)"

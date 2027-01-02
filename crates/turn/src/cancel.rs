@@ -2,6 +2,7 @@
 //! `LifecycleOutcome::Cancelled` for step / span lifecycles when a
 //! cancel is observed mid-flight.
 
+use baybo_store::work::GrantDenial;
 use serde::{Deserialize, Serialize};
 
 /// Why this turn (or span) was cancelled.
@@ -40,6 +41,9 @@ pub enum CancelReason {
     /// turn was still working. Nobody asked for it, so it is not an
     /// `OperatorCancel`; the work itself was fine, so it is not a failure.
     BudgetExhausted,
+    /// Persist the denial even if the runtime exits before Work settlement.
+    WorkGrantRevoked,
+    WorkGrantExpired,
     /// The user ran `/stop` on the session, cancelling the in-flight turn
     /// and every in-flight subagent it spawned. Distinct from
     /// `ParentCancelled` so the background job's escort can suppress the
@@ -48,7 +52,24 @@ pub enum CancelReason {
     UserStopped,
 }
 
+impl From<GrantDenial> for CancelReason {
+    fn from(reason: GrantDenial) -> Self {
+        match reason {
+            GrantDenial::Revoked => Self::WorkGrantRevoked,
+            GrantDenial::Expired => Self::WorkGrantExpired,
+        }
+    }
+}
+
 impl CancelReason {
+    pub fn work_denial(self) -> Option<GrantDenial> {
+        match self {
+            Self::WorkGrantRevoked => Some(GrantDenial::Revoked),
+            Self::WorkGrantExpired => Some(GrantDenial::Expired),
+            _ => None,
+        }
+    }
+
     /// Snake-case wire tag matching the serde `rename_all` annotation.
     pub fn as_snake_case(self) -> &'static str {
         match self {
@@ -59,6 +80,8 @@ impl CancelReason {
             CancelReason::ParentDeleted => "parent_deleted",
             CancelReason::OperatorCancel => "operator_cancel",
             CancelReason::BudgetExhausted => "budget_exhausted",
+            CancelReason::WorkGrantRevoked => "work_grant_revoked",
+            CancelReason::WorkGrantExpired => "work_grant_expired",
             CancelReason::UserStopped => "user_stopped",
         }
     }

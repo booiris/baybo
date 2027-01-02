@@ -10,8 +10,9 @@ and public failures. Each Work has a separate Worker session for execution.
 The [implementation plan](../todo/work.md#implementation-plan) covers
 intake, Work, native execution and ordered delivery.
 [Cron](cron.md#durable-handoff-to-super-agent) can commit a targeted alarm
-to the log. Production activation still requires wiring the scheduler to
-[owner intake](#explicit-owner-intake) and the [session inbox](#superagentsession-inbox). Project issues
+to the log. The resident Gateway starts [owner intake](#explicit-owner-intake),
+the [scheduler](#gateway-scheduling) and the [session inbox](#superagentsession-inbox)
+together under its workspace lock. Project issues
 retain their own lifecycle and [Task](task.md) remains a session checklist.
 
 The [native Worker](agent.md#native-worker) runs the ordinary Agent loop.
@@ -89,13 +90,16 @@ task decomposition are deferred to step 09.
 
 ### Runtime wiring for step 06
 
-In the long-lived Gateway, use the result of `OwnerWork::prepare` under
-the workspace lock. Its manager carries the scope for the persistent node
-and authenticated owner. Pass `owner.manager.clone()`, `owner.owner`, the
-absolute server workspace, `owner.current_grant.clone()`, the intake limits
-and execution budgets to [`Intake::from_config`](../../crates/super-agent/src/intake.rs).
-`Intake::scope()` exposes the manager scope. Only that scope determines
-`super_agent_session_id`. Worker `session_id` values remain private.
+The [Gateway assembly](../../crates/baybo/src/runtime/work.rs) calls
+`OwnerWork::prepare` once under the workspace lock. The manager carries
+the persistent node and owner scope. `Intake::from_config` receives the same
+manager, owner, absolute workspace and live grant resolver as the Worker.
+Only this scope determines `super_agent_session_id`. Worker sessions stay private.
+
+An explicit Work has eight attempts, including follow-ups and answers.
+At most two automatic retries are allowed for confirmed safe failures.
+The call ceiling per attempt is the ordinary Agent's `max_iterations` at
+acceptance. Cost, policy and execution checks still apply to each call.
 
 Use the shared `CurrentGrant` callback for both admission and execution.
 Temporary policy unavailability returns 503. Revocation, expiration or
@@ -106,32 +110,20 @@ per item. A follow-up must also fit the remaining attempts, with up to
 already counts against the budget. A matching verification answer can
 still resume a full batch because the Worker reads its evidence separately.
 
-The following assembly goes after [session binding](#session-consumer-for-step-07b).
-Keep the running scheduler until shutdown. Install `Some(api)` in
-`GatewayDeps.super_agent` only with a working consumer and scheduler.
-The standalone intake branch leaves this dependency unset.
+`BoundOwnerWork::bind` supplies `owner_material_reader(intake.clone())` to
+the scheduler. `WorkScheduler::bind` creates the private Worker and returns a
+control handle before any claim. `BoundScheduler::subscribe_session` checks
+the owner and scope, subscribes to the event log and validates the session
+through SessionManager. The Gateway registers [reply pushes](gateway.md#read-only-superagentsession)
+before starting the inbox and dispatcher. Only then does it install
+`SuperAgentApi` in `GatewayDeps.super_agent`. A binding failure keeps these
+endpoints unavailable and leaves unrelated Gateway services running.
 
-```rust
-let reader = baybo_agent::runtime::intake::owner_material_reader(intake.clone());
-let running = owner.start(&graph, &run_handle.cold, Some(reader), &shutdown).await;
-if let Some(running) = &running {
-    let wake = running.control.clone();
-    let stop = running.control.clone();
-    let api = SuperAgentApi {
-        intake: intake.clone(),
-        wake: Arc::new(move || wake.wake()),
-        stop: Arc::new(move |owner, id, budget| {
-            let control = stop.clone();
-            Box::pin(async move { control.stop(owner, id, budget).await })
-        }),
-    };
-    // Install api with the session consumer in the Gateway dependencies.
-}
-```
-
-`Intake::accept` borrows a one-shot wake callback so the Worker reader
-does not retain its own scheduler. A recovery scan can replace a lost hint.
-Stop goes through the same `WorkControl` that owns the active execution.
+`Intake::accept` borrows the API's one-shot wake callback. A newly committed
+receipt wakes the dispatcher through `WorkControl::wake`. The manager also
+signals the session consumer independently. Replays reuse the original
+receipt. The API delegates cancellation to the same Worker's bounded
+`WorkControl::stop`. No callback is retained by the intake reader.
 
 The [material reader](../../crates/agent/src/runtime/worker.rs) resolves a
 `Material::Input` only for the Work's goal or the running attempt's frozen
@@ -139,7 +131,9 @@ batch. It checks the exact assignment, owner, channel, session and live
 authority. `Material::Verification` additionally requires a matching
 `VerifyEffects` question, answer, conclusive owner evidence and the
 manager's reconstructed proof. Authority is checked before and after
-reading bytes. Missing, unsupported and unauthorized materials yield no text.
+reading bytes. Missing or unsupported materials yield no text. The reader
+propagates grant errors separately. A temporary pause retries the same read.
+A denial latches its cause on the attempt before any further policy lookup.
 
 ### Session consumer for step 07B
 
@@ -195,22 +189,25 @@ See [the adapter rules](agent.md#native-worker).
 
 ## Native execution and step 06 handoff
 
-[Worker](../../crates/agent/src/runtime/worker.rs) runs one claim on demand.
-The following operations share one scoped manager
-and the **same** process-wide Turn lifecycle, including the cancellation registry.
+The [Worker](../../crates/agent/src/runtime/worker.rs) is private to the Agent
+runtime. The scheduler and every clone of `WorkControl` use that single Worker,
+one scoped manager and the Gateway's Turn lifecycle and cancellation registry.
+The [intake and session contract](#intake-and-session-integration) describes the
+public operations. Internally the scheduler follows these steps.
 
-1. Assemble `Worker::from_config(WorkerConfig { ... })` with that manager and
-   lifecycle, the session manager, authenticated owner and security gateway.
+1. `BoundOwnerWork::bind` constructs `WorkScheduler::new(WorkerConfig { ... })`
+   with that manager and lifecycle, session manager, owner and security gateway.
    `build_agent_loop` constructs a normal cold AgentLoop for the supplied
    session with its profile pins, live billed model pool, registry,
    ToolExecutor, memory and workspace. `build_span_recorder` creates the
    recorder for that session. `current_grant` resolves live authorization by
-   Work ID. The owner-scoped `read_material` callback must return text for
-   the exact Work and event or granted run. A missing
-   object aborts inference. The file-backed tests use a controlled reader.
+   Work ID. The Gateway injects its reader into `read_material`. The owner-scoped
+   callback must return text for the exact Work and event or granted run.
+   A missing object aborts inference. With no reader, `deliver` fails before
+   reserving a Turn. The file-backed tests use a controlled reader.
    Explicit intake supplies owner materials. Project routing must resolve the exact
    authorized run before returning a summary.
-2. Pass the unmodified `claim` result to `deliver`. Its `turn_spec()` freezes
+2. The scheduler passes the original claim to `deliver`. Its `turn_spec()` freezes
    every field, including ordered input references. A forged request cannot
    reserve a fresh ID. Admission reconstructs the batch and verification
    reference from the event log. During execution `check_running` reads only the
@@ -222,9 +219,9 @@ and the **same** process-wide Turn lifecycle, including the cancellation registr
    attempt from that answer. `Terminal` does no work. On error inspect the
    original Turn ID, since a write can outlive its response.
 3. For Running work, `running_request(id)` reconstructs identity even after
-   grant expiry. Use `Worker::settle(&request, timeout)` to reread the Turn,
-   confirm local exit and apply the decision. Missing, active or unconfirmed
-   returns `None`. Resolve interrupted Turns through startup recovery before
+   grant expiry. The Worker rereads the Turn, confirms local exit and applies
+   the decision. A missing or active Turn, unconfirmed exit or temporarily
+   unavailable policy returns `None`. Recover interrupted Turns before
    retrying. Only a fresh claim can spend another attempt. Before an adapter
    can produce effects, `begin_effect` records the active Turn on the Work.
    A failed or interrupted Turn with this marker requires verification.
@@ -232,16 +229,17 @@ and the **same** process-wide Turn lifecycle, including the cancellation registr
    conservatively. Even an explicit RetrySafe settlement checks the marker.
    If a concurrent adapter marks the Turn after that read, the conditional
    settlement fails and the manager repeats the decision with fresh evidence.
-   Reuse the same Worker for delivery, settlement and stop. It keeps the
-   optional automatic memory write in process, keyed by Turn ID. Only
+   The Worker keeps the optional automatic memory write in process, keyed
+   by Turn ID. Only
    `Applied(Completed)` runs it, subject to live policy and the remaining
    call budget. Superseded drafts, failures and stops discard it. A restart
    can lose that best-effort write. Recovery never replays it.
-4. Call `result(id)` only for the winning Done result. It checks the current
-   grant, decision, original claim, full spec and product again. No read calls
-   the model. SuperAgentSession must independently verify the recipient and delivery version.
-5. Call `Worker::stop(id, timeout)` for both initial stop and Stopping recovery.
-   It passes the authenticated owner from `WorkerConfig` and
+4. `WorkControl::result(owner, id)` checks authorization before loading the
+   winning Done Turn and again after reconstructing the decision, original
+   claim and full spec. No read calls the model. The inbox must independently
+   verify the recipient and delivery version.
+5. Initial stop and Stopping recovery use the same Worker. It passes the
+   authenticated owner from `WorkerConfig` and
    commits the stop before fencing even an undelivered Turn. `None` means
    no targeted execution. Only `Some(Exited)` confirms exit for a target.
    Retry unconfirmed stops on the original lifecycle. This includes the
@@ -271,9 +269,150 @@ range, grant revision, result Turn and requested type must agree. A malformed
 final proposal leaves a null structured value and settles as InvalidReport.
 A denied operation produces a trusted Blocked outcome. A follow-up can
 supersede a valid result before settlement. [Administrative traces](query.md#worker-visibility)
-show each attempt, including superseded drafts. The scheduler owns access
-to the winning result. Business events carry only
+show each attempt, including superseded drafts. The inbox must obtain the
+winning result through `WorkControl::result`. Business events carry only
 references. See the [restart and isolation tests](../../crates/agent/tests/worker.rs).
+
+## Gateway scheduling
+
+[OwnerWork](../../crates/baybo/src/runtime/work.rs) is prepared only in the
+[locked Gateway](bootstrap.md#owner-work). `OwnerWork::prepare` supplies the
+trusted `owner`, `scope`, `manager` and synchronous `current_grant` lookup.
+The instance is the existing
+persistent node UUID. The scope is `super-agent/<uuid>/<OWNER_USER_ID>`.
+This path accepts the local authenticated owner on the subscribed owner
+channel with the built-in native profile and its unpinned model selection.
+The profile store protects those properties. Preparation rereads them on
+restart. Supporting editable profiles would require live invalidation too.
+
+The server binds the policy basis to the scope, profile, Work ID and policy
+format version. It uses the absolute workspace root. The ordinary permission
+mode, sandbox backend, memory and leak-detection settings, subagent depth
+and fan-out limits, skill risk checks, applied model
+and search bindings and [tool policy](tools.md#unified-abstraction-across-execution-surfaces)
+determine a nonzero revision. Each lookup reads live handles in memory.
+Only a successful reload commit
+changes the live binding digest. A pending restart edit cannot change it.
+The acceptance ceiling permits a private draft, inherits ordinary permissions
+and grants no Project run. A 24-hour grant bounds the current execution.
+Live checks never extend a frozen expiry. Waiting items keep their question
+or event target. A future Watch must persist its commitment and deadline
+independently. Restricted operations pause until the owner renews access or
+an explicit longer-lived read grant covers them. A model cannot renew a grant.
+
+### Authorization lifecycle
+
+`CurrentGrant` maps a Work ID to `GrantResult<Grant>`. For an existing item,
+`check_current` also compares the frozen grant and checks its expiry even
+when live policy is unavailable.
+
+| Authorization | Scheduler and Worker behavior |
+| --- | --- |
+| `Ok` | Enforce the original restrictions on the live ceiling. |
+| `GrantError::Unavailable` | Defer admission, redelivery and terminal settlement. A live attempt waits at capability boundaries and before model calls without spending a call or starting a new Turn. Stop remains available. Recheck on readiness, wake or a subsequent scan. |
+| `GrantError::Denied(GrantDenial::Revoked)` | An invalid binding, changed revision or loss of required authority prevents further execution, including after a policy expansion changes the revision. |
+| `GrantError::Denied(GrantDenial::Expired)` | The frozen or live deadline has passed. The original authorization cannot be revived by resolving a new ceiling. |
+
+Incomplete [MCP policy](tools.md#unified-abstraction-across-execution-surfaces)
+and an in-progress binding commit are temporary. A validated but disconnected
+MCP source leaves intake and delivery available. Only an inherited call
+that addresses it waits, retaining its current claim and call budget while
+the Worker checks cancellation, revocation and expiry. On explicit denial, a due
+queued item fails without spending an attempt. A live Worker cancels its
+execution with the [typed Turn reason](turn.md#cancellation-and-exit-confirmation).
+If a claim never reached Turn insertion, the scheduler fences its original
+ID with `cancel_or_create`. This retains the denial across a crash between
+the terminal Turn write and Work settlement, even if policy is later restored
+or the frozen deadline passes before restart. Settlement checks live authority
+after reading the row. On a write conflict it reloads the evidence and
+preserves any denial already observed for this attempt.
+Running reservations release only after the original Turn and descendants
+have exited. Unknown liveness still requires reconciliation. A committed
+owner stop has priority over settlement.
+
+The resulting `Failed(Permission)` row leaves the scan. Its safe
+`WorkSnapshot.denial` holds the [durable reason](storage.md#super-agent-work)
+and the attempt ID requiring effect verification, if any. A recorded denial
+keeps receipt, list and item views unauthorized after a policy restoration.
+The inbox suppresses outstanding notices for that version. A completed item
+keeps its decision when read authority changes. Its private text remains
+subject to the live check.
+
+[WorkScheduler](../../crates/agent/src/runtime/scheduler.rs) owns one Worker per
+scope. It subscribes to Turn edges before its first pass, scans outstanding
+attempts before new claims and starts each scan at the beginning. It fixes
+the due time for that pass, visits every page, reloads each snapshot and
+isolates item errors. A wake after commit, a terminal Work Turn, broadcast
+lag or local progress can advance the next pass. A five-second interval
+covers missed edges. Scanning an empty queue calls no model.
+
+| Evidence | Action |
+| --- | --- |
+| Due and queued | Resolve the current grant and deliver only a successful atomic claim. |
+| Running with a local owner | Keep the slot until the reservation drains, including owned tasks and managed processes. |
+| Open Turn without a local owner | Match the original insert winner, Turn spec, logged claim and drained child trees. Recover that Turn and its trace through `TurnRecovery`, then settle normally. If evidence is incomplete, retain the slot and report the Work ID in `pending_exits`. |
+| Running without a Turn | Verify absence of pending delivery, local tracking and child rows. Match the stored claim to the original event. Retain the slot on mismatch. A matching effect marker requires fencing and effect verification. Otherwise reauthorize and redeliver the original IDs, defer or fence a denial. |
+| Terminal Turn | Reconstruct with `running_request`, even after expiry. Settle through the same Worker once the execution tree drains. Never replay inference or an automatic memory write from a previous process. |
+| Stopping | Repeat the same stop and exit check. Missing evidence, timeouts and unreadable descendants keep the reservation. |
+
+The Gateway allows up to 42 active Work items per owner. SQLite enforces
+this limit on each claim, counting Running and Stopping together. Queued
+and waiting items take no slots. When one slot opens, the scheduler can
+admit another eligible item without a new submission. Separate
+bounded tasks handle delivery, settlement and stop retries. A blocked model
+cannot block scanning or an owner stop. Process-local tracking prevents a
+second delivery for the same Work. A failed delivery still checks the exact
+Turn because the write may have committed. Recovery uses the domain's
+existing effect marker, verification question and retry limits. Diagnostics
+include overdue Work ID and age, scan duration, unconfirmed exit and
+settlement failures. They omit materials and result bodies.
+
+The winning completion hands its optional memory hook to a separate queue.
+The owner limit bounds both running writes and queued writes independently.
+Each write runs under the original authorization and remaining call budget
+for at most 15 minutes. A full queue drops the best-effort write with a
+warning. The scheduler drains pending writes within its shutdown deadline.
+
+### Intake and session integration
+
+- **07A** uses the [owner intake adapter](#runtime-wiring-for-step-06) and
+  the same trusted owner, manager and grant resolver. With no material
+  reader the scheduler can settle, stop and read authorized results. Claims
+  and redelivery require a reader and a ready policy. Call `wake()` after
+  commit. Use `control.snapshot(owner, id).await` for safe status and
+  `control.stop(owner, id, budget).await` for a bounded stop and a fresh
+  `WorkSnapshot`. Both verify the original owner even after revocation.
+  Stopping is still pending. If the read times out, query again.
+- **07B** uses the [SuperAgentSession inbox](#superagentsession-inbox).
+  `control.authorization(owner, id).await` checks access without reading
+  content. Supply `control.result(owner, id).await` for winning results.
+  The inbox verifies the recipient, version and authority independently.
+  Scheduler scans never acknowledge events.
+- `control.set_dispatch_enabled(false)` pauses new claims and redelivery.
+  The [owner API](gateway.md#super-agent-owner-api) exposes the live switch
+  and pending exit checks. Query, stop and settlement continue. Gateway shutdown cancels admission
+  and drains tasks to a deadline. Unfinished work retains its user intent.
+
+Both `authorization` and `result` return typed `SuperAgentError` errors.
+
+| 07B outcome | Consumer action |
+| --- | --- |
+| Success | Advance the independent checkpoint after durable delivery or confirmation of the original message. |
+| `Grant(GrantError::Unavailable)` | Retain the notification and cursor. Retry when policy recovers. |
+| `Grant(GrantError::Denied(reason))` | Withhold protected content. Record the reason against this delivery version before acknowledging suppression. Preserve any longer-lived intent. |
+| `Denied` | The caller is outside the authenticated owner binding. Refuse access. |
+| Other read or validation error | Keep the cursor until the read succeeds or a durable suppression decision is established. |
+
+The [file-backed scheduler tests](../../crates/agent/tests/worker/scheduler.rs)
+use controlled event references and materials. They cover recovery without
+intake, automatic dispatch with a reader, concurrent progress,
+queued cancellation, follow-ups, late stops, isolated failure across pages,
+lost delivery responses, missing Turn redelivery, missed broadcasts,
+unavailable policy, expiry, revocation, restart after a denial and authority
+changes during result reads. The [native tool cases](../../crates/agent/tests/worker.rs) also
+reopen the file after a native Read failure, a failed write attempt and a
+process interruption after an actual append. The [owner tests](../../crates/agent/tests/worker/owner.rs)
+cover committed receipts and the scoped material reader.
 
 ## Decisions and recovery
 
@@ -281,7 +420,7 @@ references. See the [restart and isolation tests](../../crates/agent/tests/worke
 | --- | --- |
 | Queued | At or after the due time, the winning claim enters Running. A lost race or full pool returns no request. Stop cancels immediately. |
 | Running | Additions leave the claim unchanged. Only the matching attempt can settle. Stop enters Stopping. |
-| WaitingUser | Only an answer for the current question queues work. One question per attempt lets its attempt ID serve as the question ID. Stop cancels immediately. |
+| WaitingUser | With attempts remaining, only an answer for the current question queues work. Its attempt ID serves as the question ID. Stop cancels immediately. |
 | WaitingEvent | A scoped `IssueRunSettled` for the exact granted run queues work. Stop cancels immediately. Subscription registration and routing are future work. |
 | Stopping | Redelivery is forbidden and ordinary results are suppressed. Only confirmed exit of the matching attempt commits Cancelled and releases capacity. |
 | Done, Failed, Cancelled | No automatic reopening. Continuing requires a new ID and authorization. |
@@ -299,9 +438,15 @@ item queues again without a completion or notification for the stale draft.
 A concurrent write forces a reread and reevaluation against the winning row.
 
 **Verification before execution.** `Execution::UncertainEffects` leaves
-`consumed_seq` in place and asks `VerifyEffects`. Pending additions cannot
-wake this question. Only a new assignment through `answer` for its attempt ID
-does so. The first resumed request carries `verification: Some(Verification {
+`consumed_seq` in place and asks `VerifyEffects`. A failed or malformed
+attempt with an effect marker also requires verification. This question
+survives the last attempt. At zero remaining, `answer` returns
+`BudgetExhausted` without consuming the answer, clearing the question or
+requeuing. If execution authority also ended, `denial.verify_effects`
+preserves the attempt to investigate. No automatic retry is permitted.
+
+With attempts left, only a fresh `answer` for the question can wake this
+item. The first resumed request carries `verification: Some(Verification {
 question_id, answer })` even if the answer is beyond `through_seq`. The Worker
 freezes this reference in the Turn and authorizes `Material::Verification`
 before reading the goal or batch. The trusted reader returns `None` for
@@ -310,6 +455,14 @@ without inference. The versioned `unresolved_verification` marker carries
 the question ID outside the model report schema, so reconciliation can
 request verification again after restart. An answer supplies evidence only. It
 cannot grant a capability or classify an interrupted operation as safe to retry.
+
+An authenticated `ConfirmedApplied` answer narrows `Inherit` to `ReadOnly`
+in the same commit as the wake. The resumed Worker can check the destination
+with native Read and summarize it. Attempts, follow-ups and restarts retain
+the narrower grant. Further writes require a new Work. `ConfirmedNotApplied`
+retains the existing ceiling. Neither answer expands `MaterialsOnly`.
+Stopping with an unresolved marker keeps `needs_effect_verification` visible
+even if the original execution permission has expired.
 
 The reference points to the same assignment retained in the ordered stream.
 Use its sequence to recognize it when it also appears in `inputs`. Only the
@@ -346,7 +499,7 @@ the recipient, current version and access before reading or sending anything.
 On restart, settle terminal Turns from their durable results. A duplicate
 returns the original decision from the log, even after a later claim. For
 Stopping, follow the [stop protocol](../todo/work.md#recovery-and-stopping).
-Use `cancel_or_create` and then `wait_until_idle` on the same Turn lifecycle.
+Use `cancel_or_create` and then `wait_until_tree_idle` on the same Turn lifecycle.
 Timeout, unknown liveness and lost notifications leave the slot reserved.
 Only `TurnIdle::Exited` allows release. Work never removes a session or transcript.
 
@@ -364,49 +517,18 @@ An accepted input supplies the user message. A `NotificationRequested` from
 Work settlement supplies a question, result or public failure. The Actor
 writes each directly to the transcript in log order without opening a Turn.
 
-The Gateway shares the scheduler's domain manager and live grant resolver.
-The inbox needs only the owner-checked result operation from its running
-`WorkControl`. SessionManager owns creation and binding. Validate the
-authenticated intake address before exposing it and subscribe to assistant
-ordinals before starting the inbox.
+The [runtime binding](#runtime-wiring-for-step-06) supplies
+`accepted_input_reader`, the scheduler's manager and live policy,
+`WorkControl::result` and the router's Actor spawner and supervisor.
+The Gateway subscribes to new assistant ordinals before the initial
+scan so a result recovered at boot can trigger a push.
 
-The inbox and [intake](#explicit-owner-intake) share a single
-[acceptance event](../../crates/store/src/work/intake.rs). Supply the intake
-reader and the running scheduler’s result operation at assembly.
-
-```rust
-use std::sync::Arc;
-use baybo_agent::actor::super_agent_session::{SuperAgentSessionConfig, SuperAgentSessionInbox};
-use baybo_agent::runtime::intake::accepted_input_reader;
-use baybo_gateway::push::SuperAgentSessionPush;
-
-let super_agent_session_id = intake.super_agent_session_id().clone();
-sessions.get_or_create_super_agent_session(&super_agent_session_id, owner).await?;
-let control = running.control.clone();
-let inbox = SuperAgentSessionInbox::subscribe(
-    &stores.events,
-    SuperAgentSessionConfig {
-        super_agent_session_id,
-        owner: owner.to_owned(),
-        sessions,
-        manager,
-        current_grant,
-        read_result: Arc::new(move |owner, id| {
-            let control = control.clone();
-            Box::pin(async move { control.result(owner, id).await })
-        }),
-        supervisor,
-        spawn,
-        channel,
-    },
-    accepted_input_reader(intake.clone()),
-)?;
-let replies = SuperAgentSessionPush::subscribe(&inbox, quiet_hours);
-task_tracker.track(baybo_gateway::push::spawn(
-    dispatcher, turn_lifecycle, ask_stream, Some(replies), push_shutdown,
-));
-inbox.run(&wake, poll_interval, shutdown).await;
-```
+Each manager clone shares the session consumer's dedicated `Notify`.
+A successful input commit, a settlement that requests delivery or a
+queued denial signals it. A policy readiness transition also wakes a
+paused inbox. Its independent five-second scan recovers a lost hint.
+`RunningScheduler` owns both tasks. They share a shutdown token and
+drain before the Gateway stops Actors.
 
 - **Intake (07A)** uses the same opaque `SessionId` for the inbox
   and `WorkSpec.super_agent_session_id`. Settlement records this destination
@@ -418,14 +540,11 @@ inbox.run(&wake, poll_interval, shutdown).await;
   An accepted input can precede any Work assignment. Recording it requires
   no execution grant. A failed read leaves the event pending. One acceptance
   yields one row regardless of how many assignments follow.
-- **Scheduler (06)** starts the consumer as its own cancellable task, with
-  a dedicated `Notify` after intake and settlement commits and a positive
-  periodic scan interval. It scans immediately on startup. A full page
-  continues without waiting. Stop the task on pause or shutdown, then
-  drain the Actors. Restart on the same scope to resume. Share the
-  `CurrentGrant` resolver. `GrantError::Unavailable` leaves the event pending.
-  A frozen grant can expire even while live policy is unavailable.
-  Keep the quiet-hours watch sender alive for the push task.
+- **Scheduler (06)** starts the consumer as an independent cancellable task.
+  It reads immediately at boot and after each full page. Reopening the same
+  scope resumes from the last committed checkpoint. `GrantError::Unavailable`
+  leaves a live notification pending. A frozen grant can expire even while
+  live policy is unavailable.
 - **Client (08)** uses the [read-only SuperAgentSession sync contract](../sync-protocol.md#read-only-superagentsession).
   Keep Work status and receipt state in their own queries.
 - **Routing (09)** will reuse the main session's ordinary AgentLoop after
@@ -471,6 +590,11 @@ body must reproduce the current Work state and match the recorded decision.
 The Actor replies after a new row, the original ordinal or confirmed
 suppression. Retrying a committed source skips material reads, broadcasts
 and push. The [file-backed tests](../../crates/agent/tests/worker/super_agent_session.rs)
-use real native Worker settlement and a test publisher for Intake.
-They cover local restart and faults. The two-slot intake, cancellation,
-recovery and Gateway restart demonstration needs both upstream components.
+cover replay and failure at the Actor boundary. The
+[two-slot test](../../crates/agent/tests/worker/scheduler.rs) connects real
+intake, execution, cancellation and session delivery. Run
+`cargo nextest run -p baybo --test owner_work` for the
+[CLI test](../../crates/baybo/tests/owner_work.rs). It boots the Gateway
+three times on one temporary database with a local model. It interrupts
+settlement after Turn completion and acknowledgement after append,
+then checks that receipt, response ordinal and model call count stay stable.

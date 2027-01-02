@@ -59,6 +59,7 @@ libc = { workspace = true }
 
 [dev-dependencies]
 rusqlite = { workspace = true }
+baybo-agent = { workspace = true, features = ["test-support"] }
 baybo-query = { workspace = true }
 baybo-tools = { workspace = true, features = ["test-support"] }
 baybo-cost = { workspace = true, features = ["test-support"] }

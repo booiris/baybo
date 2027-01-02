@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use baybo_security::SecretVault;
 use baybo_store::BlobStore;
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::approval::ResourceAccess;
@@ -39,7 +39,7 @@ const EMBEDDED_BACKOFF_MAX: Duration = Duration::from_secs(30);
 ///
 /// This bounds the *probe* only; the connect is bounded separately, and only
 /// for user entries — see [`USER_CONNECT_TIMEOUT`].
-const EMBEDDED_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Ceiling on connecting one **user** `.mcp.json` server.
 ///
@@ -113,6 +113,7 @@ pub struct McpReconciler {
     proxy: Option<baybo_security::http::ProxySettings>,
     cancel: CancellationToken,
     notify: Arc<Notify>,
+    policy_ready: watch::Sender<bool>,
     state: Mutex<HashMap<String, Connected>>,
     backoff: Mutex<HashMap<String, EmbeddedBackoff>>,
 }
@@ -139,6 +140,7 @@ impl McpReconciler {
             proxy: config.proxy,
             cancel: CancellationToken::new(),
             notify: Arc::new(Notify::new()),
+            policy_ready: watch::Sender::new(false),
             state: Mutex::new(HashMap::new()),
             backoff: Mutex::new(HashMap::new()),
         })
@@ -152,6 +154,14 @@ impl McpReconciler {
         self.notify.notify_one();
     }
 
+    fn set_policy_ready(&self, ready: bool) {
+        self.policy_ready.send_if_modified(|current| {
+            let changed = *current != ready;
+            *current = ready;
+            changed
+        });
+    }
+
     /// Run one reconciliation pass. Returns the names of servers
     /// connected after the pass.
     pub async fn tick(self: Arc<Self>) -> Vec<String> {
@@ -162,6 +172,9 @@ impl McpReconciler {
         // user MCP server until the operator notices and fixes it.
         let user_load = McpFile::load(&self.workspace_root).await;
         let user_entries_loaded = user_load.is_ok();
+        if !user_entries_loaded {
+            self.set_policy_ready(false);
+        }
         let user_entries = match user_load {
             Ok(f) => f.servers,
             Err(e) => {
@@ -221,15 +234,38 @@ impl McpReconciler {
             // authoritatively absent when the file actually loaded; a
             // load failure must not propagate as "user removed this".
             if should_disconnect(name, user_entries_loaded, &embedded_names) {
+                self.set_policy_ready(false);
                 self.disconnect_server(name).await;
             }
         }
 
-        // Probe embedded entries for liveness so a crashed child
-        // surfaces as disconnect-and-reconnect rather than silently
-        // staying in the state map. User-configured stdio servers keep
-        // today's "no probe" semantics (a manual `baybo mcp add` re-edit
-        // triggers reconciliation).
+        let trusted = user_entries_loaded && desired.values().all(|t| t.entry.validate().is_ok());
+        if !trusted {
+            self.set_policy_ready(false);
+        }
+        for name in current_keys.intersection(&desired_keys) {
+            let changed = self
+                .state
+                .lock()
+                .get(name)
+                .is_some_and(|c| c.identity_hash != desired[name].identity_hash);
+            if changed {
+                self.set_policy_ready(false);
+                self.disconnect_server(name).await;
+            }
+        }
+        if trusted {
+            self.registry.set_mcp_policy(
+                desired
+                    .iter()
+                    .map(|(name, target)| (name.clone(), target.identity_hash))
+                    .collect(),
+            );
+            self.set_policy_ready(true);
+        }
+
+        // Only embedded servers are actively probed. All peers report
+        // closed transports, including user stdio children that exited.
         let probe_targets: Vec<String> = {
             let state = self.state.lock();
             self.embedded
@@ -239,7 +275,7 @@ impl McpReconciler {
                 .collect()
         };
         // Probes run concurrently rather than one after another: they are
-        // independent, and each can burn the full `EMBEDDED_PROBE_TIMEOUT`
+        // independent, and each can burn the full `PROBE_TIMEOUT`
         // before it answers. Sequentially that cost is additive and lands in
         // front of the connect loop below — which also serves the user's
         // `.mcp.json` entries — so N hung embedded servers would delay every
@@ -258,7 +294,7 @@ impl McpReconciler {
                 // Cheapest no-op: re-list tools. Returns Err on a dead
                 // transport (broken pipe to a stdio child that exited), and
                 // times out on one that hung instead.
-                let outcome = tokio::time::timeout(EMBEDDED_PROBE_TIMEOUT, peer.list_all_tools())
+                let outcome = tokio::time::timeout(PROBE_TIMEOUT, peer.list_all_tools())
                     .await
                     .map(|r| r.map(|_| ()));
                 (name, probe_failure(outcome))
@@ -285,15 +321,9 @@ impl McpReconciler {
             let Some(target) = desired.get(&name).cloned() else {
                 continue;
             };
-            let needs_reconnect = self
-                .state
-                .lock()
-                .get(&name)
-                .is_none_or(|c| c.identity_hash != target.identity_hash);
-            if !needs_reconnect {
+            if self.registry.mcp_live(&name) {
                 continue;
             }
-
             // Embedded entries respect their own backoff schedule so a
             // server that immediately crashes after spawn doesn't burn
             // CPU spawning the child every 5s.
@@ -339,6 +369,7 @@ impl McpReconciler {
 
     pub fn start(self: &Arc<Self>) -> McpRuntime {
         let cancel = self.cancel.clone();
+        let ready = self.policy_ready.subscribe();
         let this = Arc::clone(self);
         let task = tokio::spawn(async move {
             loop {
@@ -354,9 +385,10 @@ impl McpReconciler {
                     _ = this.notify.notified() => {}
                 }
             }
+            this.set_policy_ready(false);
             this.shutdown().await;
         });
-        McpRuntime::new(cancel, task)
+        McpRuntime::new(cancel, task, ready)
     }
 
     pub async fn shutdown(self: Arc<Self>) {
@@ -445,15 +477,20 @@ impl McpReconciler {
                 trust_level.clone(),
                 entry.capabilities.clone(),
             );
-            if entry.defer {
-                self.registry
-                    .register_dynamic_deferred(&entry.name, Arc::new(tool), manifest);
-            } else {
-                self.registry
-                    .register_dynamic(&entry.name, Arc::new(tool), manifest);
-            }
+            self.registry.register_dynamic_inner(
+                &entry.name,
+                Arc::new(tool),
+                manifest,
+                entry.defer,
+                Some(identity_hash),
+            );
         }
 
+        self.registry.mcp_connected(
+            &entry.name,
+            session.peer(),
+            matches!(entry.transport, McpTransportConfig::Http { .. }),
+        );
         self.state.lock().insert(
             entry.name.clone(),
             Connected {
@@ -480,10 +517,7 @@ fn probe_failure(
     match outcome {
         Ok(Ok(())) => None,
         Ok(Err(e)) => Some(e.to_string()),
-        Err(_) => Some(format!(
-            "no response within {}s",
-            EMBEDDED_PROBE_TIMEOUT.as_secs()
-        )),
+        Err(_) => Some(format!("no response within {}s", PROBE_TIMEOUT.as_secs())),
     }
 }
 
@@ -580,9 +614,47 @@ fn should_disconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use baybo_security::EncryptionKey;
+    use baybo_security::test_support::MemorySecretStore;
 
     fn names<I: IntoIterator<Item = &'static str>>(names: I) -> HashSet<String> {
         names.into_iter().map(String::from).collect()
+    }
+
+    fn reconciler(workspace_root: PathBuf) -> Arc<McpReconciler> {
+        McpReconciler::from_config(McpReconcilerConfig {
+            workspace_root,
+            registry: Arc::new(ToolRegistry::new()),
+            vault: Arc::new(SecretVault::new(
+                EncryptionKey::new(b"test-master-key-32-bytes-long!!!".to_vec())
+                    .expect("test encryption key"),
+                Arc::new(MemorySecretStore::new()),
+            )),
+            process_manager: baybo_process::ProcessManager::transient(),
+            blob_store: None,
+            embedded: Vec::new(),
+            proxy: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn unreadable_policy_is_unavailable_until_a_successful_reload() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let mcp = reconciler(root.to_path_buf());
+        let ready = mcp.policy_ready.subscribe();
+        assert!(!*ready.borrow());
+        McpFile::default().write(root).await.unwrap();
+        for _ in 0..2 {
+            tokio::fs::write(McpFile::path_for(root), "{")
+                .await
+                .unwrap();
+            mcp.clone().tick().await;
+            assert!(!*ready.borrow());
+            McpFile::default().write(root).await.unwrap();
+            mcp.clone().tick().await;
+            assert!(*ready.borrow());
+        }
     }
 
     /// A user server whose handshake never answers must cost one tick, not
@@ -599,9 +671,6 @@ mod tests {
     /// `initialize` write succeeds and the read for its reply never returns.
     #[tokio::test(start_paused = true)]
     async fn a_user_server_that_never_answers_does_not_wedge_the_tick() {
-        use baybo_security::EncryptionKey;
-        use baybo_security::test_support::MemorySecretStore;
-
         let workspace = tempfile::tempdir().expect("tempdir");
         let root = workspace.path().to_path_buf();
         McpFile {
@@ -624,23 +693,15 @@ mod tests {
         .await
         .expect("seed .mcp.json");
 
-        let reconciler = McpReconciler::from_config(McpReconcilerConfig {
-            workspace_root: root,
-            registry: Arc::new(ToolRegistry::new()),
-            vault: Arc::new(SecretVault::new(
-                EncryptionKey::new(b"test-master-key-32-bytes-long!!!".to_vec())
-                    .expect("test encryption key"),
-                Arc::new(MemorySecretStore::new()),
-            )),
-            process_manager: baybo_process::ProcessManager::transient(),
-            blob_store: None,
-            embedded: Vec::new(),
-            proxy: None,
-        });
+        let reconciler = reconciler(root);
+        let ready = reconciler.policy_ready.subscribe();
 
         // The assertion is simply that this returns. Before the timeout it
         // would hang here forever, and so would every later tick.
-        let connected = reconciler.tick().await;
+        let connected = reconciler.clone().tick().await;
+        assert!(*ready.borrow());
+        assert!(reconciler.registry.mcp_offline("wedged/run").await);
+        assert!(!reconciler.registry.mcp_offline("unknown/run").await);
         assert!(
             connected.is_empty(),
             "a server that never handshakes must not be reported as connected"
@@ -654,7 +715,7 @@ mod tests {
 
     /// A broken pipe and a wedged child both cost the server its connection,
     /// but they are different diagnoses and the log line has to say which:
-    /// only the second is the case `EMBEDDED_PROBE_TIMEOUT` exists for.
+    /// only the second is the case `PROBE_TIMEOUT` exists for.
     #[test]
     fn probe_failure_reports_a_dead_transport_verbatim() {
         let reason = probe_failure(Ok(Err(rmcp::ServiceError::TransportClosed)))
@@ -678,7 +739,7 @@ mod tests {
         let reason = probe_failure(Err(elapsed)).expect("a timeout is a probe failure");
         assert_eq!(
             reason,
-            format!("no response within {}s", EMBEDDED_PROBE_TIMEOUT.as_secs()),
+            format!("no response within {}s", PROBE_TIMEOUT.as_secs()),
         );
     }
 

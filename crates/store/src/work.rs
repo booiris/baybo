@@ -56,6 +56,11 @@ domain_events! {
             version: u64,
             decision: Decision,
         }
+        WorkExecutionDenied(version = 1) {
+            work_id: WorkId,
+            version: u64,
+            denial: ExecutionDenial,
+        }
     }
 }
 
@@ -90,6 +95,12 @@ pub enum Failure {
     Budget,
     Blocked,
     RetryLimit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionDenial {
+    pub reason: GrantDenial,
+    pub verify_effects: Option<AttemptId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +203,15 @@ pub struct Attempt {
     pub through_seq: u64,
 }
 
+impl AttemptClaimed {
+    pub fn matches_attempt(&self, id: WorkId, attempt: Attempt) -> bool {
+        self.work_id == id
+            && self.attempt_id == attempt.attempt_id
+            && self.turn_id == attempt.turn_id
+            && self.through_seq == attempt.through_seq
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Question {
     Material,
@@ -241,6 +261,8 @@ pub struct WorkRow {
     pub retries: u8,
     /// Last effectful Turn observed at load. End must compare it along with the version.
     pub effect_turn: Option<TurnId>,
+    /// From the matching WorkExecutionDenied fact. Older permission failures lack one.
+    pub denial: Option<ExecutionDenial>,
     pub state: WorkState,
 }
 
@@ -251,6 +273,7 @@ pub enum WorkChange {
     Claim {
         active_limit: u32,
     },
+    DenyQueued,
     End {
         attempt: Attempt,
         decision: Decision,

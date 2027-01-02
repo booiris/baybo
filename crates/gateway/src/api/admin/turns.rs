@@ -177,6 +177,8 @@ async fn get_turn(State(state): State<AdminState>, Path(id): Path<String>) -> Re
     Ok(Json(Turn::from(turn)))
 }
 
+/// Interrupt one Turn. A Worker may retry the Work. To stop future attempts,
+/// use `POST /v1/super-agent/work/{id}/cancel` with the Work ID.
 #[utoipa::path(
     post,
     path = "/turns/{id}/cancel",

@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::boot;
+use crate::runtime::work::AppliedBindings;
 
 /// The built LLM clients for a config: one default-model client per entry,
 /// plus a client per further `model_list` model, plus the per-entry pinnable
@@ -506,6 +507,7 @@ impl WebSearchReloader {
 /// config. Serialized by `reload_lock` so concurrent triggers (admin
 /// endpoint + SIGHUP) never interleave.
 pub struct RuntimeConfigReloader {
+    work_bindings: AppliedBindings,
     config_path: Option<PathBuf>,
     handle: ConfigHandle,
     reload_lock: tokio::sync::Mutex<()>,
@@ -522,6 +524,7 @@ pub struct RuntimeConfigReloader {
 /// positional parameters because four of them are consumers that read the
 /// same way in any order.
 pub struct RuntimeConfigReloaderConfig {
+    pub work_bindings: AppliedBindings,
     pub config_path: Option<PathBuf>,
     pub handle: ConfigHandle,
     pub llm: LlmReloader,
@@ -533,6 +536,7 @@ pub struct RuntimeConfigReloaderConfig {
 impl RuntimeConfigReloader {
     pub fn from_config(config: RuntimeConfigReloaderConfig) -> Self {
         let RuntimeConfigReloaderConfig {
+            work_bindings,
             config_path,
             handle,
             llm,
@@ -541,6 +545,7 @@ impl RuntimeConfigReloader {
             bash_permission,
         } = config;
         Self {
+            work_bindings,
             config_path,
             handle,
             reload_lock: tokio::sync::Mutex::new(()),
@@ -606,13 +611,14 @@ impl ConfigReloader for RuntimeConfigReloader {
 
         // Commit (infallible): swaps + live setters. Pricing is reseeded
         // before the pool swap inside `llm.commit`.
-        let outcome = self.llm.commit(prepared_llm);
-        self.cost.commit(prepared_cost);
-        self.web_search.commit(prepared_web_search);
-        // Swap the Bash permission mode live: the next command (and the next tool
-        // description the LLM sees) observes the new isolation/approval policy.
-        self.bash_permission
-            .set(crate::boot::to_bash_permission(new.permission));
+        let outcome = self.work_bindings.commit(&new, || {
+            let outcome = self.llm.commit(prepared_llm);
+            self.cost.commit(prepared_cost);
+            self.web_search.commit(prepared_web_search);
+            self.bash_permission
+                .set(crate::boot::to_bash_permission(new.permission));
+            outcome
+        });
         self.handle.store(Arc::clone(&new));
 
         info!(

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -60,7 +60,11 @@ beforeEach(() => {
   window.localStorage.setItem('baybo.admin.token', 'mock');
   window.localStorage.setItem('baybo.admin.base_url', 'http://localhost');
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  // React may flush pending chart effects while unmounting.
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 it('never gives a live job a restore action, including while the recycle bin request is pending or fails', async () => {
   let resolve!: (response: Response) => void;

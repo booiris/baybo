@@ -39,6 +39,24 @@ environment before killing the recorded group, which prevents a recycled pgid
 from targeting an unrelated process. Recovery uses `/proc` on Linux and
 `proc_listpids` + `KERN_PROCARGS2` on macOS.
 
+Startup retains the identities of groups it signalled and leaves their
+records for the next sweep. `prior_processes_exited` rechecks those identities
+off the async executor. It excludes children started during the current
+boot. Both probes distinguish a verified absence from an incomplete
+process list or an unreadable group member. A positive token match permits
+signalling. An inconclusive probe retains the ledger entry and blocks
+dispatch. A zombie has already exited even if its parent has yet to reap it.
+A missing ledger, unreadable record or surviving token prevents
+[owner Work](bootstrap.md#owner-work) from starting. This check covers
+recorded groups only. Per-Turn Jobs and children also need local exit checks.
+
+During a live Worker tool call, `ProcessScope` records the managed process
+groups created inside that call. Owned background tasks inherit the same
+scope at spawn. Once all producers finish, `exited` checks the remaining
+groups through the signal-to-exit interval. The root Turn retains its
+reservation until the groups disappear. Long-lived MCP servers and processes
+belonging to other Work items stay outside that scope.
+
 ## Ownership boundary
 
 `ProcessManager` owns OS process lifetime, not business restart policy or

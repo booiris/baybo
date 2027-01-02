@@ -95,6 +95,8 @@ fn cancel_note(reason: CancelReason) -> Option<&'static str> {
         CancelReason::SubagentTimeout => Some("a subagent it was waiting on hit its idle timeout"),
         CancelReason::ParentCancelled => Some("the session it ran under was cancelled"),
         CancelReason::ParentDeleted => Some("the session it ran under was deleted"),
+        CancelReason::WorkGrantRevoked => Some("the Work execution grant was revoked"),
+        CancelReason::WorkGrantExpired => Some("the Work execution grant expired"),
         CancelReason::BudgetExhausted => {
             Some("the board spent its money ceiling while this run was working")
         }
@@ -114,6 +116,8 @@ mod tests {
         for reason in [
             CancelReason::UserPreempt,
             CancelReason::BudgetExhausted,
+            CancelReason::WorkGrantRevoked,
+            CancelReason::WorkGrantExpired,
             CancelReason::SystemCrash,
             CancelReason::SubagentTimeout,
             CancelReason::ParentCancelled,

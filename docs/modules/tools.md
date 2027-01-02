@@ -173,6 +173,26 @@ ready without having to invent the tool name/schema at that point.
 
 ### Unified abstraction across execution surfaces
 
+`ToolRegistry::policy_digest` fingerprints ordinary registrations and their
+governance, channel and trigger constraints and native Read status. For MCP
+it hashes the sorted, validated source identities, including the endpoint,
+trust, trigger scope and capabilities. A change to that binding invalidates
+the old authority. Losing and rediscovering the tools of the same configured
+server keeps the revision stable. The cache shares the registration lock.
+[Owner Work](super-agent.md#authorization-lifecycle) observes
+`McpRuntime::policy_ready()` throughout the Gateway lifetime. The watch
+starts false and becomes true after a successful configuration read and
+validation, before remote handshakes. An unreadable or invalid file and
+teardown suspend authorized operations.
+
+An inherited Worker call to a configured `server/tool` waits for that
+server to register. Closed transports reconnect on reconciliation. An
+idle HTTP transport may outlive its server, so a Work call checks the
+first page of `tools/list` before sending `tools/call`. Failure invalidates
+only the observed peer. Reconnection runs through the usual policy and
+tool checks. The waiting path never resends a dispatched call. An unknown
+source or missing tool on a live server takes the usual error path.
+
 `ToolRegistry` exposes a single `Tool` interface: Rust tools implement it directly. This keeps `AgentLoop` independent of execution shape.
 
 ### Secret access

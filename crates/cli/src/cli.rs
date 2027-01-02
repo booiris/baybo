@@ -861,7 +861,8 @@ pub enum TurnCmd {
         /// Turn id.
         id: String,
     },
-    /// Cancel a running or pending turn. Requires `--yes` in slash mode.
+    /// Cancel one turn. A Worker may retry until you cancel its Work.
+    /// Requires `--yes` in slash mode.
     Cancel {
         /// Turn id.
         id: String,

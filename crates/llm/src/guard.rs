@@ -20,6 +20,7 @@
 use std::sync::Arc;
 
 use baybo_model::MicroUsd;
+use futures::future::BoxFuture;
 
 use crate::billed::{Attribution, BoundBilledLlm, CostHooks, LlmCostRecorder};
 use crate::{ChatRequest, LlmCompletion, LlmError, LlmResponse, LlmStream, ModelInfo, TokenUsage};
@@ -28,13 +29,25 @@ use crate::{ChatRequest, LlmCompletion, LlmError, LlmResponse, LlmStream, ModelI
 /// reject the call before the provider is contacted.
 pub type LlmCallGuard = Arc<dyn Fn() -> Result<(), LlmError> + Send + Sync>;
 
+pub enum CallReservation {
+    Reserved,
+    WaitForPolicy,
+}
+
+/// Wait without spending a call. Only reserve one after the global cost gate passes.
+#[derive(Clone)]
+pub struct AttemptGuard {
+    pub wait: Arc<dyn Fn() -> BoxFuture<'static, Result<(), LlmError>> + Send + Sync>,
+    pub reserve: Arc<dyn Fn() -> Result<CallReservation, LlmError> + Send + Sync>,
+}
+
 tokio::task_local! {
-    static ATTEMPT_GUARD: LlmCallGuard;
+    static ATTEMPT_GUARD: AttemptGuard;
 }
 
 /// Apply an additional shared call budget to all billed clients in this
 /// execution, including fallback, compression and tool-side calls.
-pub async fn with_call_guard<F: Future>(guard: LlmCallGuard, future: F) -> F::Output {
+pub async fn with_call_guard<F: Future>(guard: AttemptGuard, future: F) -> F::Output {
     ATTEMPT_GUARD.scope(guard, future).await
 }
 
@@ -47,6 +60,7 @@ pub async fn with_call_guard<F: Future>(guard: LlmCallGuard, future: F) -> F::Ou
 pub struct BillableLlm {
     inner: Arc<dyn LlmCompletion>,
     guard: LlmCallGuard,
+    attempt: Option<AttemptGuard>,
     recorder: LlmCostRecorder,
 }
 
@@ -60,6 +74,7 @@ impl BillableLlm {
         Arc::new(Self {
             inner,
             guard: billing.guard,
+            attempt: None,
             recorder: billing.record,
         })
     }
@@ -82,18 +97,13 @@ impl BillableLlm {
     pub fn bind(self: &Arc<Self>, attribution: Attribution) -> BoundBilledLlm {
         // A tool may move its bound client into a new Tokio task. Keep the
         // attempt ceiling on that client even after it leaves this scope.
-        let client = match ATTEMPT_GUARD.try_with(Arc::clone) {
-            Ok(attempt) => {
-                let cost = self.guard.clone();
-                Arc::new(Self {
-                    inner: self.inner.clone(),
-                    guard: Arc::new(move || {
-                        cost()?;
-                        attempt()
-                    }),
-                    recorder: self.recorder.clone(),
-                })
-            }
+        let client = match ATTEMPT_GUARD.try_with(Clone::clone) {
+            Ok(attempt) => Arc::new(Self {
+                inner: self.inner.clone(),
+                guard: self.guard.clone(),
+                attempt: Some(attempt),
+                recorder: self.recorder.clone(),
+            }),
             Err(_) => Arc::clone(self),
         };
         BoundBilledLlm::new(client, attribution)
@@ -112,17 +122,31 @@ impl BillableLlm {
         (self.recorder)(attribution, model_id, reasoning_effort, usage)
     }
 
+    async fn admit(&self) -> Result<(), LlmError> {
+        let Some(guard) = &self.attempt else {
+            return (self.guard)();
+        };
+        loop {
+            (guard.wait)().await?;
+            (self.guard)()?;
+            match (guard.reserve)()? {
+                CallReservation::Reserved => return Ok(()),
+                CallReservation::WaitForPolicy => tokio::task::yield_now().await,
+            }
+        }
+    }
+
     /// `pub(crate)` on purpose: the only way to reach a provider from
     /// outside this crate is [`BillableLlm::bind`] → [`BoundBilledLlm`],
     /// which runs the recorder after the call. Exposing a bare `chat`
     /// again would reopen the unbilled-spend hole this design closes.
     pub(crate) async fn chat(&self, request: &ChatRequest) -> crate::Result<LlmResponse> {
-        (self.guard)()?;
+        self.admit().await?;
         self.inner.chat(request).await
     }
 
     pub(crate) async fn chat_stream(&self, request: &ChatRequest) -> crate::Result<LlmStream> {
-        (self.guard)()?;
+        self.admit().await?;
         self.inner.chat_stream(request).await
     }
 
@@ -190,6 +214,7 @@ mod tests {
     use crate::{ModelPricing, TokenUsage};
     use async_trait::async_trait;
     use parking_lot::Mutex;
+    use tokio::sync::Notify;
 
     fn make_info() -> ModelInfo {
         ModelInfo {
@@ -258,6 +283,34 @@ mod tests {
             reasoning_effort: None,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn bound_attempt_waits_for_readiness_and_checks_cost_before_reserving() {
+        let inner = Arc::new(CountingLlm::new());
+        let gate = Arc::new(Notify::new());
+        let ready = gate.clone();
+        let attempt = AttemptGuard {
+            wait: Arc::new(move || {
+                let ready = ready.clone();
+                Box::pin(async move {
+                    ready.notified().await;
+                    Ok(())
+                })
+            }),
+            reserve: Arc::new(|| panic!("rejected cost cannot consume an attempt call")),
+        };
+        let cost: LlmCallGuard = Arc::new(|| Err(LlmError::GuardRejected("cost".into())));
+        let client = BillableLlm::new(inner.clone(), CostHooks::unrecorded(cost));
+        let bound =
+            with_call_guard(attempt, async { client.bind(Attribution::system("test")) }).await;
+        let request = empty_request();
+        let call = bound.chat(&request);
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+        gate.notify_one();
+        assert!(matches!(call.await, Err(LlmError::GuardRejected(_))));
+        assert_eq!(inner.chat_count(), 0);
     }
 
     #[tokio::test]

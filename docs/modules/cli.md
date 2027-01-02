@@ -157,6 +157,10 @@ variables and ignore them, so a false-positive injection is a no-op.
 
 ### Turn cancellation
 
+For a Worker, this command interrupts one attempt. Work may retry after a
+safe interruption. To stop future attempts, cancel the Work through
+`POST /v1/super-agent/work/{id}/cancel` with its Work ID.
+
 `baybo turn cancel <id>` tries to acquire the workspace lock. With the lock
 held throughout the local operation it can cancel an offline row. Without
 the lock it sends an authenticated `POST /v1/turns/{id}/cancel` to the

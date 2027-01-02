@@ -427,7 +427,7 @@ pub async fn run<T: Send + 'static>(
     } = job;
     let stop_if_abandoned = cancel.clone().drop_guard();
     let task = match &ctx.background_dispatch.tracker {
-        Some(tracker) => tracker.spawn(terminal),
+        Some(tracker) => tracker.spawn(baybo_process::ProcessScope::inherit(terminal)),
         None => tokio::spawn(terminal),
     };
     let mut work: BoxFuture<'static, T> = task.map(joined).boxed();

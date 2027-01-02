@@ -34,6 +34,7 @@ baybo-session = { workspace = true, features = ["test-support"] }
 baybo-store = { workspace = true, features = ["test-support"] }
 baybo-storage = { workspace = true, features = ["test-support"] }
 baybo-tools = { workspace = true, features = ["test-support"] }
+baybo-turn = { workspace = true, features = ["test-support"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 # `test-util` (not in the `full` feature set) backs

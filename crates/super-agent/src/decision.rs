@@ -1,11 +1,11 @@
-use baybo_model::{IssueRunId, SessionId, TurnId, WorkId};
+use baybo_model::{AttemptId, IssueRunId, SessionId, TurnId, WorkId};
 use baybo_store::work::{
     Attempt, Decision, Deliverable, Failure, Grant, Question, WorkRow, WorkState,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{CurrentGrant, GrantDenial, GrantError, GrantResult};
+use crate::{CurrentGrant, ExecutionDenial, GrantDenial, GrantError, GrantResult};
 
 pub const REPORT_VERSION: u32 = 1;
 const MAX_BACKOFF_EXPONENT: u8 = 8;
@@ -97,6 +97,18 @@ pub fn check_current(grant: &Grant, id: WorkId, current: &CurrentGrant) -> Grant
     check_grant(grant, live.as_ref().map_err(|e| *e), Utc::now())
 }
 
+/// Restoring a live policy cannot reopen an execution already denied durably.
+pub(crate) fn check_row_grant(
+    row: &WorkRow,
+    current: GrantResult<&Grant>,
+    now: DateTime<Utc>,
+) -> GrantResult<()> {
+    if let Some(denial) = row.denial {
+        return Err(GrantError::Denied(denial.reason));
+    }
+    check_grant(&row.spec.grant, current, now)
+}
+
 pub fn check_grant(
     grant: &Grant,
     current: Result<&Grant, GrantError>,
@@ -128,6 +140,25 @@ pub fn check_grant(
     }
 }
 
+pub(crate) fn deny(
+    row: &mut WorkRow,
+    reason: GrantDenial,
+    verify_effects: Option<AttemptId>,
+) -> Decision {
+    row.denial = Some(ExecutionDenial {
+        reason,
+        verify_effects,
+    });
+    row.state = WorkState::Failed {
+        reason: Failure::Permission,
+    };
+    Decision::Failed(Failure::Permission)
+}
+
+pub(crate) fn has_effect_marker(row: &WorkRow, active: Attempt) -> bool {
+    row.effect_turn == Some(active.turn_id)
+}
+
 fn evaluate(
     row: &WorkRow,
     active: Attempt,
@@ -140,10 +171,17 @@ fn evaluate(
         question,
     };
     let spec = &row.spec;
+    let invalid = || {
+        if has_effect_marker(row, active) {
+            ask(Question::VerifyEffects)
+        } else {
+            failed(Failure::InvalidReport)
+        }
+    };
     let report = match execution {
-        Execution::InvalidReport => return failed(Failure::InvalidReport),
+        Execution::InvalidReport => return invalid(),
         Execution::UncertainEffects => return ask(Question::VerifyEffects),
-        Execution::RetrySafe if row.effect_turn == Some(active.turn_id) => {
+        Execution::RetrySafe if has_effect_marker(row, active) => {
             return ask(Question::VerifyEffects);
         }
         Execution::RetrySafe => {
@@ -161,14 +199,21 @@ fn evaluate(
     };
     report
         .proposed_state(spec.required, &spec.grant)
-        .unwrap_or_else(|| failed(Failure::InvalidReport))
+        .unwrap_or_else(invalid)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SettlementGrant<'a> {
+    Live(&'a CurrentGrant),
+    Snapshot(&'a Grant),
+    LatchedDenial(GrantDenial),
 }
 
 pub(crate) fn conclude(
     row: &mut WorkRow,
     active: Attempt,
     execution: &Execution,
-    current: &Grant,
+    authority: SettlementGrant<'_>,
     now: DateTime<Utc>,
 ) -> crate::Result<Decision> {
     if let Execution::Report(report) = execution
@@ -176,13 +221,24 @@ pub(crate) fn conclude(
     {
         return Err(crate::SuperAgentError::StaleAttempt);
     }
-    let mut next = if authorized(&row.spec.grant, current, now) {
-        evaluate(row, active, execution, now)
-    } else {
-        WorkState::Failed {
-            reason: Failure::Permission,
-        }
+    let mut next = evaluate(row, active, execution, now);
+    let verification = match next {
+        WorkState::WaitingUser {
+            question_id,
+            question: Question::VerifyEffects,
+        } => Some(question_id),
+        _ => None,
     };
+    let access = match authority {
+        SettlementGrant::Live(current) => check_current(&row.spec.grant, row.id, current),
+        SettlementGrant::Snapshot(grant) => check_grant(&row.spec.grant, Ok(grant), now),
+        SettlementGrant::LatchedDenial(reason) => Err(GrantError::Denied(reason)),
+    };
+    match access {
+        Ok(()) => {}
+        Err(GrantError::Unavailable) => return Err(GrantError::Unavailable.into()),
+        Err(GrantError::Denied(reason)) => return Ok(deny(row, reason, verification)),
+    }
     match next {
         WorkState::Queued { .. } => row.retries += 1,
         WorkState::Failed { .. } => {}
@@ -198,7 +254,10 @@ pub(crate) fn conclude(
             }
         }
     }
-    if row.remaining == 0 && !matches!(next, WorkState::Done { .. } | WorkState::Failed { .. }) {
+    if row.remaining == 0
+        && verification.is_none()
+        && !matches!(next, WorkState::Done { .. } | WorkState::Failed { .. })
+    {
         next = WorkState::Failed {
             reason: Failure::Budget,
         };

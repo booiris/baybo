@@ -501,6 +501,12 @@ using `effect_turn IS :effect_turn` so the initial null also participates.
 An intervening first effect makes the settlement stale and leaves the event
 log untouched. This field holds current retry evidence and adds no attempt history.
 
+A `VerifyEffects` decision retains the Turn requiring verification. Wake
+clears the outstanding marker atomically with the answer and can narrow
+`grant_access` from `Inherit` to `ReadOnly`. Cancelling a waiting verification
+or stopping the active marked attempt retains the marker for the public
+warning. Older attempts cannot flag a later unrelated cancellation.
+
 Version 0.2.1 shipped without this table. For development databases with
 an empty earlier table, `ADD_COLUMNS` adds these seven columns on open.
 Required authority has no default. A populated experimental table missing
@@ -516,6 +522,12 @@ If the original binding cannot be recovered, require fresh owner authorization.
 fields have fixed shapes and use ordinary columns. The
 [row codec](../../crates/storage/src/sqlite/super_agent/columns.rs) reconstructs
 the typed spec and state without parsing JSON.
+
+The scheduler restarts candidate scans from the beginning and persists no
+cursor. A page counts only decodable canonical Work IDs, so a damaged key
+cannot end a scan early or move its exclusive cursor backwards. Skipped
+rows stay in the table and retain any active reservation. Snapshot reads,
+claim reconstruction and settlement still require complete evidence.
 
 | Purpose | Columns |
 | --- | --- |
@@ -544,6 +556,17 @@ so Super Agent rereads before settling. The log's unique producer key deduplicat
 each source per item. The subject index supplies the frozen assignment range.
 Preserve the log for pending inputs, original decisions and deduplication.
 No attempt history, input list or delivery queue is copied into separate tables.
+
+An execution denial uses the existing `Failed` state and `Permission`
+failure code. The same transaction appends `WorkExecutionDenied` v1,
+`WorkStateChanged` and `NotificationRequested`. For a running claim,
+`AttemptEnded` precedes the denial. A queued denial compares the version
+and creates no attempt. Loading a permission failure looks up the scoped
+`denied:<work_id>:<version>` fact to recover `Revoked` or `Expired` and any
+attempt requiring verification. The same lookup applies to a single Work,
+the owner list and the assignments for a receipt. Older permission failures have no such
+detail. This requires no migration or new table. Temporary unavailability
+leaves the Work state and notification history untouched.
 
 `WorkStore::latest_answer` reads the latest `WaitingUser` decision before
 the supplied Work version, follows its cause to the ended attempt and loads
@@ -666,9 +689,11 @@ executions have no event backfill. The `cron_jobs.data` and `cron_executions.dat
 columns store the model snapshots directly. The [rollout constraints](cron.md#rollout-and-rollback)
 apply before enabling registration or rolling back.
 
-The Super Agent adapter publishes Work events when called. Gateway dispatch
-and [additional producers](../todo/event-log.md#adoption-and-verification)
-remain pending.
+The Super Agent adapter publishes Work events with each transition.
+[Gateway dispatch](super-agent.md#gateway-scheduling) scans current rows and
+uses the same Turn IDs and log references for recovery. It has no separate
+queue or consumer checkpoint. Turn child enumeration uses strict decoding
+so a damaged child cannot disappear from the Work exit check.
 
 On a fresh database or one that meets the [SQLite baseline](#schema-baseline-and-migrations),
 `init_db` creates the two tables with `CREATE TABLE IF NOT EXISTS`. This adds
@@ -702,7 +727,7 @@ registration is required.
 | Domain contracts | Event types | Subject function |
 | --- | --- | --- |
 | [`project`](../../crates/store/src/project.rs) | `IssueRunSettled` | `issue_run_subject(&run_id)` |
-| [`work`](../../crates/store/src/work.rs) | `WorkInputAssigned`, `AttemptClaimed`, `AttemptEnded`, `WorkCompleted`, `WorkStateChanged`, `NotificationRequested` | `work_subject(&work_id)` |
+| [`work`](../../crates/store/src/work.rs) | `WorkInputAssigned`, `AttemptClaimed`, `AttemptEnded`, `WorkCompleted`, `WorkExecutionDenied`, `WorkStateChanged`, `NotificationRequested` | `work_subject(&work_id)` |
 | [`cron`](../../crates/store/src/cron.rs) | `CronExecutionRecorded` | `cron_job_subject(&job_id)` |
 
 Each module uses `domain_events!` to generate its payload structs and

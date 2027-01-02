@@ -213,8 +213,10 @@ each row of a batch. See [SuperAgentSession sync](../sync-protocol.md#read-only-
 for receipt matching and recovery.
 
 `SuperAgentSessionPush::subscribe(&inbox, quiet_hours)` binds the session ID,
-new assistant ordinals and the live quiet-hours policy. Pass this subscription
-to `push::spawn` before starting the inbox. After a successful append the
+new assistant ordinals and the quiet-hours watch. The Gateway currently
+keeps quiet hours off and holds the sender for the dispatcher's lifetime.
+It passes this subscription alongside Turn and ask events to `push::spawn`
+before starting the inbox. After a successful append the
 Actor publishes the ordinal directly. The dispatcher checks the stored
 owner binding and reads the exact assistant row. User inputs, duplicates
 and suppressed notifications produce no wake-up. During quiet hours only
@@ -223,8 +225,8 @@ while ordinary Turn and ask pushes continue. Push is best effort. History
 stays durable across lag or shutdown.
 
 The [owner API](#super-agent-owner-api) and [session inbox](super-agent.md#superagentsession-inbox)
-share the same receipt event. Gateway startup leaves intake unavailable
-until the scheduler and inbox are both wired.
+share the same receipt event. [Gateway startup](bootstrap.md#owner-work)
+automatically binds both to the same owner and scheduler.
 
 ### Web/device chat auth — bearer plus identity claim
 
@@ -833,6 +835,8 @@ GET    /v1/super-agent/session          resolve the owner conversation
 POST   /v1/super-agent/inputs           accept explicit owner input
 GET    /v1/super-agent/inputs/:receipt_id
 GET    /v1/super-agent/work             ?cursor=&limit=
+GET    /v1/super-agent/dispatch
+PUT    /v1/super-agent/dispatch
 GET    /v1/super-agent/work/:id
 POST   /v1/super-agent/work/:id/cancel
 
@@ -1225,9 +1229,11 @@ a `ReloadOutcome`. If the gateway was booted without a config path
 The [router and DTOs](../../crates/gateway/src/api/admin/super_agent.rs)
 require admin auth with a Web or approved device identity. Both resolve to
 the same owner. The [runtime binding](super-agent.md#runtime-wiring-for-step-06)
-must match the server workspace. With `GatewayDeps.super_agent = None`,
-authenticated requests return 503. No production work is admitted until
-the scheduler and SuperAgentSession consumer are assembled.
+must match the server workspace. The resident Gateway installs the API
+after the scheduler and SuperAgentSession consumer have started. A failed
+owner or session binding leaves `GatewayDeps.super_agent = None`.
+Authenticated requests then return 503. A temporary policy outage pauses
+execution while existing receipt, status and stop operations remain available.
 
 Call `GET /v1/super-agent/session` for `{super_agent_session_id}` on first
 open and reconnect. The server chooses one read-only conversation per
@@ -1328,7 +1334,20 @@ attempts. The projected `progress` is a discriminated union.
 | `waiting_event` | Await the bound event. Subscription creation remains disabled. |
 | `stopping` | Wait for confirmed exit. Retry the same cancel if needed. |
 | `done` | The permitted deliverable kind and version identify the result. Session delivery obtains the body through the scheduler. |
-| `failed`, `cancelled` | Final. Failed work carries a public `reason` code. |
+| `failed`, `cancelled` | Final. Both include `needs_effect_verification`. When true, check the external destination before submitting the goal again. Failures also include a public `reason`. |
+
+The verification flag remains visible to the authenticated owner after
+revocation. It reveals neither the attempt ID nor the contents of the action.
+Answering `verify_effects` with `confirmed_applied` permanently caps this
+Work at read-only. A new request is required for another write.
+
+Use `GET /v1/super-agent/dispatch` to inspect the operator pause (`paused`),
+effective admission (`enabled`) and Work IDs awaiting exit confirmation
+at the last scan (`pending_exits`). Correlate a persistent ID with the
+Gateway log before intervening. `PUT` on the same route with
+`{"paused":true}` pauses new claims and redelivery. Existing attempts,
+intake, status, settlement and stop continue. Set `paused` to false to
+resume. The switch resets at Gateway startup and cannot override policy.
 
 Send an empty `POST /v1/super-agent/work/{id}/cancel` for that item only.
 The handler bounds the runtime stop wait at two seconds and reads back
@@ -1339,6 +1358,10 @@ by client UUID against read-only SuperAgentSession history in ordinal
 order. Follow the [read-only sync protocol](../sync-protocol.md#read-only-superagentsession). Never resubmit through Chat.
 
 ### Operator cancellation
+
+Turn cancellation interrupts one attempt. A Worker can retry a safe
+interruption. Personal Agent clients should cancel the Work to stop
+future attempts.
 
 The online [CLI](cli.md#turn-cancellation) uses the authenticated
 `POST /v1/turns/{id}/cancel` route. Its `AdminState` shares the executing

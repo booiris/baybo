@@ -12,6 +12,7 @@ It is **not** a reusable library. Alternative entry points (e.g. integration tes
 |------|------|
 | `crates/baybo/src/main.rs` | Argv-mode dispatch. Parses the CLI, promotes `--config` into `BAYBO_CONFIG_PATH`, then either prints help for a bare `baybo`, short-circuits to a subcommand entry (`gateway_cmd::run`, `setup_cmd::run`, `prompt_cmd::run`, `tui_cmd::run`), or builds a lightweight `CommandContext` and runs `baybo_cli::dispatch::run`. |
 | `crates/baybo/src/boot.rs` | Config → domain translation layer. Pure mappings and small loaders, unit-tested. No `Arc`, no channels, no actor spawning. |
+| `crates/baybo/src/runtime/work.rs` | Gateway-only [owner Work](#owner-work) scope, current grant and native scheduler assembly. |
 | `crates/baybo/src/runtime.rs` | Shared chat-loop assembly: `build_managers`, `wire_router`, `install_signal_handler`, `build_secret_vault`, `force_exit_watchdog`. Used by the gateway boot path and by `baybo prompt`'s in-process (no-gateway) fallback; the TUI only borrows the small helpers (`build_secret_vault`, `install_signal_handler`, `force_exit_watchdog`). Vault construction goes through `boot::load_encryption_key` directly. |
 | `crates/baybo/src/sandbox_boot.rs` | Boot-time Bash sandbox policy: bench skip, outer-container detection, backend warm-up, and downgrade reason selection. |
 | `crates/baybo/src/gateway_cmd.rs` | Long-running entry point for `baybo gateway start` and the supporting installer / token / status subcommands. `start` acquires the per-workspace `flock` (`baybo_workspace::acquire_workspace_lock`; the lock itself belongs to [`workspace.md`](workspace.md)). |
@@ -96,13 +97,14 @@ gateway only: HumanAskManager::reload_pending
   ▼
 runtime::wire_router(&mut graph)
   │   ── Router with cron triggers, ask resumes and per-session AgentActor spawner
+  │   ── ColdAgentFactory shared by the spawner and the native Worker
   │
   ▼
-gateway: start scheduler, bind servers and supervise router + shutdown
+gateway: account for lost cron jobs, prepare owner Work, serve and supervise shutdown
 standalone prompt: run the requested turn and shut down
 ```
 
-The scheduler’s [preflight runner](cron.md#bash-preflight-for-recurring-jobs)
+The Cron scheduler’s [preflight runner](cron.md#bash-preflight-for-recurring-jobs)
 uses the process manager, work root, live Bash policy, leak detector and security
 gateway. Only gateway startup [reloads durable asks](human-ask.md#restart-survival).
 A standalone prompt installs its own session approval override.
@@ -116,7 +118,44 @@ sandbox shutdown, under the same deadline.
 
 `tui_cmd::run` instead reads the per-start TUI token from the vault, opens a `WsTransport` against the gateway's admin listener (which co-hosts the `/v1/channel-ws` upgrade; no port-file discovery), and runs the `TuiAdapter` until shutdown — it does **not** build a manager graph of its own.
 
-The actor-spawner closure handed to `Router::from_config` via `RouterConfig::actor_spawner` captures clones of all `Arc`-shared state (LLM pool, tool + skill registries, tool executor, trace and task stores, turn lifecycle, security gateway, tokenizer, trace event stream, session manager, subagent registry, workspace paths, supervisor, memory, title sink, plus max-iterations / compression-threshold / keep-recent). Any new actor-level dependency must be added to the capture list in `runtime::wire_router`.
+## Owner Work
+
+`wire_router` constructs one `ColdAgentFactory`. Both the actor spawner and
+the Worker use its loop and SpanRecorder builders. The loop shares the
+billable model pool, tools, skills, security, memory, workspace, session and
+task services, context settings and subagent spawner. Actor mailboxes,
+supervisor registration and Cron delivery stay in the actor spawner.
+
+The resident [Gateway](../../crates/baybo/src/gateway_cmd.rs) automatically
+starts a Work scheduler with a limit of 42 active Work items per owner.
+Only this path calls `OwnerWork::prepare` with the held workspace lock. It
+resolves the trusted owner, scope, manager and live grant lookup once.
+Standalone prompts never start a dispatcher or inbox.
+Startup builds the process manager, runs Turn recovery,
+reloads pending asks, wires the router and accounts for lost Cron background
+work first. Missing owner binding or unconfirmed [process exit](process.md#lifecycle-contract)
+keeps intake and dispatch offline while other Gateway services can start.
+
+[`BoundOwnerWork::bind`](../../crates/baybo/src/runtime/work.rs) builds
+the [owner API](gateway.md#super-agent-owner-api) and injects the scoped
+intake reader into the Worker. The scheduler binds SuperAgentSession
+using the same supervisor and Actor spawner as the router. Its inbox
+reads committed inputs through intake and winning results through
+`WorkControl`. The push dispatcher subscribes before the inbox starts.
+Only a successful binding installs the API in `GatewayDeps`.
+
+The [scheduler](super-agent.md#gateway-scheduling) subscribes before its
+first scan. An unreadable MCP policy or a binding reload delays authorized
+operations while owner status, stop and frozen expiry checks remain available.
+An offline tool delays only an attempt requesting it. The
+[dispatch pause](gateway.md#super-agent-owner-api) lasts until an explicit
+resume or a Gateway restart. Its child shutdown token stops new admission
+as soon as the Gateway signals shutdown. Before `ManagerGraph::shutdown`,
+the dispatcher, inbox and deferred memory tasks share half the remaining manager deadline for
+drain. Dropping the task set aborts unfinished tasks at the deadline.
+Only the owner stop path persists cancellation. The inbox resumes from its
+own checkpoint on the next boot. Follow the
+[authorization and delivery contract](super-agent.md#intake-and-session-integration).
 
 ## Error handling at boot
 

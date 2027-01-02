@@ -132,9 +132,48 @@ commits the assistant row, using the ordinary reply for Chat and the
 validated report content for Work. Exhausting iterations produces no
 assistant row. Both paths prepare the same deferred memory write.
 Chat starts it after Turn completion wins the cancellation race.
-Work holds it until the corresponding Work reaches Done.
+Work holds it until the corresponding Work reaches Done. The scheduler
+then hands the write to its [bounded memory queue](super-agent.md#gateway-scheduling)
+so a slow backend cannot occupy a delivery slot.
 
 ### Native Worker
+
+The [Work scheduler](../../crates/agent/src/runtime/scheduler.rs) keeps one
+Worker and a bounded set of tasks per owner. The [Gateway](bootstrap.md#owner-work)
+passes in the same factory, security gateway, session manager and Turn
+lifecycle used for cold actors. `WorkerConfig::recovery` supplies both
+the lifecycle and single-Turn recovery. The Worker stays private. Assembly imports
+`WorkerConfig`, `MaterialReader` and `Material` from `runtime::scheduler`.
+Intake and the session inbox share clones of `WorkControl` for post-commit wakes,
+owner status, bounded stops, authorization checks and restricted results.
+The Gateway binds the Worker before recovery starts.
+`BoundScheduler::subscribe_session` supplies the session with the Worker's
+owner, manager, policy and result operation. The inbox runs independently
+of the delivery pool under the scheduler's shutdown token.
+These operations and settlement remain available even when
+`WorkerConfig::read_material` is absent. See
+[scheduling and recovery](super-agent.md#gateway-scheduling)
+for the delivery, settlement and pause rules.
+
+During a temporary policy outage the execution context waits in place.
+It rechecks while waiting on materials and before model, tool and child
+execution. Waiting spends no [model call](llm.md#attempt-budgets).
+Explicit revocation or expiry cancels the execution and the terminal Turn
+preserves the reason for settlement. A pending memory write runs only after a winning
+completion and remains subject to live authority.
+
+The insert winner keeps the admitted execution context until terminal
+settlement or confirmed stop. If a delivery panics or loses a terminal
+write, the scheduler can compare that identity with the logged claim
+and persisted Turn. A root guard covers owned tasks and managed process
+groups through cleanup. The Worker checks persisted descendants before
+recovering a single open Turn. An unknown owner, mismatched claim or
+unconfirmed exit retains capacity. The last scan's pending exit checks
+are available through `WorkControl::pending_exits`.
+
+If the global startup sweep fails to decode an open Turn, `TurnRecovery`
+falls back to strict reads per live session. Unreadable sessions keep their
+reservations. Recovery continues for sessions that can be verified.
 
 [Worker](../../crates/agent/src/runtime/worker.rs) admits a [frozen request](super-agent.md#native-execution-and-step-06-handoff)
 through `with_turn_id`. Only the insert winner creates a `WorkClaim`.
@@ -155,14 +194,16 @@ skips unbound Turns and failed lookups because it cannot verify a destination.
 Chat `/stop` bypasses ordinary session creation and can reach active Turns
 and background jobs directly. The router checks [`ensure_chat_control`](session.md#worker-sessions) before
 touching either or writing control events. For a running Work,
-[`Worker::stop`](super-agent.md#native-execution-and-step-06-handoff)
-records `Stopping` before cancellation and waits for confirmed exit before
-releasing the execution slot.
+[`WorkControl::stop`](super-agent.md#native-execution-and-step-06-handoff)
+records `Stopping` before cancellation. Both stop and settlement wait for
+the [whole Turn tree](turn.md) to drain before releasing the execution slot.
 
 [`baybo_agent::runtime::intake::owner_material_reader`](super-agent.md#runtime-wiring-for-step-06)
 adapts the scoped intake to `WorkerConfig.read_material`. It returns no text for
 foreign, revoked, missing or inconsistent input, verification or unsupported
-project references. The Worker re-applies inbound sanitization.
+project references. A temporary policy failure during the read pauses
+the current attempt and repeats the scoped read after policy recovery.
+Cancellation and frozen expiry still apply. The Worker re-applies inbound sanitization.
 The [runtime adapters](../../crates/agent/src/runtime/intake.rs) also expose
 [`baybo_agent::runtime::intake::accepted_input_reader`](super-agent.md#session-consumer-for-step-07b)
 for the owner's own messages. It reads a committed acceptance before
