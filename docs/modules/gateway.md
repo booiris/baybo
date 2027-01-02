@@ -1265,7 +1265,9 @@ controlled policy and stop callback. Session delivery runs separately.
 
 - Supply a new nonzero UUID per user action. Keep the original JSON and
   resend it with the same key after a lost response, overload or temporary
-  failure. Changed content, intent, target, evidence or restrictions conflict
+  failure. Retries compare UUID values. The Chat echo keeps the original
+  spelling of the first accepted `client_event_id` for exact lookups.
+  Changed content, intent, target, evidence or restrictions conflict
   with a committed key. The request limit is 64 KiB. Text must be nonblank
   and at most 32 KiB before and after `SecurityGateway::sanitize_answer_text`.
   Unknown fields are rejected, including identity, session address, grants and Blob refs.

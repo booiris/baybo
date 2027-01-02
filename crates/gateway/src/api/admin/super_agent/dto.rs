@@ -1,11 +1,10 @@
 use baybo_super_agent::intake::{
-    EffectEvidence, InputIntent, Intake, Receipt, WorkStatus, WorkView,
+    ClientEventId, EffectEvidence, InputIntent, Intake, Receipt, WorkStatus, WorkView,
 };
 use baybo_super_agent::{Deliverable, Failure, Question, WorkAccess};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
-use uuid::Uuid;
 
 use super::{ApiResult, bad_request};
 
@@ -72,24 +71,27 @@ pub(super) struct AnswerTarget {
 #[serde(tag = "intent", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum SuperAgentInput {
     New {
-        client_event_id: Uuid,
+        #[schema(value_type = Uuid)]
+        client_event_id: ClientEventId,
         content: String,
         restrictions: Option<WorkRestrictions>,
     },
     FollowUp {
-        client_event_id: Uuid,
+        #[schema(value_type = Uuid)]
+        client_event_id: ClientEventId,
         content: String,
         target: FollowUpTarget,
     },
     Answer {
-        client_event_id: Uuid,
+        #[schema(value_type = Uuid)]
+        client_event_id: ClientEventId,
         content: String,
         target: AnswerTarget,
     },
 }
 
 impl SuperAgentInput {
-    pub(super) fn into_parts(self) -> ApiResult<(Uuid, InputIntent, String)> {
+    pub(super) fn into_parts(self) -> ApiResult<(ClientEventId, InputIntent, String)> {
         Ok(match self {
             Self::New {
                 client_event_id,

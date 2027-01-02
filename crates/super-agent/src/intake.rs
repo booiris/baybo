@@ -52,6 +52,32 @@ pub struct Receipt {
     pub work_ids: Vec<WorkId>,
 }
 
+/// Retries compare UUIDs. Chat point lookups compare the original spelling.
+#[derive(serde::Deserialize)]
+#[serde(try_from = "String")]
+pub struct ClientEventId {
+    uuid: Uuid,
+    original: String,
+}
+
+impl TryFrom<String> for ClientEventId {
+    type Error = uuid::Error;
+
+    fn try_from(original: String) -> std::result::Result<Self, Self::Error> {
+        let uuid = Uuid::try_parse(&original)?;
+        Ok(Self { uuid, original })
+    }
+}
+
+impl From<Uuid> for ClientEventId {
+    fn from(uuid: Uuid) -> Self {
+        Self {
+            uuid,
+            original: uuid.to_string(),
+        }
+    }
+}
+
 impl Intake {
     pub fn from_config(config: IntakeConfig) -> Result<Self> {
         let scope = &config.manager.scope;
@@ -205,18 +231,19 @@ impl Intake {
     /// intake, so retaining its control handle here would create an Arc cycle.
     pub async fn accept(
         &self,
-        client_event_id: Uuid,
+        client_event_id: impl Into<ClientEventId>,
         intent: InputIntent,
         text: String,
         wake: impl FnOnce(),
     ) -> Result<Receipt> {
-        if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES || client_event_id.is_nil() {
+        let ClientEventId { uuid, original } = client_event_id.into();
+        if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES || uuid.is_nil() {
             return Err(Error::InvalidRequest);
         }
         let store = &self.config.manager.store;
         let scope = self.scope();
         let digest = content_digest(&text);
-        if let Some(saved) = store.accepted(scope, client_event_id).await? {
+        if let Some(saved) = store.accepted(scope, uuid).await? {
             return self.replay(saved, intent, &digest).await;
         }
         let work_id = match intent.target() {
@@ -225,7 +252,7 @@ impl Intake {
         };
         let input = SuperAgentInputAccepted {
             receipt_id: EventId::new(),
-            client_event_id: client_event_id.to_string(),
+            client_event_id: original,
             owner: self.owner().to_owned(),
             super_agent_session_id: self.super_agent_session_id.clone(),
             intent,
@@ -239,7 +266,7 @@ impl Intake {
                 Ok(plan) => plan,
                 Err(err) => {
                     // A concurrent answer may already have closed this very question.
-                    return match store.accepted(scope, client_event_id).await? {
+                    return match store.accepted(scope, uuid).await? {
                         Some(saved) => replay(saved).await,
                         None => Err(err),
                     };
@@ -258,7 +285,7 @@ impl Intake {
                 }
             }
             if let Err(err) = self.authorize(&row) {
-                return match store.accepted(scope, client_event_id).await? {
+                return match store.accepted(scope, uuid).await? {
                     Some(saved) => replay(saved).await,
                     None => Err(err),
                 };

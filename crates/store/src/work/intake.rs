@@ -68,15 +68,20 @@ impl SuperAgentInputAccepted {
             && self.client_event_id.trim() == self.client_event_id
     }
 
-    pub fn key(client_event_id: &str) -> String {
+    pub fn client_uuid(&self) -> Result<Uuid, uuid::Error> {
+        Uuid::try_parse(&self.client_event_id)
+    }
+
+    pub fn key(client_event_id: Uuid) -> String {
         format!("accept:{client_event_id}")
     }
 
     pub fn matches_source(&self, source: &LoggedEvent) -> bool {
         source.reference.id == self.receipt_id
             && source.cause.is_none()
-            && source.dedup_key == Self::key(&self.client_event_id)
-            && Uuid::try_parse(&self.client_event_id).is_ok_and(|id| !id.is_nil())
+            && self
+                .client_uuid()
+                .is_ok_and(|id| !id.is_nil() && source.dedup_key == Self::key(id))
     }
 
     pub fn permits_assignment(&self, row: &WorkRow) -> bool {

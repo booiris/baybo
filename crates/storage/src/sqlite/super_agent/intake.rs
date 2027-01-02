@@ -5,7 +5,7 @@ pub(super) const MIME: &str = "text/plain; charset=utf-8";
 pub(super) fn accepted(
     conn: &Connection,
     scope: &EventScope,
-    key: &str,
+    key: Uuid,
 ) -> anyhow::Result<Option<SuperAgentInputAccepted>> {
     let Some(event) = lookup_for(
         conn,
@@ -17,10 +17,7 @@ pub(super) fn accepted(
         return Ok(None);
     };
     let saved: SuperAgentInputAccepted = decode(&event)?;
-    anyhow::ensure!(
-        saved.matches_source(&event) && saved.client_event_id == key,
-        "inconsistent receipt"
-    );
+    anyhow::ensure!(saved.matches_source(&event), "inconsistent receipt");
     Ok(Some(saved))
 }
 
@@ -129,7 +126,7 @@ fn admission(
     limits: IntakeLimits,
     creates: u32,
 ) -> anyhow::Result<Option<InputCommit>> {
-    if let Some(saved) = accepted(tx, scope, &input.client_event_id)? {
+    if let Some(saved) = accepted(tx, scope, input.client_uuid()?)? {
         return Ok(Some(InputCommit::Existing(saved)));
     }
     if creates > 0 {
@@ -215,7 +212,7 @@ pub(super) fn accept(
         receipt,
         &EventFact {
             scope: scope.clone(),
-            dedup_key: SuperAgentInputAccepted::key(&input.client_event_id),
+            dedup_key: SuperAgentInputAccepted::key(input.client_uuid()?),
             cause: None,
             occurred_at: now,
             event: input,

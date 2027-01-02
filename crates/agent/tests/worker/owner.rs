@@ -6,7 +6,8 @@ use baybo_model::ChannelType;
 use baybo_model::event_log::EventPosition;
 use baybo_store::work::{NotificationRequested, intake::SuperAgentInputAccepted};
 use baybo_super_agent::intake::{
-    DEFAULT_LIMITS, EffectEvidence, InputIntent, Intake, IntakeConfig, Receipt, WorkStatus,
+    ClientEventId, DEFAULT_LIMITS, EffectEvidence, InputIntent, Intake, IntakeConfig, Receipt,
+    WorkStatus,
 };
 use baybo_tools::{Tool, ToolContext, ToolOutput, test_support::EchoTool};
 use tokio::sync::Notify;
@@ -98,11 +99,12 @@ async fn submit(intake: &Intake, text: &str) -> Receipt {
 async fn inbox_recovers_committed_owner_input_after_restart_and_grant_expiry() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
-    let key = uuid::Uuid::new_v4();
+    let original = "6EAF3498-4138-4E3F-A5AC-E46C19342F4E";
     let intent = InputIntent::New { access: None };
     let text = "review after restart";
     let receipt = {
         let mut db = Fixture::open(&path).await;
+        let key = ClientEventId::try_from(original.to_owned()).unwrap();
         db.owner_intake()
             .accept(key, intent, text.into(), || {})
             .await
@@ -112,6 +114,7 @@ async fn inbox_recovers_committed_owner_input_after_restart_and_grant_expiry() {
     let intake = db.owner_intake();
     db.policy.write().expires_at = Utc::now();
     assert!(!intake.work(receipt.work_ids[0]).await.unwrap().authorized);
+    let key = uuid::Uuid::parse_str(original).unwrap();
     let retry = intake
         .accept(key, intent, text.into(), || panic!("duplicate wake"))
         .await
@@ -142,23 +145,25 @@ async fn inbox_recovers_committed_owner_input_after_restart_and_grant_expiry() {
     .unwrap();
     assert_eq!(inbox.process_page(10).await.unwrap(), 2);
     assert_eq!(inbox.process_page(10).await.unwrap(), 0);
-    let rows = db
+    let history = db
         .sessions
         .chat_history(&id, &ChannelType::owner(), OWNER)
         .await
         .unwrap()
-        .unwrap()
-        .since(-1, 10)
-        .await
         .unwrap();
+    let rows = history.since(-1, 10).await.unwrap();
     let mut delivered = rows.into_iter().filter(|row| row.delivery.is_some());
     let row = delivered.next().unwrap();
     assert!(delivered.next().is_none());
     assert_eq!(row.delivery.unwrap().source, receipt.receipt_id);
     assert_eq!(
+        history.message_ordinal(original).await.unwrap(),
+        Some(row.ordinal)
+    );
+    assert_eq!(
         row.message,
         ChatMessage::super_agent_input(vec![ContentBlock::Text(text.into())])
-            .with_platform_msg_id(key.to_string())
+            .with_platform_msg_id(original)
     );
     assert!(db.stub.captured_requests().is_empty());
     supervisor.shutdown_all().await;

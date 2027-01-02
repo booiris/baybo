@@ -231,6 +231,8 @@ async fn disabled_missing_identity_and_forged_fields_fail_closed() {
         assert!(!error.to_string().contains("foreign"));
     }
     for body in [
+        json!({"intent":"new","client_event_id":"invalid","content":"bad key"}),
+        json!({"intent":"new","client_event_id":Uuid::nil(),"content":"nil key"}),
         json!({"intent":"auto","client_event_id":KEY,"content":"unspecified"}),
         json!({"intent":"answer","client_event_id":KEY,"content":"ok","target":{"work_id":WorkId::new()}}),
         json!({"intent":"follow_up","client_event_id":KEY,"content":"ok","target":{"work_id":WorkId::new()},"restrictions":{"access":"inherit"}}),
@@ -378,6 +380,39 @@ async fn web_device_retry_links_one_accepted_input_and_shared_session() {
         "client={KEY} receipt={} work={work} attempt={} turn={} super_agent_session_id={}",
         req.goal, req.attempt.attempt_id, req.attempt.turn_id, inputs[0].super_agent_session_id
     );
+}
+
+#[tokio::test]
+async fn uuid_retries_share_one_receipt_and_keep_the_first_client_spelling() {
+    let db = Fixture::new().await;
+    let original = KEY.to_uppercase();
+    let mut body =
+        json!({"client_event_id": original, "intent":"new", "content":"Review these notes"});
+    let receipt = send(
+        &db.router,
+        INPUT,
+        Some(body.clone()),
+        true,
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    body["client_event_id"] = json!(KEY);
+    assert_eq!(db.post(body.clone(), StatusCode::ACCEPTED).await, receipt);
+    body["content"] = json!("different");
+    db.post(body, StatusCode::CONFLICT).await;
+    assert_eq!(*db.wakes.lock(), 1);
+    assert_eq!(db.intake.material_usage().await.unwrap().count, 1);
+    let saved = db
+        .gateway
+        .deps
+        .stores
+        .work
+        .accepted(db.intake.scope(), KEY.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.client_event_id, original);
+    assert_eq!(receipt["receipt_id"], json!(saved.receipt_id));
 }
 
 #[tokio::test]

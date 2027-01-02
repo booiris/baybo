@@ -60,10 +60,12 @@ from the runtime. A model cannot set them or classify its own retry safety.
 
 One receipt names one durable input. The [acceptance event](../../crates/store/src/work/intake.rs)
 has producer `intake`, kind `SuperAgentInputAccepted`, version 1, key
-`accept:{client_event_id}` and subject `receipt`. Its event ID is
-`receipt_id`. It has no cause. A targeted intent names the requested Work
-and, for an answer, its current question. Only `WorkInputAssigned` facts
-establish actual associations. Each has the receipt as both cause and
+`accept:{client_event_id}` and subject `receipt`. The key uses the lowercase,
+hyphenated UUID. The payload keeps the first accepted spelling for exact
+Chat lookups. The event ID is `receipt_id`. It has no cause. A targeted
+intent names the requested Work and, for an answer, its current question.
+Only `WorkInputAssigned` facts establish actual associations.
+Each has the receipt as both cause and
 `source_event_id`, a Work subject, a Work-local sequence number and the
 key `input:{work_id}:{receipt_id}`.
 

@@ -3623,7 +3623,7 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
                 receipt_id,
                 EventFact {
                     scope: scope.clone(),
-                    dedup_key: SuperAgentInputAccepted::key(key),
+                    dedup_key: SuperAgentInputAccepted::key(key.parse().unwrap()),
                     cause: None,
                     occurred_at: chrono::Utc::now(),
                     event: SuperAgentInputAccepted {
@@ -3655,17 +3655,19 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
             .unwrap();
         (source.to_string(), outcome.ordinal())
     };
-    let (first, first_ordinal) = append("input-1").await;
+    let first_key = uuid::Uuid::new_v4().to_string();
+    let (first, first_ordinal) = append(&first_key).await;
     let baseline = get(&router, &format!("{path}/sync"), StatusCode::OK).await;
     assert_eq!(baseline["next_cursor"], first_ordinal);
     assert_eq!(baseline["rows"].as_array().unwrap().len(), 1);
     let row = &baseline["rows"][0];
     assert_eq!(row["ordinal"], first_ordinal);
-    assert_eq!(row["platform_msg_id"], "input-1");
+    assert_eq!(row["platform_msg_id"], first_key);
     assert_eq!(row["super_agent_session"], json!({"source_event_id":first}));
     let reply = ChatMessage::assistant(vec![ContentBlock::Text("A normal reply".into())]);
     let reply_ordinal = sessions.append_session_message(&id, &reply).await.unwrap();
-    let (second, second_ordinal) = append("input-2").await;
+    let second_key = "C06D808D-FEF0-4533-BA8E-C43897D47145";
+    let (second, second_ordinal) = append(second_key).await;
     let delta = get(
         &router,
         &format!("{path}/sync?since_ordinal={first_ordinal}"),
@@ -3698,7 +3700,7 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
     assert_eq!(older["transcript"], json!([row, delta["rows"][0]]));
     let found = get(
         &router,
-        &format!("{path}/messages?platform_msg_id=input-2"),
+        &format!("{path}/messages?platform_msg_id={second_key}"),
         StatusCode::OK,
     )
     .await;

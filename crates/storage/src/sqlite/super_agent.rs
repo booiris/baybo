@@ -214,7 +214,7 @@ impl WorkStore for SqliteWorkStore {
         let scope = scope.clone();
         self.pool
             .interact("work.accepted", move |conn| {
-                intake::accepted(conn, &scope, &key.to_string())
+                intake::accepted(conn, &scope, key)
             })
             .await
     }

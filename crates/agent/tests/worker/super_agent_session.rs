@@ -15,6 +15,7 @@ use baybo_store::work::{NotificationRequested, NotificationSuppressed, Suppressi
 use rusqlite::Connection;
 
 const CLIENT: &str = "20c4d240-677e-4cd3-b086-bbbf26241f8a";
+const SECOND_CLIENT: &str = "2051DD55-840D-4C85-90B3-D104A65ADAF9";
 const ECHO: &str = "/stop is literal owner text";
 const LIMIT: usize = 64;
 
@@ -136,7 +137,7 @@ impl Runtime {
                 receipt_id,
                 EventFact {
                     scope: EventScope(scope.into()),
-                    dedup_key: SuperAgentInputAccepted::key(client_event_id),
+                    dedup_key: SuperAgentInputAccepted::key(client_event_id.parse().unwrap()),
                     cause: None,
                     occurred_at: Utc::now(),
                     event: SuperAgentInputAccepted {
@@ -398,12 +399,12 @@ async fn prompt_write_failure_leaves_input_pending_and_retry_seeds_once() {
     drop(rt);
 
     let rt = Runtime::open(&path).await;
-    let second = rt.accept(OWNER, "second").await;
+    let second = rt.accept(OWNER, SECOND_CLIENT).await;
     rt.process().await;
     let rows = rt.messages_after_prompt().await;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].platform_msg_id(), CLIENT);
-    assert_eq!(rows[1].platform_msg_id(), "second");
+    assert_eq!(rows[1].platform_msg_id(), SECOND_CLIENT);
     let links = rt.links().await;
     assert_eq!(links.len(), 2);
     assert_eq!(links[0].source, first.id);
@@ -919,13 +920,13 @@ async fn live_scan_recovers_without_a_wakeup_and_can_pause_without_inference() {
         while rt.reader().pending(1).await.unwrap().checkpoint != input.position {
             tokio::task::yield_now().await;
         }
-        let second = rt.db.source().await;
+        rt.db.source().await;
         wake.notify_one();
         while !rt.reader().pending(1).await.unwrap().events.is_empty() {
             tokio::task::yield_now().await;
         }
         shutdown.cancel();
-        rt.accept(OWNER, &second.to_string()).await
+        rt.accept(OWNER, SECOND_CLIENT).await
     };
     let (_, pending) = tokio::time::timeout(WAIT, async {
         tokio::join!(rt.inbox.run(&wake, WAIT, shutdown.clone()), observe)
@@ -1509,7 +1510,7 @@ async fn failed_hydration_does_not_reseed_or_acknowledge() {
             .await
             .is_err()
     );
-    let second = rt.accept(OWNER, "client-8").await;
+    let second = rt.accept(OWNER, SECOND_CLIENT).await;
     let result = rt.inbox.process_page(LIMIT).await;
     assert_eq!(
         conn.execute(update, [original.as_str(), id.as_str()])
@@ -1529,7 +1530,7 @@ async fn failed_hydration_does_not_reseed_or_acknowledge() {
             .iter()
             .map(ChatMessage::platform_msg_id)
             .collect::<Vec<_>>(),
-        [CLIENT, "client-8"]
+        [CLIENT, SECOND_CLIENT]
     );
     assert_eq!(
         rt.reader().pending(1).await.unwrap().checkpoint,
@@ -1611,7 +1612,7 @@ async fn input_reader_cannot_substitute_another_client_key() {
         Arc::new(|reference, _| {
             Box::pin(async move {
                 let mut input = test_input(reference.id);
-                input.receipt.client_event_id = "client-8".into();
+                input.receipt.client_event_id = SECOND_CLIENT.into();
                 Ok(input)
             })
         }),
@@ -1650,7 +1651,7 @@ async fn store_checks_client_key_and_provenance_even_without_the_actor() {
     for (make, key) in [
         (
             ChatMessage::super_agent_input as fn(Vec<ContentBlock>) -> ChatMessage,
-            "client-8",
+            SECOND_CLIENT,
         ),
         (ChatMessage::user, CLIENT),
         (ChatMessage::user_interjection, CLIENT),
