@@ -19,13 +19,14 @@ use crate::{
 };
 
 mod read;
+pub mod route;
 mod routing;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
 pub use baybo_store::work::intake::{
-    EchoedInput, EffectEvidence, HandledAs, InputDisposition, IntakeLimits, MaterialUsage,
-    SuperAgentInputDecided, WorkAction,
+    DecisionOrigin, EchoedInput, EffectEvidence, Excerpt, HandledAs, InputDisposition,
+    IntakeLimits, MaterialUsage, SuperAgentInputDecided, WorkAction,
 };
 pub use read::{
     AcceptedInput, InputState, MAX_PAGE_SIZE, ReceiptProgress, WorkPage, WorkStatus, WorkView,

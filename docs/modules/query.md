@@ -56,15 +56,16 @@ incremental message history, status details and replay. Trace can show
 an attempt's result before Work settlement. The root Turn's input carries
 event references. Its resolved brief is in the session message log.
 Turn detail, turn trace, replay (including CLI export) and the recoverable
-Turn list use `Turn::with_redacted_agent_grant` to omit the Agent authorization binding.
+Turn list use `Turn::redacted_for_trace` to omit the Agent authorization binding.
 Startup recovery reads the original request from `TurnLifecycle` directly.
 
 ### SuperAgentSession visibility
 
 Administrative session summaries classify a SuperAgentSession root as `super_agent_session`.
 The owner-facing [history API](../sync-protocol.md#read-only-superagentsession)
-resolves each message's source event, Work and question references directly
-from the transcript and event log.
+resolves each message's source event, receipt, Work and question references
+directly from the transcript and event log. `SuperAgentRoute` has no input
+preview. Trace reads omit its terminal plan and retain its attempt identity.
 
 ### Trace trees assemble from batched reads
 

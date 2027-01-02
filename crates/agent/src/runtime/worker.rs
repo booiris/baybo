@@ -381,7 +381,7 @@ impl Worker {
         let reason = execution
             .denial()
             .map_or(CancelReason::SystemCrash, Into::into);
-        self.config.recovery.recover_work_turn(turn, reason).await;
+        self.config.recovery.recover_exited_turn(turn, reason).await;
         Ok(true)
     }
 

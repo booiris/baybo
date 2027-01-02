@@ -250,7 +250,11 @@ impl SubscriptionKey {
 
 #[async_trait]
 impl EventSubscription for Subscription {
-    async fn pending(&self, limit: usize) -> Result<PendingEvents, StorageError> {
+    async fn pending_after(
+        &self,
+        after: EventPosition,
+        limit: usize,
+    ) -> Result<PendingEvents, StorageError> {
         let key = self.key.clone();
         self.pool
             .interact("event_log.pending", move |conn| {
@@ -259,7 +263,7 @@ impl EventSubscription for Subscription {
                 let events = page(
                     &tx,
                     &key.scope,
-                    checkpoint,
+                    checkpoint.max(after),
                     EventPosition(i64::MAX),
                     None,
                     limit,

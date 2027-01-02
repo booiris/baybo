@@ -9538,6 +9538,12 @@
               "null"
             ]
           },
+          "receipt_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source_event_id": {
             "type": "string"
           },
@@ -13369,6 +13375,7 @@
           "spawned",
           "subagent_notification",
           "issue_run",
+          "super_agent_route",
           "super_agent_run",
           "resume",
           "ask_settlement"

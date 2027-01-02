@@ -5,14 +5,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use baybo_channels::{Channel, wire::ActivityKind};
-use baybo_model::event_log::EventRef;
+use baybo_model::event_log::{EventPosition, EventRef};
 use baybo_model::{ChannelType, ChatMessage, ContentBlock, LlmPin, SessionId, WorkId};
 use baybo_session::{SessionManager, SessionMessageAppendOutcome, SuperAgentSessionAppend};
 use baybo_storage::sqlite::SqliteEventLog;
 use baybo_store::event_log::{EventSubscription, LoggedEvent, MAX_EVENT_PAGE};
 use baybo_store::session::SuperAgentSessionIntent;
 use baybo_store::work::NotificationRequested;
-use baybo_store::work::intake::SuperAgentInputAccepted;
+use baybo_store::work::intake::{SuperAgentInputAccepted, SuperAgentInputDecided};
+use baybo_super_agent::intake::route;
 use baybo_super_agent::super_agent_session::{Delivery, SessionNotification};
 use baybo_super_agent::{CurrentGrant, SuperAgentError, SuperAgentManager};
 use chrono::Utc;
@@ -22,11 +23,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::actor::{AgentActor, AgentMessage};
+use crate::runtime::agent_loop::RouteRequest;
 use crate::{ActorSpawner, AgentLoop, AgentSupervisor};
 
 pub const SUPER_AGENT_SESSION_CONSUMER: &str = "super-agent-session";
 pub const SUPER_AGENT_SESSION_SUBSCRIPTION_VERSION: u32 = 1;
 const PAGE_SIZE: usize = 64;
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The committed receipt and the owner's verified message for that event.
 pub struct SuperAgentSessionInput {
@@ -41,6 +44,7 @@ pub struct SuperAgentSessionConfig {
     pub manager: SuperAgentManager,
     pub current_grant: CurrentGrant,
     pub read_result: SuperAgentSessionResultReader,
+    pub read_reply: ReplyReader,
     pub supervisor: AgentSupervisor,
     pub spawn: ActorSpawner,
     pub channel: Arc<Channel>,
@@ -56,7 +60,12 @@ pub type SuperAgentSessionInputReader = Arc<
 pub type SuperAgentSessionResultReader =
     Arc<dyn Fn(&str, WorkId) -> BoxFuture<'_, Result<String, SuperAgentError>> + Send + Sync>;
 
+pub type ReplyReader =
+    Arc<dyn Fn(SuperAgentInputDecided) -> BoxFuture<'static, Result<String>> + Send + Sync>;
+
 struct SuperAgentSessionTarget {
+    read_reply: ReplyReader,
+    route_wake: Notify,
     session_id: SessionId,
     owner: String,
     manager: SuperAgentManager,
@@ -67,6 +76,7 @@ struct SuperAgentSessionTarget {
     read_input: SuperAgentSessionInputReader,
 }
 
+#[derive(Clone)]
 pub struct SuperAgentSessionInbox {
     target: Arc<SuperAgentSessionTarget>,
     sessions: Arc<SessionManager>,
@@ -111,6 +121,8 @@ impl SuperAgentSessionInbox {
                 manager: config.manager,
                 current_grant: config.current_grant,
                 read_result: config.read_result,
+                read_reply: config.read_reply,
+                route_wake: Notify::new(),
                 channel: config.channel,
                 replies: broadcast::Sender::new(PAGE_SIZE),
                 read_input,
@@ -126,30 +138,64 @@ impl SuperAgentSessionInbox {
     /// checkpoint race invalidates the remainder of this snapshot. This
     /// cursor acknowledges transcript writes only, never routing decisions.
     pub async fn process_page(&self, limit: usize) -> Result<usize> {
+        self.page(limit, &mut EventPosition::default()).await
+    }
+
+    async fn page(&self, limit: usize, after: &mut EventPosition) -> Result<usize> {
         ensure!(
             (1..=MAX_EVENT_PAGE).contains(&limit),
             "invalid SuperAgentSession page size"
         );
         let mut processed = 0;
+        let mut failure = None;
         while processed < limit {
-            let page = self.subscription.pending(limit - processed).await?;
+            let page = match self
+                .subscription
+                .pending_after(*after, limit - processed)
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    *after = EventPosition::default();
+                    return Err(error.into());
+                }
+            };
             if page.events.is_empty() {
                 break;
             }
             let mut expected = page.checkpoint;
             for row in page.events {
                 let next = row.reference.position;
-                self.process(row)
+                let contiguous = *after <= expected;
+                let result = tokio::time::timeout(DELIVERY_TIMEOUT, self.process(row))
                     .await
-                    .with_context(|| format!("SuperAgentSession event at position {}", next.0))?;
-                if !self.subscription.acknowledge(expected, next).await? {
-                    break;
+                    .context("session delivery timeout")
+                    .and_then(|r| r)
+                    .with_context(|| format!("SuperAgentSession event at position {}", next.0));
+                // The first gap pins the durable checkpoint. Later writes are
+                // independently deduplicated by their original source event.
+                if let Err(error) = result {
+                    failure.get_or_insert(error);
+                } else if contiguous && failure.is_none() {
+                    match self.subscription.acknowledge(expected, next).await {
+                        Ok(true) => expected = next,
+                        Ok(false) => {
+                            *after = EventPosition::default();
+                            break;
+                        }
+                        Err(error) => {
+                            failure.get_or_insert(error.into());
+                        }
+                    }
                 }
-                expected = next;
+                *after = next;
                 processed += 1;
             }
         }
-        Ok(processed)
+        if processed < limit {
+            *after = EventPosition::default();
+        }
+        failure.map_or(Ok(processed), Err)
     }
 
     async fn process(&self, row: LoggedEvent) -> Result<()> {
@@ -165,6 +211,23 @@ impl SuperAgentSessionInbox {
                 "SuperAgentSession destination mismatch"
             );
             Pending::Notice(request)
+        } else if let Some(decision) = row.decode::<SuperAgentInputDecided>()? {
+            ensure!(decision.matches_source(&row), "mismatched decision");
+            if decision.reply().is_none()
+                || self
+                    .sessions
+                    .find_message_ordinal_by_source_event_id(
+                        &target.session_id,
+                        &reference.id.to_string(),
+                    )
+                    .await?
+                    .is_some()
+            {
+                return Ok(());
+            }
+            let receipt = decision.receipt_id;
+            let body = (target.read_reply)(decision).await?;
+            Pending::Reply { receipt, body }
         } else if let Some(input) = row.decode::<SuperAgentInputAccepted>()? {
             ensure!(
                 input.matches_source(&row)
@@ -180,7 +243,7 @@ impl SuperAgentSessionInbox {
             .get_or_create_super_agent_session(&target.session_id, &target.owner)
             .await?;
         let (reply, result) = oneshot::channel();
-        let message = AgentMessage::SuperAgentSession(Box::new(SuperAgentSessionEvent {
+        let message = AgentMessage::AppendToSuperAgentTranscript(Box::new(AppendRequest {
             reference,
             target: target.clone(),
             intent,
@@ -212,6 +275,7 @@ impl SuperAgentSessionInbox {
             return;
         }
         let mut ready = true;
+        let mut after = EventPosition::default();
         loop {
             if !ready {
                 tokio::select! {
@@ -223,7 +287,7 @@ impl SuperAgentSessionInbox {
             let result = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return,
-                result = self.process_page(PAGE_SIZE) => result,
+                result = self.page(PAGE_SIZE, &mut after) => result,
             };
             ready = match result {
                 Ok(count) => count == PAGE_SIZE,
@@ -235,7 +299,7 @@ impl SuperAgentSessionInbox {
                     } else {
                         warn!(%error, "SuperAgentSession inbox paused until next scan");
                     }
-                    false
+                    after != EventPosition::default()
                 }
             };
         }
@@ -243,6 +307,10 @@ impl SuperAgentSessionInbox {
 }
 
 enum Pending {
+    Reply {
+        receipt: baybo_model::EventId,
+        body: String,
+    },
     Notice(NotificationRequested),
     Input(SuperAgentInputAccepted),
 }
@@ -268,6 +336,13 @@ impl SuperAgentSessionTarget {
                 let message = ChatMessage::super_agent_input(vec![ContentBlock::Text(text)])
                     .with_platform_msg_id(accepted.client_event_id);
                 return Ok(Some((SuperAgentSessionIntent::Input, message)));
+            }
+            Pending::Reply { receipt, body } => {
+                let text = agent.sanitize_session_text(&body).await?;
+                return Ok(Some((
+                    SuperAgentSessionIntent::Reply { receipt },
+                    ChatMessage::super_agent_reply(vec![ContentBlock::Text(text)]),
+                )));
             }
             Pending::Notice(request) => request,
         };
@@ -300,27 +375,24 @@ type Confirmation = Result<Option<SessionMessageAppendOutcome>>;
 
 /// Only the scoped consumer can construct an envelope. The mailbox owns
 /// the one-shot reply until the durable outcome is known.
-pub struct SuperAgentSessionEvent {
+pub struct AppendRequest {
     reference: EventRef,
     target: Arc<SuperAgentSessionTarget>,
     intent: Pending,
     reply: oneshot::Sender<Confirmation>,
 }
 
-impl std::fmt::Debug for SuperAgentSessionEvent {
+impl std::fmt::Debug for AppendRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SuperAgentSessionEvent")
+        f.debug_struct("AppendRequest")
             .field("reference", &self.reference)
             .finish_non_exhaustive()
     }
 }
 
 impl AgentActor {
-    pub(super) async fn handle_super_agent_session_event(
-        &mut self,
-        request: SuperAgentSessionEvent,
-    ) {
-        let SuperAgentSessionEvent {
+    pub(super) async fn append_to_super_agent_transcript(&mut self, request: AppendRequest) {
+        let AppendRequest {
             target,
             reference,
             intent,
@@ -376,16 +448,101 @@ impl AgentActor {
             .await?;
         if outcome.was_inserted() {
             let activity = match evidence.intent {
-                SuperAgentSessionIntent::Notification(_) => {
+                SuperAgentSessionIntent::Notification(_)
+                | SuperAgentSessionIntent::Reply { .. } => {
                     let _ = target.replies.send(outcome.ordinal());
                     ActivityKind::Assistant
                 }
-                SuperAgentSessionIntent::Input => ActivityKind::User,
+                SuperAgentSessionIntent::Input => {
+                    target.route_wake.notify_one();
+                    ActivityKind::User
+                }
             };
             if let Some(channel) = target.channel.as_subscribed() {
                 channel.broadcast_session_activity(session.id.clone(), activity, Utc::now());
             }
         }
         Ok(Some(outcome))
+    }
+}
+
+type RouteFuture = BoxFuture<'static, Result<Option<baybo_turn::TurnSpec>>>;
+
+pub struct DecisionRequest {
+    owner: String,
+    route: RouteRequest,
+    run: oneshot::Sender<RouteFuture>,
+}
+
+impl std::fmt::Debug for DecisionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecisionRequest")
+            .field("attempt", &self.route.attempt)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SuperAgentSessionInbox {
+    pub(crate) async fn echoed(&self) {
+        self.target.route_wake.notified().await;
+    }
+
+    pub(crate) async fn route(
+        &self,
+        context: route::Context,
+        attempt: u8,
+        shutdown: CancellationToken,
+    ) -> Result<Option<baybo_turn::TurnSpec>> {
+        let target = &self.target;
+        let session = self
+            .sessions
+            .get_or_create_super_agent_session(&target.session_id, &target.owner)
+            .await?;
+        let (run, admission) = oneshot::channel();
+        let request = AgentMessage::RequestSuperAgentDecision(Box::new(DecisionRequest {
+            owner: target.owner.clone(),
+            route: RouteRequest {
+                context,
+                attempt,
+                shutdown,
+            },
+            run,
+        }));
+        let future = tokio::time::timeout(DELIVERY_TIMEOUT, async {
+            ensure!(
+                self.supervisor
+                    .route_session(
+                        &session,
+                        request,
+                        &self.spawn,
+                        std::future::ready(LlmPin::default())
+                    )
+                    .await,
+                "route mailbox closed"
+            );
+            admission.await.context("route admission lost")
+        })
+        .await??;
+        future.await
+    }
+}
+
+impl AgentActor {
+    pub(super) fn handle_super_agent_decision_request(&mut self, request: DecisionRequest) {
+        let session = &self.durable.session;
+        if request.run.is_closed() || !session.is_super_agent_session_for(&request.owner) {
+            return;
+        }
+        let resources = &mut self.volatile;
+        // Only immutable call inputs leave the mailbox. The foreground driver
+        // owns the future so shutdown can drain it without detaching a task.
+        let run = resources.agent_loop.owner_route(
+            session,
+            resources.turn_lifecycle.clone(),
+            resources.span_recorder.clone(),
+            resources.actor_token.child_token(),
+            request.route,
+        );
+        let _ = request.run.send(run);
     }
 }

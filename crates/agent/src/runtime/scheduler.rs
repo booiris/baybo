@@ -29,6 +29,8 @@ use crate::actor::super_agent_session::{SuperAgentSessionConfig, SuperAgentSessi
 use crate::runtime::intake::accepted_input_reader;
 use crate::{ActorSpawner, AgentSupervisor};
 
+mod dispatcher;
+
 const SCAN_INTERVAL: Duration = Duration::from_secs(5);
 const EXIT_CHECK: Duration = Duration::from_millis(250);
 // Leave room for the memory backends' ten-minute extraction requests.
@@ -253,6 +255,8 @@ impl BoundScheduler {
         );
         let super_agent_session_id = intake.super_agent_session_id().clone();
         let results = self.control();
+        let replies = self.control();
+        let routes = intake.clone();
         let inbox = SuperAgentSessionInbox::subscribe(
             events,
             SuperAgentSessionConfig {
@@ -261,6 +265,23 @@ impl BoundScheduler {
                 sessions: config.sessions.clone(),
                 manager: config.manager.clone(),
                 current_grant: config.current_grant.clone(),
+                read_reply: Arc::new(move |decision| {
+                    let control = replies.clone();
+                    let intake = routes.clone();
+                    Box::pin(async move {
+                        use baybo_super_agent::intake::route::{self, Reply};
+                        let turns = control.0.worker.config.turns();
+                        match intake.decided_reply(&decision, turns).await? {
+                            Reply::Text(text) => Ok(text),
+                            Reply::Stop(id) => {
+                                let snapshot = control
+                                    .stop(intake.owner(), id, dispatcher::STOP_BUDGET)
+                                    .await?;
+                                Ok(route::stopped(&snapshot.state)?)
+                            }
+                        }
+                    })
+                }),
                 read_result: Arc::new(move |owner, id| {
                     let control = results.clone();
                     Box::pin(async move { control.result(owner, id).await })
@@ -276,6 +297,14 @@ impl BoundScheduler {
             .get_or_create_super_agent_session(&super_agent_session_id, &config.owner)
             .await?;
         Ok(inbox)
+    }
+
+    pub fn start_owner(self, inbox: SuperAgentSessionInbox, intake: Intake) -> RunningScheduler {
+        let driver =
+            dispatcher::Dispatcher::new(self.control(), inbox.clone(), intake, self.interval);
+        let mut scheduler = self.start(Some(inbox));
+        scheduler.tasks.spawn(driver.run());
+        scheduler
     }
 
     /// Register the reply push receiver before starting the inbox's first page.

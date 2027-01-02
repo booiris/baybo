@@ -28,6 +28,7 @@ pub enum TurnInputKind {
     SubagentNotification,
     /// One execution of a board issue by its assignee.
     IssueRun,
+    SuperAgentRoute,
     SuperAgentRun,
     /// Continuation of a turn whose ask was answered after the asking actor
     /// was gone: the chat Resume door. Applies the answers, then carries on
@@ -61,7 +62,11 @@ impl TurnInputKind {
             | Self::Resume
             | Self::AskSettlement
             | Self::IssueRun => true,
-            Self::Cron | Self::CronNotification | Self::Spawned | Self::SuperAgentRun => false,
+            Self::Cron
+            | Self::CronNotification
+            | Self::Spawned
+            | Self::SuperAgentRun
+            | Self::SuperAgentRoute => false,
         }
     }
 
@@ -110,6 +115,15 @@ pub struct ResumeInput {
 pub struct Verification {
     pub question_id: AttemptId,
     pub answer: WorkInputAssigned,
+}
+
+/// The exact echo and the digest of the bounded read-only model context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuperAgentRouteInput {
+    pub echo: baybo_store::work::intake::EchoedInput,
+    pub attempt: u8,
+    pub context_digest: String,
 }
 
 /// Complete frozen claim. Only references travel with the Turn input.
@@ -170,6 +184,7 @@ pub enum TurnInput {
     /// a session hosting several runs can still say which turn belongs to
     /// which — the reconcile path has no other way to tell them apart.
     IssueRun(IssueRunInput),
+    SuperAgentRoute(SuperAgentRouteInput),
     SuperAgentRun(Box<SuperAgentRunInput>),
     /// Continuation of `resumed_turn_id`, the turn that parked on asks,
     /// after they were answered with no live actor to receive the answers.
@@ -191,6 +206,7 @@ impl TurnInput {
             TurnInput::Spawned(_) => TurnInputKind::Spawned,
             TurnInput::SubagentNotification(_) => TurnInputKind::SubagentNotification,
             TurnInput::IssueRun(_) => TurnInputKind::IssueRun,
+            TurnInput::SuperAgentRoute(_) => TurnInputKind::SuperAgentRoute,
             TurnInput::SuperAgentRun(_) => TurnInputKind::SuperAgentRun,
             TurnInput::Resume(_) => TurnInputKind::Resume,
             TurnInput::AskSettlement => TurnInputKind::AskSettlement,
@@ -268,6 +284,7 @@ mod tests {
             (SubagentNotification, true, false, true),
             (Compact, true, false, false),
             (IssueRun, true, false, true),
+            (SuperAgentRoute, false, false, true),
             (SuperAgentRun, false, false, true),
             (Cron, false, false, true),
             (CronNotification, false, false, false),
@@ -309,6 +326,17 @@ mod tests {
                 run_id: IssueRunId::generate(),
                 briefed_at: chrono::Utc::now(),
                 brief: vec![],
+            }),
+            TurnInput::SuperAgentRoute(SuperAgentRouteInput {
+                echo: baybo_store::work::intake::EchoedInput {
+                    source: baybo_model::event_log::EventRef {
+                        id: EventId::new(),
+                        position: baybo_model::event_log::EventPosition(12),
+                    },
+                    ordinal: 5,
+                },
+                attempt: 1,
+                context_digest: "digest".into(),
             }),
             resume_input(),
             TurnInput::AskSettlement,

@@ -45,6 +45,8 @@ use crate::security::SecurityGateway;
 use tokio_util::sync::CancellationToken;
 
 mod dispatch;
+mod route;
+pub(crate) use route::RouteRequest;
 mod settle;
 mod worker;
 use dispatch::{BatchCall, BatchTurn, CallWork};
@@ -530,6 +532,7 @@ fn memory_recall_query(input: &TurnInput) -> Option<Vec<ContentBlock>> {
         // A resume continues a turn that already recalled; its "input" is an
         // answer to an ask, not a fresh user instruction.
         TurnInput::Compact
+        | TurnInput::SuperAgentRoute(_)
         | TurnInput::SuperAgentRun(_)
         | TurnInput::Spawned(_)
         | TurnInput::SubagentNotification(_)

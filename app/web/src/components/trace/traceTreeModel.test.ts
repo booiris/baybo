@@ -264,6 +264,7 @@ describe('turnLabels', () => {
   });
 
   it('labels a Worker run', () => {
+    expect(turnLabels([mkKindTurn('a', 'super_agent_route')])[0].long).toBe('Owner message routing #1');
     expect(turnLabels([mkKindTurn('a', 'super_agent_run')])[0].long).toBe('Worker run #1');
   });
 

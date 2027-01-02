@@ -1,20 +1,24 @@
 use anyhow::{Result, ensure};
 use baybo_model::{
-    AttemptId, ChatMessage, ContentBlock, MessageSource, Role, SessionId, TriggerKind,
+    AttemptId, ChatMessage, ContentBlock, EventId, MessageSource, Role, SessionId, TriggerKind,
+    event_log::EventFact,
 };
 use baybo_store::event_log::Event;
 use baybo_store::session::{
     DeliveryOrigin, SuperAgentSessionAppend, SuperAgentSessionIntent, SuperAgentSessionMessageLink,
 };
-use baybo_store::work::intake::SuperAgentInputAccepted;
+use baybo_store::work::intake::{
+    DecisionOrigin, HandledAs, ReplyEvidence, StopPromptDelivered, SuperAgentInputAccepted,
+    SuperAgentInputDecided, content_digest,
+};
 use baybo_store::work::{
     AttemptEnded, Decision, NotificationRequested, WorkCompleted, WorkStateChanged,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, params};
 
 use super::{SESSION, SESSION_COLUMNS};
 use crate::sqlite::{
-    event_log::{EVENT, event_by_id},
+    event_log::{EVENT, append_in_tx, event_by_id},
     row::RowDecoder,
     super_agent,
 };
@@ -46,11 +50,12 @@ pub(in crate::sqlite) fn check_binding(conn: &Connection, id: &str, owner: &str)
     Ok(())
 }
 
-pub(super) fn check_super_agent_session_append(
-    conn: &Connection,
+pub(super) fn validate_and_record_delivery(
+    conn: &Transaction<'_>,
     id: &str,
     evidence: &SuperAgentSessionAppend,
     message: &ChatMessage,
+    inserted: Option<i64>,
 ) -> Result<()> {
     check_binding(conn, id, &evidence.owner)?;
     ensure!(
@@ -85,6 +90,93 @@ pub(super) fn check_super_agent_session_append(
                 |row| row.get(0),
             )?;
             ensure!(current, "Work changed before SuperAgentSession append");
+        }
+        SuperAgentSessionIntent::Reply { receipt } => {
+            let event = event_by_id(conn, scope, source)?
+                .ok_or_else(|| anyhow::anyhow!("missing decision"))?;
+            let decision = event
+                .decode::<SuperAgentInputDecided>()?
+                .ok_or_else(|| anyhow::anyhow!("expected a decision"))?;
+            let [ContentBlock::Text(body)] = message.content.as_slice() else {
+                anyhow::bail!("missing reply")
+            };
+            let DecisionOrigin::Route {
+                reply: Some(proof), ..
+            } = &decision.origin
+            else {
+                anyhow::bail!("expected route")
+            };
+            ensure!(
+                message.role == Role::Assistant
+                    && message.source() == MessageSource::SuperAgentReply
+                    && message.platform_msg_id().is_empty()
+                    && decision.receipt_id == *receipt
+                    && decision.matches_source(&event)
+                    && decision.reply().is_some(),
+                "invalid route reply"
+            );
+            let echoed: bool = conn.query_row(
+                r#"SELECT EXISTS(SELECT 1 FROM session_messages WHERE session_id=?1
+                    AND ordinal=?2 AND source_event_id=?3 AND source=?4
+                    AND role='user' AND compaction_inserted=0)"#,
+                params![
+                    id,
+                    decision.ordinal,
+                    receipt.to_string(),
+                    MessageSource::SuperAgentInput.as_str()
+                ],
+                |row| row.get(0),
+            )?;
+            ensure!(echoed, "missing route echo");
+            let actual = content_digest(body);
+            let valid = match (decision.reply(), proof) {
+                (
+                    Some(HandledAs::Stop { work_id, .. }),
+                    ReplyEvidence::Stop {
+                        cancelled,
+                        finished,
+                    },
+                ) => {
+                    let state: String = conn.query_row(
+                        r#"SELECT state FROM work_items WHERE scope=?1 AND work_id=?2
+                           AND grant_owner=?3 AND super_agent_session_id=?4"#,
+                        params![scope.0, work_id.to_string(), evidence.owner, id],
+                        |row| row.get(0),
+                    )?;
+                    match state.as_str() {
+                        "Cancelled" => &actual == cancelled,
+                        "Done" | "Failed" => &actual == finished,
+                        _ => false,
+                    }
+                }
+                (Some(HandledAs::Stop { .. }), _) => false,
+                (_, ReplyEvidence::Text { digest }) => &actual == digest,
+                (_, ReplyEvidence::Guarded { digest, denied, .. }) => {
+                    &actual == digest || &actual == denied
+                }
+                _ => false,
+            };
+            ensure!(valid, "mismatched route reply");
+            // An acceptance can precede the prompt even when its echo follows it.
+            if let Some(ordinal) = inserted
+                && matches!(decision.reply(), Some(HandledAs::StopPrompt { .. }))
+            {
+                append_in_tx(
+                    conn,
+                    EventId::new(),
+                    &EventFact {
+                        scope: scope.clone(),
+                        dedup_key: StopPromptDelivered::key(source),
+                        cause: Some(source),
+                        occurred_at: chrono::Utc::now(),
+                        event: StopPromptDelivered {
+                            receipt_id: *receipt,
+                            prompt: source,
+                            ordinal,
+                        },
+                    },
+                )?;
+            }
         }
         SuperAgentSessionIntent::Input => {
             let event = event_by_id(conn, scope, source)?
@@ -172,6 +264,23 @@ pub(super) fn super_agent_session_links(
                 DeliveryOrigin::WorkNotification {
                     work: notice.work_id,
                     question: notification_question(row, &notice)?,
+                }
+            } else if let Some(decision) = event.decode::<SuperAgentInputDecided>()? {
+                ensure!(
+                    decision.matches_source(&event)
+                        && decision.reply().is_some()
+                        && row.get::<_, String>("platform_msg_id")?.is_empty(),
+                    "mismatched reply"
+                );
+                let work = match decision.reply() {
+                    Some(
+                        HandledAs::Stop { work_id, .. } | HandledAs::StopPrompt { work_id, .. },
+                    ) => Some(work_id),
+                    _ => None,
+                };
+                DeliveryOrigin::SuperAgentReply {
+                    receipt: decision.receipt_id,
+                    work,
                 }
             } else {
                 let input = event

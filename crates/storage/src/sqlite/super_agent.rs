@@ -236,6 +236,48 @@ impl WorkStore for SqliteWorkStore {
             .await
     }
 
+    async fn route_window(
+        &self,
+        scope: &EventScope,
+        owner: &str,
+        session: &SessionId,
+        echo: EchoedInput,
+        limit: u32,
+    ) -> Result<RouteWindow, StorageError> {
+        let (scope, owner, session) = (scope.clone(), owner.to_owned(), session.clone());
+        self.pool.interact("work.route_window", move |conn| {
+            let tx = conn.transaction()?;
+            let gap = tx.query_row(
+                r#"SELECT EXISTS(SELECT 1 FROM event_log e
+                   WHERE e.scope=?1 AND e.producer=?2 AND e.kind=?3 AND e.seq<?4
+                   AND NOT EXISTS (SELECT 1 FROM event_log d
+                       JOIN session_messages m ON m.session_id=?6 AND m.source_event_id=e.event_id
+                       WHERE d.scope=e.scope AND d.cause_id=e.event_id
+                         AND d.producer=?2 AND d.kind=?5 AND m.ordinal<?7))"#,
+                params![scope.0, SuperAgentInputAccepted::PRODUCER, SuperAgentInputAccepted::KIND,
+                    echo.source.position.0, SuperAgentInputDecided::KIND, session.as_str(), echo.ordinal],
+                |row| row.get(0),
+            )?;
+            let mut stmt = tx.prepare(
+                r#"SELECT w.* FROM work_items w
+                   JOIN event_log e ON e.scope=w.scope AND e.event_id=w.goal_event_id
+                   JOIN session_messages m ON m.session_id=w.super_agent_session_id AND m.source_event_id=e.event_id
+                   WHERE w.scope=?1 AND w.grant_owner=?2 AND w.super_agent_session_id=?3
+                     AND w.grant_channel=?4 AND e.producer=?5 AND e.kind=?6
+                     AND e.seq<?7 AND m.ordinal<?8
+                   ORDER BY w.state IN ('Done','Cancelled','Failed'), e.seq DESC, w.work_id LIMIT ?9"#)?;
+            let mut rows = WORK.complete(stmt.query(params![scope.0, owner, session.as_str(), ChannelType::OWNER,
+                SuperAgentInputAccepted::PRODUCER, SuperAgentInputAccepted::KIND, echo.source.position.0,
+                echo.ordinal, limit])?)?;
+            restore_denials(&tx, &mut rows)?;
+            Ok(RouteWindow {
+                incomplete: gap,
+                work: rows,
+                stop_prompt: intake::visible_stop_prompt(&tx, &scope, &session, echo.source.id, echo.ordinal)?,
+            })
+        }).await
+    }
+
     async fn input_snapshot(
         &self,
         scope: &EventScope,
@@ -339,12 +381,12 @@ impl WorkStore for SqliteWorkStore {
         scope: &EventScope,
         input: &SuperAgentInputAccepted,
         decision: &SuperAgentInputDecided,
-        assignments: Vec<(WorkRow, WorkChange)>,
+        changes: Vec<(WorkRow, WorkChange)>,
         open_limit: u32,
         now: DateTime<Utc>,
     ) -> Result<Commit, StorageError> {
         let (scope, input, decision) = (scope.clone(), input.clone(), decision.clone());
-        let writes: Vec<_> = assignments
+        let writes: Vec<_> = changes
             .into_iter()
             .map(|(row, change)| Write::new(row, change, now))
             .collect();
@@ -600,9 +642,8 @@ impl WorkStore for SqliteWorkStore {
         self.pool
             .interact_write("work.commit", move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let outcome = write.save(&tx)?;
+                let outcome = write.apply(&tx)?;
                 if outcome == Commit::Saved {
-                    write.publish(&tx)?;
                     tx.commit()?;
                 }
                 Ok(outcome)
@@ -634,7 +675,7 @@ impl Write {
         }
     }
 
-    fn save(&self, tx: &Transaction<'_>) -> anyhow::Result<Commit> {
+    fn apply(&self, tx: &Transaction<'_>) -> anyhow::Result<Commit> {
         let row = &self.row;
         let id = row.id.to_string();
         let scope = &row.scope.0;
@@ -720,6 +761,7 @@ impl Write {
             WorkChange::End { attempt, .. } => columns::end_attempt(tx, row, attempt)?,
         };
         Ok(if changed == 1 {
+            self.publish(tx)?;
             Commit::Saved
         } else {
             Commit::Stale

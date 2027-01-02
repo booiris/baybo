@@ -112,7 +112,7 @@ fn classify(message: &ChatMessage) -> ContextPart {
         MessageSource::Cron | MessageSource::CronNotification => ContextPart::Cron,
         // The child's errand plays the user-turn part in its session, and
         // that is what it should be billed/compressed as.
-        MessageSource::WorkNotification => ContextPart::Assistant,
+        MessageSource::WorkNotification | MessageSource::SuperAgentReply => ContextPart::Assistant,
         MessageSource::User
         | MessageSource::UserInterjection
         | MessageSource::SuperAgentInput

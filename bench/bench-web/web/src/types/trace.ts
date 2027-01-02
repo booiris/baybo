@@ -76,6 +76,7 @@ export type MessageSource =
   | 'user_interjection'
   | 'super_agent_input'
   | 'work_notification'
+  | 'super_agent_reply'
   | 'cron'
   | 'issue_brief'
   | 'cron_notification'

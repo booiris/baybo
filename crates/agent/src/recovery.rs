@@ -236,7 +236,7 @@ impl TurnRecovery {
         summary
     }
 
-    pub(crate) async fn recover_work_turn(&self, turn: &Turn, reason: CancelReason) {
+    pub(crate) async fn recover_exited_turn(&self, turn: &Turn, reason: CancelReason) {
         self.recover_turns(
             std::slice::from_ref(turn),
             RecoveryClock::CrashAt(Utc::now()),

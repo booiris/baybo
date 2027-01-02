@@ -1352,6 +1352,7 @@ mod tests {
             TurnInputKind::Compact,
             TurnInputKind::Spawned,
             TurnInputKind::SubagentNotification,
+            TurnInputKind::SuperAgentRoute,
             TurnInputKind::SuperAgentRun,
             TurnInputKind::AskSettlement,
         ] {

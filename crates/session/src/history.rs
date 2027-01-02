@@ -75,6 +75,9 @@ impl<'a> ChatHistory<'a> {
                 Some(DeliveryOrigin::SuperAgentInput) => {
                     message.source() == MessageSource::SuperAgentInput
                 }
+                Some(DeliveryOrigin::SuperAgentReply { .. }) => {
+                    message.source() == MessageSource::SuperAgentReply
+                }
                 Some(DeliveryOrigin::WorkNotification { .. }) => {
                     message.source() == MessageSource::WorkNotification
                 }

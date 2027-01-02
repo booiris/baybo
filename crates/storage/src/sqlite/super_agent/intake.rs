@@ -286,6 +286,137 @@ pub(super) fn snapshot(
     })
 }
 
+pub(super) fn visible_stop_prompt(
+    conn: &Connection,
+    scope: &EventScope,
+    session: &SessionId,
+    receipt: EventId,
+    ordinal: i64,
+) -> anyhow::Result<Option<EventId>> {
+    let mut stmt = conn.prepare(
+        r#"SELECT d.*, m.ordinal, m.source_event_id, p.cause_id AS prompt_receipt
+           FROM session_messages m
+           JOIN event_log p ON p.scope=?1 AND p.event_id=m.source_event_id
+           JOIN event_log d ON d.scope=p.scope AND d.cause_id=p.event_id
+           WHERE m.session_id=?2 AND m.source=?3 AND m.role='assistant'
+             AND m.ordinal=(SELECT MAX(ordinal) FROM session_messages
+                 WHERE session_id=?2 AND ordinal<?4 AND compaction_inserted=0
+                   AND source_event_id IS NOT NULL)
+             AND d.producer=?5 AND d.kind=?6
+             AND d.seq < (SELECT seq FROM event_log WHERE scope=?1 AND event_id=?7)"#,
+    )?;
+    let mut rows = stmt.query(params![
+        scope.0,
+        session.as_str(),
+        baybo_model::MessageSource::SuperAgentReply.as_str(),
+        ordinal,
+        StopPromptDelivered::PRODUCER,
+        StopPromptDelivered::KIND,
+        receipt.to_string(),
+    ])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let event = (EVENT.decode)(row)?;
+    let delivered: StopPromptDelivered = decode(&event)?;
+    anyhow::ensure!(
+        event.dedup_key == StopPromptDelivered::key(delivered.prompt)
+            && row.get::<_, String>("source_event_id")? == delivered.prompt.to_string()
+            && row.get::<_, String>("prompt_receipt")? == delivered.receipt_id.to_string()
+            && row.get::<_, i64>("ordinal")? == delivered.ordinal,
+        "inconsistent stop prompt delivery"
+    );
+    Ok(Some(delivered.prompt))
+}
+
+fn check_changes(
+    scope: &EventScope,
+    input: &SuperAgentInputAccepted,
+    decision: &SuperAgentInputDecided,
+    writes: &[Write],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        writes
+            .iter()
+            .all(|w| w.row.scope == *scope && input.matches_work(&w.row)),
+        "inconsistent input destination"
+    );
+    if let Some(HandledAs::Stop {
+        work_id, version, ..
+    }) = decision.reply()
+    {
+        let [write] = writes else {
+            anyhow::bail!("expected one stop transition")
+        };
+        anyhow::ensure!(
+            write.row.id == work_id
+                && write.row.version.checked_sub(1) == Some(version)
+                && matches!(write.change, WorkChange::Stop(_)),
+            "inconsistent stop transition"
+        );
+        return Ok(());
+    }
+    let actions = decision.disposition.actions();
+    anyhow::ensure!(actions.len() == writes.len(), "missing input assignments");
+    for (write, action) in writes.iter().zip(actions) {
+        anyhow::ensure!(
+            write.row.id == action.work_id()
+                && matches!(write.change, WorkChange::Create(id) | WorkChange::Wake(id) | WorkChange::Assign(id) if id == input.receipt_id),
+            "inconsistent input assignment"
+        );
+    }
+    Ok(())
+}
+
+fn stop_is_current(
+    tx: &Transaction<'_>,
+    scope: &EventScope,
+    input: &SuperAgentInputAccepted,
+    decision: &SuperAgentInputDecided,
+) -> anyhow::Result<bool> {
+    let Some(
+        kind @ (HandledAs::StopPrompt { work_id, version }
+        | HandledAs::Stop {
+            work_id, version, ..
+        }),
+    ) = decision.reply()
+    else {
+        return Ok(true);
+    };
+    let current: bool = tx.query_row(
+        r#"SELECT EXISTS(SELECT 1 FROM work_items WHERE scope=?1 AND grant_owner=?2 AND
+           super_agent_session_id=?3 AND grant_channel=?4 AND work_id=?5 AND version=?6)"#,
+        params![
+            scope.0,
+            input.owner,
+            input.super_agent_session_id.as_str(),
+            ChannelType::OWNER,
+            work_id.to_string(),
+            i64::try_from(version)?
+        ],
+        |row| row.get(0),
+    )?;
+    let HandledAs::Stop { prompt, .. } = kind else {
+        return Ok(current);
+    };
+    if !current
+        || visible_stop_prompt(
+            tx,
+            scope,
+            &input.super_agent_session_id,
+            input.receipt_id,
+            decision.ordinal,
+        )? != Some(prompt)
+    {
+        return Ok(false);
+    }
+    let event =
+        event_by_id(tx, scope, prompt)?.ok_or_else(|| anyhow::anyhow!("missing stop question"))?;
+    let request: SuperAgentInputDecided = decode(&event)?;
+    Ok(request.matches_source(&event)
+        && request.reply() == Some(HandledAs::StopPrompt { work_id, version }))
+}
+
 pub(super) fn decide(
     tx: &Transaction<'_>,
     scope: &EventScope,
@@ -306,6 +437,25 @@ pub(super) fn decide(
     if lookup_for(tx, scope, SuperAgentInputDecided::PRODUCER, key.clone())?.is_some() {
         return Ok(Commit::Stale);
     }
+    if let DecisionOrigin::Route { turn_id, .. } = &decision.origin {
+        let present: bool = tx.query_row(
+            r#"SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2
+                AND kind='super_agent_route' AND origin='super_agent_session'
+                AND CASE WHEN ?3 THEN status_kind IN ('failed','cancelled')
+                         ELSE status_kind='completed' END)"#,
+            params![
+                turn_id.to_string(),
+                input.super_agent_session_id.as_str(),
+                matches!(decision.reply(), Some(HandledAs::Unavailable))
+            ],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(present, "missing terminal routing turn");
+    }
+    check_changes(scope, input, decision, writes)?;
+    if !stop_is_current(tx, scope, input, decision)? {
+        return Ok(Commit::Stale);
+    }
     let creates = writes
         .iter()
         .filter(|write| matches!(write.change, WorkChange::Create(_)))
@@ -319,21 +469,10 @@ pub(super) fn decide(
             return Ok(Commit::AtCapacity);
         }
     }
-    let actions = decision.disposition.actions();
-    anyhow::ensure!(actions.len() == writes.len(), "missing input assignments");
-    for (write, action) in writes.iter().zip(actions) {
-        let row = &write.row;
-        anyhow::ensure!(
-            row.scope == *scope
-                && input.matches_work(row)
-                && row.id == action.work_id()
-                && matches!(write.change, WorkChange::Create(id) | WorkChange::Wake(id) | WorkChange::Assign(id) if id == receipt),
-            "inconsistent input assignment"
-        );
-        if write.save(tx)? != Commit::Saved {
+    for write in writes {
+        if write.apply(tx)? != Commit::Saved {
             return Ok(Commit::Stale);
         }
-        write.publish(tx)?;
     }
     append_in_tx(
         tx,

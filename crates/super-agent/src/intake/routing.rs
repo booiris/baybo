@@ -50,7 +50,7 @@ impl Intake {
             .await?)
     }
 
-    async fn routing_state(
+    pub(super) async fn routing_state(
         &self,
         id: EventId,
     ) -> Result<(EventRef, SuperAgentInputAccepted, Routing)> {
@@ -76,11 +76,12 @@ impl Intake {
         self.material(input).await
     }
 
-    /// Records the disposition only. Reply content and delivery belong to the caller.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn handle_input(&self, echo: EchoedInput, outcome: HandledAs) -> Result<Receipt> {
         self.decide(echo, InputDisposition::Handled(outcome)).await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn assign_input(
         &self,
         echo: EchoedInput,
@@ -120,6 +121,16 @@ impl Intake {
     }
 
     async fn decide(&self, echo: EchoedInput, disposition: InputDisposition) -> Result<Receipt> {
+        self.commit_route(echo, disposition, DecisionOrigin::Trusted)
+            .await
+    }
+
+    pub(super) async fn commit_route(
+        &self,
+        echo: EchoedInput,
+        disposition: InputDisposition,
+        origin: DecisionOrigin,
+    ) -> Result<Receipt> {
         if !valid(&disposition) {
             return Err(Error::InvalidInput);
         }
@@ -128,6 +139,7 @@ impl Intake {
             receipt_id,
             ordinal: echo.ordinal,
             disposition,
+            origin,
         };
         let (source, input, state) = self.routing_state(receipt_id).await?;
         if source != echo.source {
@@ -156,6 +168,7 @@ impl Intake {
                 _ => Err(error),
             };
         }
+        self.config.manager.session_wake().notify_one();
         Ok(receipt)
     }
 
@@ -176,6 +189,16 @@ impl Intake {
             for (row, _) in &writes {
                 self.authorize(row)?;
             }
+        } else if let Some(HandledAs::Stop {
+            work_id, version, ..
+        }) = decision.reply()
+        {
+            let mut row = self.owned(work_id).await?;
+            if row.version != version {
+                return Err(Error::Conflict);
+            }
+            let change = SuperAgentManager::plan_stop(&mut row).ok_or(Error::Conflict)?;
+            writes.push((row, change));
         }
         match self
             .config

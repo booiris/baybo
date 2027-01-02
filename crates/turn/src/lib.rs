@@ -26,8 +26,8 @@ pub use cancel::CancelReason;
 pub use cancellation_registry::{TurnCancellationGuard, TurnIdle};
 pub use error::TurnError;
 pub use kind::{
-    ContentInput, CronInput, IssueRunInput, ResumeInput, SpawnedInput, SuperAgentRunInput,
-    TurnInput, TurnInputKind, TurnOutput, Verification,
+    ContentInput, CronInput, IssueRunInput, ResumeInput, SpawnedInput, SuperAgentRouteInput,
+    SuperAgentRunInput, TurnInput, TurnInputKind, TurnOutput, Verification,
 };
 pub use lifecycle::{TurnLifecycle, TurnLifecycleEvent, TurnPhase, TurnStart};
 
@@ -235,8 +235,11 @@ pub struct TurnSpec {
 }
 
 impl Turn {
-    /// Trace exports retain execution details without carrying a dispatchable claim.
-    pub fn with_redacted_agent_grant(mut self) -> Self {
+    /// Omit private routing plans and dispatchable Worker grants from trace exports.
+    pub fn redacted_for_trace(mut self) -> Self {
+        if matches!(self.input, TurnInput::SuperAgentRoute(_)) {
+            self.final_result = None;
+        }
         if let TurnInput::SuperAgentRun(request) = &mut self.input {
             request.grant.agent = baybo_store::work::AgentGrant::redacted();
         }

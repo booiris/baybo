@@ -321,6 +321,16 @@ pub trait WorkStore: Send + Sync {
         after: Option<WorkId>,
         limit: u32,
     ) -> Result<Vec<WorkRow>, StorageError>;
+    /// Earlier commitments, missing predecessors and the last eligible stop prompt.
+    async fn route_window(
+        &self,
+        scope: &EventScope,
+        owner: &str,
+        session: &SessionId,
+        echo: EchoedInput,
+        limit: u32,
+    ) -> Result<intake::RouteWindow, StorageError>;
+
     /// One snapshot of the echo, decision and assignments in publication order.
     async fn input_snapshot(
         &self,
@@ -353,7 +363,7 @@ pub trait WorkStore: Send + Sync {
         scope: &EventScope,
         input: &SuperAgentInputAccepted,
         decision: &SuperAgentInputDecided,
-        assignments: Vec<(WorkRow, WorkChange)>,
+        changes: Vec<(WorkRow, WorkChange)>,
         open_limit: u32,
         now: DateTime<Utc>,
     ) -> Result<Commit, StorageError>;

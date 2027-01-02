@@ -146,6 +146,7 @@ pub struct SuperAgentSessionAppend {
 #[derive(Clone)]
 pub enum SuperAgentSessionIntent {
     Notification(crate::work::NotificationRequested),
+    Reply { receipt: baybo_model::EventId },
     Input,
 }
 
@@ -158,6 +159,10 @@ pub struct SuperAgentSessionMessageLink {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryOrigin {
     SuperAgentInput,
+    SuperAgentReply {
+        receipt: baybo_model::EventId,
+        work: Option<baybo_model::WorkId>,
+    },
     WorkNotification {
         work: baybo_model::WorkId,
         question: Option<baybo_model::AttemptId>,

@@ -1299,8 +1299,12 @@ routing. This example illustrates that state.
 
 Use the returned state even when both arrays are empty. A user row
 confirms the echo only. The [domain](super-agent.md#recovering-and-deciding-an-input)
-reports decisions independently. Until 09B runs, messages remain pending.
-For assignments, the IDs and summaries correspond in assignment order.
+reports decisions independently. `pending` covers both a missing echo and
+an outstanding decision. `handled` means zero assignments. Reconcile its
+assistant row using `super_agent_session.receipt_id`, including for
+clarification and stop. `assigned` returns IDs and summaries in assignment
+order. Neither state implies delivery or execution completion. A stop
+confirmation is a new natural language input through the same endpoint.
 
 `GET /v1/super-agent/work?limit=30` includes all states in ascending Work
 ID order. Pass `next_cursor` as `cursor` until absent, using 1–100 per

@@ -15,6 +15,8 @@
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 [test-groups]
+# Each owner_work case boots one or more full Gateways on a fresh SQLite file.
+owner-gateways = { max-threads = 2 }
 # The tmux render/smoke tests (tui `chat_render`, term-harness lib) each spin a
 # full TUI+WS probe in a private tmux server; run concurrently they starve each
 # other's renders past the capture timeout. Under `cargo test` an in-process
@@ -23,6 +25,10 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 # tests are `#[ignore]` by default, so this group only takes effect under
 # `--run-ignored`.
 tmux-serial = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary_id(=baybo::owner_work)'
+test-group = 'owner-gateways'
 
 [[profile.default.overrides]]
 filter = 'binary_id(=baybo-tui::chat_render) | (package(baybo-term-harness) & kind(lib))'

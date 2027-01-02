@@ -71,7 +71,11 @@ pub struct BuiltinFireContext {
 /// Messages that can be sent to an AgentActor.
 #[derive(Debug)]
 pub enum AgentMessage {
-    SuperAgentSession(Box<super_agent_session::SuperAgentSessionEvent>),
+    /// Append an owner input, direct reply or Work notice without opening a Turn.
+    AppendToSuperAgentTranscript(Box<super_agent_session::AppendRequest>),
+    /// Request a decision on the owner's input. The dispatcher runs the
+    /// model call outside the mailbox.
+    RequestSuperAgentDecision(Box<super_agent_session::DecisionRequest>),
     /// A user sent a message.
     UserInput(Box<IncomingMessage>),
     /// A client-batched group of user messages for this session, delivered as
@@ -182,7 +186,9 @@ impl AgentMessage {
     fn allowed_for(&self, trigger: &baybo_model::TriggerSource) -> bool {
         match self {
             Self::ActorStop => true,
-            Self::SuperAgentSession(_) => trigger.is_super_agent_session(),
+            Self::AppendToSuperAgentTranscript(_) | Self::RequestSuperAgentDecision(_) => {
+                trigger.is_super_agent_session()
+            }
             _ => !trigger.is_super_agent_session(),
         }
     }
@@ -206,7 +212,8 @@ impl mailbox::Prioritized for AgentMessage {
     fn priority(&self) -> mailbox::MessagePriority {
         use mailbox::MessagePriority;
         match self {
-            AgentMessage::SuperAgentSession(_)
+            AgentMessage::AppendToSuperAgentTranscript(_)
+            | AgentMessage::RequestSuperAgentDecision(_)
             | AgentMessage::UserInput(_)
             | AgentMessage::UserInputBatch(_)
             | AgentMessage::CronTrigger { .. }
@@ -548,8 +555,11 @@ impl AgentActor {
     async fn dispatch_one(&mut self, msg: AgentMessage) {
         let session_id = self.durable.session.id.clone();
         match msg {
-            AgentMessage::SuperAgentSession(request) => {
-                self.handle_super_agent_session_event(*request).await;
+            AgentMessage::AppendToSuperAgentTranscript(request) => {
+                self.append_to_super_agent_transcript(*request).await;
+            }
+            AgentMessage::RequestSuperAgentDecision(request) => {
+                self.handle_super_agent_decision_request(*request);
             }
             AgentMessage::UserInput(incoming) => {
                 if let Err(e) = self.handle_user_input(*incoming).await {

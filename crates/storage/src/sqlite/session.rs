@@ -2,7 +2,7 @@ mod data;
 pub(super) mod super_agent_session;
 
 use super_agent_session::{
-    check_super_agent_session_append, deny_super_agent_session, super_agent_session_links,
+    deny_super_agent_session, super_agent_session_links, validate_and_record_delivery,
 };
 
 use async_trait::async_trait;
@@ -158,9 +158,8 @@ impl SqliteSessionStore {
         self.pool
             .interact_write("sessions.append_session_message_idempotent", move |conn| {
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                match delivery {
-                    Some(ref evidence) => check_super_agent_session_append(&tx, &session_id, evidence, &indexed)?,
-                    None => deny_super_agent_session(&tx, &session_id)?,
+                if delivery.is_none() {
+                    deny_super_agent_session(&tx, &session_id)?;
                 }
                 content.persist(&tx)?;
                 let inserted: Option<i64> = tx
@@ -186,6 +185,9 @@ impl SqliteSessionStore {
                     )
                     .optional()?;
 
+                if let Some(evidence) = &delivery {
+                    validate_and_record_delivery(&tx, &session_id, evidence, &indexed, inserted)?;
+                }
                 if let Some(ordinal) = inserted {
                     if delivery.is_some() {
                         tx.execute("UPDATE sessions SET last_active=?2, last_active_subus_ns=0 WHERE id=?1", (&session_id, now_us))?;
@@ -307,6 +309,7 @@ pub(super) fn rehydrate_message(
         MessageSource::User => ChatMessage::user(content),
         MessageSource::UserInterjection => ChatMessage::user_interjection(content),
         MessageSource::SuperAgentInput => ChatMessage::super_agent_input(content),
+        MessageSource::SuperAgentReply => ChatMessage::super_agent_reply(content),
         MessageSource::WorkNotification => ChatMessage::work_notification(content),
         MessageSource::Cron => ChatMessage::cron_fire(content),
         MessageSource::IssueBrief => ChatMessage::issue_brief(content),

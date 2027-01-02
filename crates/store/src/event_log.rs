@@ -155,7 +155,16 @@ pub trait EventReplay: Send + Sync {
 #[async_trait]
 pub trait EventSubscription: Send + Sync {
     /// Includes unmatched kinds so a reader can explicitly skip and acknowledge them.
-    async fn pending(&self, limit: usize) -> Result<PendingEvents, StorageError>;
+    async fn pending(&self, limit: usize) -> Result<PendingEvents, StorageError> {
+        self.pending_after(EventPosition::default(), limit).await
+    }
+
+    /// Look ahead past an unacknowledged gap. The checkpoint stays contiguous.
+    async fn pending_after(
+        &self,
+        after: EventPosition,
+        limit: usize,
+    ) -> Result<PendingEvents, StorageError>;
 
     /// Advance by exactly one scoped event after handling or deliberately
     /// filtering it. On false, discard the page and reload the checkpoint.

@@ -2,8 +2,9 @@
 
 **Status.** The resident Gateway runs [owner intake, scheduling, native
 Workers and the session inbox](../modules/super-agent.md). 09A records
-messages and exposes pending decisions. 09B will interpret them through the
-main Actor and dispatch Work. Neither server step depends on the Web UI.
+messages and exposes pending decisions. [09B](../modules/super-agent.md#foreground-routing)
+interprets them through the main Actor and dispatches Work.
+Both server steps run independently of the Web UI.
 Watches and scheduled reporting remain proposals.
 
 **Run Super Agent as a persistent dispatch service in the Gateway.**
@@ -539,7 +540,7 @@ places shared storage, execution and recovery tests in the relevant earlier PRs.
 
 1. **Continuous intake.** Verify 09A through a temporary Gateway. Submit
    two messages and recover both receipts and both echoes across a restart.
-   Without 09B they stay pending. Test 09B independently of Web, then combine
+   Test 09B independently of Web, then combine
    it with 08A, 08B and 09A for the first trial. While A is blocked, submit B
    and let it finish. Fill all slots and verify C still receives a receipt.
    Confirm a stop for A without affecting another item.

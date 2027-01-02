@@ -90,6 +90,7 @@ export type MessageSource =
   | 'user_interjection'
   | 'super_agent_input'
   | 'work_notification'
+  | 'super_agent_reply'
   | 'cron'
   | 'issue_brief'
   | 'cron_notification'
@@ -416,6 +417,7 @@ export type TurnInputKind =
   | 'spawned'
   | 'subagent_notification'
   | 'issue_run'
+  | 'super_agent_route'
   | 'super_agent_run'
   | 'resume'
   | 'ask_settlement';

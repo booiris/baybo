@@ -143,8 +143,10 @@ using the same supervisor and Actor spawner as the router. Its inbox
 reads committed inputs through intake and winning results through
 `WorkControl`. The push dispatcher subscribes before the inbox starts.
 Only a successful binding installs the API in `GatewayDeps`. A new receipt
-signals the inbox. The Worker scheduler scans assigned Work independently.
-No model or routing loop starts on submission.
+signals the inbox. `BoundScheduler::start_owner` also runs the
+[foreground dispatcher](super-agent.md#foreground-routing) for verified
+echoes. The Worker scheduler scans assigned Work independently. Shell
+prompts leave this service offline.
 
 The [scheduler](super-agent.md#gateway-scheduling) subscribes before its
 first scan. An unreadable MCP policy or a binding reload delays authorized

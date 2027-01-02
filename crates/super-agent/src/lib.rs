@@ -444,6 +444,22 @@ impl SuperAgentManager {
         Ok(request)
     }
 
+    fn plan_stop(row: &mut WorkRow) -> Option<WorkChange> {
+        let (state, decision) = match row.state {
+            WorkState::Done { .. }
+            | WorkState::Cancelled
+            | WorkState::Failed { .. }
+            | WorkState::Stopping { .. } => return None,
+            WorkState::Running { active } => (WorkState::Stopping { active }, Decision::Stopping),
+            WorkState::Queued { .. }
+            | WorkState::WaitingUser { .. }
+            | WorkState::WaitingEvent { .. } => (WorkState::Cancelled, Decision::Suppressed),
+        };
+        row.state = state;
+        row.version += 1;
+        Some(WorkChange::Stop(decision))
+    }
+
     /// Return the original request so the runtime can fence even an undelivered Turn.
     pub async fn stop(
         &self,
@@ -454,31 +470,15 @@ impl SuperAgentManager {
         for _ in 0..MAX_CONFLICTS {
             // Revoking execution authority must not prevent the owner from stopping work.
             let mut row = self.owned(id, owner).await?;
-            let (state, decision) = match row.state {
-                WorkState::Done { .. } | WorkState::Cancelled | WorkState::Failed { .. } => {
-                    return Ok(None);
-                }
-                WorkState::Stopping { active } => {
-                    return self.request(&row, active).await.map(Some);
-                }
-                WorkState::Running { active } => {
-                    (WorkState::Stopping { active }, Decision::Stopping)
-                }
-                _ => (WorkState::Cancelled, Decision::Suppressed),
-            };
-            row.state = state;
-            row.version += 1;
-            if self
-                .store
-                .commit(row.clone(), WorkChange::Stop(decision), now)
-                .await?
-                == Commit::Saved
+            if let Some(change) = Self::plan_stop(&mut row)
+                && self.store.commit(row.clone(), change, now).await? != Commit::Saved
             {
-                return match row.state {
-                    WorkState::Stopping { active } => self.request(&row, active).await.map(Some),
-                    _ => Ok(None),
-                };
+                continue;
             }
+            return match row.state {
+                WorkState::Stopping { active } => self.request(&row, active).await.map(Some),
+                _ => Ok(None),
+            };
         }
         Err(Error::Contended)
     }

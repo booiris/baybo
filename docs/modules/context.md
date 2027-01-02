@@ -135,7 +135,7 @@ return results before the next inference in the current Turn.
 
 ### SuperAgentSession transcript
 
-Before appending an accepted input or Work notice, the AgentLoop calls
+Before appending an accepted input, decision reply or Work notice, the AgentLoop calls
 `ensure_seeded()` just as it does for ordinary Chat. The first append
 persists the system prompt and any skill or deferred-tool listings ahead
 of the message. These hidden rows consume ordinals. A later append or
@@ -147,6 +147,12 @@ read. Only a successful empty read permits cold-start seeding. Both live
 slash expansion and the called-skill rebuild during restore or compaction
 use `ChatMessage::allows_slash_command` and the same scoped slash listing.
 Accepted owner text remains literal even on a later internal turn.
+
+[Foreground routing](super-agent.md#foreground-routing) reads a separate
+bounded history page ending before the input ordinal. Only original linked
+rows before the acceptance position contribute context. This keeps later
+arrivals, compaction summaries, private drafts and injected prompt rows out
+of the decision. The route never appends its own model request or response.
 
 `ContextManager::append_super_agent_session` uses the [checked SuperAgentSession append](storage.md#superagentsession-delivery-evidence).
 It shares the in-memory mirror operation with `append_idempotent`. Only

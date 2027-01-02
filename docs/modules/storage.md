@@ -127,7 +127,7 @@ sequence assigned at append time (`MAX(ordinal) + 1`). Rows are never deleted
 or rewritten — this is user-facing core data (see the never-delete rule in the
 repo `CLAUDE.md`). Each row carries `role`, `content` (serialized
 `ContentBlock`s), `created_at` and `source`. The [message sources](model.md#superagentsession-identity)
-include `super_agent_input` and `work_notification`. SQLite and
+include `super_agent_input`, `super_agent_reply` and `work_notification`. SQLite and
 `ChatMessage::from_user` use `MessageSource::HUMAN_AUTHORED` for human
 prompts, interjections and accepted inputs. `platform_msg_id` is the
 client key for send deduplication, optimistic reconciliation and outbox
@@ -600,10 +600,16 @@ session consumer's checkpoint.
 A separate immediate transaction verifies the receipt and user ordinal,
 checks open Work capacity, applies versioned changes and publishes
 `WorkInputAssigned` facts in action order. The final `SuperAgentInputDecided`
-records the ordinal and the chosen disposition, including a reply or
-clarification with no Work. Its scoped producer key admits one decision per
-receipt. A stale write or failed append rolls back the decision and all
-changes. Both types of fact reference the receipt as their cause.
+v2 fact records the ordinal and disposition. A routing origin carries the
+winning Turn ID, attempt and either ordered excerpt references or reply
+evidence. A confirmed stop includes the exact Work, version and displayed
+prompt event. The writer checks the terminal routing Turn. For a stop,
+it also checks the version and preceding prompt, applies the cancellation
+or transition to `Stopping` and publishes `WorkStateChanged` under the same
+lock. Existing Turn payloads hold the validated output. No owner text enters
+the Event Log. The scoped producer key admits one decision per receipt. A
+stale write or failed append rolls back the decision and all changes.
+Assignments and the decision reference the receipt as their cause.
 `idx_event_log_cause` on `(scope, cause_id, seq)` locates the assignments.
 One read transaction loads the decision, assignments and current Work rows.
 Missing or inconsistent links fail the read.
@@ -627,8 +633,8 @@ their own due and active filters.
 `work_items.session_id` identifies the Worker. The `NotificationRequested`
 v1 payload carries the same `super_agent_session_id` as the Work.
 
-The Actor uses the acceptance event ID for a user row and the notification
-event ID for an assistant row. The unique per-session source key preserves
+The Actor uses the acceptance event ID for a user row, the decision event ID
+for a direct assistant reply and the notification event ID for a Work report. The unique per-session source key preserves
 the ordinal across retries. The [inbox](super-agent.md#superagentsession-inbox)
 uses an independent Event Log checkpoint. Root creation leaves a conflicting row
 untouched. A save against an existing fixed binding verifies its identity
@@ -645,6 +651,17 @@ validates the stored binding, scoped source, message provenance and role.
 For owner inputs it decodes the original scoped `SuperAgentInputAccepted`
 event and verifies the receipt ID, owner, session and exact client key.
 The caller cannot select a producer, kind or schema version.
+For decision replies it checks the receipt's user ordinal and the selected
+body digest. A guarded reply also permits a fixed denial notice. The first
+append of a stop prompt commits a `StopPromptDelivered` v1 fact with the
+decision as its cause and the receipt, decision ID and ordinal as evidence.
+A confirmation requires this fact to precede its acceptance in log order
+and the prompt to be the last original source before its user row. A
+delayed user echo alone cannot establish that order. Stop acknowledgements
+require the matching terminal Work state and its bound
+response digest. The inbox can look ahead using `pending_after` while a
+gap pins the checkpoint. Acknowledgement still requires the next scoped
+event. Reopening the database retries from that durable checkpoint.
 For notifications it verifies the original v1 request and checks the live
 Work version, destination, owner and channel under the writer lock. A
 concurrent answer or stop forces a fresh domain decision. Only a new row

@@ -424,6 +424,7 @@ pub enum MessageSource {
     SuperAgentInput,
     /// An assistant message linked to a committed Work notification.
     WorkNotification,
+    SuperAgentReply,
     /// A board issue's brief, framed at run time: synthesized by the agent
     /// rather than typed by anyone, but tracked distinctly so a card's work
     /// log can tell "this is the instruction" from "this is what the agent
@@ -521,6 +522,7 @@ impl MessageSource {
             MessageSource::UserInterjection => "user_interjection",
             MessageSource::SuperAgentInput => "super_agent_input",
             MessageSource::WorkNotification => "work_notification",
+            MessageSource::SuperAgentReply => "super_agent_reply",
             MessageSource::Cron => "cron",
             MessageSource::IssueBrief => "issue_brief",
             MessageSource::CronNotification => "cron_notification",
@@ -545,6 +547,7 @@ impl std::str::FromStr for MessageSource {
             "user_interjection" => Ok(MessageSource::UserInterjection),
             "super_agent_input" => Ok(MessageSource::SuperAgentInput),
             "work_notification" => Ok(MessageSource::WorkNotification),
+            "super_agent_reply" => Ok(MessageSource::SuperAgentReply),
             "cron" => Ok(MessageSource::Cron),
             "cron_notification" => Ok(MessageSource::CronNotification),
             "recalled_memory" => Ok(MessageSource::RecalledMemory),
@@ -833,10 +836,19 @@ impl ChatMessage {
         }
     }
 
+    pub fn super_agent_reply(content: Vec<ContentBlock>) -> Self {
+        Self {
+            source: MessageSource::SuperAgentReply,
+            ..Self::assistant(content)
+        }
+    }
+
     pub fn requires_source_event(&self) -> bool {
         matches!(
             self.source,
-            MessageSource::SuperAgentInput | MessageSource::WorkNotification
+            MessageSource::SuperAgentInput
+                | MessageSource::WorkNotification
+                | MessageSource::SuperAgentReply
         )
     }
 
@@ -1193,6 +1205,7 @@ mod tests {
                 | MessageSource::UserInterjection
                 | MessageSource::SuperAgentInput
                 | MessageSource::WorkNotification
+                | MessageSource::SuperAgentReply
                 | MessageSource::Cron
                 | MessageSource::IssueBrief
                 | MessageSource::CronNotification
@@ -1211,6 +1224,7 @@ mod tests {
             MessageSource::UserInterjection,
             MessageSource::SuperAgentInput,
             MessageSource::WorkNotification,
+            MessageSource::SuperAgentReply,
             MessageSource::Cron,
             MessageSource::CronNotification,
             MessageSource::RecalledMemory,

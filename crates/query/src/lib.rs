@@ -233,7 +233,8 @@ fn turn_input_text(input: &TurnInput) -> Option<String> {
                 .and_then(serde_json::Value::as_str)
                 .and_then(truncate_title_text);
         }
-        TurnInput::SuperAgentRun(_)
+        TurnInput::SuperAgentRoute(_)
+        | TurnInput::SuperAgentRun(_)
         | TurnInput::Compact
         | TurnInput::Resume(_)
         | TurnInput::AskSettlement => None,
@@ -663,7 +664,7 @@ impl QueryApi {
             Step::from_row,
         );
         Ok(TurnDetail {
-            turn: turn.with_redacted_agent_grant(),
+            turn: turn.redacted_for_trace(),
             steps,
         })
     }
@@ -797,7 +798,7 @@ impl QueryApi {
             .list_recoverable()
             .await?
             .into_iter()
-            .map(Turn::with_redacted_agent_grant)
+            .map(Turn::redacted_for_trace)
             .collect())
     }
 
@@ -1337,7 +1338,7 @@ impl QueryApi {
                 step_blocks.truncate(pos + 1);
             }
             turns.push(ReplayTurn {
-                turn: turn.with_redacted_agent_grant(),
+                turn: turn.redacted_for_trace(),
                 steps: step_blocks,
             });
             if Some(turn_id) == truncate_after_turn {
@@ -1501,7 +1502,7 @@ impl QueryApi {
             .ok_or_else(|| QueryError::NotFound(format!("turn {turn_id}")))?;
         let step_blocks = self.load_step_tree_for_turn(turn_id).await?;
         Ok(TurnTrace {
-            turn: turn.with_redacted_agent_grant(),
+            turn: turn.redacted_for_trace(),
             steps: step_blocks,
         })
     }
