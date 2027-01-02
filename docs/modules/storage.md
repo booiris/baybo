@@ -568,8 +568,10 @@ comparison. A retry never proposes a fresh timestamp or Blob reference to
 
 Each staged write gets a random material UUID. Its exact uploader identity
 includes the owner event scope, material UUID and proposed receipt ID.
-An immediate transaction reserves a normal Blob metadata row against both
-count and byte limits.
+Quota checks and usage reports match the scope prefix and the fixed byte
+length of the UUID and receipt suffix. This keeps scopes such as `a` and
+`a:b` separate. An immediate transaction reserves a normal Blob metadata
+row against both count and byte limits.
 
 The shared Blob writer flushes pending writes and syncs the temporary
 file outside the transaction. It atomically replaces the digest path,

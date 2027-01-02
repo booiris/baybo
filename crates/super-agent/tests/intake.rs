@@ -419,6 +419,41 @@ async fn failed_blob_install_leaves_no_receipt_or_work_and_can_be_retried() {
 }
 
 #[tokio::test]
+async fn material_quota_and_usage_isolate_scopes_with_a_shared_prefix() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let limits = IntakeLimits {
+        materials: 1,
+        material_bytes: NOTE.len() as u64,
+        ..DEFAULT_LIMITS
+    };
+    let parent = Fixture::scoped(&path, "用户", limits).await;
+    let nested = Fixture::scoped(&path, "用户:b", limits).await;
+    nested.submit(NEW).await;
+    let empty = parent.intake.material_usage().await.unwrap();
+    assert_eq!(
+        (
+            empty.count,
+            empty.bytes,
+            empty.unreferenced_count,
+            empty.unreferenced_bytes
+        ),
+        (0, 0, 0, 0)
+    );
+    parent.submit(NEW).await;
+    for db in [&parent, &nested] {
+        let usage = db.intake.material_usage().await.unwrap();
+        assert_eq!((usage.count, usage.bytes), (1, NOTE.len() as u64));
+        assert_eq!((usage.unreferenced_count, usage.unreferenced_bytes), (0, 0));
+        assert!(matches!(
+            db.accept(Uuid::new_v4(), NEW, NOTE.into()).await,
+            Err(SuperAgentError::Full)
+        ));
+        assert_eq!(db.read(&db.history().await[0]).await.unwrap().text, NOTE);
+    }
+}
+
+#[tokio::test]
 async fn owner_scope_and_claim_range_protect_identical_materials() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");

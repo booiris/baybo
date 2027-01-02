@@ -61,10 +61,17 @@ fn prefix(scope: &EventScope) -> String {
     format!("intake:{}:", scope.0)
 }
 
-fn uploader_range(scope: &EventScope) -> (String, String) {
+// Scopes can themselves contain ':'. Only the fixed-width UUID:ULID suffix
+// may follow the prefix, even when another scope shares the same index range.
+const SCOPED_MATERIALS: &str = r#"SELECT uploader_identity, size FROM blobs
+    WHERE uploader_identity >= ?1 AND uploader_identity < ?2
+      AND length(CAST(uploader_identity AS BLOB)) = ?3"#;
+
+fn uploader_range(scope: &EventScope) -> anyhow::Result<(String, String, i64)> {
     let lower = prefix(scope);
     let upper = format!("{lower}\u{7f}");
-    (lower, upper)
+    let width = lower.len() + uuid::fmt::Hyphenated::LENGTH + 1 + ulid::ULID_LEN;
+    Ok((lower, upper, width.try_into()?))
 }
 
 pub(super) fn uploader(scope: &EventScope, input: &SuperAgentInputAccepted) -> String {
@@ -85,20 +92,22 @@ pub(super) fn material(conn: &Connection, owner: &str) -> anyhow::Result<Option<
 }
 
 pub(super) fn usage(conn: &Connection, scope: &EventScope) -> anyhow::Result<MaterialUsage> {
-    let (lower, upper) = uploader_range(scope);
+    let (lower, upper, width) = uploader_range(scope)?;
     let (count, bytes, unreferenced_count, unreferenced_bytes): (i64, i64, i64, i64) = conn
         .query_row(
-            r#"WITH materials AS (
+            &r#"WITH scoped AS ({{scoped}}), materials AS (
              SELECT size, uploader_identity NOT IN (
                  SELECT ?1 || (payload ->> '$.material_id') || ':' || event_id
-                 FROM event_log WHERE scope=?3 AND producer=?4 AND kind=?5
-             ) AS unreferenced FROM blobs WHERE uploader_identity >= ?1 AND uploader_identity < ?2
+                 FROM event_log WHERE scope=?4 AND producer=?5 AND kind=?6
+             ) AS unreferenced FROM scoped
            )
            SELECT count(*), coalesce(sum(size),0), count(*) FILTER (WHERE unreferenced),
-                  coalesce(sum(size) FILTER (WHERE unreferenced),0) FROM materials"#,
+                  coalesce(sum(size) FILTER (WHERE unreferenced),0) FROM materials"#
+                .replace("{{scoped}}", SCOPED_MATERIALS),
             params![
                 lower,
                 upper,
+                width,
                 scope.0,
                 SuperAgentInputAccepted::PRODUCER,
                 SuperAgentInputAccepted::KIND
@@ -146,11 +155,10 @@ pub(super) fn reserve(
     if let Some(existing) = admission(tx, scope, input, limits, planned_creates)? {
         return Ok(existing);
     }
-    let (lower, upper) = uploader_range(scope);
+    let (lower, upper, width) = uploader_range(scope)?;
     let (count, bytes): (u32, i64) = tx.query_row(
-        r#"SELECT count(*), coalesce(sum(size),0) FROM blobs
-           WHERE uploader_identity >= ?1 AND uploader_identity < ?2"#,
-        params![lower, upper],
+        &format!("SELECT count(*), coalesce(sum(size),0) FROM ({SCOPED_MATERIALS})"),
+        params![lower, upper, width],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     if count >= limits.materials
