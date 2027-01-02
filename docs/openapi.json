@@ -7210,7 +7210,7 @@
         },
         "responses": {
           "202": {
-            "description": "Input durably accepted. Execution may still be queued.",
+            "description": "Owner message durably accepted",
             "content": {
               "application/json": {
                 "schema": {
@@ -7220,7 +7220,7 @@
             }
           },
           "400": {
-            "description": "Invalid input or target",
+            "description": "Invalid input or unexpected field",
             "content": {
               "application/json": {
                 "schema": {
@@ -7232,28 +7232,8 @@
           "401": {
             "description": "Unauthorized"
           },
-          "403": {
-            "description": "Denied by live or accepted policy",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Unknown target",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
           "409": {
-            "description": "Key conflict, outdated target state or insufficient execution budget",
+            "description": "Client event ID reused with different content",
             "content": {
               "application/json": {
                 "schema": {
@@ -7314,7 +7294,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Pending or assigned receipt and all associated Work in assignment order",
+            "description": "Pending, handled or assigned receipt and all associated Work in assignment order",
             "content": {
               "application/json": {
                 "schema": {
@@ -8883,33 +8863,6 @@
             "description": "Exclusive upper bound used for the aggregation (UTC)."
           }
         }
-      },
-      "AnswerTarget": {
-        "type": "object",
-        "required": [
-          "work_id",
-          "question_id"
-        ],
-        "properties": {
-          "evidence": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/OwnerEvidence",
-                "description": "Required only for verify_effects. Describe the observation in content."
-              }
-            ]
-          },
-          "question_id": {
-            "type": "string"
-          },
-          "work_id": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
       },
       "ApnsEnvironmentRequest": {
         "type": "string",
@@ -10629,18 +10582,6 @@
             }
           }
         }
-      },
-      "FollowUpTarget": {
-        "type": "object",
-        "required": [
-          "work_id"
-        ],
-        "properties": {
-          "work_id": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
       },
       "HideManyRequest": {
         "type": "object",
@@ -12419,13 +12360,6 @@
           "declined:unbound"
         ]
       },
-      "OwnerEvidence": {
-        "type": "string",
-        "enum": [
-          "confirmed_applied",
-          "confirmed_not_applied"
-        ]
-      },
       "PreflightDecision": {
         "type": "string",
         "enum": [
@@ -12613,7 +12547,7 @@
             "items": {
               "type": "string"
             },
-            "description": "In assignment order. Empty while a decision is pending."
+            "description": "In assignment order. Use the progress state to distinguish pending from handled."
           }
         }
       },
@@ -12736,6 +12670,7 @@
         "type": "string",
         "enum": [
           "pending",
+          "handled",
           "assigned"
         ]
       },
@@ -13096,95 +13031,21 @@
         ]
       },
       "SuperAgentInput": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "client_event_id",
-              "content",
-              "intent"
-            ],
-            "properties": {
-              "client_event_id": {
-                "type": "string",
-                "format": "uuid"
-              },
-              "content": {
-                "type": "string"
-              },
-              "intent": {
-                "type": "string",
-                "enum": [
-                  "new"
-                ]
-              },
-              "restrictions": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/WorkRestrictions"
-                  }
-                ]
-              }
-            }
+        "type": "object",
+        "required": [
+          "client_event_id",
+          "content"
+        ],
+        "properties": {
+          "client_event_id": {
+            "type": "string",
+            "format": "uuid"
           },
-          {
-            "type": "object",
-            "required": [
-              "client_event_id",
-              "content",
-              "target",
-              "intent"
-            ],
-            "properties": {
-              "client_event_id": {
-                "type": "string",
-                "format": "uuid"
-              },
-              "content": {
-                "type": "string"
-              },
-              "intent": {
-                "type": "string",
-                "enum": [
-                  "follow_up"
-                ]
-              },
-              "target": {
-                "$ref": "#/components/schemas/FollowUpTarget"
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "client_event_id",
-              "content",
-              "target",
-              "intent"
-            ],
-            "properties": {
-              "client_event_id": {
-                "type": "string",
-                "format": "uuid"
-              },
-              "content": {
-                "type": "string"
-              },
-              "intent": {
-                "type": "string",
-                "enum": [
-                  "answer"
-                ]
-              },
-              "target": {
-                "$ref": "#/components/schemas/AnswerTarget"
-              }
-            }
+          "content": {
+            "type": "string"
           }
-        ]
+        },
+        "additionalProperties": false
       },
       "SuperAgentSessionAddress": {
         "type": "object",
@@ -14084,18 +13945,6 @@
           "clarification",
           "verify_effects"
         ]
-      },
-      "WorkRestrictions": {
-        "type": "object",
-        "required": [
-          "access"
-        ],
-        "properties": {
-          "access": {
-            "$ref": "#/components/schemas/SuperAgentAccess"
-          }
-        },
-        "additionalProperties": false
       },
       "WorkStepKind": {
         "type": "string",

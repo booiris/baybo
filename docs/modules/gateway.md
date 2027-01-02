@@ -832,7 +832,7 @@ POST   /v1/turns/:id/cancel
 GET    /v1/background-jobs              long-running background job list
 
 GET    /v1/super-agent/session          resolve the owner conversation
-POST   /v1/super-agent/inputs           accept explicit owner input
+POST   /v1/super-agent/inputs           accept one owner message
 GET    /v1/super-agent/inputs/:receipt_id
 GET    /v1/super-agent/work             ?cursor=&limit=
 GET    /v1/super-agent/dispatch
@@ -1248,7 +1248,7 @@ Set `BAYBO_URL` to the admin origin and `BAYBO_TOKEN` to its bearer.
 ```bash
 curl -sS -X POST "$BAYBO_URL/v1/super-agent/inputs" \
   -H "Authorization: Bearer $BAYBO_TOKEN" -H 'Content-Type: application/json' \
-  --data '{"client_event_id":"906364a1-cd5d-4039-96eb-412a93533c55","intent":"new","content":"Review the release notes.","restrictions":{"access":"materials_only"}}'
+  --data '{"client_event_id":"906364a1-cd5d-4039-96eb-412a93533c55","content":"Review the release notes."}'
 ```
 
 A [Gateway test](../../crates/gateway/tests/super_agent_api.rs) returned HTTP
@@ -1256,45 +1256,32 @@ A [Gateway test](../../crates/gateway/tests/super_agent_api.rs) returned HTTP
 
 ```json
 {
-  "receipt_id": "01MB6AC8GTE4C5BAXWAW1TVNBV",
+  "receipt_id": "01MBB7DV2988V6FAQZFVQKCZ6S",
   "state": "accepted",
-  "super_agent_session_id": "superagent-session-2a9a7fb08e04faa74defd423f251e4fadf5f4274e13f3dba104c624abe77ba01",
-  "work_ids": ["01MB6AC8GTCJW6C3GQDR12RGPM"]
+  "super_agent_session_id": "superagent-session-7a71093ced10797711b646401b3c9f187977827a8da7d4c36f14ded8e07b9fb5",
+  "work_ids": []
 }
 ```
 
-Run `BAYBO_SKIP_WEBUI=1 cargo test -p baybo-gateway --test all web_device_retry_links -- --nocapture`
-to trace the client key through receipt, Work, attempt, preallocated Turn
-and [session source](super-agent.md#session-consumer-for-step-07b).
-The test mounts the real admin router on a temporary SQLite store with a
-controlled policy and stop callback. Session delivery runs separately.
+Send a JSON object with exactly `client_event_id` and `content`. Both are
+required, including when adding context or answering a question.
+The server derives identity and session from authentication. A successful
+first submission commits the receipt and signals the inbox. Worker load,
+model availability and execution authorization do not gate acceptance.
 
-- Supply a new nonzero UUID per user action. Keep the original JSON and
-  resend it with the same key after a lost response, overload or temporary
-  failure. Retries compare UUID values. The Chat echo keeps the original
-  spelling of the first accepted `client_event_id` for exact lookups.
-  Changed content, intent, target, evidence or restrictions conflict
-  with a committed key. The request limit is 64 KiB. Text must be nonblank
-  and at most 32 KiB before and after `SecurityGateway::sanitize_answer_text`.
-  Unknown fields are rejected, including identity, session address, grants and Blob refs.
-- Only `new` accepts `restrictions`. Omit it for the ordinary Agent ceiling.
-  Use `read_only` or `materials_only` to narrow access. An explicit
-  `inherit` requires that ceiling on the ordinary Agent. A denial or
-  attempted expansion returns 403.
-- Send `follow_up` to queued or running Work with
-  `"target":{"work_id":"<work_id>"}`. A follow-up needs space in a future
-  attempt. If the last attempt is running or all future batches are full,
-  the service returns 409 and leaves the Work unchanged. Use `answer` with
-  `"target":{"work_id":"<work_id>","question_id":"<current_question_id>"}`.
-  For `verify_effects` only, also put `"evidence":"confirmed_applied"` or
-  `"evidence":"confirmed_not_applied"` inside `target` and describe the
-  owner's observation in `content`. Leave an inconclusive question open.
-- HTTP 400 covers malformed requests, 401 missing authentication, 403
-  insufficient authority, 404 unknown or foreign references, 409 a changed
-  request, stale question or insufficient execution budget, 413 excessive size,
-  429 intake capacity and 503 unavailable service or policy. On 409 refresh
-  state before choosing a new action. A committed key is replayable even
-  after policy expires.
+- Generate a nonzero UUID per message. On a lost response or temporary
+  failure, retry the original request with its original key. Within this
+  scope, UUID spellings compare by value. The user row keeps the first
+  spelling in `platform_msg_id` and the receipt ID in
+  `super_agent_session.source_event_id`. A replay returns 202 with the
+  original receipt and any Work IDs since assigned.
+- HTTP 400 covers malformed input, additional fields, blank text and safety
+  violations. A request over 64 KiB or text over 32 KiB before or after
+  `SecurityGateway::sanitize_answer_text` returns 413. Authentication is
+  required (401). Unknown or foreign receipts return 404.
+- Changed sanitized content for a committed UUID returns 409. Preserve
+  the original request for reconciliation. Material capacity exhaustion
+  returns 429. An unavailable service or storage failure returns 503.
 
 `GET /v1/super-agent/inputs/{receipt_id}` returns the receipt fields at
 the top level with `state` and a `work` array. A receipt can exist before
@@ -1302,35 +1289,36 @@ routing. This example illustrates that state.
 
 ```json
 {
-  "receipt_id": "01MB6AAQ5WW8TG1064CS9GKSD2",
-  "super_agent_session_id": "superagent-session-2a9a7fb08e04faa74defd423f251e4fadf5f4274e13f3dba104c624abe77ba01",
+  "receipt_id": "01MBB7DV2988V6FAQZFVQKCZ6S",
+  "super_agent_session_id": "superagent-session-7a71093ced10797711b646401b3c9f187977827a8da7d4c36f14ded8e07b9fb5",
   "state": "pending",
   "work_ids": [],
   "work": []
 }
 ```
 
-All three explicit intents currently assign one Work in the acceptance
-transaction. An assigned response lists every linked ID in assignment
-order and the corresponding Work summaries in `work`. Always iterate
-the arrays. Use the same receipt for later routing updates.
+Use the returned state even when both arrays are empty. A user row
+confirms the echo only. The [domain](super-agent.md#recovering-and-deciding-an-input)
+reports decisions independently. Until 09B runs, messages remain pending.
+For assignments, the IDs and summaries correspond in assignment order.
 
 `GET /v1/super-agent/work?limit=30` includes all states in ascending Work
 ID order. Pass `next_cursor` as `cursor` until absent, using 1–100 per
 page. `GET /v1/super-agent/work/{id}` returns one item. The trigger is
-the original receipt for an explicit Work. `access` records the frozen
+the original receipt for owner-initiated Work. `access` records the frozen
 ceiling and `authorized` reports the current check. `input_seq` and
 `consumed_seq` measure assignments and consumption. `remaining` counts
 attempts. The projected `progress` is a discriminated union.
 
 | State | Meaning and next action |
 | --- | --- |
-| `accepted` on POST | The input committed. Execution may still be queued. |
-| `pending` on GET | No assignments yet. Keep the input visible and refresh by receipt ID. |
+| `accepted` on POST | The input committed. Refresh by receipt ID for the decision. |
+| `pending` on GET | Awaiting a decision, before or after echo. |
+| `handled` on GET | Decided without Work. Follow reply or clarification delivery in the main session. |
 | `assigned` on GET | One or more Work items are linked. Check their individual progress. |
 | `queued` | Eligible at `retry_at`, subject to capacity and current policy. |
 | `running` | A claim owns a slot. Follow-ups wait for the next batch. |
-| `waiting_user` | Present the permitted `question.kind` and answer with its `question_id`. |
+| `waiting_user` | Show the permitted question. Send any reply through the same composer. |
 | `waiting_event` | Await the bound event. Subscription creation remains disabled. |
 | `stopping` | Wait for confirmed exit. Retry the same cancel if needed. |
 | `done` | The permitted deliverable kind and version identify the result. Session delivery obtains the body through the scheduler. |
@@ -1338,8 +1326,8 @@ attempts. The projected `progress` is a discriminated union.
 
 The verification flag remains visible to the authenticated owner after
 revocation. It reveals neither the attempt ID nor the contents of the action.
-Answering `verify_effects` with `confirmed_applied` permanently caps this
-Work at read-only. A new request is required for another write.
+Only a trusted verification operation can confirm external effects. An
+ordinary owner message cannot approve a tool or supply this proof.
 
 Use `GET /v1/super-agent/dispatch` to inspect the operator pause (`paused`),
 effective admission (`enabled`) and Work IDs awaiting exit confirmation

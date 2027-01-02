@@ -68,6 +68,9 @@ from trusted intake. It creates a parentless owner-channel root and verifies
 the persisted row, including after concurrent creation. An ordinary session,
 a Worker, another owner or a conflicting channel at that address stops
 delivery. The first binding and every existing message survive the conflict.
+The durable user ordinal and acceptance event ID identify an echo for
+[decision recovery](super-agent.md#recovering-and-deciding-an-input).
+The inbox acknowledges delivery independently.
 
 `insert_if_absent` lets only the first root creator write initial state.
 `save_actor_state` persists changes to an existing Worker or SuperAgentSession

@@ -43,13 +43,13 @@ struct Shared {
     shutdown: CancellationToken,
 }
 
-/// Clone for intake and SuperAgentSession. All operations use the dispatcher's original
+/// Clone for owner operations and SuperAgentSession. All operations use the scheduler's original
 /// Worker, including its pending memory writes and cancellation registry.
 #[derive(Clone)]
 pub struct WorkControl(Arc<Shared>);
 
 impl WorkControl {
-    /// A coalescible hint. Call only after the intake transaction commits.
+    /// A coalescible hint after Work changes or dispatch resumes.
     pub fn wake(&self) {
         self.0.wake.notify_one();
     }

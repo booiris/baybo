@@ -32,12 +32,7 @@ pub(super) fn deny_super_agent_session(conn: &Connection, id: &str) -> Result<()
     Ok(())
 }
 
-pub(super) fn check_super_agent_session_append(
-    conn: &Connection,
-    id: &str,
-    evidence: &SuperAgentSessionAppend,
-    message: &ChatMessage,
-) -> Result<()> {
+pub(in crate::sqlite) fn check_binding(conn: &Connection, id: &str, owner: &str) -> Result<()> {
     let session = SESSION.required(
         conn.prepare(&format!(
             "SELECT {SESSION_COLUMNS} FROM sessions WHERE id=?1"
@@ -45,9 +40,19 @@ pub(super) fn check_super_agent_session_append(
         .query([id])?,
     )?;
     ensure!(
-        session.is_super_agent_session_for(&evidence.owner),
+        session.is_super_agent_session_for(owner),
         "SuperAgentSession binding conflict"
     );
+    Ok(())
+}
+
+pub(super) fn check_super_agent_session_append(
+    conn: &Connection,
+    id: &str,
+    evidence: &SuperAgentSessionAppend,
+    message: &ChatMessage,
+) -> Result<()> {
+    check_binding(conn, id, &evidence.owner)?;
     ensure!(
         matches!(&message.content[..], [ContentBlock::Text(text)] if !text.trim().is_empty()),
         "invalid SuperAgentSession content"
@@ -75,7 +80,7 @@ pub(super) fn check_super_agent_session_append(
                     i64::try_from(request.result_version)?,
                     id,
                     evidence.owner,
-                    session.channel.as_str()
+                    baybo_model::ChannelType::OWNER
                 ],
                 |row| row.get(0),
             )?;
@@ -88,7 +93,8 @@ pub(super) fn check_super_agent_session_append(
                 .decode::<SuperAgentInputAccepted>()?
                 .ok_or_else(|| anyhow::anyhow!("expected an intake receipt"))?;
             ensure!(
-                accepted.matches_target(source, &session.id, &evidence.owner)
+                accepted.matches_source(&event)
+                    && accepted.matches_recipient(&SessionId::from(id), &evidence.owner)
                     && message.role == Role::User
                     && message.source() == MessageSource::SuperAgentInput
                     && message.platform_msg_id() == accepted.client_event_id,

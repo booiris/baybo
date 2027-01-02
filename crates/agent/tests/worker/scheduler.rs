@@ -6,7 +6,7 @@ use baybo_agent::runtime::scheduler::{RunningScheduler, WorkScheduler};
 use baybo_channels::{Channel, ChannelKind};
 use baybo_model::{AttemptId, ChannelType, TriggerKind, TurnId, event_log::EventPosition};
 use baybo_store::work::{AttemptClaimed, NotificationRequested, work_subject};
-use baybo_super_agent::intake::InputIntent;
+use baybo_super_agent::intake::{Routing, WorkAction, test_support::create_work};
 use baybo_tools::{Tool, ToolContext, ToolOutput, test_support::EchoTool};
 use baybo_turn::{SpawnedInput, TurnInput, TurnLifecycle, TurnSpec, TurnStart};
 use serde_json::Value;
@@ -266,8 +266,7 @@ async fn b_finishes_before_a_and_queued_c_never_gets_a_turn() {
     let gate = Arc::new(Gate::default());
     let b_entered = Arc::new(Notify::new());
     let release_b = Arc::new(Notify::new());
-    let receipt = owner::submit(&intake, "alpha").await;
-    let a = receipt.work_ids[0];
+    let a = WorkId::new();
     db.tool(gate.name(), json!({}));
     let read: MaterialReader = {
         let entered = b_entered.clone();
@@ -309,18 +308,37 @@ async fn b_finishes_before_a_and_queued_c_never_gets_a_turn() {
     let (_, mut replies) = inbox.subscribe_replies();
     let scheduler = scheduler.start(Some(inbox));
     let control = &scheduler.control;
-    let accept = async |intent, text: &str| {
-        intake
-            .accept(uuid::Uuid::new_v4(), intent, text.into(), || control.wake())
-            .await
+    let route = async |action, text: &str| {
+        let receipt = intake.accept(uuid::Uuid::new_v4(), text.into()).await?;
+        let input = timeout(WAIT, async {
+            loop {
+                if let Routing::Ready(input) = intake.routing(receipt.receipt_id).await.unwrap() {
+                    break input;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let result = intake.assign_input(input, vec![action]).await?;
+        control.wake();
+        Ok::<_, SuperAgentError>(result)
     };
-    let new = InputIntent::New { access: None };
+    let receipt = route(
+        WorkAction::Create {
+            work_id: a,
+            access: None,
+        },
+        "alpha",
+    )
+    .await
+    .unwrap();
     timeout(WAIT, gate.entered.notified()).await.unwrap();
     let first = db.manager.running_request(a).await.unwrap();
-    let second = accept(new, "beta").await.unwrap();
+    let second = route(create_work(), "beta").await.unwrap();
     let b = second.work_ids[0];
     timeout(WAIT, b_entered.notified()).await.unwrap();
-    let third = accept(new, "gamma").await.unwrap();
+    let third = route(create_work(), "gamma").await.unwrap();
     let c = third.work_ids[0];
     let history = db
         .sessions
@@ -383,9 +401,15 @@ async fn b_finishes_before_a_and_queued_c_never_gets_a_turn() {
     assert_eq!(db.manager.running_request(a).await.unwrap(), first);
 
     control.set_dispatch_enabled(false);
-    accept(InputIntent::FollowUp { work_id: a }, "revise alpha")
-        .await
-        .unwrap();
+    route(
+        WorkAction::Supplement {
+            work_id: a,
+            version: db.manager.snapshot(a).await.unwrap().version,
+        },
+        "revise alpha",
+    )
+    .await
+    .unwrap();
     assert_eq!(db.manager.running_request(a).await.unwrap(), first);
     db.stub.push_response(reply(ready()));
     gate.release.notify_one();
@@ -407,17 +431,23 @@ async fn b_finishes_before_a_and_queued_c_never_gets_a_turn() {
     };
     let question_ordinal = timeout(WAIT, replies.recv()).await.unwrap().unwrap();
     assert!(question_ordinal > ordinal);
-    let answer = |question_id| InputIntent::Answer {
+    let answer = |question_id| WorkAction::Answer {
         work_id: a,
+        version: question.version,
         question_id,
-        evidence: None,
     };
-    assert!(accept(answer(AttemptId::new()), "stale").await.is_err());
+    assert!(route(answer(AttemptId::new()), "stale").await.is_err());
     db.stub.push_response(reply(ready()));
-    accept(answer(question_id), "second quarter").await.unwrap();
+    route(answer(question_id), "second quarter").await.unwrap();
     db.done(a).await;
     assert!(timeout(WAIT, replies.recv()).await.unwrap().unwrap() > question_ordinal);
     assert!(replies.try_recv().is_err());
+    let pending = intake
+        .pending_inputs(EventPosition::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(intake.read_pending(pending[0]).await.unwrap().text, "stale");
     assert_eq!(db.attempt_events(a).await.0.len(), 3);
     assert_eq!(db.turns.list(None).await.unwrap().len(), 4);
     assert_eq!(db.stub.captured_requests().len(), 5);
@@ -1528,7 +1558,7 @@ async fn failed_terminal_writes_after_append_require_verification_and_prevent_a_
     let intake = db.owner_intake();
     let file = db.paths.work_dir().join("receipt");
     let append = json!({"command": format!("echo once >> '{}'", file.display())});
-    let id = owner::submit(&intake, "append once").await.work_ids[0];
+    let id = db.submit_owner(&intake, "append once").await.work_ids[0];
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         r#"CREATE TRIGGER fail_terminal BEFORE UPDATE ON turns
@@ -1568,19 +1598,18 @@ async fn failed_terminal_writes_after_append_require_verification_and_prevent_a_
     assert_eq!(db.attempt_events(id).await.0.len(), 1);
     db.tool("Bash", append);
     db.stub.push_response(reply(ready()));
+    let input = db.echoed(&intake, "verified the entry").await;
     intake
-        .accept(
-            uuid::Uuid::new_v4(),
-            InputIntent::Answer {
-                work_id: id,
-                question_id: request.attempt.attempt_id,
-                evidence: Some(EffectEvidence::ConfirmedApplied),
-            },
-            "verified the entry".into(),
-            || scheduler.control.wake(),
+        .confirm_effect(
+            input,
+            id,
+            waiting.version,
+            request.attempt.attempt_id,
+            EffectEvidence::ConfirmedApplied,
         )
         .await
         .unwrap();
+    scheduler.control.wake();
     let stopped = db
         .wait_for(id, |s| {
             matches!(s, WorkState::Failed { .. } | WorkState::Done { .. })

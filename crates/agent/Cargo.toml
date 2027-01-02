@@ -58,6 +58,7 @@ async-stream = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+baybo-super-agent = { workspace = true, features = ["test-support"] }
 rusqlite = { workspace = true }
 baybo-agent = { workspace = true, features = ["test-support"] }
 baybo-query = { workspace = true }

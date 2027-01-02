@@ -3593,7 +3593,7 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
     use baybo_gateway::auth::OWNER_USER_ID;
     use baybo_model::event_log::{EventFact, EventScope};
     use baybo_store::session::{SuperAgentSessionAppend, SuperAgentSessionIntent};
-    use baybo_store::work::intake::{InputIntent, SuperAgentInputAccepted, content_digest};
+    use baybo_store::work::intake::{SuperAgentInputAccepted, content_digest};
 
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let router = build_router(build_admin_state(&tg));
@@ -3631,7 +3631,6 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
                         owner: OWNER_USER_ID.into(),
                         super_agent_session_id: id.clone(),
                         client_event_id: key.into(),
-                        intent: InputIntent::New { access: None },
                         material_id: uuid::Uuid::new_v4(),
                         content_digest: content_digest("trip itinerary"),
                     },

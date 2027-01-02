@@ -1235,8 +1235,10 @@ name = "baybo-super-agent"
 version = "0.2.1"
 dependencies = [
  "baybo-model",
+ "baybo-session",
  "baybo-storage",
  "baybo-store",
+ "baybo-super-agent",
  "baybo-turn",
  "chrono",
  "rusqlite",

@@ -5,7 +5,7 @@ use tempfile::tempdir;
 
 use super::*;
 use crate::Store;
-use crate::sqlite::{has_column, init_db};
+use crate::sqlite::init_db;
 
 fn insert_item(conn: &mut Connection, state: WorkState) -> WorkRow {
     let row = WorkRow {
@@ -137,15 +137,14 @@ async fn work_columns_preserve_all_states_and_full_precision_across_reopens() {
             assert_eq!(&saved, row);
         }
         let conn = Connection::open(&path).unwrap();
-        assert!(!has_column(&conn, "work_items", "data").unwrap());
-        let generated: i64 = conn
+        let unexpected: i64 = conn
             .query_row(
-                "SELECT count(*) FROM pragma_table_xinfo('work_items') WHERE hidden != 0",
+                "SELECT count(*) FROM pragma_table_xinfo('work_items') WHERE hidden != 0 OR name='data'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(generated, 0);
+        assert_eq!(unexpected, 0);
         let key: String = conn
             .query_row(
                 "SELECT name FROM pragma_index_info('idx_work_active') WHERE seqno=1",
@@ -162,44 +161,16 @@ async fn work_columns_preserve_all_states_and_full_precision_across_reopens() {
 }
 
 #[test]
-fn empty_pre_dispatch_table_accepts_new_work_without_grant_defaults() {
+fn permission_failure_requires_its_denial_fact() {
     let mut conn = Connection::open_in_memory().unwrap();
     init_db(&mut conn).unwrap();
-    for column in [
-        "grant_owner",
-        "grant_profile",
-        "grant_channel",
-        "grant_workspace",
-        "grant_basis",
-        "grant_access",
-        "effect_turn",
-    ] {
-        conn.execute(&format!("ALTER TABLE work_items DROP COLUMN {column}"), [])
-            .unwrap();
-    }
-    init_db(&mut conn).unwrap();
-    init_db(&mut conn).unwrap();
-    insert_item(&mut conn, WorkState::Running { active: attempt() });
-    assert!(!has_column(&conn, "work_agent_scopes", "work_id").unwrap());
-    assert!(
-        conn.execute("UPDATE work_items SET grant_owner = NULL", [])
-            .is_err()
+    let mut row = insert_item(
+        &mut conn,
+        WorkState::Failed {
+            reason: Failure::Permission,
+        },
     );
-}
-
-#[test]
-fn existing_work_without_an_owner_is_preserved_without_granting_access() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    init_db(&mut conn).unwrap();
-    let row = insert_item(&mut conn, WorkState::Running { active: attempt() });
-    conn.execute("ALTER TABLE work_items DROP COLUMN grant_owner", [])
-        .unwrap();
-    assert!(init_db(&mut conn).is_err());
-    assert!(!has_column(&conn, "work_items", "grant_owner").unwrap());
-    let id: String = conn
-        .query_row("SELECT work_id FROM work_items", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(id, row.id.to_string());
+    assert!(restore_denials(&conn, [&mut row]).is_err());
 }
 
 #[test]
@@ -208,6 +179,7 @@ fn inconsistent_state_columns_and_budgets_are_rejected() {
     init_db(&mut conn).unwrap();
     insert_item(&mut conn, WorkState::Running { active: attempt() });
     for patch in [
+        "grant_owner=NULL",
         "grant_access='Unknown'",
         "state='Done'",
         "turn_id=NULL",

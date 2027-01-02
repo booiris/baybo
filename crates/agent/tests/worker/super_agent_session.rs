@@ -10,7 +10,7 @@ use baybo_model::event_log::{EventPosition, EventRef, EventSubject};
 use baybo_model::{ChannelType, Role};
 use baybo_session::DeliveryOrigin;
 use baybo_store::event_log::{Event, EventSubscription, LoggedEvent};
-use baybo_store::work::intake::{InputIntent, SuperAgentInputAccepted, content_digest};
+use baybo_store::work::intake::{SuperAgentInputAccepted, content_digest};
 use baybo_store::work::{NotificationRequested, NotificationSuppressed, SuppressionReason};
 use rusqlite::Connection;
 
@@ -26,7 +26,6 @@ fn test_input(receipt_id: EventId) -> SuperAgentSessionInput {
             owner: OWNER.into(),
             super_agent_session_id: super_agent_session_id(),
             client_event_id: CLIENT.into(),
-            intent: InputIntent::New { access: None },
             material_id: uuid::Uuid::from_u128(1),
             content_digest: content_digest(ECHO),
         },
@@ -215,7 +214,7 @@ async fn accepted_input_precedes_fast_result_without_creating_a_session_turn() {
     let rt = Runtime::open(&dir.path().join("db")).await;
     rt.accept("other", CLIENT).await;
     let input = rt.accept(OWNER, CLIENT).await;
-    let request = rt.db.claim_from(input.id).await;
+    let request = rt.db.claim().await;
     assert_eq!(rt.settle(&request, ready()).await, Decision::Completed);
     let log = rt.replay().await;
     let result = log.last().unwrap();
@@ -415,7 +414,7 @@ async fn write_failure_blocks_later_rows_and_lost_ack_recovers_the_original_ordi
     let (result, pushed) = {
         let rt = Runtime::open(&path).await;
         let input = rt.accept(OWNER, CLIENT).await;
-        let request = rt.db.claim_from(input.id).await;
+        let request = rt.db.claim().await;
         rt.settle(&request, ready()).await;
         let result = rt.replay().await.last().unwrap().reference;
         let conn = Connection::open(&path).unwrap();

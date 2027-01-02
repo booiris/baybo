@@ -23,7 +23,7 @@ pub enum SuperAgentError {
     InvalidSpec,
     #[error("work or source unavailable in this scope")]
     NotFound,
-    #[error("work identity already used for another commitment")]
+    #[error("work identity or version conflicts with the current commitment")]
     Conflict,
     #[error("input does not match the current question or wake condition")]
     InvalidInput,
@@ -37,6 +37,8 @@ pub enum SuperAgentError {
     Contended,
     #[error("input key already used for another request")]
     InputConflict,
+    #[error("receipt already has a different decision")]
+    DecisionConflict,
     #[error("owner intake capacity exhausted")]
     Full,
     #[error("invalid owner request")]

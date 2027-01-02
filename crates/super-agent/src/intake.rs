@@ -3,23 +3,34 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use baybo_model::event_log::EventScope;
-use baybo_model::{ChannelType, EventId, SessionId, WorkId};
-use baybo_store::work::intake::{InputCommit, SuperAgentInputAccepted, content_digest};
-use baybo_store::work::{WorkChange, WorkRow};
+use baybo_model::event_log::{EventPosition, EventRef, EventScope};
+use baybo_model::{AttemptId, ChannelType, EventId, SessionId, WorkId};
+use baybo_store::work::intake::{
+    InputCommit, InputSnapshot, SuperAgentInputAccepted, content_digest,
+};
+use baybo_store::work::{Commit, WorkChange, WorkRow};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    CurrentGrant, Deliverable, Error, Grant, MAX_CONFLICTS, Question, Result, SuperAgentManager,
-    WorkAccess, WorkSpec, WorkState, decision::check_row_grant,
+    CurrentGrant, Deliverable, Error, Grant, Question, Result, SuperAgentManager, WorkAccess,
+    WorkSpec, WorkState, decision::check_row_grant,
 };
 
 mod read;
+mod routing;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
-pub use baybo_store::work::intake::{EffectEvidence, InputIntent, IntakeLimits, MaterialUsage};
-pub use read::{AcceptedInput, MAX_PAGE_SIZE, WorkPage, WorkStatus, WorkView};
+pub use baybo_store::work::intake::{
+    EchoedInput, EffectEvidence, HandledAs, InputDisposition, IntakeLimits, MaterialUsage,
+    SuperAgentInputDecided, WorkAction,
+};
+pub use read::{
+    AcceptedInput, InputState, MAX_PAGE_SIZE, ReceiptProgress, WorkPage, WorkStatus, WorkView,
+};
+pub use routing::Routing;
 
 pub const MAX_TEXT_BYTES: usize = 32 * 1024;
 pub const DEFAULT_LIMITS: IntakeLimits = IntakeLimits {
@@ -158,169 +169,47 @@ impl Intake {
         Ok(grant)
     }
 
-    async fn plan(
-        &self,
-        id: WorkId,
-        input: &SuperAgentInputAccepted,
-        now: DateTime<Utc>,
-    ) -> Result<(WorkRow, WorkChange)> {
-        let source = input.receipt_id;
-        if let InputIntent::New { access } = input.intent {
-            let spec = WorkSpec {
-                goal: source,
-                required: Deliverable::Summary,
-                super_agent_session_id: self.super_agent_session_id.clone(),
-                grant: self.new_grant(id, access, now)?,
-                notify: true,
-                attempt_limit: self.config.attempt_limit.get(),
-                calls_per_attempt: self.config.calls_per_attempt,
-                retry_limit: self.config.retry_limit,
-            };
-            return Ok((
-                self.config.manager.new_row(id, spec, now)?,
-                WorkChange::Create(source),
-            ));
-        }
-        let mut row = self.owned(id).await?;
-        self.authorize(&row)?;
-        let answer = if let InputIntent::Answer {
-            question_id,
-            evidence,
-            ..
-        } = input.intent
-        {
-            let verify = matches!(
-                row.state,
-                WorkState::WaitingUser {
-                    question: Question::VerifyEffects,
-                    ..
-                }
-            );
-            if verify != evidence.is_some() {
-                return Err(Error::InvalidInput);
-            }
-            // Bind the ceiling to this Work, including retries and later input
-            // batches that no longer carry the verification material.
-            if evidence == Some(EffectEvidence::ConfirmedApplied)
-                && row.spec.grant.agent.access == WorkAccess::Inherit
-            {
-                row.spec.grant.agent.access = WorkAccess::ReadOnly;
-            }
-            Some(question_id)
-        } else {
-            None
-        };
-        let change = SuperAgentManager::add_source(&mut row, source, answer, None, now)?;
-        // A full batch must still admit the answer needed to resume verification.
-        if answer.is_none()
-            && row.input_seq - row.consumed_seq > u64::from(self.config.limits.pending_per_work)
-        {
-            return Err(Error::Full);
-        }
-        Ok((row, change))
-    }
-
-    async fn replay(
-        &self,
-        saved: SuperAgentInputAccepted,
-        intent: InputIntent,
-        digest: &str,
-    ) -> Result<Receipt> {
-        self.check_recipient(&saved)?;
-        if saved.intent != intent || saved.content_digest != digest {
-            return Err(Error::InputConflict);
-        }
-        let (receipt, _) = self.assigned_work(&saved).await?;
-        Ok(receipt)
-    }
-
     /// The authenticated boundary applies inbound leak rules before passing text here.
-    /// Supply a nonblocking scheduler hint. The Worker owns a reader built from this
-    /// intake, so retaining its control handle here would create an Arc cycle.
     pub async fn accept(
         &self,
         client_event_id: impl Into<ClientEventId>,
-        intent: InputIntent,
         text: String,
-        wake: impl FnOnce(),
     ) -> Result<Receipt> {
         let ClientEventId { uuid, original } = client_event_id.into();
         if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES || uuid.is_nil() {
             return Err(Error::InvalidRequest);
         }
-        let store = &self.config.manager.store;
-        let scope = self.scope();
-        let digest = content_digest(&text);
-        if let Some(saved) = store.accepted(scope, uuid).await? {
-            return self.replay(saved, intent, &digest).await;
-        }
-        let work_id = match intent.target() {
-            Some(target) => target,
-            None => WorkId::new(),
-        };
         let input = SuperAgentInputAccepted {
             receipt_id: EventId::new(),
             client_event_id: original,
             owner: self.owner().to_owned(),
             super_agent_session_id: self.super_agent_session_id.clone(),
-            intent,
             material_id: Uuid::new_v4(),
-            content_digest: digest,
+            content_digest: content_digest(&text),
         };
-        let replay = |saved| self.replay(saved, intent, &input.content_digest);
-        let mut pending = Some(text);
-        for _ in 0..MAX_CONFLICTS {
-            let (row, change) = match self.plan(work_id, &input, Utc::now()).await {
-                Ok(plan) => plan,
-                Err(err) => {
-                    // A concurrent answer may already have closed this very question.
-                    return match store.accepted(scope, uuid).await? {
-                        Some(saved) => replay(saved).await,
-                        None => Err(err),
-                    };
-                }
-            };
-            if let Some(text) = pending.take() {
-                let creates = u32::from(matches!(change, WorkChange::Create(_)));
-                match store
-                    .stage_input(scope, &input, text, creates, self.config.limits)
-                    .await?
-                {
-                    InputCommit::Saved => {}
-                    InputCommit::Existing(saved) => return replay(saved).await,
-                    InputCommit::Full => return Err(Error::Full),
-                    InputCommit::Stale => return Err(Error::Contended),
-                }
+        match self
+            .config
+            .manager
+            .store
+            .accept(self.scope(), &input, text, self.config.limits)
+            .await?
+        {
+            InputCommit::Saved => {
+                self.config.manager.session_wake().notify_one();
+                Ok(Receipt {
+                    receipt_id: input.receipt_id,
+                    work_ids: Vec::new(),
+                })
             }
-            if let Err(err) = self.authorize(&row) {
-                return match store.accepted(scope, uuid).await? {
-                    Some(saved) => replay(saved).await,
-                    None => Err(err),
-                };
-            }
-            match store
-                .accept(
-                    scope,
-                    &input,
-                    vec![(row, change)],
-                    self.config.limits,
-                    Utc::now(),
-                )
-                .await?
-            {
-                InputCommit::Saved => {
-                    self.config.manager.session_wake().notify_one();
-                    wake();
-                    return Ok(Receipt {
-                        receipt_id: input.receipt_id,
-                        work_ids: vec![work_id],
-                    });
+            InputCommit::Existing(saved) => {
+                self.check_recipient(&saved)?;
+                if saved.content_digest != input.content_digest {
+                    return Err(Error::InputConflict);
                 }
-                InputCommit::Existing(saved) => return replay(saved).await,
-                InputCommit::Full => return Err(Error::Full),
-                InputCommit::Stale => continue,
+                let snapshot = self.snapshot(&saved).await?;
+                Ok(Receipt::from_snapshot(saved.receipt_id, &snapshot))
             }
+            InputCommit::Full => Err(Error::Full),
         }
-        Err(Error::Contended)
     }
 }

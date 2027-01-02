@@ -2,11 +2,14 @@
 
 pub mod intake;
 
-use intake::{InputCommit, IntakeLimits, MaterialUsage, SuperAgentInputAccepted};
+use intake::{
+    EchoedInput, InputCommit, InputSnapshot, IntakeLimits, MaterialUsage, SuperAgentInputAccepted,
+    SuperAgentInputDecided,
+};
 use std::num::NonZeroU32;
 
 use async_trait::async_trait;
-use baybo_model::event_log::{EventScope, EventSubject};
+use baybo_model::event_log::{EventPosition, EventScope, EventSubject};
 use baybo_model::{AttemptId, EventId, IssueRunId, SessionId, TurnId, WorkId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -183,7 +186,7 @@ pub enum Deliverable {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkSpec {
-    /// Scoped intake event containing the restricted goal reference.
+    /// Scoped event identifying the goal.
     pub goal: EventId,
     pub required: Deliverable,
     pub grant: Grant,
@@ -261,7 +264,7 @@ pub struct WorkRow {
     pub retries: u8,
     /// Last effectful Turn observed at load. End must compare it along with the version.
     pub effect_turn: Option<TurnId>,
-    /// From the matching WorkExecutionDenied fact. Older permission failures lack one.
+    /// Required for permission failures, from the matching WorkExecutionDenied fact.
     pub denial: Option<ExecutionDenial>,
     pub state: WorkState,
 }
@@ -318,24 +321,26 @@ pub trait WorkStore: Send + Sync {
         after: Option<WorkId>,
         limit: u32,
     ) -> Result<Vec<WorkRow>, StorageError>;
-    async fn accepted(
+    /// One snapshot of the echo, decision and assignments in publication order.
+    async fn input_snapshot(
         &self,
         scope: &EventScope,
-        key: uuid::Uuid,
-    ) -> Result<Option<SuperAgentInputAccepted>, StorageError>;
-    /// In assignment log order. A durable receipt can precede all assignments.
-    async fn assigned_work(
+        input: &SuperAgentInputAccepted,
+    ) -> Result<InputSnapshot, StorageError>;
+    async fn pending_inputs(
         &self,
         scope: &EventScope,
-        source: EventId,
-    ) -> Result<Vec<WorkRow>, StorageError>;
+        owner: &str,
+        session: &SessionId,
+        after: EventPosition,
+        limit: u32,
+    ) -> Result<Vec<EchoedInput>, StorageError>;
     async fn material_usage(&self, scope: &EventScope) -> Result<MaterialUsage, StorageError>;
-    async fn stage_input(
+    async fn accept(
         &self,
         scope: &EventScope,
         input: &SuperAgentInputAccepted,
         text: String,
-        planned_creates: u32,
         limits: IntakeLimits,
     ) -> Result<InputCommit, StorageError>;
     async fn read_input(
@@ -343,14 +348,15 @@ pub trait WorkStore: Send + Sync {
         scope: &EventScope,
         input: &SuperAgentInputAccepted,
     ) -> Result<Option<String>, StorageError>;
-    async fn accept(
+    async fn decide_input(
         &self,
         scope: &EventScope,
         input: &SuperAgentInputAccepted,
+        decision: &SuperAgentInputDecided,
         assignments: Vec<(WorkRow, WorkChange)>,
-        limits: IntakeLimits,
+        open_limit: u32,
         now: DateTime<Utc>,
-    ) -> Result<InputCommit, StorageError>;
+    ) -> Result<Commit, StorageError>;
     async fn begin_effect(
         &self,
         scope: &EventScope,

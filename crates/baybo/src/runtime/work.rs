@@ -127,6 +127,9 @@ impl OwnerWork {
     }
 }
 
+#[cfg(test)]
+mod dispatch_tests;
+
 pub(crate) struct BoundOwnerWork {
     pub inbox: SuperAgentSessionInbox,
     scheduler: BoundScheduler,
@@ -194,7 +197,6 @@ impl BoundOwnerWork {
                 channel,
             )
             .await?;
-        let wake = scheduler.control();
         let stop = scheduler.control();
         let dispatch = scheduler.control();
         let api = SuperAgentApi {
@@ -213,7 +215,6 @@ impl BoundOwnerWork {
                         .collect(),
                 }
             }),
-            wake: Arc::new(move || wake.wake()),
             stop: Arc::new(move |owner, id, budget| {
                 let control = stop.clone();
                 Box::pin(async move { control.stop(owner, id, budget).await })
@@ -227,6 +228,8 @@ impl BoundOwnerWork {
     }
 
     pub fn start(self) -> (SuperAgentApi, RunningScheduler) {
+        #[cfg(test)]
+        dispatch_tests::seed(&self);
         tracing::info!(scope = %self.api.intake.scope().0, active_limit = OWNER_WORK_SLOTS, "starting owner Work scheduler");
         (self.api, self.scheduler.start(Some(self.inbox)))
     }

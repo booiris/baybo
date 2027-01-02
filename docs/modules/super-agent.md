@@ -10,14 +10,14 @@ and public failures. Each Work has a separate Worker session for execution.
 The [implementation plan](../todo/work.md#implementation-plan) covers
 intake, Work, native execution and ordered delivery.
 [Cron](cron.md#durable-handoff-to-super-agent) can commit a targeted alarm
-to the log. The resident Gateway starts [owner intake](#explicit-owner-intake),
+to the log. The resident Gateway starts [owner intake](#owner-intake),
 the [scheduler](#gateway-scheduling) and the [session inbox](#superagentsession-inbox)
 together under its workspace lock. Project issues
 retain their own lifecycle and [Task](task.md) remains a session checklist.
 
 The [native Worker](agent.md#native-worker) runs the ordinary Agent loop.
 Its [permission contract](../todo/super-agent.md#worker-permissions) combines
-the authority at acceptance, extra Work restrictions and live authorization.
+the authority at Work creation, extra Work restrictions and live authorization.
 
 ## Caller contract
 
@@ -26,20 +26,14 @@ as one `EventScope`, and a nonzero concurrency limit shared by callers in that
 scope. Keep the store inside Super Agent. Use trusted time and current policy
 from the runtime. A model cannot set them or classify its own retry safety.
 
-- **Routing** calls `create` with a stable Work ID and a `WorkSpec`. The goal
-  references a committed event in the same scope. The spec fixes the required
-  summary or private draft, permission ceiling, attempt and retry limits,
-  `super_agent_session_id` and completion notification choice. Reusing the same ID and
-  spec returns success. A different spec conflicts. Receipt deduplication
-  before a Work ID exists belongs to intake.
-- **Targeted input** uses `assign` or `answer`. Both return the Work-local
-  assignment number. The source must exist in scope. Routing must authorize
-  it for this target. Shared sources can feed several items, once each.
-  A targeted owner input is restricted to the specified Work. Explicit
-  intake uses the same transition rules in its own transaction.
-  A repeat returns the original number
-  without waking the item. An answer supplies data only. It cannot approve
-  a tool or modify the grant.
+- **Owner messages** go through [intake](#owner-intake). Only a decision
+  for the echoed receipt can attach that message to Work.
+- **Other scoped sources** can use `create` with a stable Work ID and a
+  `WorkSpec` fixing goal, required deliverable, grant, limits, destination
+  and notification choice. Repeating the same spec succeeds. `assign` and
+  `answer` return the Work-local sequence number, including on replay.
+  Authorize the source for this target first. These methods reject owner
+  receipt events. An answer supplies data and cannot approve a tool.
 - **Scheduling** reads `candidates(now, after)` in pages of up to 128 IDs.
   Pass the last ID as the exclusive next key and restart scans periodically.
   Candidates include due queued items and outstanding claims. Check
@@ -57,36 +51,64 @@ from the runtime. A model cannot set them or classify its own retry safety.
   changing state or returning a cancellation target. An expired or revoked
   grant still permits its owner to stop the Work.
 
-## Explicit owner intake
+## Owner intake
 
-One receipt names one durable input. The [acceptance event](../../crates/store/src/work/intake.rs)
-has producer `intake`, kind `SuperAgentInputAccepted`, version 1, key
-`accept:{client_event_id}` and subject `receipt`. The key uses the lowercase,
-hyphenated UUID. The payload keeps the first accepted spelling for exact
-Chat lookups. The event ID is `receipt_id`. It has no cause. A targeted
-intent names the requested Work and, for an answer, its current question.
-Only `WorkInputAssigned` facts establish actual associations.
-Each has the receipt as both cause and
-`source_event_id`, a Work subject, a Work-local sequence number and the
-key `input:{work_id}:{receipt_id}`.
+The [owner API](gateway.md#super-agent-owner-api) authenticates the owner
+and sanitizes the message. `Intake::accept(client_event_id, text)` validates
+the nonzero UUID and nonblank text, reserves [material quota](storage.md#owner-inputs-and-blob-quota)
+and commits one [acceptance](../../crates/store/src/work/intake.rs).
+The v1 event `SuperAgentInputAccepted` has producer `intake`, subject
+`receipt` and key `accept:{canonical_uuid}` in the owner's scope.
+Its ID is the receipt ID. The payload records that ID, the first UUID
+spelling, owner, main session ID, material UUID and sanitized content
+digest. The body and Blob capability stay out of the log.
 
-[Explicit requests](gateway.md#super-agent-owner-api) currently choose one
-Work. `new` allocates its ID before the first policy lookup. `follow_up`
-and `answer` use the authenticated target's ID. Intake stages sanitized
-material and rechecks the frozen ceiling with `check_current` and that
-same ID immediately before submitting the [SQLite write](storage.md#owner-inputs-and-blob-quota).
-The transaction commits the acceptance followed by its assignment facts,
-including any Work creation or wake. A stale version rolls back the whole
-write and retries with the staged material. No model, Worker or Session
-Actor participates. Only a winning commit sends a scheduler hint.
+The same UUID and digest return the original receipt with current links.
+A different digest conflicts. Only a new commit signals the session inbox.
+Acceptance and echo require no execution grant, Worker slot, model or Turn.
 
-A retry compares the sanitized content digest and the entire typed intent,
-including restrictions, target, question and evidence, against the first
-committed event. It returns the same receipt even if the question closed
-or execution authorization expired. `Intake::receipt` and replay resolve
-all assignments in log order. The arrays can be empty during routing and
-can grow as more Work is assigned. Automatic routing, clarification and
-task decomposition are deferred to step 09.
+### Recovering and deciding an input
+
+The [routing operations](../../crates/super-agent/src/intake/routing.rs)
+are internal to the service. 09B will drive them after the user row commits.
+
+1. `routing(receipt_id)` distinguishes `AwaitingEcho`, `Ready(EchoedInput)`
+   and `Decided`. A ready input binds the **acceptance** event ID and log
+   position to the ordinal of the owner's user row. Validate the owner
+   session, message role, source, first UUID spelling and source event ID.
+2. `pending_inputs(after, limit)` returns 1–100 entries per full page in
+   acceptance order. Start at `EventPosition::default()`, page by the last
+   `source.position` and start each new pass at zero. A late echo can
+   precede the previous page. No durable routing cursor advances on reads.
+   Notifications and decided receipts are excluded. The session inbox
+   checkpoint measures delivery alone.
+3. `read_pending(echo)` verifies the reference and reloads scoped material
+   while the receipt is ready. A Worker needs a committed assignment to
+   read any input. Neither reading nor replay performs a decision.
+4. `handle_input(echo, HandledAs::Reply | HandledAs::Clarification)` records
+   a zero-Work outcome. 09B owns reply generation, durable linkage to a
+   reply and idempotent delivery. No HTTP operation can write a decision.
+5. `assign_input(echo, actions)` commits a nonempty ordered batch with
+   distinct Work IDs. Use stable IDs for `Create`. `Supplement` and `Answer`
+   require the observed Work version. An answer must match the current
+   question ID. Check ownership, workspace, live grants, limits and the
+   action against current state. Only the trusted `confirm_effect` operation
+   accepts conclusive evidence for `VerifyEffects`. Message text and model
+   proposals never count as confirmation.
+
+One transaction checks the original receipt and ordinal, applies conditional
+Work changes, publishes ordered assignments and records the v1
+`SuperAgentInputDecided` fact with cause `receipt_id` and key
+`decide:{receipt_id}`. Reuse the same ordered actions on retry. An identical
+decision returns its receipt even if the Work has advanced. A different
+decision returns `DecisionConflict`. A stale version or failed write leaves
+the whole batch uncommitted. Reload the decision and current Work before
+replanning. Signal the scheduler after a successful assignment.
+
+`Intake::receipt` checks the decision and assignments against a single
+snapshot. The API exposes `pending` until a decision commits, `handled` for
+zero Work and `assigned` for ordered Work links. A mismatch fails the read.
+Execution, delivery and live authorization have separate progress.
 
 ### Runtime wiring for step 06
 
@@ -96,14 +118,14 @@ the persistent node and owner scope. `Intake::from_config` receives the same
 manager, owner, absolute workspace and live grant resolver as the Worker.
 Only this scope determines `super_agent_session_id`. Worker sessions stay private.
 
-An explicit Work has eight attempts, including follow-ups and answers.
+A Work created from owner input has eight attempts, including follow-ups and answers.
 At most two automatic retries are allowed for confirmed safe failures.
 The call ceiling per attempt is the ordinary Agent's `max_iterations` at
-acceptance. Cost, policy and execution checks still apply to each call.
+Work creation. Cost, policy and execution checks still apply to each call.
 
-Use the shared `CurrentGrant` callback for both admission and execution.
-Temporary policy unavailability returns 503. Revocation, expiration or
-attempted expansion returns 403. Accepted Work keeps its original grant
+Use the shared `CurrentGrant` callback for both assignment and execution.
+A policy outage can delay assignment. Revocation, expiration and attempted
+expansion fail closed. Existing Work keeps its original grant
 and expiry. `DEFAULT_LIMITS` allows 256 open items and 256 pending inputs
 per item. A follow-up must also fit the remaining attempts, with up to
 64 inputs per attempt. The running attempt has a frozen input range and
@@ -115,15 +137,13 @@ the scheduler. `WorkScheduler::bind` creates the private Worker and returns a
 control handle before any claim. `BoundScheduler::subscribe_session` checks
 the owner and scope, subscribes to the event log and validates the session
 through SessionManager. The Gateway registers [reply pushes](gateway.md#read-only-superagentsession)
-before starting the inbox and dispatcher. Only then does it install
+before starting the inbox and Worker scheduler. Only then does it install
 `SuperAgentApi` in `GatewayDeps.super_agent`. A binding failure keeps these
 endpoints unavailable and leaves unrelated Gateway services running.
 
-`Intake::accept` borrows the API's one-shot wake callback. A newly committed
-receipt wakes the dispatcher through `WorkControl::wake`. The manager also
-signals the session consumer independently. Replays reuse the original
-receipt. The API delegates cancellation to the same Worker's bounded
-`WorkControl::stop`. No callback is retained by the intake reader.
+The API delegates cancellation to the same Worker's bounded
+`WorkControl::stop`. The scheduler scans committed Work independently
+of the session inbox and can recover a lost wake.
 
 The [material reader](../../crates/agent/src/runtime/worker.rs) resolves a
 `Material::Input` only for the Work's goal or the running attempt's frozen
@@ -169,7 +189,7 @@ receipt, Work, claim, Turn and notification through cold settlement. Run
 The same suite reopens the database and delivers a committed owner input
 through the inbox after execution permission expires.
 
-## Authority at acceptance
+## Authority at Work creation
 
 Every Work requires `Grant.agent` of type `AgentGrant`. Record the
 authenticated owner, native profile, source channel, absolute workspace root
@@ -179,7 +199,7 @@ lookup must resolve that same principal and policy reference and invalidate
 the revision when ordinary authority changes, including approval waivers,
 available adapters and resource ownership. A missing or mismatched binding
 fails closed. A wider live ceiling leaves the frozen restrictions in force.
-Changing the accepted authority requires fresh owner authorization.
+Changing the frozen authority requires fresh owner authorization.
 
 An omitted `AgentGrant.access` means `Inherit`. Choose `ReadOnly` for workspace
 reads, `MaterialsOnly` for designated notes or a single granted run summary,
@@ -205,7 +225,7 @@ public operations. Internally the scheduler follows these steps.
    callback must return text for the exact Work and event or granted run.
    A missing object aborts inference. With no reader, `deliver` fails before
    reserving a Turn. The file-backed tests use a controlled reader.
-   Explicit intake supplies owner materials. Project routing must resolve the exact
+   Owner intake supplies owner materials. Project routing must resolve the exact
    authorized run before returning a summary.
 2. The scheduler passes the original claim to `deliver`. Its `turn_spec()` freezes
    every field, including ordered input references. A forged request cannot
@@ -293,7 +313,7 @@ and search bindings and [tool policy](tools.md#unified-abstraction-across-execut
 determine a nonzero revision. Each lookup reads live handles in memory.
 Only a successful reload commit
 changes the live binding digest. A pending restart edit cannot change it.
-The acceptance ceiling permits a private draft, inherits ordinary permissions
+The initial Work ceiling permits a private draft, inherits ordinary permissions
 and grants no Project run. A 24-hour grant bounds the current execution.
 Live checks never extend a frozen expiry. Waiting items keep their question
 or event target. A future Watch must persist its commitment and deadline
@@ -379,7 +399,7 @@ warning. The scheduler drains pending writes within its shutdown deadline.
   the same trusted owner, manager and grant resolver. With no material
   reader the scheduler can settle, stop and read authorized results. Claims
   and redelivery require a reader and a ready policy. Call `wake()` after
-  commit. Use `control.snapshot(owner, id).await` for safe status and
+  assigning Work. Use `control.snapshot(owner, id).await` for safe status and
   `control.stop(owner, id, budget).await` for a bounded stop and a fresh
   `WorkSnapshot`. Both verify the original owner even after revocation.
   Stopping is still pending. If the read times out, query again.
@@ -445,8 +465,8 @@ survives the last attempt. At zero remaining, `answer` returns
 requeuing. If execution authority also ended, `denial.verify_effects`
 preserves the attempt to investigate. No automatic retry is permitted.
 
-With attempts left, only a fresh `answer` for the question can wake this
-item. The first resumed request carries `verification: Some(Verification {
+With attempts left, owner input must go through `Intake::confirm_effect`
+for the current verification question. The first resumed request carries `verification: Some(Verification {
 question_id, answer })` even if the answer is beyond `through_seq`. The Worker
 freezes this reference in the Turn and authorizes `Material::Verification`
 before reading the goal or batch. The trusted reader returns `None` for
@@ -547,10 +567,9 @@ drain before the Gateway stops Actors.
   live policy is unavailable.
 - **Client (08)** uses the [read-only SuperAgentSession sync contract](../sync-protocol.md#read-only-superagentsession).
   Keep Work status and receipt state in their own queries.
-- **Routing (09)** will reuse the main session's ordinary AgentLoop after
-  the Actor has appended the input. Track decisions independently by receipt ID.
-  A user row confirms the append only. A restart between append and decision
-  must resume routing without appending again. Work notices never start a route.
+- **Routing (09B)** will run the main session's ordinary AgentLoop using
+  [ready inputs](#recovering-and-deciding-an-input). A crash between append
+  and decision leaves that receipt ready. Work notices never start a route.
 
 The subscription uses the manager's scope, consumer `super-agent-session`
 and version 1. It walks `pending(limit)` in log order. Unrelated producers
@@ -594,7 +613,10 @@ cover replay and failure at the Actor boundary. The
 [two-slot test](../../crates/agent/tests/worker/scheduler.rs) connects real
 intake, execution, cancellation and session delivery. Run
 `cargo nextest run -p baybo --test owner_work` for the
-[CLI test](../../crates/baybo/tests/owner_work.rs). It boots the Gateway
-three times on one temporary database with a local model. It interrupts
-settlement after Turn completion and acknowledgement after append,
-then checks that receipt, response ordinal and model call count stay stable.
+[CLI test](../../crates/baybo/tests/owner_work.rs). Four Gateway boots on one
+temporary database cover a failed commit, delayed echo, lost acknowledgement
+and restart after delivery with the model offline. Run
+`cargo nextest run -p baybo --bin baybo -E 'test(dispatch_tests::)'` for
+[execution recovery](../../crates/baybo/src/runtime/work/dispatch_tests.rs).
+Only that isolated test process supplies fixed domain decisions. It checks
+settlement, response ordinals, local model call counts and MCP recovery.

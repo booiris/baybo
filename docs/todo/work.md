@@ -7,7 +7,10 @@ on the [shared log](event-log.md). Step 04 has delivered the
 on demand through the ordinary Agent loop with
 [per-item restrictions](super-agent.md#worker-permissions).
 Step 06 starts [scheduling and recovery](../modules/super-agent.md#gateway-scheduling)
-automatically in the resident Gateway.
+automatically in the resident Gateway. Step 07 supplies owner queries and the
+session inbox. [09A](../modules/super-agent.md#owner-intake) accepts natural
+language messages and recovers pending decisions. 09B adds the Dispatcher
+independently of the Web interface.
 
 This plan covers work that spans turns, the first Super Agent execution contract
 and the order of delivery for one workspace, one long-running Gateway and SQLite.
@@ -70,7 +73,7 @@ watch leaves the project run alone.
 
 | Concept | Question | Who decides | Lifetime and evidence |
 | --- | --- | --- | --- |
-| Work | What result do we owe the user and who acts next? | Owning domain | From acceptance until completion, failure or cancellation, across wake-ups and restarts |
+| Work | What result do we owe the user and who acts next? | Owning domain | From Work creation until completion, failure or cancellation, across wake-ups and restarts |
 | [Task](../modules/task.md) | What steps are in this session’s plan? | Model via `Task*` tools | `session_tasks` persists across turns. Checking off or removing a step leaves Work unchanged. |
 | [Background Job](../background-notifications.md) | Which command or subagent is still running? | Job manager and Supervisor | In-flight registration is local to the process. The session can persist result collection and delivery state. |
 | [Turn](../modules/turn.md) | What happened during this session execution? | `TurnLifecycle` | Execution, cancellation and terminal state for one input. A Turn may make many model or tool calls or run without inference. |
@@ -145,6 +148,7 @@ The names below describe constraints. Implementation will settle the Rust types 
 | Event routing | Super Agent’s `work_subscriptions` | Find active work by scope and `thread_key`. Allow one active subscription per topic and item. Record start position, expiry conditions and version. |
 | Ordered input | `WorkInputAssigned` events and assignment and consumption positions on the item | Deduplicate by scope, `work_id` and source `event_id`. Read ranges in assignment order within each item and preserve source references. |
 | Execution history | `AttemptClaimed`, `AttemptEnded` and [Turn](../modules/turn.md) | Join by `attempt_id`. Turn holds execution and report, Trace holds the steps. Avoid scanning all work for history. |
+| Routing decision | `SuperAgentInputDecided`, `WorkInputAssigned` | One disposition per receipt and user ordinal. A reply or clarification closes the receipt without Work. Preserve the order of assigned items. |
 | Session progress | `SuperAgentInputAccepted`, `NotificationRequested`, independent cursor and SuperAgentSession messages | Use the acceptance or notification event ID as `source_event_id`. Uniqueness within a session proves that the append succeeded. |
 
 The platform supplies the shared log and consumer progress. Start with one
@@ -170,7 +174,7 @@ does not require a shared `WorkStore` for all modules.
 
 | Caller | Operations | Result and boundary |
 | --- | --- | --- |
-| Authenticated Gateway | Accept, look up by receipt or ID, add input, answer and stop | Return a receipt or filtered summary. Derive the owner from authentication. Reject caller-supplied identity. |
+| Authenticated Gateway | Accept a message, look up by receipt or ID and stop a specific item | Return a receipt or filtered summary. Derive the owner from authentication. Reject caller-supplied identity. |
 | Dispatcher | Submit routing proposal | Super Agent rechecks scope, versions and actions and returns the committed decision. |
 | Event consumer | Process input, verify subscriptions and check deadlines | Super Agent deduplicates and advances state. External message content grants no authority. |
 | Scheduler | Claim due work, reconcile and settle | Receive a bounded request with input range, permission limits, execution IDs and budget. |
@@ -184,19 +188,19 @@ or cross-module call. `baybo-super-agent` decides allowed transitions. `baybo-st
 defines persistence operations. `baybo-storage` commits conditional writes and
 events on the same SQLite connection. Send wake-ups only after commit.
 
-1. **Accept.** Deduplicate by instance, owner and `client_event_id`. Check content
-   and target. Restricted material needs a [recoverable reference](super-agent.md#write-order).
-   Record `SuperAgentInputAccepted` before returning its event ID as the receipt.
-   Reuse the receipt for an identical request and reject conflicting content.
-   Assign explicit requests in the same transaction. Stops and queries bypass
-   the model. A pending receipt has an empty `work_ids` array.
-2. **Route and assign.** The Actor appends each accepted input once. For
-   ambiguous text, start routing after this append and check for committed
-   decisions by `(event_id, action_index)` on restart.
-   For new decisions, check targets, permissions and versions. Increment each
-   item’s assignment sequence and append `WorkInputAssigned`. One input can go
-   to multiple items. Repeated source events cannot assign it twice. Route known
-   targets directly. Only ambiguous owner input goes to `SuperAgentRoute`.
+1. **Accept and echo.** Validate the UUID and text, sanitize and deduplicate
+   by owner scope and UUID. Store [restricted material](super-agent.md#write-order).
+   Commit `SuperAgentInputAccepted` before returning its event ID as the
+   receipt. Reuse the receipt for identical content. Signal the session inbox,
+   which appends a single user row. No Work, execution grant or Turn is needed.
+2. **Decide and assign.** [Scan ready receipts](../modules/super-agent.md#recovering-and-deciding-an-input)
+   by acceptance position independently of the inbox cursor. Require a verified
+   user ordinal and check for a committed decision before inference. 09B will
+   use `SuperAgentRoute` to resolve references or request clarification. Check
+   target ownership, permissions, versions, questions and limits. Commit
+   `SuperAgentInputDecided` together with any changes and `WorkInputAssigned`
+   facts. Assign stable IDs and preserve action order. Wake the scheduler only
+   for assigned Work. Track replies and their delivery independently.
 3. **Claim.** The candidate query determines order only. Check scope, `work_id`,
    version, `Queued`, due time and absence of an active attempt in a conditional
    update. The winner fixes the Worker session ID, `attempt_id`, preallocated
@@ -291,6 +295,8 @@ proceed. `baybo prompt` leaves the scheduler off.
 | Interruption or race | Reconciliation | Prevent |
 | --- | --- | --- |
 | Accepted request, lost response | Recover receipt by key and resume pending input | A duplicate item |
+| Echo committed, no decision | Scan by acceptance and verified user ordinal independently of inbox acknowledgement | Appending again or skipping a late echo |
+| Decision committed, response lost | Load the disposition and any Work links, then resume outstanding delivery | Reapplying actions or inferring completion from empty arrays |
 | Claimed attempt, missing Turn | Confirm execution never started or has exited, recheck authorization and resend the same attempt | A second concurrent Turn |
 | Running Turn or missed broadcast | Check the exact Turn and execution liveness, then wait or request cancellation | Taking over on timeout |
 | Turn recovered as `SystemCrash` | Evaluate cause, input, permissions and external effects before retrying | Repeating an operation with uncertain effects |
@@ -336,10 +342,9 @@ transcripts, summary cursors and bindings on every path.
 
 ## Implementation plan
 
-These 12 steps are proposed PR boundaries for independent review and rollback.
-Arrows show dependencies. Each PR includes tests and module documentation.
-Verify the complete flow with explicit commands before enabling natural
-language dispatch and proactive wake-ups.
+Arrows show dependencies. Each change includes tests and module documentation.
+Prioritize owner messages and decisions. Use an isolated Gateway and SQLite
+for server integration before connecting the Web interface.
 
 ```mermaid
 flowchart TB
@@ -350,9 +355,13 @@ flowchart TB
     A --> R["06 Scheduling and recovery"]
     R --> H["07 Intake and SuperAgentSession"]
     P --> S["10 Watch a project run"]
-    H --> S
-    H --> U["08 Explicit web actions"]
-    U --> D["09 Natural language dispatch"]
+    H --> I["09A Message receipts and pending decisions"]
+    I --> D["09B Natural language Dispatcher"]
+    D --> L["09C History and continuation"]
+    H --> V["08B Read-only Work panel"]
+    V --> U["08A Main session and composer"]
+    I --> U
+    D --> S
     W --> C["11 Targeted Cron triggers"]
     S --> B["12 Deadlines and recurring briefs"]
     U --> B
@@ -436,42 +445,41 @@ flowchart TB
   startup repair, missed broadcasts, B progressing while A never returns and
   pending work surviving shutdown. Verify zero model calls while idle.
 
-**07 Owner intake, queries and SuperAgentSession delivery** depends on 06.
+**07 Owner queries and SuperAgentSession delivery** supplies restricted
+materials, owner status, precise cancellation and the independent inbox.
+The Actor appends owner inputs and authorized Work notifications idempotently.
 
-- Provide [receipt and work operations](super-agent.md#initial-api-contract)
-  in `super-agent / gateway / session / agent`. Start with explicit creation,
-  optional restrictions, follow-up, answer and precise stop. Add restricted input storage,
-  an independent inbox cursor and idempotent Actor writes for accepted inputs
-  and Work notifications. Return from intake without waiting for a Worker or model.
-- Recover the input and processing state by receipt after restart. Test lost
-  responses, duplicates, forged ownership, unauthorized material references,
-  echo ordering, failed writes and a crash after SuperAgentSession append. Update OpenAPI
-  and affected client types.
+**09A Natural language intake** uses the 07 services.
 
-**08 Minimal web interface** depends on 07.
+- Accept only `client_event_id` and `content`. Return a durable receipt without
+  waiting for a model or Worker. Expose `pending`, `handled` and `assigned`
+  progress. Preserve creation, supplementation and answers as domain actions.
+- Exercise a full pool, offline model, races, missed signals and restarts
+  on both sides of the user append. Recover late echoes and reuse committed
+  decisions. Generate the OpenAPI contract and Web client types.
 
-- Build the [web](../webui.md) entry point, SuperAgentSession history, work list, details,
-  referenced follow-up and stop controls. Recover on reconnect via receipts
-  and authoritative queries. Distinguish received, queued, running, waiting
-  and stopping.
-- This is the first user trial. Block A and submit B. B can finish first.
-  Fill the pool and submit C. C receives a receipt and can be cancelled in the
-  queue. Stopping A leaves B alone. Refreshing sends no duplicates.
+**09B Natural language Dispatcher** depends on 09A and can run before 08.
 
-**09 Natural language Dispatcher** depends on 08 and can run alongside proactive follow-up.
+- Add a bounded `SuperAgentRoute` on the main Actor for [structured decisions](super-agent.md#routing-rules-and-model-decisions).
+  Support replies, clarification, one or more new items, additions, answers
+  to current questions and confirmed targeted stops. Keep authorization,
+  approval and external effect verification outside model control.
+- Recover interrupted decisions and delivery. Test ambiguity, stale proposals,
+  duplicate attempts, outages and notifications that cannot trigger routing.
+  09C will extend long history, references and continuation after terminal states.
 
-- Add `SuperAgentRoute` and [structured routing](super-agent.md#routing-rules-and-model-decisions)
-  after the user message is durable. Resume a missing decision even if the
-  message already has an ordinal.
-  Match deterministically first, clarify ambiguity and limit model proposals
-  to allowed actions. Replay committed decisions without dispatching twice.
-- Cover one message creating two items, ambiguous stops, cancellation during
-  routing, model outages and automatic echoes. Preserve explicit actions when
-  natural language routing is disabled.
+**08 Web interface** can proceed alongside the server work.
+
+- 08B supplies the read-only Work panel against the 07 queries. 08A combines
+  08B and 09A with the [Web](../webui.md) composer, receipt reconciliation,
+  main session history and reconnect recovery. Selection only affects browsing.
+- First verify independent messages and echoes through restart. The first user
+  trial also requires 09B. Block A and submit B. B can finish first. Fill the
+  pool and submit C. Verify C receives a receipt. Stopping A leaves B alone.
 
 ### Phase 3 — Proactive follow-up
 
-**10 Watch a specific run** depends on 02 and 07.
+**10 Watch a specific run** follows the owner trial and uses 02 and 09B.
 
 - Add `work_subscriptions`, topic routing and start positions. Read back from
   Project immediately after registration to catch settlement around that time.
@@ -494,39 +502,32 @@ flowchart TB
   slot deduplication, stale revisions, no ordinary Cron session for Super Agent and
   unchanged one-shot delivery and recurring sessions.
 
-**12 Deadlines, recurring briefs and end-to-end acceptance** depends on 08, 10
-and 11. Natural language input also requires 09.
+**12 Deadlines, recurring briefs and end-to-end acceptance** depends on 08, 09B,
+10 and 11.
 
 - Connect schedules and subscriptions under the
   [Super Agent timing policy](super-agent.md#project-events-and-schedules).
   Implement overdue checks, deduplication of failure analysis, coverage windows,
-  muting and permission revocation. Use the API from 07 and UI from 08 to create,
-  confirm and stop watches.
+  muting and permission revocation. Use the main session to create, confirm and stop watches.
 - Use a virtual clock to make failure and deadline coincide. Produce one analysis.
   Cover time zones, missed periods during downtime, unchanged inputs skipping
   inference, revoked permissions and late reports. Reproduce the opening example.
 
 ## Rollout and acceptance
 
-Steps 03 and 04 provide the foundation for native execution. After 02,
-two independent consumers can read live project settlements while a test
-executor exercises claim and settlement. To demonstrate proactive
-triggers first, show live event reads and replay from 01 and 02. For an early
-user trial, combine 03 and 04 and proceed through 05 to 08 independently of
-Project and Cron.
+Validate 09A and 09B through the Gateway independently of Web. Combine
+08A, 08B, 09A and 09B for the first user trial. Project subscriptions and
+Cron consumption follow separately.
 
 | Checkpoint | Observe | Pause or rollback |
 | --- | --- | --- |
 | Log and execution | Coverage start per producer, append failures, consumer position and lag | Pause new consumers. Keep committed events and existing domain reads and writes. |
-| Explicit dispatch | Intake latency, oldest queued item, active attempts, unconfirmed exits and pending deliveries | Pause intake and claims. Keep queries, stops, in-flight settlement and promised deliveries. |
+| Owner messages | Intake latency, oldest pending decision, queued items, active attempts, unconfirmed exits and pending deliveries | Pause claims. Keep intake, queries, stops, in-flight settlement and promised deliveries. |
 | Proactive follow-up | Trigger latency, suppression reasons, duplicate analyses, spend and overdue reminders | Stop creating watches and list active commitments. Transfer existing alarms to a compatible consumer or mark them paused. |
 
-The [Gateway](../modules/bootstrap.md#owner-work) starts explicit owner
+The [Gateway](../modules/bootstrap.md#owner-work) starts owner
 intake, the scheduler and the SuperAgentSession consumer together.
-Proactive triggers remain a separate rollout. Use incremental migrations.
-Test upgrades and restarts with unfinished work.
-Verify reader support before writing new enum variants. Keep a compatible
-reader for outstanding data when older versions cannot parse it. Never fall
+Test restarts with unfinished decisions and Work. Never fall
 back to ordinary Cron inference for Super Agent schedules. Preserve sessions,
 history and pending work on rollback. Log only scoped IDs, state and sanitized
 reasons in logs and metrics.

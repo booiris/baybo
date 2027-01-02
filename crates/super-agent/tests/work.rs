@@ -780,16 +780,12 @@ async fn stop_and_completion_commit_in_exactly_one_order() {
 }
 
 #[tokio::test]
-async fn upgrade_preserves_existing_log_and_reopens_with_active_and_due_work() {
+async fn reopen_preserves_existing_log_and_finds_active_and_due_work() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
-    let old = Fixture::open(&path).await;
-    let goal = old.source("1").await;
-    drop(old);
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch("DROP TABLE work_items")
-        .unwrap();
+    let initial = Fixture::open(&path).await;
+    let goal = initial.source("1").await;
+    drop(initial);
     let db = Fixture::open(&path).await;
     let id = WorkId::new();
     db.manager.create(id, spec(goal), NOW).await.unwrap();

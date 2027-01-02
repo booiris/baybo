@@ -1,5 +1,5 @@
 mod data;
-mod super_agent_session;
+pub(super) mod super_agent_session;
 
 use super_agent_session::{
     check_super_agent_session_append, deny_super_agent_session, super_agent_session_links,

@@ -181,7 +181,7 @@ impl SuperAgentManager {
         })
     }
 
-    async fn routing_source(&self, row: &WorkRow, source: EventId) -> Result<LoggedEvent> {
+    async fn routing_source(&self, source: EventId) -> Result<LoggedEvent> {
         let event = self
             .store
             .source(&self.scope, source)
@@ -190,7 +190,7 @@ impl SuperAgentManager {
         if event
             .decode::<SuperAgentInputAccepted>()
             .map_err(|_| Error::InvalidInput)?
-            .is_some_and(|input| !input.matches_source(&event) || !input.permits_assignment(row))
+            .is_some()
         {
             return Err(Error::InvalidInput);
         }
@@ -202,7 +202,7 @@ impl SuperAgentManager {
         let goal = spec.goal;
         if self.store.load(&self.scope, id).await?.is_none() {
             let row = self.new_row(id, spec.clone(), now)?;
-            self.routing_source(&row, goal).await?;
+            self.routing_source(goal).await?;
             if self
                 .store
                 .commit(row, WorkChange::Create(goal), now)
@@ -242,7 +242,7 @@ impl SuperAgentManager {
     ) -> Result<u64> {
         for _ in 0..MAX_CONFLICTS {
             let mut row = self.row(id).await?;
-            let event = self.routing_source(&row, source).await?;
+            let event = self.routing_source(source).await?;
             if let Some(existing) = self.store.assignment(&self.scope, id, source).await? {
                 return Ok(existing.input_seq);
             }

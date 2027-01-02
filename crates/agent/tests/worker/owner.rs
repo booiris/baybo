@@ -6,8 +6,9 @@ use baybo_model::ChannelType;
 use baybo_model::event_log::EventPosition;
 use baybo_store::work::{NotificationRequested, intake::SuperAgentInputAccepted};
 use baybo_super_agent::intake::{
-    ClientEventId, DEFAULT_LIMITS, EffectEvidence, InputIntent, Intake, IntakeConfig, Receipt,
-    WorkStatus,
+    ClientEventId, DEFAULT_LIMITS, EchoedInput, EffectEvidence, Intake, IntakeConfig, Receipt,
+    Routing, WorkAction, WorkStatus,
+    test_support::{create_work, echo},
 };
 use baybo_tools::{Tool, ToolContext, ToolOutput, test_support::EchoTool};
 use tokio::sync::Notify;
@@ -103,7 +104,7 @@ async fn material_denial_survives_immediate_policy_restoration() {
             Ok(policy.read().clone())
         })
     });
-    let receipt = submit(&intake, "read this once").await;
+    let receipt = db.submit_owner(&intake, "read this once").await;
     let request = db.claim_receipt(&receipt).await;
     let worker = db.worker_with(owner_material_reader(intake));
     deny_once.store(true, Ordering::Release);
@@ -137,7 +138,7 @@ async fn policy_pause_during_material_read_resumes_the_same_attempt() {
             Ok(policy.read().clone())
         })
     });
-    let receipt = submit(&intake, "read this once").await;
+    let receipt = db.submit_owner(&intake, "read this once").await;
     let request = db.claim_receipt(&receipt).await;
     let worker = db.worker_with(owner_material_reader(intake));
     db.stub.push_response(reply(ready()));
@@ -159,16 +160,22 @@ async fn policy_pause_during_material_read_resumes_the_same_attempt() {
     assert_eq!(db.stub.captured_requests().len(), 1);
 }
 
-pub(super) async fn submit(intake: &Intake, text: &str) -> Receipt {
-    intake
-        .accept(
-            uuid::Uuid::new_v4(),
-            InputIntent::New { access: None },
-            text.into(),
-            || {},
-        )
-        .await
-        .unwrap()
+impl Fixture {
+    pub(super) async fn echoed(&self, intake: &Intake, text: &str) -> EchoedInput {
+        let receipt = intake
+            .accept(uuid::Uuid::new_v4(), text.into())
+            .await
+            .unwrap();
+        echo(intake, &self.sessions, receipt.receipt_id).await
+    }
+
+    pub(super) async fn submit_owner(&self, intake: &Intake, text: &str) -> Receipt {
+        let input = self.echoed(intake, text).await;
+        intake
+            .assign_input(input, vec![create_work()])
+            .await
+            .unwrap()
+    }
 }
 
 #[tokio::test]
@@ -176,25 +183,29 @@ async fn inbox_recovers_committed_owner_input_after_restart_and_grant_expiry() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
     let original = "6EAF3498-4138-4E3F-A5AC-E46C19342F4E";
-    let intent = InputIntent::New { access: None };
     let text = "review after restart";
     let receipt = {
         let mut db = Fixture::open(&path).await;
         let key = ClientEventId::try_from(original.to_owned()).unwrap();
-        db.owner_intake()
-            .accept(key, intent, text.into(), || {})
-            .await
-            .unwrap()
+        db.owner_intake().accept(key, text.into()).await.unwrap()
     };
     let mut db = Fixture::open(&path).await;
     let intake = db.owner_intake();
     db.policy.write().expires_at = Utc::now();
-    assert!(!intake.work(receipt.work_ids[0]).await.unwrap().authorized);
+    assert!(receipt.work_ids.is_empty());
+    assert_eq!(
+        intake.routing(receipt.receipt_id).await.unwrap(),
+        Routing::AwaitingEcho
+    );
+    assert!(
+        intake
+            .pending_inputs(EventPosition::default(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let key = uuid::Uuid::parse_str(original).unwrap();
-    let retry = intake
-        .accept(key, intent, text.into(), || panic!("duplicate wake"))
-        .await
-        .unwrap();
+    let retry = intake.accept(key, text.into()).await.unwrap();
     assert_eq!(retry, receipt);
     let id = intake.super_agent_session_id().clone();
     let (_config, supervisor, spawn) =
@@ -216,10 +227,21 @@ async fn inbox_recovers_committed_owner_input_after_restart_and_grant_expiry() {
                 None,
             )),
         },
-        accepted_input_reader(intake),
+        accepted_input_reader(intake.clone()),
     )
     .unwrap();
-    assert_eq!(inbox.process_page(10).await.unwrap(), 2);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TRIGGER lose_ack BEFORE INSERT ON event_checkpoints BEGIN SELECT RAISE(ABORT,'lost ack'); END").unwrap();
+    assert!(inbox.process_page(10).await.is_err());
+    let pending = intake
+        .pending_inputs(EventPosition::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].source.id, receipt.receipt_id);
+    assert_eq!(intake.read_pending(pending[0]).await.unwrap().text, text);
+    conn.execute_batch("DROP TRIGGER lose_ack").unwrap();
+    assert_eq!(inbox.process_page(10).await.unwrap(), 1);
     assert_eq!(inbox.process_page(10).await.unwrap(), 0);
     let history = db
         .sessions
@@ -232,6 +254,25 @@ async fn inbox_recovers_committed_owner_input_after_restart_and_grant_expiry() {
     let row = delivered.next().unwrap();
     assert!(delivered.next().is_none());
     assert_eq!(row.delivery.unwrap().source, receipt.receipt_id);
+    assert_eq!(pending[0].ordinal, row.ordinal);
+    assert_eq!(
+        intake
+            .pending_inputs(EventPosition::default(), 10)
+            .await
+            .unwrap(),
+        pending
+    );
+    let mut cold = Fixture::open(&path).await;
+    let restored = cold.owner_intake();
+    assert_eq!(
+        restored
+            .pending_inputs(EventPosition::default(), 10)
+            .await
+            .unwrap(),
+        pending
+    );
+    assert_eq!(restored.read_pending(pending[0]).await.unwrap().text, text);
+    assert!(cold.turns.list(None).await.unwrap().is_empty());
     assert_eq!(
         history.message_ordinal(original).await.unwrap(),
         Some(row.ordinal)
@@ -253,16 +294,16 @@ async fn two_real_claims_allow_a_queued_stop_and_cold_settlement_without_inferen
         let mut db = Fixture::open(&path).await;
         let intake = db.owner_intake();
         let (worker, pause) = db.pausing_worker(&intake);
-        let a = submit(&intake, "review alpha").await;
+        let a = db.submit_owner(&intake, "review alpha").await;
         let first = db.claim_receipt(&a).await;
         db.tool(pause.name(), json!({}));
         let other_inputs = async {
             tokio::time::timeout(WAIT, pause.entered.notified())
                 .await
                 .unwrap();
-            let b = submit(&intake, "review beta").await;
+            let b = db.submit_owner(&intake, "review beta").await;
             let second = db.claim_receipt(&b).await;
-            let c = submit(&intake, "review gamma").await;
+            let c = db.submit_owner(&intake, "review gamma").await;
             let grant = db.policy.read().clone();
             assert!(
                 db.manager
@@ -273,7 +314,7 @@ async fn two_real_claims_allow_a_queued_stop_and_cold_settlement_without_inferen
             );
             assert_eq!(worker.stop(c.work_ids[0], WAIT).await.unwrap(), None);
             assert_eq!(
-                intake.receipt(c.receipt_id).await.unwrap().1[0].status,
+                intake.receipt(c.receipt_id).await.unwrap().work[0].status,
                 WorkStatus::Cancelled {
                     needs_effect_verification: false
                 }
@@ -293,15 +334,11 @@ async fn two_real_claims_allow_a_queued_stop_and_cold_settlement_without_inferen
                     .is_empty()
             );
 
+            let work_id = a.work_ids[0];
+            let version = db.manager.snapshot(work_id).await.unwrap().version;
+            let input = db.echoed(&intake, "alpha revision").await;
             intake
-                .accept(
-                    uuid::Uuid::new_v4(),
-                    InputIntent::FollowUp {
-                        work_id: a.work_ids[0],
-                    },
-                    "alpha revision".into(),
-                    || {},
-                )
+                .assign_input(input, vec![WorkAction::Supplement { work_id, version }])
                 .await
                 .unwrap();
             assert_eq!(
@@ -420,7 +457,9 @@ async fn stopping_one_turn_keeps_its_slot_until_exit_and_lets_the_other_finish()
     let mut db = Fixture::open(&dir.path().join("db")).await;
     let intake = db.owner_intake();
     let (worker, pause) = db.pausing_worker(&intake);
-    let a = db.claim_receipt(&submit(&intake, "first").await).await;
+    let a = db
+        .claim_receipt(&db.submit_owner(&intake, "first").await)
+        .await;
     let baybo_turn::TurnStart::Started(guard) = db
         .turns
         .begin_turn(a.attempt.turn_id, a.turn_spec(), &Default::default())
@@ -429,7 +468,9 @@ async fn stopping_one_turn_keeps_its_slot_until_exit_and_lets_the_other_finish()
     else {
         panic!("expected a live first turn")
     };
-    let b = db.claim_receipt(&submit(&intake, "second").await).await;
+    let b = db
+        .claim_receipt(&db.submit_owner(&intake, "second").await)
+        .await;
     db.tool(pause.name(), json!({}));
     let stop_only_a = async {
         tokio::time::timeout(WAIT, pause.entered.notified())
@@ -444,7 +485,7 @@ async fn stopping_one_turn_keeps_its_slot_until_exit_and_lets_the_other_finish()
             WorkStatus::Stopping
         );
         assert_eq!(db.manager.running_request(b.work_id).await.unwrap(), b);
-        let c = submit(&intake, "third").await;
+        let c = db.submit_owner(&intake, "third").await;
         let grant = db.policy.read().clone();
         assert!(
             db.manager
@@ -485,7 +526,7 @@ async fn verification_reader_supplies_only_the_bound_owner_evidence() {
     let dir = tempdir().unwrap();
     let mut db = Fixture::open(&dir.path().join("db")).await;
     let intake = db.owner_intake();
-    let a = submit(&intake, "check the previous effect").await;
+    let a = db.submit_owner(&intake, "check the previous effect").await;
     let req = db.claim_receipt(&a).await;
     db.manager
         .settle(
@@ -497,16 +538,14 @@ async fn verification_reader_supplies_only_the_bound_owner_evidence() {
         )
         .await
         .unwrap();
+    let input = db.echoed(&intake, "ledger shows the completed entry").await;
     intake
-        .accept(
-            uuid::Uuid::new_v4(),
-            InputIntent::Answer {
-                work_id: a.work_ids[0],
-                question_id: req.attempt.attempt_id,
-                evidence: Some(EffectEvidence::ConfirmedApplied),
-            },
-            "ledger shows the completed entry".into(),
-            || {},
+        .confirm_effect(
+            input,
+            req.work_id,
+            db.manager.snapshot(req.work_id).await.unwrap().version,
+            req.attempt.attempt_id,
+            EffectEvidence::ConfirmedApplied,
         )
         .await
         .unwrap();

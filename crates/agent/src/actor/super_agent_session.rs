@@ -167,7 +167,8 @@ impl SuperAgentSessionInbox {
             Pending::Notice(request)
         } else if let Some(input) = row.decode::<SuperAgentInputAccepted>()? {
             ensure!(
-                input.matches_target(reference.id, &target.session_id, &target.owner),
+                input.matches_source(&row)
+                    && input.matches_recipient(&target.session_id, &target.owner),
                 "SuperAgentSession receipt mismatch"
             );
             Pending::Input(input)
