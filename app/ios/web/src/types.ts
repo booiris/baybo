@@ -133,6 +133,7 @@ export type TranscriptRowItem = {
   role?: string;
   text?: string;
   platform_msg_id?: string;
+  super_agent_session?: components["schemas"]["ChatSuperAgentSessionLink"];
   attachments?: WireAttachment[];
   has_attachments?: boolean;
   created_at?: string;
