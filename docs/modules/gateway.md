@@ -1274,16 +1274,19 @@ controlled policy and stop callback. Session delivery runs separately.
   `inherit` requires that ceiling on the ordinary Agent. A denial or
   attempted expansion returns 403.
 - Send `follow_up` to queued or running Work with
-  `"target":{"work_id":"<work_id>"}`. Use `answer` with
+  `"target":{"work_id":"<work_id>"}`. A follow-up needs space in a future
+  attempt. If the last attempt is running or all future batches are full,
+  the service returns 409 and leaves the Work unchanged. Use `answer` with
   `"target":{"work_id":"<work_id>","question_id":"<current_question_id>"}`.
   For `verify_effects` only, also put `"evidence":"confirmed_applied"` or
   `"evidence":"confirmed_not_applied"` inside `target` and describe the
   owner's observation in `content`. Leave an inconclusive question open.
 - HTTP 400 covers malformed requests, 401 missing authentication, 403
   insufficient authority, 404 unknown or foreign references, 409 a changed
-  request or stale question, 413 excessive size, 429 capacity and 503
-  unavailable service or policy. On 409 refresh state before choosing a
-  new action. A committed key is replayable even after policy expires.
+  request, stale question or insufficient execution budget, 413 excessive size,
+  429 intake capacity and 503 unavailable service or policy. On 409 refresh
+  state before choosing a new action. A committed key is replayable even
+  after policy expires.
 
 `GET /v1/super-agent/inputs/{receipt_id}` returns the receipt fields at
 the top level with `state` and a `work` array. A receipt can exist before

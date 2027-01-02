@@ -229,10 +229,19 @@ impl SuperAgentManager {
             }
             _ => return Err(Error::InvalidInput),
         };
+        // A running claim cannot grow. A verification answer can be read outside its batch.
+        let covered = match row.state {
+            WorkState::Running { active } => active.through_seq,
+            _ => row.consumed_seq,
+        };
+        let pending = row
+            .input_seq
+            .checked_sub(covered)
+            .ok_or(Error::InvalidRange)?;
+        if row.remaining == 0 || (!wake && pending >= u64::from(row.remaining) * MAX_INPUTS) {
+            return Err(Error::BudgetExhausted);
+        }
         let change = if wake {
-            if row.remaining == 0 {
-                return Err(Error::BudgetExhausted);
-            }
             row.state = WorkState::Queued { retry_at: now };
             WorkChange::Wake(source)
         } else {

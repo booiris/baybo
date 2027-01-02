@@ -9705,7 +9705,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description Key conflict or outdated target state */
+            /** @description Key conflict, outdated target state or insufficient execution budget */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -7169,7 +7169,7 @@
             }
           },
           "409": {
-            "description": "Key conflict or outdated target state",
+            "description": "Key conflict, outdated target state or insufficient execution budget",
             "content": {
               "application/json": {
                 "schema": {

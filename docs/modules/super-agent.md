@@ -99,7 +99,10 @@ Use the shared `CurrentGrant` callback for both admission and execution.
 Temporary policy unavailability returns 503. Revocation, expiration or
 attempted expansion returns 403. Accepted Work keeps its original grant
 and expiry. `DEFAULT_LIMITS` allows 256 open items and 256 pending inputs
-per item. A matching answer can resume a full batch.
+per item. A follow-up must also fit the remaining attempts, with up to
+64 inputs per attempt. The running attempt has a frozen input range and
+already counts against the budget. A matching verification answer can
+still resume a full batch because the Worker reads its evidence separately.
 
 The following assembly goes after [session binding](#session-consumer-for-step-07b).
 Keep the running scheduler until shutdown. Install `Some(api)` in

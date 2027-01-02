@@ -81,6 +81,10 @@ fn id(receipt: &Value) -> WorkId {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_attempt_limit(NonZeroU32::new(5).unwrap()).await
+    }
+
+    async fn with_attempt_limit(attempt_limit: NonZeroU32) -> Self {
         let mut gateway = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
         let scope = EventScope(format!("super-agent/{}/{OWNER_USER_ID}", Uuid::new_v4()));
         let manager = SuperAgentManager::new(
@@ -116,7 +120,7 @@ impl Fixture {
                 open_work: 3,
                 ..DEFAULT_LIMITS
             },
-            attempt_limit: NonZeroU32::new(5).unwrap(),
+            attempt_limit,
             calls_per_attempt: NonZeroU32::new(8).unwrap(),
             retry_limit: 1,
         })
@@ -373,6 +377,39 @@ async fn web_device_retry_links_one_accepted_input_and_shared_session() {
     eprintln!(
         "client={KEY} receipt={} work={work} attempt={} turn={} super_agent_session_id={}",
         req.goal, req.attempt.attempt_id, req.attempt.turn_id, inputs[0].super_agent_session_id
+    );
+}
+
+#[tokio::test]
+async fn last_running_attempt_rejects_follow_up_without_losing_its_result() {
+    let db = Fixture::with_attempt_limit(NonZeroU32::MIN).await;
+    let body = new_input();
+    let receipt = db.post(body.clone(), StatusCode::ACCEPTED).await;
+    let work = id(&receipt);
+    let request = db.claim(work).await;
+    let before = db.manager.snapshot(work).await.unwrap();
+    assert_eq!(before.remaining, 0);
+    let follow = json!({"intent":"follow_up","client_event_id":KEY,"content":"more","target":{"work_id":work}});
+    db.post(follow, StatusCode::CONFLICT).await;
+    assert_eq!(db.post(body, StatusCode::ACCEPTED).await, receipt);
+    assert_eq!(db.manager.snapshot(work).await.unwrap(), before);
+    assert_eq!(*db.wakes.lock(), 1);
+    assert_eq!(db.intake.material_usage().await.unwrap().count, 1);
+    let ready =
+        WorkerOutput::from_proposal(&request, r#"{"outcome":"Ready","body":"Review complete."}"#)
+            .unwrap();
+    assert_eq!(
+        db.manager
+            .settle(
+                work,
+                request.attempt,
+                Execution::Report(ready.report),
+                &request.grant,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::Completed)
     );
 }
 

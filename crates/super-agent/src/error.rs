@@ -17,7 +17,7 @@ pub enum SuperAgentError {
     Grant(#[from] GrantError),
     #[error(transparent)]
     Turn(#[from] baybo_turn::TurnError),
-    #[error("work has no remaining execution attempts")]
+    #[error("input exceeds the remaining execution budget")]
     BudgetExhausted,
     #[error("invalid work specification")]
     InvalidSpec,

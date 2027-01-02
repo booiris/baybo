@@ -69,7 +69,8 @@ fn error(err: SuperAgentError) -> Rejection {
             StatusCode::CONFLICT,
             "client_event_id already used for a different request",
         ),
-        SuperAgentError::InvalidInput | SuperAgentError::BudgetExhausted => {
+        SuperAgentError::BudgetExhausted => reject(StatusCode::CONFLICT, &err.to_string()),
+        SuperAgentError::InvalidInput => {
             reject(StatusCode::CONFLICT, "work state or question changed")
         }
         SuperAgentError::Full => reject(
@@ -137,7 +138,7 @@ async fn get_super_agent_session(api: SuperAgentApi) -> Json<SuperAgentSessionAd
         (status=401, description="Unauthorized"),
         (status=403, description="Denied by live or accepted policy", body=ErrorBody),
         (status=404, description="Unknown target", body=ErrorBody),
-        (status=409, description="Key conflict or outdated target state", body=ErrorBody),
+        (status=409, description="Key conflict, outdated target state or insufficient execution budget", body=ErrorBody),
         (status=413, description="Request or text too large", body=ErrorBody),
         (status=429, description="Intake capacity exhausted", body=ErrorBody),
         (status=503, description="Intake unavailable", body=ErrorBody),

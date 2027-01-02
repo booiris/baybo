@@ -626,6 +626,52 @@ async fn upgrade_preserves_existing_log_and_reopens_with_active_and_due_work() {
 }
 
 #[tokio::test]
+async fn assignments_must_fit_the_remaining_batches() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let m = &db.manager;
+    let id = WorkId::new();
+    let mut work = spec(db.source("goal").await);
+    work.attempt_limit = 2;
+    m.create(id, work, NOW).await.unwrap();
+    let first = db.claim(id).await;
+    for i in 1..=64 {
+        m.assign(id, db.source(&i.to_string()).await, NOW)
+            .await
+            .unwrap();
+    }
+    let extra = db.source("outside budget").await;
+    assert!(matches!(
+        m.assign(id, extra, NOW).await,
+        Err(SuperAgentError::BudgetExhausted)
+    ));
+    assert_eq!(
+        m.settle(id, first.attempt, ready(&first), &grant(), NOW)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::Queued)
+    );
+    assert!(matches!(
+        m.assign(id, extra, NOW).await,
+        Err(SuperAgentError::BudgetExhausted)
+    ));
+    let last = db.claim(id).await;
+    assert_eq!(last.inputs.len(), 64);
+    assert_eq!(
+        m.assign(id, last.inputs[0].source_event_id, NOW)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        m.settle(id, last.attempt, ready(&last), &grant(), NOW)
+            .await
+            .unwrap(),
+        Settlement::Applied(Decision::Completed)
+    );
+}
+
+#[tokio::test]
 async fn bounded_claims_drain_backlog_without_publishing_intermediate_results() {
     let dir = tempdir().unwrap();
     let db = Fixture::open(&dir.path().join("db")).await;
