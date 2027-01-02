@@ -39,7 +39,7 @@ const EMBEDDED_BACKOFF_MAX: Duration = Duration::from_secs(30);
 ///
 /// This bounds the *probe* only; the connect is bounded separately, and only
 /// for user entries — see [`USER_CONNECT_TIMEOUT`].
-const EMBEDDED_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Ceiling on connecting one **user** `.mcp.json` server.
 ///
@@ -239,11 +239,33 @@ impl McpReconciler {
             }
         }
 
-        // Probe embedded entries for liveness so a crashed child
-        // surfaces as disconnect-and-reconnect rather than silently
-        // staying in the state map. User-configured stdio servers keep
-        // today's "no probe" semantics (a manual `baybo mcp add` re-edit
-        // triggers reconciliation).
+        let trusted = user_entries_loaded && desired.values().all(|t| t.entry.validate().is_ok());
+        if !trusted {
+            self.set_policy_ready(false);
+        }
+        for name in current_keys.intersection(&desired_keys) {
+            let changed = self
+                .state
+                .lock()
+                .get(name)
+                .is_some_and(|c| c.identity_hash != desired[name].identity_hash);
+            if changed {
+                self.set_policy_ready(false);
+                self.disconnect_server(name).await;
+            }
+        }
+        if trusted {
+            self.registry.set_mcp_policy(
+                desired
+                    .iter()
+                    .map(|(name, target)| (name.clone(), target.identity_hash))
+                    .collect(),
+            );
+            self.set_policy_ready(true);
+        }
+
+        // Only embedded servers are actively probed. All peers report
+        // closed transports, including user stdio children that exited.
         let probe_targets: Vec<String> = {
             let state = self.state.lock();
             self.embedded
@@ -253,7 +275,7 @@ impl McpReconciler {
                 .collect()
         };
         // Probes run concurrently rather than one after another: they are
-        // independent, and each can burn the full `EMBEDDED_PROBE_TIMEOUT`
+        // independent, and each can burn the full `PROBE_TIMEOUT`
         // before it answers. Sequentially that cost is additive and lands in
         // front of the connect loop below — which also serves the user's
         // `.mcp.json` entries — so N hung embedded servers would delay every
@@ -272,7 +294,7 @@ impl McpReconciler {
                 // Cheapest no-op: re-list tools. Returns Err on a dead
                 // transport (broken pipe to a stdio child that exited), and
                 // times out on one that hung instead.
-                let outcome = tokio::time::timeout(EMBEDDED_PROBE_TIMEOUT, peer.list_all_tools())
+                let outcome = tokio::time::timeout(PROBE_TIMEOUT, peer.list_all_tools())
                     .await
                     .map(|r| r.map(|_| ()));
                 (name, probe_failure(outcome))
@@ -285,7 +307,6 @@ impl McpReconciler {
         // deterministic for the connect loop below.
         for (name, failure) in futures::future::join_all(probes).await {
             if let Some(error) = failure {
-                self.set_policy_ready(false);
                 tracing::warn!(
                     server = %name,
                     %error,
@@ -300,16 +321,9 @@ impl McpReconciler {
             let Some(target) = desired.get(&name).cloned() else {
                 continue;
             };
-            let needs_reconnect = self
-                .state
-                .lock()
-                .get(&name)
-                .is_none_or(|c| c.identity_hash != target.identity_hash);
-            if !needs_reconnect {
+            if self.registry.mcp_live(&name) {
                 continue;
             }
-            self.set_policy_ready(false);
-
             // Embedded entries respect their own backoff schedule so a
             // server that immediately crashes after spawn doesn't burn
             // CPU spawning the child every 5s.
@@ -350,11 +364,7 @@ impl McpReconciler {
             }
         }
 
-        let connected = self.state.lock();
-        self.set_policy_ready(
-            user_entries_loaded && desired.keys().all(|name| connected.contains_key(name)),
-        );
-        connected.keys().cloned().collect()
+        self.state.lock().keys().cloned().collect()
     }
 
     pub fn start(self: &Arc<Self>) -> McpRuntime {
@@ -476,6 +486,11 @@ impl McpReconciler {
             );
         }
 
+        self.registry.mcp_connected(
+            &entry.name,
+            session.peer(),
+            matches!(entry.transport, McpTransportConfig::Http { .. }),
+        );
         self.state.lock().insert(
             entry.name.clone(),
             Connected {
@@ -502,10 +517,7 @@ fn probe_failure(
     match outcome {
         Ok(Ok(())) => None,
         Ok(Err(e)) => Some(e.to_string()),
-        Err(_) => Some(format!(
-            "no response within {}s",
-            EMBEDDED_PROBE_TIMEOUT.as_secs()
-        )),
+        Err(_) => Some(format!("no response within {}s", PROBE_TIMEOUT.as_secs())),
     }
 }
 
@@ -686,8 +698,10 @@ mod tests {
 
         // The assertion is simply that this returns. Before the timeout it
         // would hang here forever, and so would every later tick.
-        let connected = reconciler.tick().await;
-        assert!(!*ready.borrow());
+        let connected = reconciler.clone().tick().await;
+        assert!(*ready.borrow());
+        assert!(reconciler.registry.mcp_offline("wedged/run").await);
+        assert!(!reconciler.registry.mcp_offline("unknown/run").await);
         assert!(
             connected.is_empty(),
             "a server that never handshakes must not be reported as connected"
@@ -701,7 +715,7 @@ mod tests {
 
     /// A broken pipe and a wedged child both cost the server its connection,
     /// but they are different diagnoses and the log line has to say which:
-    /// only the second is the case `EMBEDDED_PROBE_TIMEOUT` exists for.
+    /// only the second is the case `PROBE_TIMEOUT` exists for.
     #[test]
     fn probe_failure_reports_a_dead_transport_verbatim() {
         let reason = probe_failure(Ok(Err(rmcp::ServiceError::TransportClosed)))
@@ -725,7 +739,7 @@ mod tests {
         let reason = probe_failure(Err(elapsed)).expect("a timeout is a probe failure");
         assert_eq!(
             reason,
-            format!("no response within {}s", EMBEDDED_PROBE_TIMEOUT.as_secs()),
+            format!("no response within {}s", PROBE_TIMEOUT.as_secs()),
         );
     }
 

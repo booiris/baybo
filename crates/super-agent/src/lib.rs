@@ -434,7 +434,7 @@ impl SuperAgentManager {
         current: &Grant,
         now: DateTime<Utc>,
     ) -> Result<ExecutionRequest> {
-        let (request, evidence) = self.missing_turn(id).await?;
+        let (request, evidence) = self.recovery_claim(id).await?;
         if request.attempt != attempt || evidence != MissingTurn::Unstarted {
             return Err(Error::StaleAttempt);
         }

@@ -269,7 +269,10 @@ enum WorkProgress {
         /// Check for external changes before submitting the goal again.
         needs_effect_verification: bool,
     },
-    Cancelled,
+    Cancelled {
+        /// Cancellation cannot undo an external change. Check before resubmitting.
+        needs_effect_verification: bool,
+    },
 }
 
 #[derive(Serialize, ToSchema)]
@@ -321,7 +324,11 @@ impl From<WorkView> for SuperAgentWork {
                     Failure::RetryLimit => WorkFailure::RetryLimit,
                 },
             },
-            WorkStatus::Cancelled => WorkProgress::Cancelled,
+            WorkStatus::Cancelled {
+                needs_effect_verification,
+            } => WorkProgress::Cancelled {
+                needs_effect_verification,
+            },
         };
         Self {
             work_id: view.work_id.to_string(),

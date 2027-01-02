@@ -36,6 +36,23 @@ pub struct SuperAgentApi {
     pub intake: Intake,
     pub wake: Arc<dyn Fn() + Send + Sync>,
     pub stop: StopWork,
+    pub dispatch: Arc<dyn Fn(Option<DispatchPause>) -> WorkDispatchStatus + Send + Sync>,
+}
+
+#[derive(serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchPause {
+    pub paused: bool,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct WorkDispatchStatus {
+    /// Operator pause for this Gateway process.
+    pub paused: bool,
+    /// Effective availability also requires live policy and a running Gateway.
+    pub enabled: bool,
+    /// Work IDs awaiting exit confirmation at the last complete scan.
+    pub pending_exits: Vec<String>,
 }
 
 type Rejection = (StatusCode, Json<ErrorBody>);
@@ -107,12 +124,43 @@ impl FromRequestParts<AdminState> for SuperAgentApi {
 pub(super) fn routes() -> OpenApiRouter<AdminState> {
     OpenApiRouter::new()
         .routes(routes!(get_super_agent_session))
+        .routes(routes!(get_dispatch, set_dispatch))
         .routes(routes!(accept_input))
         .routes(routes!(get_input))
         .routes(routes!(list_work))
         .routes(routes!(get_work))
         .routes(routes!(cancel_work))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+}
+
+#[utoipa::path(
+    get, path="/super-agent/dispatch", tag="super-agent",
+    responses(
+        (status=200, description="Owner dispatch and exit checks", body=WorkDispatchStatus),
+        (status=401, description="Unauthorized"),
+        (status=503, description="Runtime unavailable", body=ErrorBody),
+    )
+)]
+async fn get_dispatch(api: SuperAgentApi) -> Json<WorkDispatchStatus> {
+    Json((api.dispatch)(None))
+}
+
+#[utoipa::path(
+    put, path="/super-agent/dispatch", tag="super-agent",
+    request_body = DispatchPause,
+    responses(
+        (status=200, description="Pause or resume new claims and redelivery until Gateway restart", body=WorkDispatchStatus),
+        (status=400, description="Invalid pause request", body=ErrorBody),
+        (status=401, description="Unauthorized"),
+        (status=503, description="Runtime unavailable", body=ErrorBody),
+    )
+)]
+async fn set_dispatch(
+    api: SuperAgentApi,
+    body: Result<Json<DispatchPause>, JsonRejection>,
+) -> ApiResult<Json<WorkDispatchStatus>> {
+    let Json(change) = body.map_err(|_| bad_request())?;
+    Ok(Json((api.dispatch)(Some(change))))
 }
 
 #[utoipa::path(

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
@@ -19,6 +19,39 @@ pub use host_tool::{
 pub const PROCESS_TOKEN_ENV: &str = "BAYBO_PROCESS_TOKEN";
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+tokio::task_local! {
+    static CURRENT_SCOPE: ProcessScope;
+}
+
+/// Observe just the managed groups spawned by one execution, including the
+/// interval between dropping a child (which signals it) and actual exit.
+#[derive(Clone, Default)]
+pub struct ProcessScope(Arc<Mutex<BTreeSet<i32>>>);
+
+impl ProcessScope {
+    /// Capture before spawning a task. Tokio task locals do not propagate.
+    pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
+        let scope = CURRENT_SCOPE.try_with(Clone::clone).ok();
+        async move {
+            match scope {
+                Some(scope) => scope.run(future).await,
+                None => future.await,
+            }
+        }
+    }
+
+    pub async fn run<F: Future>(self, future: F) -> F::Output {
+        CURRENT_SCOPE.scope(self, future).await
+    }
+
+    /// Final only after all producers in this scope have exited.
+    pub fn exited(&self) -> bool {
+        let mut groups = self.0.lock();
+        groups.retain(|pgid| group_alive(*pgid));
+        groups.is_empty()
+    }
+}
 
 #[derive(Debug)]
 pub struct ProcessManagerConfig {
@@ -117,6 +150,7 @@ impl ProcessManager {
             return Err(io::Error::other("spawned child has no process id"));
         };
         let pgid = pid as i32;
+        let _ = CURRENT_SCOPE.try_with(|scope| scope.0.lock().insert(pgid));
         self.register(pgid, &label, &token);
         Ok(ManagedChild {
             child: Some(child),
@@ -621,6 +655,31 @@ mod tests {
             panic!("grandchild {grandchild} survived managed-child wait");
         }
         assert_eq!(manager.tracked_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn process_scope_waits_only_for_its_own_groups() {
+        let manager = ProcessManager::transient();
+        let mut unrelated = manager
+            .spawn(Command::new("sleep").arg("30"), "unrelated")
+            .unwrap();
+        let scope = ProcessScope::default();
+        let mut child = scope
+            .clone()
+            .run(async move {
+                tokio::spawn(ProcessScope::inherit(async move {
+                    manager
+                        .spawn(Command::new("sleep").arg("30"), "worker")
+                        .unwrap()
+                }))
+                .await
+                .unwrap()
+            })
+            .await;
+        assert!(!scope.exited());
+        child.shutdown(Duration::from_secs(1)).await.unwrap();
+        assert!(scope.exited());
+        unrelated.shutdown(Duration::from_secs(1)).await.unwrap();
     }
 
     #[tokio::test]

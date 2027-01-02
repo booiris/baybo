@@ -636,7 +636,11 @@ impl Write {
                 };
                 tx.execute(
                     r#"UPDATE work_items SET version=?3, input_seq=?4, state='Queued',
-                              retry_at=?5, wait_run_id=NULL, question_id=NULL, question=NULL
+                              retry_at=?5, wait_run_id=NULL, question_id=NULL, question=NULL,
+                              effect_turn=NULL,
+                              grant_access=CASE WHEN question='VerifyEffects' AND ?6
+                                                AND grant_access='Inherit' THEN 'ReadOnly'
+                                                ELSE grant_access END
                        WHERE scope=?1 AND work_id=?2 AND version=?3-1 AND input_seq=?4-1
                          AND state IN ('WaitingUser','WaitingEvent')"#,
                     params![
@@ -644,7 +648,8 @@ impl Write {
                         id,
                         version,
                         i64::try_from(row.input_seq)?,
-                        to_us(retry_at)
+                        to_us(retry_at),
+                        row.spec.grant.agent.access == WorkAccess::ReadOnly
                     ],
                 )?
             }
@@ -689,6 +694,7 @@ impl Write {
             )?,
             WorkChange::Stop(_) => tx.execute(
                 r#"UPDATE work_items SET version=?3, state='Cancelled', retry_at=NULL,
+                          effect_turn=CASE WHEN question='VerifyEffects' THEN effect_turn END,
                           wait_run_id=NULL, question_id=NULL, question=NULL
                    WHERE scope=?1 AND work_id=?2 AND version=?3-1
                      AND state IN ('Queued','WaitingUser','WaitingEvent')"#,

@@ -908,6 +908,12 @@ impl ToolExecutor {
         pre_execute: PreExecuteGate,
     ) -> ExecutedTool {
         debug!(tool = tool_name, "executing tool");
+        if let Err(error) = scope
+            .wait_for_tool(&self.tool_registry, tool_name, &tokens.turn)
+            .await
+        {
+            return ExecutedTool::rejected(error);
+        }
         let registration = self.tool_registry.get_with_manifest(tool_name);
         if let Err(e) = scope
             .authorize_tool(

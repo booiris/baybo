@@ -50,6 +50,13 @@ A missing ledger, unreadable record or surviving token prevents
 [owner Work](bootstrap.md#owner-work) from starting. This check covers
 recorded groups only. Per-Turn Jobs and children also need local exit checks.
 
+During a live Worker tool call, `ProcessScope` records the managed process
+groups created inside that call. Owned background tasks inherit the same
+scope at spawn. Once all producers finish, `exited` checks the remaining
+groups through the signal-to-exit interval. The root Turn retains its
+reservation until the groups disappear. Long-lived MCP servers and processes
+belonging to other Work items stay outside that scope.
+
 ## Ownership boundary
 
 `ProcessManager` owns OS process lifetime, not business restart policy or

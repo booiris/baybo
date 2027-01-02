@@ -89,6 +89,10 @@ pub struct TurnRecovery {
 }
 
 impl TurnRecovery {
+    pub(crate) fn lifecycle(&self) -> &TurnLifecycle {
+        &self.turn_lifecycle
+    }
+
     pub fn new(trace_store: Arc<dyn TraceStore>, turn_lifecycle: Arc<TurnLifecycle>) -> Self {
         Self {
             trace_store,
@@ -144,7 +148,11 @@ impl TurnRecovery {
 
         let recoverable_turn_ids = turns.iter().map(|turn| turn.id).collect();
         let mut summary = self
-            .recover_turns(&turns, RecoveryClock::ObservedActivity)
+            .recover_turns(
+                &turns,
+                RecoveryClock::ObservedActivity,
+                RECOVERY_CANCEL_REASON,
+            )
             .await;
         let detached_summary = recover_detached_trace_rows(
             self.trace_store.as_ref(),
@@ -211,7 +219,11 @@ impl TurnRecovery {
         }
 
         let summary = self
-            .recover_turns(&turns, RecoveryClock::CrashAt(crash_at))
+            .recover_turns(
+                &turns,
+                RecoveryClock::CrashAt(crash_at),
+                RECOVERY_CANCEL_REASON,
+            )
             .await;
         info!(
             %session_id,
@@ -224,7 +236,21 @@ impl TurnRecovery {
         summary
     }
 
-    async fn recover_turns(&self, turns: &[Turn], clock: RecoveryClock) -> RecoverySummary {
+    pub(crate) async fn recover_work_turn(&self, turn: &Turn, reason: CancelReason) {
+        self.recover_turns(
+            std::slice::from_ref(turn),
+            RecoveryClock::CrashAt(Utc::now()),
+            reason,
+        )
+        .await;
+    }
+
+    async fn recover_turns(
+        &self,
+        turns: &[Turn],
+        clock: RecoveryClock,
+        reason: CancelReason,
+    ) -> RecoverySummary {
         let mut summary = RecoverySummary {
             turns_inspected: turns.len(),
             ..RecoverySummary::default()
@@ -252,7 +278,7 @@ impl TurnRecovery {
             }
             match self
                 .turn_lifecycle
-                .cancel_at(&turn.id, RECOVERY_CANCEL_REASON, Vec::new(), ended_at)
+                .cancel_at(&turn.id, reason, Vec::new(), ended_at)
                 .await
             {
                 Ok(true) => summary.turns_cancelled += 1,

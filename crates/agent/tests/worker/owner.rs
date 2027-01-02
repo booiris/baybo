@@ -274,7 +274,9 @@ async fn two_real_claims_allow_a_queued_stop_and_cold_settlement_without_inferen
             assert_eq!(worker.stop(c.work_ids[0], WAIT).await.unwrap(), None);
             assert_eq!(
                 intake.receipt(c.receipt_id).await.unwrap().1[0].status,
-                WorkStatus::Cancelled
+                WorkStatus::Cancelled {
+                    needs_effect_verification: false
+                }
             );
             let cancelled = db
                 .store
@@ -471,7 +473,9 @@ async fn stopping_one_turn_keeps_its_slot_until_exit_and_lets_the_other_finish()
     );
     assert_eq!(
         intake.work(a.work_id).await.unwrap().status,
-        WorkStatus::Cancelled
+        WorkStatus::Cancelled {
+            needs_effect_verification: false
+        }
     );
     assert_eq!(db.stub.captured_requests().len(), 2);
 }
@@ -507,6 +511,7 @@ async fn verification_reader_supplies_only_the_bound_owner_evidence() {
         .await
         .unwrap();
     let next = db.claim_receipt(&a).await;
+    assert_eq!(next.grant.agent.access, WorkAccess::ReadOnly);
     let reader = owner_material_reader(intake);
     let proof = next.verification.clone().unwrap();
     assert!(

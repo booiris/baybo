@@ -1,5 +1,5 @@
 use baybo_model::TurnId;
-use baybo_turn::{CancelReason, TurnStatusKind};
+use baybo_turn::{CancelReason, TurnInputKind, TurnStatusKind};
 use serde_json::{Value, json};
 
 use crate::cli::{TurnCmd, TurnStatusArg};
@@ -146,15 +146,21 @@ async fn cancel(ctx: &CommandContext, id: &str, yes: bool) -> Result<CommandOutp
     }
 
     let turn_id = parse_id(id)?;
-    let status = match ctx.invocation {
+    let (status, kind) = match ctx.invocation {
         Invocation::Slash => cancel_local(ctx, turn_id).await?,
         Invocation::Argv => match baybo_workspace::acquire_workspace_lock(ctx.workspace.root()) {
             Ok(_lock) => cancel_local(ctx, turn_id).await?,
             Err(_) => cancel_online(ctx, turn_id).await?,
         },
     };
+    let mut human = format!("turn {id} after cancellation request: {status}");
+    if kind == TurnInputKind::SuperAgentRun && status == TurnStatusKind::Cancelled {
+        human.push_str(
+            "\nThis Work may retry. Cancel the Work in Personal Agent to stop future attempts.",
+        );
+    }
     Ok(CommandOutput {
-        human: format!("turn {id} after cancellation request: {status}"),
+        human,
         data: Some(json!({
             "cancelled": id,
             "status": status.to_string(),
@@ -162,7 +168,7 @@ async fn cancel(ctx: &CommandContext, id: &str, yes: bool) -> Result<CommandOutp
     })
 }
 
-async fn cancel_local(ctx: &CommandContext, id: TurnId) -> Result<TurnStatusKind> {
+async fn cancel_local(ctx: &CommandContext, id: TurnId) -> Result<(TurnStatusKind, TurnInputKind)> {
     let mgr = turns(ctx)?;
     mgr.cancel(&id, CancelReason::OperatorCancel, vec![])
         .await
@@ -172,14 +178,18 @@ async fn cancel_local(ctx: &CommandContext, id: TurnId) -> Result<TurnStatusKind
         .await
         .map_err(|e| CliError::Manager(format!("reload turn: {e}")))?
         .ok_or_else(|| CliError::Manager(format!("turn {id} not found after cancel")))?;
-    Ok(turn.status.kind())
+    Ok((turn.status.kind(), turn.input_kind()))
 }
 
-async fn cancel_online(ctx: &CommandContext, id: TurnId) -> Result<TurnStatusKind> {
+async fn cancel_online(
+    ctx: &CommandContext,
+    id: TurnId,
+) -> Result<(TurnStatusKind, TurnInputKind)> {
     #[derive(serde::Deserialize)]
     struct Response {
         id: TurnId,
         status: Status,
+        input_kind: TurnInputKind,
     }
     #[derive(serde::Deserialize)]
     struct Status {
@@ -201,5 +211,5 @@ async fn cancel_online(ctx: &CommandContext, id: TurnId) -> Result<TurnStatusKin
             "gateway did not confirm a terminal status for turn {id}"
         )));
     }
-    Ok(response.status.kind)
+    Ok((response.status.kind, response.input_kind))
 }

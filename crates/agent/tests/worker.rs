@@ -232,7 +232,7 @@ impl Fixture {
         let memory = self.memory.clone();
         let config = WorkerConfig {
             manager: self.manager.clone(),
-            turns: self.turns.clone(),
+            recovery: TurnRecovery::new(self.store.trace.clone(), self.turns.clone()),
             sessions: self.sessions.clone(),
             owner: OWNER.into(),
             security: security.clone(),

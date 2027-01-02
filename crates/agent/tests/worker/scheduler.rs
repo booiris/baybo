@@ -483,7 +483,7 @@ async fn missing_root_must_match_the_logged_claim() {
         )
         .unwrap();
     assert!(matches!(
-        db.manager.missing_turn(request.work_id).await,
+        db.manager.recovery_claim(request.work_id).await,
         Err(SuperAgentError::StaleAttempt)
     ));
     let next = db.enqueue().await;
@@ -1442,5 +1442,183 @@ async fn stop_fences_an_unstarted_turn_and_shutdown_leaves_other_claims_for_reco
     assert!(retry_at > Utc::now());
     assert_eq!(retried.remaining, 2);
     assert_eq!(db.stub.captured_requests().len(), 1);
+    scheduler.shutdown(Instant::now() + WAIT).await;
+}
+
+#[tokio::test]
+async fn panicked_worker_waits_for_child_exit_then_recovers_without_restart() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let id = db.enqueue().await;
+    let first = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let read: MaterialReader = {
+        let entered = entered.clone();
+        let release = release.clone();
+        Arc::new(move |_, _| {
+            let entered = entered.clone();
+            let release = release.clone();
+            let crash = first.swap(false, Ordering::SeqCst);
+            Box::pin(async move {
+                if crash {
+                    entered.notify_one();
+                    release.notified().await;
+                    panic!("injected Worker panic");
+                }
+                Ok(Some(MATERIAL.into()))
+            })
+        })
+    };
+    db.stub.push_response(reply(ready()));
+    let scheduler = WorkScheduler::new(db.config(read))
+        .with_scan_interval(SCAN)
+        .start(&CancellationToken::new());
+    timeout(WAIT, entered.notified()).await.unwrap();
+    let claim = db.manager.running_request(id).await.unwrap();
+    let root = claim.attempt.turn_id;
+    let (child, guard) = db
+        .turns
+        .begin_fresh(
+            TurnSpec {
+                session_id: SessionId::new(),
+                origin: TriggerKind::SuperAgentWork,
+                parent_turn_id: Some(root),
+                input: TurnInput::Spawned(SpawnedInput {
+                    initial_prompt: vec![],
+                }),
+            },
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    db.turns
+        .cancel(&child, baybo_turn::CancelReason::ParentCancelled, vec![])
+        .await
+        .unwrap();
+    release.notify_one();
+    timeout(WAIT, async {
+        while db.turns.is_execution_tracked(&root) {
+            sleep(SCAN).await;
+        }
+    })
+    .await
+    .unwrap();
+    sleep(SCAN * 3).await;
+    assert_eq!(db.manager.running_request(id).await.unwrap(), claim);
+    assert!(!db.turns.get(&root).await.unwrap().unwrap().is_terminal());
+    assert!(db.stub.captured_requests().is_empty());
+    drop(guard);
+    assert_ne!(db.done(id).await, root);
+    assert!(
+        matches!(db.turns.get(&root).await.unwrap().unwrap().status, TurnStatus::Cancelled(details)
+        if details.reason == baybo_turn::CancelReason::SystemCrash)
+    );
+    assert_eq!(db.attempt_events(id).await.0.len(), 2);
+    assert_eq!(db.stub.captured_requests().len(), 1);
+    scheduler.shutdown(Instant::now() + WAIT).await;
+}
+
+#[tokio::test]
+async fn failed_terminal_writes_after_append_require_verification_and_prevent_a_second_append() {
+    use baybo_super_agent::intake::EffectEvidence;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = Fixture::open(&path).await;
+    let intake = db.owner_intake();
+    let file = db.paths.work_dir().join("receipt");
+    let append = json!({"command": format!("echo once >> '{}'", file.display())});
+    let id = owner::submit(&intake, "append once").await.work_ids[0];
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        r#"CREATE TRIGGER fail_terminal BEFORE UPDATE ON turns
+        WHEN NEW.status_kind IN ('completed','cancelled','failed')
+        BEGIN SELECT RAISE(ABORT,'injected terminal write failure'); END"#,
+    )
+    .unwrap();
+    db.tool("Bash", append.clone());
+    db.stub.push_response(reply(ready()));
+    let scheduler = WorkScheduler::new(db.config(owner_material_reader(intake.clone())))
+        .with_scan_interval(SCAN)
+        .start(&CancellationToken::new());
+    db.wait_for(id, |s| matches!(s, WorkState::Running { .. }))
+        .await;
+    let request = db.manager.running_request(id).await.unwrap();
+    let root = request.attempt.turn_id;
+    timeout(WAIT, async {
+        while db.stub.captured_requests().len() < 2 || db.turns.is_execution_tracked(&root) {
+            sleep(SCAN).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "once\n");
+    assert!(!db.turns.get(&root).await.unwrap().unwrap().is_terminal());
+    conn.execute_batch("DROP TRIGGER fail_terminal").unwrap();
+    let waiting = db
+        .wait_for(id, |s| matches!(s, WorkState::WaitingUser { .. }))
+        .await;
+    assert_eq!(
+        waiting.state,
+        WorkState::WaitingUser {
+            question: Question::VerifyEffects,
+            question_id: request.attempt.attempt_id,
+        }
+    );
+    assert_eq!(db.attempt_events(id).await.0.len(), 1);
+    db.tool("Bash", append);
+    db.stub.push_response(reply(ready()));
+    intake
+        .accept(
+            uuid::Uuid::new_v4(),
+            InputIntent::Answer {
+                work_id: id,
+                question_id: request.attempt.attempt_id,
+                evidence: Some(EffectEvidence::ConfirmedApplied),
+            },
+            "verified the entry".into(),
+            || scheduler.control.wake(),
+        )
+        .await
+        .unwrap();
+    let stopped = db
+        .wait_for(id, |s| {
+            matches!(s, WorkState::Failed { .. } | WorkState::Done { .. })
+        })
+        .await;
+    assert_eq!(
+        stopped.state,
+        WorkState::Failed {
+            reason: Failure::Blocked
+        }
+    );
+    assert_eq!(intake.work(id).await.unwrap().access, WorkAccess::ReadOnly);
+    assert_eq!(db.attempt_events(id).await.0.len(), 2);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "once\n");
+    scheduler.shutdown(Instant::now() + WAIT).await;
+}
+
+#[tokio::test]
+async fn open_turn_without_a_local_admission_cannot_be_recovered_by_elapsed_time() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let request = db.claim().await;
+    let root = request.attempt.turn_id;
+    let start = db
+        .turns
+        .begin_turn(root, request.turn_spec(), &Default::default())
+        .await
+        .unwrap();
+    assert!(matches!(start, TurnStart::Started(_)));
+    drop(start);
+    let scheduler = db.schedule();
+    sleep(SCAN * 5).await;
+    assert_eq!(scheduler.control.pending_exits(), [request.work_id]);
+    assert!(!db.turns.get(&root).await.unwrap().unwrap().is_terminal());
+    assert_eq!(
+        db.manager.running_request(request.work_id).await.unwrap(),
+        request
+    );
+    assert!(db.stub.captured_requests().is_empty());
     scheduler.shutdown(Instant::now() + WAIT).await;
 }

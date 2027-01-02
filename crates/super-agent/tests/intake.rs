@@ -760,7 +760,9 @@ async fn capacity_is_atomic_across_pools_and_never_blocks_queries_or_stop() {
     assert!(page.items[0].work_id < page2.items[0].work_id);
     assert_eq!(
         a.intake.work(id).await.unwrap().status,
-        WorkStatus::Cancelled
+        WorkStatus::Cancelled {
+            needs_effect_verification: false
+        }
     );
     assert!(matches!(
         b.intake.work(next.work_ids[0]).await.unwrap().status,
@@ -1056,4 +1058,87 @@ async fn session_address_only_depends_on_the_trusted_instance_and_owner_scope() 
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn verification_narrows_only_confirmed_writes_and_survives_reopen_and_followup() {
+    for (evidence, expected) in [
+        (EffectEvidence::ConfirmedApplied, WorkAccess::ReadOnly),
+        (EffectEvidence::ConfirmedNotApplied, WorkAccess::Inherit),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Fixture::open(&path).await;
+        let id = db.submit(NEW).await.work_ids[0];
+        let first = db.claim(id).await;
+        db.manager.begin_effect(&first).await.unwrap();
+        db.manager
+            .settle(
+                id,
+                first.attempt,
+                Execution::RetrySafe,
+                &db.grant,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        db.submit(InputIntent::Answer {
+            work_id: id,
+            question_id: first.attempt.attempt_id,
+            evidence: Some(evidence),
+        })
+        .await;
+        drop(db);
+        let cold = Fixture::open(&path).await;
+        cold.submit(InputIntent::FollowUp { work_id: id }).await;
+        let next = cold.claim(id).await;
+        assert_eq!(next.grant.agent.access, expected);
+        assert_eq!(
+            cold.manager.begin_effect(&next).await.is_ok(),
+            expected == WorkAccess::Inherit
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancellation_preserves_an_outstanding_effect_warning_even_after_revocation() {
+    for waiting in [true, false] {
+        let dir = tempdir().unwrap();
+        let db = Fixture::open(&dir.path().join("db")).await;
+        let id = db.submit(NEW).await.work_ids[0];
+        let first = db.claim(id).await;
+        db.manager.begin_effect(&first).await.unwrap();
+        if waiting {
+            db.manager
+                .settle(
+                    id,
+                    first.attempt,
+                    Execution::RetrySafe,
+                    &db.grant,
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+        }
+        db.revision.fetch_add(1, Ordering::SeqCst);
+        if let Some(request) = db.manager.stop(id, OWNER, Utc::now()).await.unwrap() {
+            db.manager
+                .confirm_exit(
+                    id,
+                    request.attempt,
+                    baybo_turn::TurnIdle::Exited,
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+        }
+        let view = db.intake.work(id).await.unwrap();
+        assert!(!view.authorized);
+        assert_eq!(
+            view.status,
+            WorkStatus::Cancelled {
+                needs_effect_verification: true
+            }
+        );
+    }
 }

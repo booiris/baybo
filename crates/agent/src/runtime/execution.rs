@@ -11,6 +11,7 @@ use baybo_llm::{
 use baybo_model::{
     ContentBlock, PendingBackgroundResult, Session, SessionId, SubagentBackend, TriggerSource,
 };
+use baybo_process::ProcessScope;
 use baybo_store::StoredMessage;
 use baybo_super_agent::{
     CurrentGrant, ExecutionRequest, GrantDenial, GrantError, GrantResult, SuperAgentManager,
@@ -49,6 +50,7 @@ struct WorkExecution {
     security: Arc<SecurityGateway>,
     cancel: CancellationToken,
     tasks: TaskTracker,
+    processes: ProcessScope,
     job_results: Mutex<Vec<PendingBackgroundResult>>,
     remaining_calls: AtomicU32,
     blocked: AtomicBool,
@@ -142,6 +144,7 @@ impl ExecutionContext {
                 security: config.security.clone(),
                 cancel,
                 tasks: TaskTracker::new(),
+                processes: ProcessScope::default(),
                 job_results: Mutex::default(),
                 remaining_calls: AtomicU32::new(request.call_limit.get()),
                 blocked: AtomicBool::new(false),
@@ -157,7 +160,11 @@ impl ExecutionContext {
         &self,
         call: impl Future<Output = Result<T, ToolError>>,
     ) -> Result<T, ToolError> {
-        let result = INVOCATION.scope(self.clone(), call).await;
+        let invocation = INVOCATION.scope(self.clone(), call);
+        let result = match &self.work {
+            Some(work) => work.processes.clone().run(invocation).await,
+            None => invocation.await,
+        };
         // The trace boundary sanitizes errors to text and loses their type.
         if matches!(result, Err(ToolError::Denied { .. })) {
             self.block();
@@ -171,7 +178,7 @@ impl ExecutionContext {
 
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         match &self.work {
-            Some(work) => work.tasks.spawn(task),
+            Some(work) => work.tasks.spawn(work.processes.clone().run(task)),
             None => tokio::spawn(task),
         };
     }
@@ -180,14 +187,29 @@ impl ExecutionContext {
     pub(super) fn release_after_tasks(&self, reservation: TurnCancellationGuard) {
         let Some(work) = &self.work else { return };
         work.tasks.close();
-        if !work.tasks.is_empty() {
+        if !work.tasks.is_empty() || !work.processes.exited() {
             work.cancel.cancel();
             let tasks = work.tasks.clone();
+            let processes = work.processes.clone();
+            let work_id = work.request.work_id;
+            let turn_id = work.request.attempt.turn_id;
             tokio::spawn(async move {
                 tasks.wait().await;
+                if !processes.exited() {
+                    tracing::warn!(%work_id, %turn_id, "Work process exit unconfirmed, retaining capacity");
+                    while !processes.exited() {
+                        tokio::time::sleep(POLICY_POLL).await;
+                    }
+                }
                 drop(reservation);
             });
         }
+    }
+
+    pub(super) fn owns_claim(&self, request: &ExecutionRequest) -> bool {
+        self.work
+            .as_ref()
+            .is_some_and(|work| work.request == *request)
     }
 
     pub(crate) async fn with_call_guard<F: Future>(&self, future: F) -> F::Output {
@@ -338,6 +360,31 @@ impl ExecutionContext {
         self.permits_tool(name, || {
             registry.get(name).is_some_and(|tool| tool.is_native_read())
         })
+    }
+
+    pub(super) async fn wait_for_tool(
+        &self,
+        registry: &ToolRegistry,
+        name: &str,
+        turn: &CancellationToken,
+    ) -> Result<()> {
+        if let Some(work) = &self.work
+            && self.inherits_agent_access()
+            && name.contains('/')
+        {
+            loop {
+                work.wait_for_policy().await?;
+                if !registry.mcp_offline(name).await {
+                    break;
+                }
+                tokio::select! {
+                    _ = turn.cancelled() => anyhow::bail!("turn cancelled"),
+                    _ = work.cancel.cancelled() => anyhow::bail!("worker cancelled"),
+                    _ = tokio::time::sleep(POLICY_POLL) => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn authorize_tool(

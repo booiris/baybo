@@ -1448,6 +1448,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/super-agent/dispatch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_dispatch"];
+        put: operations["set_dispatch"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/super-agent/inputs": {
         parameters: {
             query?: never;
@@ -1697,6 +1713,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /**
+         * Interrupt one Turn. A Worker may retry the Work. To stop future attempts,
+         *     use `POST /v1/super-agent/work/{id}/cancel` with the Work ID.
+         */
         post: operations["cancel_turn"];
         delete?: never;
         options?: never;
@@ -2856,6 +2876,9 @@ export interface components {
             last_offer?: null | components["schemas"]["LastOffer"];
             /** @description The device's authenticated legs, oldest first. */
             legs: components["schemas"]["LiveLeg"][];
+        };
+        DispatchPause: {
+            paused: boolean;
         };
         /**
          * @description Uniform error envelope for every non-2xx admin response.
@@ -4280,6 +4303,14 @@ export interface components {
         };
         /** @enum {string} */
         WorkDeliverable: "summary" | "private_draft";
+        WorkDispatchStatus: {
+            /** @description Effective availability also requires live policy and a running Gateway. */
+            enabled: boolean;
+            /** @description Operator pause for this Gateway process. */
+            paused: boolean;
+            /** @description Work IDs awaiting exit confirmation at the last complete scan. */
+            pending_exits: string[];
+        };
         /** @enum {string} */
         WorkFailure: "invalid_report" | "permission" | "budget" | "blocked" | "retry_limit";
         WorkProgress: {
@@ -4311,6 +4342,8 @@ export interface components {
             /** @enum {string} */
             state: "failed";
         } | {
+            /** @description Cancellation cannot undo an external change. Check before resubmitting. */
+            needs_effect_verification: boolean;
             /** @enum {string} */
             state: "cancelled";
         };
@@ -9642,6 +9675,91 @@ export interface operations {
             };
             /** @description Internal error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_dispatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner dispatch and exit checks */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkDispatchStatus"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Runtime unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    set_dispatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DispatchPause"];
+            };
+        };
+        responses: {
+            /** @description Pause or resume new claims and redelivery until Gateway restart */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkDispatchStatus"];
+                };
+            };
+            /** @description Invalid pause request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Runtime unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

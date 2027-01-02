@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
@@ -15,10 +15,17 @@ pub struct ToolRegistry {
     dynamic: Arc<RwLock<DynamicState>>,
 }
 
+struct McpConnection {
+    peer: rmcp::Peer<rmcp::RoleClient>,
+    http: bool,
+}
+
 #[derive(Default)]
 struct DynamicState {
     policy: OnceLock<Option<[u8; 32]>>,
     mcp_identity: HashMap<String, u64>,
+    mcp_policy: BTreeMap<String, u64>,
+    mcp_peers: HashMap<String, Arc<McpConnection>>,
     tools: HashMap<String, Arc<dyn Tool>>,
     manifests: HashMap<String, ToolManifest>,
     by_source: HashMap<String, Vec<String>>,
@@ -78,17 +85,104 @@ impl ToolRegistry {
         self.builtin.insert(name, tool);
     }
 
+    pub(crate) fn set_mcp_policy(&self, policy: BTreeMap<String, u64>) {
+        let mut state = self.dynamic.write();
+        if state.mcp_policy != policy {
+            state.policy.take();
+            state.mcp_policy = policy;
+        }
+    }
+
+    pub(crate) fn mcp_connected(
+        &self,
+        source: &str,
+        peer: rmcp::Peer<rmcp::RoleClient>,
+        http: bool,
+    ) {
+        self.dynamic
+            .write()
+            .mcp_peers
+            .insert(source.to_owned(), Arc::new(McpConnection { peer, http }));
+    }
+
+    pub(crate) fn mcp_live(&self, source: &str) -> bool {
+        self.dynamic
+            .read()
+            .mcp_peers
+            .get(source)
+            .is_some_and(|c| !c.peer.is_transport_closed())
+    }
+
+    /// Only configured sources can hold a call for reconnect. An unknown
+    /// tool on a live server goes through normal tool resolution.
+    pub async fn mcp_offline(&self, tool: &str) -> bool {
+        let Some((source, target)) = tool.split_once('/') else {
+            return false;
+        };
+        let connection = {
+            let state = self.dynamic.read();
+            if target.is_empty() || !state.mcp_policy.contains_key(source) {
+                return false;
+            }
+            state.mcp_peers.get(source).cloned()
+        };
+        let Some(connection) = connection else {
+            return true;
+        };
+        if connection.peer.is_transport_closed() {
+            return true;
+        }
+        // An idle HTTP peer can outlive the server. Probe only on demand,
+        // before dispatching a possibly non-idempotent tools/call.
+        if !connection.http
+            || matches!(
+                tokio::time::timeout(
+                    crate::mcp::reconciler::PROBE_TIMEOUT,
+                    connection.peer.list_tools(None)
+                )
+                .await,
+                Ok(Ok(_))
+            )
+        {
+            return false;
+        }
+        let mut state = self.dynamic.write();
+        if state
+            .mcp_peers
+            .get(source)
+            .is_some_and(|active| Arc::ptr_eq(active, &connection))
+        {
+            state.mcp_peers.remove(source);
+        }
+        true
+    }
+
     /// Stable across registration order and restarts. Cache under the same
     /// lock as replacement so synchronous call guards never see stale policy.
     pub fn policy_digest(&self) -> Option<[u8; 32]> {
         let state = self.dynamic.read();
         *state.policy.get_or_init(|| {
             let mut digest = Sha256::new();
-            for (tools, manifests) in [
-                (&self.builtin, &self.builtin_manifests),
-                (&state.tools, &state.manifests),
+            if !state.mcp_policy.is_empty() {
+                digest.update(serde_json::to_vec(&state.mcp_policy).ok()?);
+            }
+            for (tools, manifests, dynamic) in [
+                (&self.builtin, &self.builtin_manifests, false),
+                (&state.tools, &state.manifests, true),
             ] {
-                let mut names = tools.keys().collect::<Vec<_>>();
+                // MCP governance is fixed by the validated source configuration.
+                // Re-discovery changes the live catalogue, even on a clean restart.
+                let mut names = tools
+                    .keys()
+                    .filter(|name| {
+                        !(dynamic
+                            && state.mcp_identity.get(*name).is_some_and(|identity| {
+                                name.split_once('/').is_some_and(|(source, _)| {
+                                    state.mcp_policy.get(source) == Some(identity)
+                                })
+                            }))
+                    })
+                    .collect::<Vec<_>>();
                 names.sort_unstable();
                 digest.update((names.len() as u64).to_le_bytes());
                 for name in names {
@@ -255,6 +349,7 @@ impl ToolRegistry {
     /// Returns the names that were removed.
     pub fn unregister_for_source(&self, source: &str) -> Vec<String> {
         let mut state = self.dynamic.write();
+        state.mcp_peers.remove(source);
         state.policy.take();
         let names = state.by_source.remove(source).unwrap_or_default();
         for name in &names {
@@ -1200,6 +1295,22 @@ mod tests {
         let tool = crate::test_support::RecordingTool::new(name);
         let manifest = tool.manifest();
         (Arc::new(tool), manifest)
+    }
+
+    #[test]
+    fn configured_mcp_policy_survives_discovery_and_disconnect() {
+        let registry = ToolRegistry::new();
+        let empty = registry.policy_digest().unwrap();
+        registry.set_mcp_policy([("s".into(), 42)].into());
+        let offline = registry.policy_digest().unwrap();
+        assert_ne!(empty, offline);
+        let (tool, manifest) = recording("s/d");
+        registry.register_dynamic_inner("s", tool, manifest, true, Some(42));
+        assert_eq!(registry.policy_digest(), Some(offline));
+        registry.unregister_for_source("s");
+        assert_eq!(registry.policy_digest(), Some(offline));
+        registry.set_mcp_policy([("s".into(), 43)].into());
+        assert_ne!(registry.policy_digest(), Some(offline));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use baybo_agent::runtime::scheduler::{
 use baybo_agent::service::ShutdownSignal;
 use baybo_channels::ChannelRegistry;
 use baybo_config::BayboConfig;
-use baybo_gateway::api::admin::super_agent::SuperAgentApi;
+use baybo_gateway::api::admin::super_agent::{SuperAgentApi, WorkDispatchStatus};
 use baybo_gateway::auth::OWNER_USER_ID;
 use baybo_model::{
     AgentFramework, AgentProfileId, ChannelType, LlmPin, WorkId, event_log::EventScope,
@@ -169,7 +169,10 @@ impl BoundOwnerWork {
         let recorder = router.cold.recorder.clone();
         let scheduler = WorkScheduler::new(WorkerConfig {
             manager,
-            turns: graph.turn_lifecycle.clone(),
+            recovery: baybo_agent::recovery::TurnRecovery::new(
+                graph.stores.trace.clone(),
+                graph.turn_lifecycle.clone(),
+            ),
             sessions: graph.session_manager.clone(),
             owner: owner.to_owned(),
             build_agent_loop: Arc::new(move |session| build(session, LlmPin::unpinned())),
@@ -193,8 +196,23 @@ impl BoundOwnerWork {
             .await?;
         let wake = scheduler.control();
         let stop = scheduler.control();
+        let dispatch = scheduler.control();
         let api = SuperAgentApi {
             intake,
+            dispatch: Arc::new(move |change| {
+                if let Some(change) = change {
+                    dispatch.set_dispatch_enabled(!change.paused);
+                }
+                WorkDispatchStatus {
+                    paused: dispatch.dispatch_paused(),
+                    enabled: dispatch.dispatch_enabled(),
+                    pending_exits: dispatch
+                        .pending_exits()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                }
+            }),
             wake: Arc::new(move || wake.wake()),
             stop: Arc::new(move |owner, id, budget| {
                 let control = stop.clone();

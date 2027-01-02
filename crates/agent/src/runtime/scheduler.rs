@@ -15,6 +15,7 @@ use baybo_super_agent::{
 };
 use baybo_turn::{CancelReason, TurnIdle, TurnInputKind, TurnLifecycleEvent};
 use chrono::{DateTime, Utc};
+use parking_lot::RwLock;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, timeout_at};
@@ -38,6 +39,7 @@ struct Shared {
     policy_ready: watch::Receiver<bool>,
     wake: Notify,
     enabled: AtomicBool,
+    pending_exits: RwLock<Vec<WorkId>>,
     shutdown: CancellationToken,
 }
 
@@ -55,8 +57,17 @@ impl WorkControl {
     pub fn dispatch_enabled(&self) -> bool {
         !self.0.shutdown.is_cancelled()
             && self.0.worker.config.read_material.is_some()
-            && self.0.enabled.load(Ordering::Acquire)
+            && !self.dispatch_paused()
             && *self.0.policy_ready.borrow()
+    }
+
+    pub fn dispatch_paused(&self) -> bool {
+        !self.0.enabled.load(Ordering::Acquire)
+    }
+
+    /// Last complete scan. A pending exit can still resolve on its own.
+    pub fn pending_exits(&self) -> Vec<WorkId> {
+        self.0.pending_exits.read().clone()
     }
 
     pub fn set_dispatch_enabled(&self, enabled: bool) {
@@ -206,6 +217,7 @@ impl WorkScheduler {
             policy_ready,
             wake: Notify::new(),
             enabled: AtomicBool::new(true),
+            pending_exits: RwLock::default(),
             shutdown: shutdown.child_token(),
         }));
         BoundScheduler {
@@ -270,7 +282,7 @@ impl BoundScheduler {
     pub fn start(self, inbox: Option<SuperAgentSessionInbox>) -> RunningScheduler {
         let Self { control, interval } = self;
         let config = &control.0.worker.config;
-        let events = config.turns.subscribe_lifecycle_events();
+        let events = config.turns().subscribe_lifecycle_events();
         let limit = config.manager.active_limit().get() as usize;
         let (memory, writes) = mpsc::channel(limit);
         let driver = Driver {
@@ -411,6 +423,7 @@ impl Driver {
         let mut after = None;
         let mut oldest = None;
         let mut outstanding = 0;
+        let mut pending_exits = Vec::new();
         loop {
             let page = manager.candidates(now, after).await?;
             let Some(last) = page.last() else { break };
@@ -431,7 +444,7 @@ impl Driver {
                     outstanding += 1;
                 }
                 if self
-                    .reconcile(id, snapshot.state, now, startup)
+                    .reconcile(id, snapshot.state, now, startup, &mut pending_exits)
                     .await
                     .is_err()
                 {
@@ -439,6 +452,7 @@ impl Driver {
                 }
             }
         }
+        *shared.pending_exits.write() = pending_exits;
         if let Some((due, id)) = oldest {
             debug!(work_id = %id, overdue_ms = (now - due).num_milliseconds(), "oldest due Work");
         }
@@ -473,6 +487,7 @@ impl Driver {
         state: WorkState,
         now: DateTime<Utc>,
         startup: bool,
+        pending_exits: &mut Vec<WorkId>,
     ) -> Result<()> {
         let shared = self.control.0.clone();
         let config = &shared.worker.config;
@@ -490,22 +505,28 @@ impl Driver {
             }
             WorkState::Running { active } => {
                 let turn_id = active.turn_id;
-                if config.turns.is_execution_tracked(&turn_id) {
+                let delivering = self.pending.values().any(|p| *p == (id, Action::Deliver));
+                if config.turns().is_execution_tracked(&turn_id) {
+                    if !delivering {
+                        pending_exits.push(id);
+                    }
                     debug!(work_id = %id, %turn_id, "Work execution still tracked");
-                } else if let Some(turn) = config.turns.get(&turn_id).await? {
-                    if !turn.is_terminal() {
-                        warn!(work_id = %id, %turn_id, "open Work Turn without confirmed exit");
-                    } else if !self.busy(id, Action::Settle) {
+                } else if let Some(turn) = config.turns().get(&turn_id).await? {
+                    if !delivering && !turn.is_terminal() {
+                        pending_exits.push(id);
+                    }
+                    if !self.busy(id, Action::Settle) {
                         let request = config.manager.running_request(id).await?;
                         self.execute(request, Action::Settle);
                     }
                 } else if !self.busy(id, Action::Settle) {
-                    if !config.turns.list_children(&turn_id).await?.is_empty() {
+                    if !config.turns().list_children(&turn_id).await?.is_empty() {
+                        pending_exits.push(id);
                         warn!(work_id = %id, %turn_id, "missing Work root has persisted children");
                         return Ok(());
                     }
-                    let (request, evidence) = config.manager.missing_turn(id).await?;
-                    if request.attempt != active || config.turns.is_execution_tracked(&turn_id) {
+                    let (request, evidence) = config.manager.recovery_claim(id).await?;
+                    if request.attempt != active || config.turns().is_execution_tracked(&turn_id) {
                         return Ok(());
                     }
                     match shared.worker.authorization(&request) {
@@ -520,8 +541,11 @@ impl Driver {
                     }
                 }
             }
-            WorkState::Stopping { active } if !self.busy(id, Action::Stop) => {
-                self.stop(id, active);
+            WorkState::Stopping { active } => {
+                pending_exits.push(id);
+                if !self.busy(id, Action::Stop) {
+                    self.stop(id, active);
+                }
             }
             _ => {}
         }

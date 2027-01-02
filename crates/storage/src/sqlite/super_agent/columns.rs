@@ -261,6 +261,8 @@ pub(super) fn end_attempt(
         r#"UPDATE work_items SET version=:version, state=:state, consumed_seq=:consumed,
                   retries=:retries, retry_at=:retry_at, attempt_id=NULL, turn_id=NULL,
                   through_seq=NULL, wait_run_id=:run, question_id=:question_id,
+                  effect_turn=CASE WHEN :question='VerifyEffects' THEN :turn
+                                   WHEN effect_turn=:turn THEN effect_turn END,
                   question=:question, result_turn_id=:result, failure_reason=:failure
            WHERE scope=:scope AND work_id=:id AND version=:version-1
              AND attempt_id=:attempt AND turn_id=:turn

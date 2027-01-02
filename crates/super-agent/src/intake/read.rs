@@ -25,14 +25,16 @@ pub enum WorkStatus {
         reason: Failure,
         needs_effect_verification: bool,
     },
-    Cancelled,
+    Cancelled {
+        needs_effect_verification: bool,
+    },
 }
 
 impl WorkStatus {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Cancelled | Self::Done { .. } | Self::Failed { .. }
+            Self::Cancelled { .. } | Self::Done { .. } | Self::Failed { .. }
         )
     }
 }
@@ -84,7 +86,9 @@ impl Intake {
                 reason,
                 needs_effect_verification: row.denial.is_some_and(|d| d.verify_effects.is_some()),
             },
-            WorkState::Cancelled => WorkStatus::Cancelled,
+            WorkState::Cancelled => WorkStatus::Cancelled {
+                needs_effect_verification: row.effect_turn.is_some(),
+            },
         };
         WorkView {
             work_id: row.id,
@@ -304,7 +308,9 @@ impl Intake {
             return Ok(None);
         }
         let label = match evidence {
-            EffectEvidence::ConfirmedApplied => "Owner confirmed the effect occurred.",
+            EffectEvidence::ConfirmedApplied => {
+                "Owner confirmed the effect occurred. Only verify and summarize it. Do not repeat the operation."
+            }
             EffectEvidence::ConfirmedNotApplied => "Owner confirmed the effect did not occur.",
         };
         Ok(self

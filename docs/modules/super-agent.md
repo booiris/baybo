@@ -295,9 +295,10 @@ Only a successful reload commit
 changes the live binding digest. A pending restart edit cannot change it.
 The acceptance ceiling permits a private draft, inherits ordinary permissions
 and grants no Project run. A 24-hour grant bounds the current execution.
-Live checks never extend a frozen expiry. A longer watch retains its intent
-independently. Waiting items keep their question or event target. Renewed
-execution needs fresh authority. Expiry cannot cancel a subscription.
+Live checks never extend a frozen expiry. Waiting items keep their question
+or event target. A future Watch must persist its commitment and deadline
+independently. Restricted operations pause until the owner renews access or
+an explicit longer-lived read grant covers them. A model cannot renew a grant.
 
 ### Authorization lifecycle
 
@@ -313,7 +314,10 @@ when live policy is unavailable.
 | `GrantError::Denied(GrantDenial::Expired)` | The frozen or live deadline has passed. The original authorization cannot be revived by resolving a new ceiling. |
 
 Incomplete [MCP policy](tools.md#unified-abstraction-across-execution-surfaces)
-and an in-progress binding commit are temporary. On explicit denial, a due
+and an in-progress binding commit are temporary. A validated but disconnected
+MCP source leaves intake and delivery available. Only an inherited call
+that addresses it waits, retaining its current claim and call budget while
+the Worker checks cancellation, revocation and expiry. On explicit denial, a due
 queued item fails without spending an attempt. A live Worker cancels its
 execution with the [typed Turn reason](turn.md#cancellation-and-exit-confirmation).
 If a claim never reached Turn insertion, the scheduler fences its original
@@ -345,7 +349,8 @@ covers missed edges. Scanning an empty queue calls no model.
 | Evidence | Action |
 | --- | --- |
 | Due and queued | Resolve the current grant and deliver only a successful atomic claim. |
-| Running with a local owner or an open Turn | Keep the slot. The open row alone grants no takeover rights. |
+| Running with a local owner | Keep the slot until the reservation drains, including owned tasks and managed processes. |
+| Open Turn without a local owner | Match the original insert winner, Turn spec, logged claim and drained child trees. Recover that Turn and its trace through `TurnRecovery`, then settle normally. If evidence is incomplete, retain the slot and report the Work ID in `pending_exits`. |
 | Running without a Turn | Verify absence of pending delivery, local tracking and child rows. Match the stored claim to the original event. Retain the slot on mismatch. A matching effect marker requires fencing and effect verification. Otherwise reauthorize and redeliver the original IDs, defer or fence a denial. |
 | Terminal Turn | Reconstruct with `running_request`, even after expiry. Settle through the same Worker once the execution tree drains. Never replay inference or an automatic memory write from a previous process. |
 | Stopping | Repeat the same stop and exit check. Missing evidence, timeouts and unreadable descendants keep the reservation. |
@@ -384,7 +389,8 @@ warning. The scheduler drains pending writes within its shutdown deadline.
   The inbox verifies the recipient, version and authority independently.
   Scheduler scans never acknowledge events.
 - `control.set_dispatch_enabled(false)` pauses new claims and redelivery.
-  Query, stop and settlement continue. Gateway shutdown cancels admission
+  The [owner API](gateway.md#super-agent-owner-api) exposes the live switch
+  and pending exit checks. Query, stop and settlement continue. Gateway shutdown cancels admission
   and drains tasks to a deadline. Unfinished work retains its user intent.
 
 Both `authorization` and `result` return typed `SuperAgentError` errors.
@@ -449,6 +455,14 @@ without inference. The versioned `unresolved_verification` marker carries
 the question ID outside the model report schema, so reconciliation can
 request verification again after restart. An answer supplies evidence only. It
 cannot grant a capability or classify an interrupted operation as safe to retry.
+
+An authenticated `ConfirmedApplied` answer narrows `Inherit` to `ReadOnly`
+in the same commit as the wake. The resumed Worker can check the destination
+with native Read and summarize it. Attempts, follow-ups and restarts retain
+the narrower grant. Further writes require a new Work. `ConfirmedNotApplied`
+retains the existing ceiling. Neither answer expands `MaterialsOnly`.
+Stopping with an unresolved marker keeps `needs_effect_verification` visible
+even if the original execution permission has expired.
 
 The reference points to the same assignment retained in the ordered stream.
 Use its sequence to recognize it when it also appears in `inputs`. Only the

@@ -127,6 +127,7 @@ impl Fixture {
         .unwrap();
         gateway.deps.super_agent = Some(SuperAgentApi {
             intake: intake.clone(),
+            dispatch: Arc::new(|_| panic!("unexpected dispatch operation")),
             wake: {
                 let wakes = wakes.clone();
                 Arc::new(move || *wakes.lock() += 1)
@@ -466,7 +467,10 @@ async fn two_full_slots_still_accept_queue_follow_up_answer_and_precise_stop() {
     );
     db.post(new_input(), StatusCode::TOO_MANY_REQUESTS).await;
     assert_eq!(db.cancel(c).await["progress"]["state"], "cancelled");
-    assert_eq!(db.cancel(c).await["progress"]["state"], "cancelled");
+    assert_eq!(
+        db.cancel(c).await["progress"]["needs_effect_verification"],
+        false
+    );
     let follow =
         json!({"intent":"follow_up","client_event_id":KEY,"content":"more","target":{"work_id":a}});
     let added = db.post(follow.clone(), StatusCode::ACCEPTED).await;
@@ -518,6 +522,7 @@ async fn two_full_slots_still_accept_queue_follow_up_answer_and_precise_stop() {
     let resumed = db.claim(b).await;
     assert_eq!(second.grant, resumed.grant);
     assert_eq!(resumed.inputs.len(), 1);
+    db.manager.begin_effect(&first).await.unwrap();
     *db.policy.write() = None;
     assert_eq!(db.cancel(a).await["progress"]["state"], "stopping");
     assert_eq!(db.manager.running_request(b).await.unwrap(), resumed);
@@ -527,7 +532,12 @@ async fn two_full_slots_still_accept_queue_follow_up_answer_and_precise_stop() {
         .confirm_exit(a, first.attempt, baybo_turn::TurnIdle::Exited, Utc::now())
         .await
         .unwrap();
-    assert_eq!(db.cancel(a).await["progress"]["state"], "cancelled");
+    assert_eq!(
+        db.cancel(a).await["progress"],
+        json!({
+            "state": "cancelled", "needs_effect_verification": true,
+        })
+    );
     *db.policy.write() = Some(live.clone());
     db.manager
         .settle(

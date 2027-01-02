@@ -141,7 +141,8 @@ so a slow backend cannot occupy a delivery slot.
 The [Work scheduler](../../crates/agent/src/runtime/scheduler.rs) keeps one
 Worker and a bounded set of tasks per owner. The [Gateway](bootstrap.md#owner-work)
 passes in the same factory, security gateway, session manager and Turn
-lifecycle used for cold actors. The Worker stays private. Assembly imports
+lifecycle used for cold actors. `WorkerConfig::recovery` supplies both
+the lifecycle and single-Turn recovery. The Worker stays private. Assembly imports
 `WorkerConfig`, `MaterialReader` and `Material` from `runtime::scheduler`.
 Intake and the session inbox share clones of `WorkControl` for post-commit wakes,
 owner status, bounded stops, authorization checks and restricted results.
@@ -160,6 +161,15 @@ execution. Waiting spends no [model call](llm.md#attempt-budgets).
 Explicit revocation or expiry cancels the execution and the terminal Turn
 preserves the reason for settlement. A pending memory write runs only after a winning
 completion and remains subject to live authority.
+
+The insert winner keeps the admitted execution context until terminal
+settlement or confirmed stop. If a delivery panics or loses a terminal
+write, the scheduler can compare that identity with the logged claim
+and persisted Turn. A root guard covers owned tasks and managed process
+groups through cleanup. The Worker checks persisted descendants before
+recovering a single open Turn. An unknown owner, mismatched claim or
+unconfirmed exit retains capacity. The last scan's pending exit checks
+are available through `WorkControl::pending_exits`.
 
 If the global startup sweep fails to decode an open Turn, `TurnRecovery`
 falls back to strict reads per live session. Unreadable sessions keep their

@@ -835,6 +835,8 @@ GET    /v1/super-agent/session          resolve the owner conversation
 POST   /v1/super-agent/inputs           accept explicit owner input
 GET    /v1/super-agent/inputs/:receipt_id
 GET    /v1/super-agent/work             ?cursor=&limit=
+GET    /v1/super-agent/dispatch
+PUT    /v1/super-agent/dispatch
 GET    /v1/super-agent/work/:id
 POST   /v1/super-agent/work/:id/cancel
 
@@ -1332,10 +1334,20 @@ attempts. The projected `progress` is a discriminated union.
 | `waiting_event` | Await the bound event. Subscription creation remains disabled. |
 | `stopping` | Wait for confirmed exit. Retry the same cancel if needed. |
 | `done` | The permitted deliverable kind and version identify the result. Session delivery obtains the body through the scheduler. |
-| `failed`, `cancelled` | Final. Failed work carries a public `reason` code and `needs_effect_verification`. When true, check the external destination before submitting the goal again. |
+| `failed`, `cancelled` | Final. Both include `needs_effect_verification`. When true, check the external destination before submitting the goal again. Failures also include a public `reason`. |
 
 The verification flag remains visible to the authenticated owner after
 revocation. It reveals neither the attempt ID nor the contents of the action.
+Answering `verify_effects` with `confirmed_applied` permanently caps this
+Work at read-only. A new request is required for another write.
+
+Use `GET /v1/super-agent/dispatch` to inspect the operator pause (`paused`),
+effective admission (`enabled`) and Work IDs awaiting exit confirmation
+at the last scan (`pending_exits`). Correlate a persistent ID with the
+Gateway log before intervening. `PUT` on the same route with
+`{"paused":true}` pauses new claims and redelivery. Existing attempts,
+intake, status, settlement and stop continue. Set `paused` to false to
+resume. The switch resets at Gateway startup and cannot override policy.
 
 Send an empty `POST /v1/super-agent/work/{id}/cancel` for that item only.
 The handler bounds the runtime stop wait at two seconds and reads back
@@ -1346,6 +1358,10 @@ by client UUID against read-only SuperAgentSession history in ordinal
 order. Follow the [read-only sync protocol](../sync-protocol.md#read-only-superagentsession). Never resubmit through Chat.
 
 ### Operator cancellation
+
+Turn cancellation interrupts one attempt. A Worker can retry a safe
+interruption. Personal Agent clients should cancel the Work to stop
+future attempts.
 
 The online [CLI](cli.md#turn-cancellation) uses the authenticated
 `POST /v1/turns/{id}/cancel` route. Its `AdminState` shares the executing

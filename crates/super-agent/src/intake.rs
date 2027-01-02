@@ -199,6 +199,13 @@ impl Intake {
             if verify != evidence.is_some() {
                 return Err(Error::InvalidInput);
             }
+            // Bind the ceiling to this Work, including retries and later input
+            // batches that no longer carry the verification material.
+            if evidence == Some(EffectEvidence::ConfirmedApplied)
+                && row.spec.grant.agent.access == WorkAccess::Inherit
+            {
+                row.spec.grant.agent.access = WorkAccess::ReadOnly;
+            }
             Some(question_id)
         } else {
             None

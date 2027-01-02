@@ -145,9 +145,11 @@ reads committed inputs through intake and winning results through
 Only a successful binding installs the API in `GatewayDeps`.
 
 The [scheduler](super-agent.md#gateway-scheduling) subscribes before its
-first scan. Incomplete MCP reconciliation or a binding reload delays
-authorized operations while owner status, stop and frozen expiry checks
-remain available. Its child shutdown token stops new admission
+first scan. An unreadable MCP policy or a binding reload delays authorized
+operations while owner status, stop and frozen expiry checks remain available.
+An offline tool delays only an attempt requesting it. The
+[dispatch pause](gateway.md#super-agent-owner-api) lasts until an explicit
+resume or a Gateway restart. Its child shutdown token stops new admission
 as soon as the Gateway signals shutdown. Before `ManagerGraph::shutdown`,
 the dispatcher, inbox and deferred memory tasks share half the remaining manager deadline for
 drain. Dropping the task set aborts unfinished tasks at the deadline.

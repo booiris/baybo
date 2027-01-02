@@ -138,9 +138,8 @@ impl SuperAgentManager {
         self.request(&row, active).await
     }
 
-    /// A missing root alone cannot prove delivery never crossed an adapter.
-    /// The dispatcher also checks local ownership and persisted descendants.
-    pub async fn missing_turn(&self, id: WorkId) -> Result<(ExecutionRequest, MissingTurn)> {
+    /// Reconstruct the exact logged claim before repairing a lost execution.
+    pub async fn recovery_claim(&self, id: WorkId) -> Result<(ExecutionRequest, MissingTurn)> {
         let (row, active) = self.running(id).await?;
         let claim = self
             .store

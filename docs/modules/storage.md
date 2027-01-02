@@ -501,6 +501,12 @@ using `effect_turn IS :effect_turn` so the initial null also participates.
 An intervening first effect makes the settlement stale and leaves the event
 log untouched. This field holds current retry evidence and adds no attempt history.
 
+A `VerifyEffects` decision retains the Turn requiring verification. Wake
+clears the outstanding marker atomically with the answer and can narrow
+`grant_access` from `Inherit` to `ReadOnly`. Cancelling a waiting verification
+or stopping the active marked attempt retains the marker for the public
+warning. Older attempts cannot flag a later unrelated cancellation.
+
 Version 0.2.1 shipped without this table. For development databases with
 an empty earlier table, `ADD_COLUMNS` adds these seven columns on open.
 Required authority has no default. A populated experimental table missing

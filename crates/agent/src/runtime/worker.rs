@@ -17,6 +17,7 @@ use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::recovery::TurnRecovery;
 use crate::runtime::agent_loop::PendingMemoryWrite;
 use crate::runtime::execution::{ExecutionContext, POLICY_POLL};
 use crate::runtime::scope::{self, TurnRun};
@@ -47,7 +48,7 @@ pub type MaterialReader =
 
 pub struct WorkerConfig {
     pub manager: SuperAgentManager,
-    pub turns: Arc<TurnLifecycle>,
+    pub recovery: TurnRecovery,
     pub sessions: Arc<SessionManager>,
     pub owner: String,
     /// Same configured loop factory used for a cold Agent session.
@@ -59,6 +60,12 @@ pub struct WorkerConfig {
     pub read_material: Option<MaterialReader>,
 }
 
+impl WorkerConfig {
+    pub(super) fn turns(&self) -> &TurnLifecycle {
+        self.recovery.lifecycle()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
     Executed,
@@ -68,6 +75,7 @@ pub enum Delivery {
 
 pub struct Worker {
     pub(super) config: WorkerConfig,
+    admissions: Mutex<HashMap<TurnId, ExecutionContext>>,
     pending_memory_writes: Mutex<HashMap<TurnId, (ExecutionContext, PendingMemoryWrite)>>,
 }
 
@@ -98,7 +106,7 @@ impl<'a> WorkClaim<'a> {
             config,
             request,
             execution: ExecutionContext::for_worker(config, request, cancel),
-            reservation: Some(config.turns.retain_execution(request.attempt.turn_id)),
+            reservation: Some(config.turns().retain_execution(request.attempt.turn_id)),
         }
     }
 
@@ -246,6 +254,7 @@ impl Worker {
     pub fn from_config(config: WorkerConfig) -> Self {
         Self {
             config,
+            admissions: Mutex::default(),
             pending_memory_writes: Mutex::default(),
         }
     }
@@ -270,7 +279,7 @@ impl Worker {
     ) -> Result<()> {
         self.check_owner(&request.grant)?;
         self.config
-            .turns
+            .turns()
             .cancel_or_create(request.attempt.turn_id, request.turn_spec(), reason)
             .await?;
         Ok(())
@@ -288,8 +297,8 @@ impl Worker {
         let id = request.attempt.turn_id;
         let spec = request.turn_spec();
         // A forged request must not consume a legitimate preallocated ID.
-        if self.config.turns.get(&id).await?.is_none() {
-            let (original, evidence) = self.config.manager.missing_turn(request.work_id).await?;
+        if self.config.turns().get(&id).await?.is_none() {
+            let (original, evidence) = self.config.manager.recovery_claim(request.work_id).await?;
             ensure!(
                 original == *request && evidence == MissingTurn::Unstarted,
                 "worker claim mismatch"
@@ -305,8 +314,9 @@ impl Worker {
         // Drop the claim only after the Turn has classified its exit.
         // Earlier cleanup would turn a provider failure into a cancellation.
         let mut admitted = None;
-        let run = scope::with_turn_id(&self.config.turns, id, token.clone(), spec, |_| async {
+        let run = scope::with_turn_id(self.config.turns(), id, token.clone(), spec, |_| async {
             let claim = admitted.insert(WorkClaim::new(&self.config, request, token));
+            self.admissions.lock().insert(id, claim.execution.clone());
             let result = claim
                 .execution
                 .while_authorized(Box::pin(claim.execute(read_material)))
@@ -332,6 +342,49 @@ impl Worker {
         })
     }
 
+    // A durable open row and an empty registry alone do not prove ownership.
+    // Only this Worker's insert winner can leave an admission behind.
+    async fn recover_exited(
+        &self,
+        request: &ExecutionRequest,
+        turn: &baybo_turn::Turn,
+        timeout: Duration,
+    ) -> Result<bool> {
+        let work_id = request.work_id;
+        let turn_id = request.attempt.turn_id;
+        let turns = self.config.turns();
+        let local = self.admissions.lock().get(&turn_id).cloned();
+        let Some(execution) = local.filter(|ctx| ctx.owns_claim(request)) else {
+            tracing::warn!(%work_id, %turn_id, "open Work Turn has no local admission, operator verification required");
+            return Ok(false);
+        };
+        ensure!(
+            turn.id == turn_id && turn.matches_spec(&request.turn_spec()),
+            "Work Turn identity mismatch"
+        );
+        if turns.is_execution_tracked(&turn_id) {
+            return Ok(false);
+        }
+        for child in turns.list_children(&turn_id).await? {
+            if !child.is_terminal()
+                || turns.wait_until_tree_idle(&child.id, timeout).await? != TurnIdle::Exited
+            {
+                tracing::warn!(%work_id, %turn_id, child_id = %child.id, "Work child exit unconfirmed, retaining capacity");
+                return Ok(false);
+            }
+        }
+        let (original, _) = self.config.manager.recovery_claim(work_id).await?;
+        ensure!(original == *request, "Work recovery claim mismatch");
+        if turns.is_execution_tracked(&turn_id) {
+            return Ok(false);
+        }
+        let reason = execution
+            .denial()
+            .map_or(CancelReason::SystemCrash, Into::into);
+        self.config.recovery.recover_work_turn(turn, reason).await;
+        Ok(true)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub async fn settle(
         &self,
@@ -354,14 +407,28 @@ impl Worker {
     ) -> Result<Option<(Settlement, Option<PendingMemoryWrite>)>> {
         self.check_owner(&request.grant)?;
         let id = request.attempt.turn_id;
-        let Some(turn) = self.config.turns.get(&id).await? else {
+        let Some(mut turn) = self.config.turns().get(&id).await? else {
             return Ok(None);
         };
+        if !turn.is_terminal() && self.recover_exited(request, &turn, timeout).await? {
+            turn = self
+                .config
+                .turns()
+                .get(&id)
+                .await?
+                .ok_or(SuperAgentError::NotFound)?;
+        }
         if !turn.is_terminal()
-            || self.config.turns.wait_until_tree_idle(&id, timeout).await? != TurnIdle::Exited
+            || self
+                .config
+                .turns()
+                .wait_until_tree_idle(&id, timeout)
+                .await?
+                != TurnIdle::Exited
         {
             return Ok(None);
         }
+        self.admissions.lock().remove(&id);
         let settlement = self
             .config
             .manager
@@ -396,7 +463,7 @@ impl Worker {
         };
         let turn = self
             .config
-            .turns
+            .turns()
             .get(&result)
             .await?
             .ok_or(SuperAgentError::NotFound)?;
@@ -419,10 +486,13 @@ impl Worker {
         self.fence(&request, CancelReason::UserStopped).await?;
         let idle = self
             .config
-            .turns
+            .turns()
             .wait_until_tree_idle(&turn, timeout)
             .await?;
         self.pending_memory_writes.lock().remove(&turn);
+        if idle == TurnIdle::Exited {
+            self.admissions.lock().remove(&turn);
+        }
         self.config
             .manager
             .confirm_exit(id, request.attempt, idle, Utc::now())

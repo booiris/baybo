@@ -21,7 +21,7 @@ impl McpRuntime {
         }
     }
 
-    /// A partial registry during initialization or reconnect is not authoritative.
+    /// The configured source policy has loaded and passed validation.
     pub fn policy_ready(&self) -> watch::Receiver<bool> {
         self.policy_ready.clone()
     }

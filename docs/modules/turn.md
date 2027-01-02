@@ -289,7 +289,11 @@ The [Work scheduler](super-agent.md#gateway-scheduling) also needs evidence
 after a partial boot repair. `wait_until_tree_idle` drains the root and
 visits every descendant under one deadline, including children of terminal
 parents. An open child or a remaining cleanup guard prevents release.
-The Worker holds its root reservation through owned Job cleanup.
+The Worker holds its root reservation through owned Job and process
+cleanup. During live recovery it checks the persisted child trees first.
+Only a matching local admission with a drained reservation and verified
+claim can use `TurnRecovery` to close the original root and its trace.
+Elapsed time grants no right to execute another attempt.
 
 For an active Work execution, `TurnCancellationGuard::request_cancel`
 signals the local token and latches the first cause. The owning scope
