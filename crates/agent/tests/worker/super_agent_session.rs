@@ -174,10 +174,24 @@ impl Runtime {
         .unwrap()
     }
 
-    async fn rows(&self) -> Vec<ChatMessage> {
+    async fn active(&self) -> Vec<ChatMessage> {
         self.db
             .sessions
             .load_active_session_messages(&super_agent_session_id())
+            .await
+            .unwrap()
+    }
+
+    async fn messages_after_prompt(&self) -> Vec<ChatMessage> {
+        let mut active = self.active().await.into_iter();
+        assert_eq!(active.next().unwrap().role, Role::System);
+        active.collect()
+    }
+
+    async fn links(&self) -> Vec<baybo_session::SuperAgentSessionMessageLink> {
+        self.db
+            .sessions
+            .super_agent_session_message_links(&super_agent_session_id(), 0, i64::MAX)
             .await
             .unwrap()
     }
@@ -239,25 +253,21 @@ async fn accepted_input_precedes_fast_result_without_creating_a_session_turn() {
         EventPosition::default()
     );
     assert_eq!(
-        rt.rows().await,
+        rt.messages_after_prompt().await,
         vec![
             ChatMessage::user(vec![ContentBlock::Text(ECHO.into())]).with_platform_msg_id(CLIENT),
             ChatMessage::assistant(vec![ContentBlock::Text(PRIVATE.into())]),
         ]
     );
-    let links = rt
-        .db
-        .sessions
-        .super_agent_session_message_links(&super_agent_session_id(), 0, 1)
-        .await
-        .unwrap();
+    let links = rt.links().await;
+    assert_eq!(links.len(), 2);
     assert_eq!(
         (links[0].ordinal, links[0].source, links[0].work),
-        (0, input.id, None)
+        (1, input.id, None)
     );
     assert_eq!(
         (links[1].ordinal, links[1].source, links[1].work),
-        (1, result.reference.id, Some(request.work_id))
+        (2, result.reference.id, Some(request.work_id))
     );
     assert_eq!(
         rt.db
@@ -265,10 +275,10 @@ async fn accepted_input_precedes_fast_result_without_creating_a_session_turn() {
             .find_message_ordinal_by_platform_msg_id(&super_agent_session_id(), CLIENT)
             .await
             .unwrap(),
-        Some(0)
+        Some(links[0].ordinal)
     );
     assert!(events.try_recv().is_err());
-    assert_eq!(replies.try_recv().unwrap(), 1);
+    assert_eq!(replies.try_recv().unwrap(), links[1].ordinal);
     assert!(replies.try_recv().is_err());
     println!(
         "client={CLIENT} receipt={} work={} attempt={} turn={} notice={} ordinals={},{}",
@@ -306,7 +316,7 @@ async fn accepted_input_survives_restart_before_and_after_append_without_any_wor
         let conn = Connection::open(&path).unwrap();
         fail_ack(&conn, accepted.position);
         assert!(rt.inbox.process_page(LIMIT).await.is_err());
-        assert_eq!(rt.rows().await.len(), 1);
+        assert_eq!(rt.messages_after_prompt().await.len(), 1);
         assert!(replies.try_recv().is_err());
         rt.supervisor.shutdown_all().await;
         conn.execute_batch("DROP TRIGGER fail_ack").unwrap();
@@ -323,15 +333,11 @@ async fn accepted_input_survives_restart_before_and_after_append_without_any_wor
         rt.reader().pending(1).await.unwrap().checkpoint,
         accepted.position
     );
-    let rows = rt.rows().await;
+    let rows = rt.messages_after_prompt().await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].platform_msg_id(), CLIENT);
-    let links = rt
-        .db
-        .sessions
-        .super_agent_session_message_links(&super_agent_session_id(), 0, 0)
-        .await
-        .unwrap();
+    let links = rt.links().await;
+    assert_eq!(links.len(), 1);
     assert_eq!(links[0].source, accepted.id);
     let decisions =
         rt.db
@@ -355,10 +361,50 @@ async fn accepted_input_survives_restart_before_and_after_append_without_any_wor
 }
 
 #[tokio::test]
+async fn prompt_write_failure_leaves_input_pending_and_retry_seeds_once() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let rt = Runtime::open(&path).await;
+    let first = rt.accept(OWNER, CLIENT).await;
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        r#"CREATE TRIGGER fail_prompt BEFORE INSERT ON session_messages
+           WHEN NEW.role = 'system' BEGIN SELECT RAISE(ABORT, 'disk error'); END;"#,
+    )
+    .unwrap();
+    assert!(rt.inbox.process_page(LIMIT).await.is_err());
+    assert!(rt.active().await.is_empty());
+    assert_eq!(
+        rt.reader().pending(1).await.unwrap().events[0].reference,
+        first
+    );
+    conn.execute_batch("DROP TRIGGER fail_prompt").unwrap();
+    rt.process().await;
+    assert_eq!(rt.messages_after_prompt().await.len(), 1);
+    assert!(rt.db.stub.captured_requests().is_empty());
+    rt.supervisor.shutdown_all().await;
+    drop(rt);
+
+    let rt = Runtime::open(&path).await;
+    let second = rt.accept(OWNER, "second").await;
+    rt.process().await;
+    let rows = rt.messages_after_prompt().await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].platform_msg_id(), CLIENT);
+    assert_eq!(rows[1].platform_msg_id(), "second");
+    let links = rt.links().await;
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].source, first.id);
+    assert_eq!(links[1].source, second.id);
+    assert!(rt.db.stub.captured_requests().is_empty());
+    rt.supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn write_failure_blocks_later_rows_and_lost_ack_recovers_the_original_ordinal() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
-    let result = {
+    let (result, pushed) = {
         let rt = Runtime::open(&path).await;
         let input = rt.accept(OWNER, CLIENT).await;
         let request = rt.db.claim_from(input.id).await;
@@ -375,28 +421,30 @@ async fn write_failure_blocks_later_rows_and_lost_ack_recovers_the_original_ordi
             rt.reader().pending(1).await.unwrap().events[0].reference,
             input
         );
-        assert!(rt.rows().await.is_empty());
+        assert!(rt.messages_after_prompt().await.is_empty());
+        assert!(rt.links().await.is_empty());
         conn.execute_batch("DROP TRIGGER fail_write").unwrap();
         fail_ack(&conn, result.position);
         let (_, mut replies) = rt.inbox.subscribe_replies();
         for _ in 0..2 {
             assert!(rt.inbox.process_page(LIMIT).await.is_err());
-            assert_eq!(rt.rows().await.len(), 2);
+            assert_eq!(rt.messages_after_prompt().await.len(), 2);
             assert_eq!(
                 rt.reader().pending(1).await.unwrap().events[0].reference,
                 result
             );
         }
-        assert_eq!(replies.try_recv().unwrap(), 1);
+        let pushed = replies.try_recv().unwrap();
+        assert_eq!(pushed, rt.links().await[1].ordinal);
         assert!(replies.try_recv().is_err());
         rt.supervisor.shutdown_all().await;
         conn.execute_batch("DROP TRIGGER fail_ack").unwrap();
-        result
+        (result, pushed)
     };
     let rt = Runtime::open(&path).await;
     let (_, mut replies) = rt.inbox.subscribe_replies();
     rt.process().await;
-    assert_eq!(rt.rows().await.len(), 2);
+    assert_eq!(rt.messages_after_prompt().await.len(), 2);
     assert_eq!(
         rt.db
             .sessions
@@ -406,7 +454,7 @@ async fn write_failure_blocks_later_rows_and_lost_ack_recovers_the_original_ordi
             )
             .await
             .unwrap(),
-        Some(1)
+        Some(pushed)
     );
     assert!(replies.try_recv().is_err());
     assert!(rt.db.stub.captured_requests().is_empty());
@@ -463,7 +511,7 @@ async fn distinct_question_and_failure_survive_idle_reaping() {
     );
     let (_, mut replies) = rt.inbox.subscribe_replies();
     rt.process().await;
-    let rows = rt.rows().await;
+    let rows = rt.messages_after_prompt().await;
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|m| m.role == Role::Assistant));
     assert_eq!(
@@ -478,17 +526,12 @@ async fn distinct_question_and_failure_survive_idle_reaping() {
             "The worker could not complete this work.".into()
         )]
     );
-    let links = rt
-        .db
-        .sessions
-        .super_agent_session_message_links(&id, 0, 1)
-        .await
-        .unwrap();
+    let links = rt.links().await;
     assert_eq!(links[0].question, Some(question));
     assert_eq!(links[1].question, None);
     assert!(links.iter().all(|l| l.work == Some(req.work_id)));
     assert_ne!(links[0].source, links[1].source);
-    assert_eq!(replies.try_recv().unwrap(), 1);
+    assert_eq!(replies.try_recv().unwrap(), links[1].ordinal);
     assert!(replies.try_recv().is_err());
     rt.supervisor.shutdown_all().await;
 }
@@ -551,7 +594,7 @@ async fn stale_stopped_and_revoked_notices_are_durably_suppressed() {
             (requests[2], SuppressionReason::Unauthorized),
         ]
     );
-    assert!(rt.rows().await.is_empty());
+    assert!(rt.active().await.is_empty());
     assert!(
         rt.db
             .turns
@@ -566,7 +609,7 @@ async fn stale_stopped_and_revoked_notices_are_durably_suppressed() {
     // Revisit the revoked request with live authority restored. No resurrection.
     let rt = Runtime::open(&path).await;
     rt.process().await;
-    assert!(rt.rows().await.is_empty());
+    assert!(rt.active().await.is_empty());
     let log = rt.replay().await;
     let row = log
         .iter()
@@ -617,9 +660,9 @@ async fn missing_policy_is_retryable_and_never_accepted_as_revocation() {
         rt.reader().pending(1).await.unwrap().events[0],
         *log.last().unwrap()
     );
-    assert!(rt.rows().await.is_empty());
+    assert!(rt.active().await.is_empty());
     rt.process().await;
-    assert_eq!(rt.rows().await.len(), 1);
+    assert_eq!(rt.messages_after_prompt().await.len(), 1);
     rt.supervisor.shutdown_all().await;
 }
 
@@ -658,7 +701,7 @@ async fn ordinary_session_at_the_target_keeps_its_binding_and_transcript() {
         .await
         .unwrap();
     assert_eq!(existing.trigger, TriggerSource::User);
-    assert_eq!(rt.rows().await, [original]);
+    assert_eq!(rt.active().await, [original]);
     assert!(rt.supervisor.is_empty());
 }
 
@@ -767,7 +810,7 @@ async fn an_event_misrouted_to_a_chat_actor_stays_pending_without_reading_input(
         rt.reader().pending(1).await.unwrap().events[0].reference,
         input
     );
-    assert!(rt.rows().await.is_empty());
+    assert!(rt.active().await.is_empty());
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
 }
@@ -800,7 +843,7 @@ async fn mailbox_acceptance_without_a_write_cannot_move_the_checkpoint() {
     .await
     .unwrap();
     assert!(result.is_err());
-    assert!(rt.rows().await.is_empty());
+    assert!(rt.active().await.is_empty());
     assert_eq!(
         rt.reader().pending(1).await.unwrap().events[0].reference,
         input
@@ -809,7 +852,7 @@ async fn mailbox_acceptance_without_a_write_cannot_move_the_checkpoint() {
 
     let rt = Runtime::open(&path).await;
     rt.process().await;
-    assert_eq!(rt.rows().await.len(), 1);
+    assert_eq!(rt.messages_after_prompt().await.len(), 1);
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
 }
@@ -829,7 +872,7 @@ async fn a_different_super_agent_session_never_consumes_another_destinations_req
         rt.reader().pending(1).await.unwrap().events[0],
         *log.last().unwrap()
     );
-    assert!(rt.rows().await.is_empty());
+    assert!(rt.active().await.is_empty());
     assert!(
         rt.db
             .sessions
@@ -870,7 +913,7 @@ async fn live_scan_recovers_without_a_wakeup_and_can_pause_without_inference() {
         rt.reader().pending(1).await.unwrap().events[0].reference,
         pending
     );
-    assert_eq!(rt.rows().await.len(), 1);
+    assert_eq!(rt.messages_after_prompt().await.len(), 1);
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
 }
@@ -911,16 +954,16 @@ async fn unreadable_and_misbound_inputs_block_until_verified_then_retry_without_
             rt.reader().pending(1).await.unwrap().events[0].reference,
             input
         );
-        assert!(rt.rows().await.is_empty());
+        assert!(rt.active().await.is_empty());
     }
     let conn = Connection::open(&path).unwrap();
     fail_ack(&conn, input.position);
     assert!(rt.inbox.process_page(LIMIT).await.is_err());
-    assert_eq!(rt.rows().await.len(), 1);
+    assert_eq!(rt.messages_after_prompt().await.len(), 1);
     conn.execute_batch("DROP TRIGGER fail_ack").unwrap();
     rt.process().await;
     assert_eq!(reads.load(Ordering::SeqCst), 6);
-    assert_eq!(rt.rows().await.len(), 1);
+    assert_eq!(rt.messages_after_prompt().await.len(), 1);
     assert!(
         rt.db
             .turns
@@ -945,7 +988,7 @@ async fn only_the_winning_draft_reaches_the_super_agent_session_after_later_inpu
         .unwrap();
     assert_eq!(rt.settle(&first, ready()).await, Decision::Queued);
     rt.process().await;
-    assert!(rt.rows().await.is_empty());
+    assert!(rt.active().await.is_empty());
     assert!(rt.supervisor.is_empty());
     let grant = rt.db.policy.read().clone();
     let next = rt
@@ -964,7 +1007,7 @@ async fn only_the_winning_draft_reaches_the_super_agent_session_after_later_inpu
     );
     rt.process().await;
     assert_eq!(
-        rt.rows().await,
+        rt.messages_after_prompt().await,
         [ChatMessage::assistant(vec![ContentBlock::Text(
             visible.into()
         )])]
@@ -1009,12 +1052,12 @@ async fn pausing_an_unfinished_input_releases_the_actor_for_the_next_scan() {
             rt.reader().pending(1).await.unwrap().events[0].reference,
             input
         );
-        assert!(rt.rows().await.is_empty());
+        assert!(rt.active().await.is_empty());
         rt.process().await;
     })
     .await
     .unwrap();
-    assert_eq!(rt.rows().await.len(), 1);
+    assert_eq!(rt.messages_after_prompt().await.len(), 1);
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
 }
@@ -1070,7 +1113,7 @@ async fn stored_question_is_specific_masked_and_bound_to_the_waiting_attempt() {
     assert!(!text.contains("AKIAIOSFODNN7EXAMPLE"));
     rt.process().await;
     assert_eq!(
-        rt.rows().await,
+        rt.messages_after_prompt().await,
         [ChatMessage::assistant(vec![ContentBlock::Text(text)])]
     );
     assert!(rt.db.stub.captured_requests().is_empty());
@@ -1086,12 +1129,7 @@ async fn stored_question_is_specific_masked_and_bound_to_the_waiting_attempt() {
             .await
             .is_err()
     );
-    let links = rt
-        .db
-        .sessions
-        .super_agent_session_message_links(&super_agent_session_id(), 0, 0)
-        .await
-        .unwrap();
+    let links = rt.links().await;
     assert_eq!(
         (links[0].work, links[0].question),
         (Some(req.work_id), Some(id))
@@ -1122,18 +1160,13 @@ async fn uncertain_effects_ask_for_verification_without_reading_a_model_draft() 
         Settlement::Applied(Decision::WaitingUser)
     );
     rt.process().await;
-    let messages = rt.rows().await;
+    let messages = rt.messages_after_prompt().await;
     let [ContentBlock::Text(body)] = messages[0].content.as_slice() else {
         panic!("expected one verification question")
     };
     assert!(body.contains("external change"));
     assert!(body.contains(&req.work_id.to_string()));
-    let links = rt
-        .db
-        .sessions
-        .super_agent_session_message_links(&super_agent_session_id(), 0, 0)
-        .await
-        .unwrap();
+    let links = rt.links().await;
     assert_eq!(links[0].question, Some(req.attempt.attempt_id));
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
@@ -1166,11 +1199,11 @@ async fn unavailable_result_blocks_without_suppressing() {
         rt.reader().pending(1).await.unwrap().events[0],
         *log.last().unwrap()
     );
-    assert!(rt.rows().await.is_empty());
+    assert!(rt.active().await.is_empty());
     assert!(replies.try_recv().is_err());
     rt.process().await;
-    assert_eq!(replies.try_recv().unwrap(), 0);
-    assert_eq!(rt.rows().await.len(), 1);
+    assert_eq!(replies.try_recv().unwrap(), rt.links().await[0].ordinal);
+    assert_eq!(rt.messages_after_prompt().await.len(), 1);
     rt.supervisor.shutdown_all().await;
 }
 
@@ -1204,7 +1237,7 @@ async fn revocation_during_result_lookup_is_persisted_even_when_the_read_fails()
         let req = rt.db.claim().await;
         rt.settle(&req, ready()).await;
         rt.process().await;
-        assert!(rt.rows().await.is_empty());
+        assert!(rt.active().await.is_empty());
         let log = rt.replay().await;
         let last = log
             .last()
@@ -1242,7 +1275,7 @@ async fn expired_frozen_grant_is_conclusive_even_before_live_policy_loads() {
             .is_none()
     );
     rt.process().await;
-    assert!(rt.rows().await.is_empty());
+    assert!(rt.active().await.is_empty());
     let log = rt.replay().await;
     let last = log
         .last()
@@ -1255,7 +1288,7 @@ async fn expired_frozen_grant_is_conclusive_even_before_live_policy_loads() {
 }
 
 #[tokio::test]
-async fn a_later_internal_agent_turn_can_seed_and_compact_without_replaying_input() {
+async fn a_later_internal_turn_reuses_the_prompt_without_rewriting_the_input() {
     use baybo_turn::{ContentInput, TurnInput};
 
     let dir = tempdir().unwrap();
@@ -1267,7 +1300,7 @@ async fn a_later_internal_agent_turn_can_seed_and_compact_without_replaying_inpu
         let conn = Connection::open(&path).unwrap();
         fail_ack(&conn, accepted.position);
         assert!(rt.inbox.process_page(LIMIT).await.is_err());
-        assert_eq!(rt.rows().await.len(), 1);
+        assert_eq!(rt.messages_after_prompt().await.len(), 1);
         assert!(rt.db.stub.captured_requests().is_empty());
         rt.supervisor.shutdown_all().await;
         conn.execute_batch("DROP TRIGGER fail_ack").unwrap();
@@ -1315,7 +1348,15 @@ async fn a_later_internal_agent_turn_can_seed_and_compact_without_replaying_inpu
         assert_eq!(calls[0].messages.last().unwrap().role, Role::User);
         let active = db.sessions.load_active_session_messages(&id).await.unwrap();
         assert_eq!(active[0].role, Role::System);
+        assert_eq!(active[1].platform_msg_id(), CLIENT);
         assert_eq!(active.last().unwrap().role, Role::Assistant);
+        assert!(
+            db.sessions
+                .compaction_boundaries(&id, Some(OWNER))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let summary = ChatMessage::system(vec![ContentBlock::Text("summarized".into())]);
         db.sessions
             .apply_session_compaction(&id, &[summary])
@@ -1327,17 +1368,18 @@ async fn a_later_internal_agent_turn_can_seed_and_compact_without_replaying_inpu
     let (_, mut replies) = rt.inbox.subscribe_replies();
     rt.process().await;
     assert!(replies.try_recv().is_err());
-    assert_eq!(rt.rows().await.len(), 1);
-    let visible = rt
+    assert_eq!(rt.active().await.len(), 1);
+    let history = rt
         .db
         .sessions
         .history_since(&id, Some(OWNER), -1, LIMIT)
         .await
         .unwrap();
-    assert_eq!(visible.len(), 2);
-    assert_eq!(visible[0].0, 0);
-    assert_eq!(visible[0].2.platform_msg_id(), CLIENT);
-    assert_eq!(visible[1].2.role, Role::Assistant);
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].2.role, Role::System);
+    assert_eq!(history[1].0, 1);
+    assert_eq!(history[1].2.platform_msg_id(), CLIENT);
+    assert_eq!(history[2].2.role, Role::Assistant);
     assert_eq!(
         rt.reader().pending(1).await.unwrap().checkpoint,
         accepted.position

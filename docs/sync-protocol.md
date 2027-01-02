@@ -628,7 +628,9 @@ history endpoints under `/v1/chat/sessions/{id}`.
 | `GET /messages?platform_msg_id=K` | Look up the committed echo ordinal for the original client key. Absence can mean delivery is still pending. |
 | Owner WS `Subscribe` | Read the current subscription state. Use `SessionActivity` as a hint to sync. Refresh on open, reconnect, a gap and foreground recovery even if no hint arrived. |
 
-Each message keeps its usual `id` and `ordinal`. SuperAgentSession history
+Each message keeps its usual `id` and `ordinal`. Hidden prompt rows occupy
+ordinals before the first visible message. Use the returned `next_cursor`
+even when a sync page has no visible rows. SuperAgentSession history
 rows written by the inbox also include a `super_agent_session` object.
 
 | Field | How to use it |

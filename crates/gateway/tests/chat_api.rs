@@ -3618,6 +3618,14 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
         .get_or_create_super_agent_session(&id, OWNER_USER_ID)
         .await
         .unwrap();
+    for hidden in [
+        ChatMessage::system(vec![ContentBlock::Text("system prompt".into())]),
+        ChatMessage::skill_listing(vec![ContentBlock::Text("tool hints".into())]),
+    ] {
+        sessions.append_session_message(&id, &hidden).await.unwrap();
+    }
+    let initial = get(&router, &format!("{path}/sync"), StatusCode::OK).await;
+    assert_eq!(initial["rows"], json!([]));
     let append = async |key: &str| {
         let scope = EventScope(OWNER_USER_ID.into());
         let source = tg
@@ -3646,26 +3654,28 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
         };
         let text = ChatMessage::user(vec![ContentBlock::Text("trip itinerary".into())])
             .with_platform_msg_id(key);
-        sessions
+        let outcome = sessions
             .append_super_agent_session_message(&id, &evidence, &text)
             .await
             .unwrap();
-        source.to_string()
+        (source.to_string(), outcome.ordinal())
     };
-    let first = append("input-1").await;
+    let (first, first_ordinal) = append("input-1").await;
     let baseline = get(&router, &format!("{path}/sync"), StatusCode::OK).await;
-    assert_eq!(baseline["next_cursor"], 0);
+    assert_eq!(baseline["next_cursor"], first_ordinal);
+    assert_eq!(baseline["rows"].as_array().unwrap().len(), 1);
     let row = &baseline["rows"][0];
+    assert_eq!(row["ordinal"], first_ordinal);
     assert_eq!(row["platform_msg_id"], "input-1");
     assert_eq!(row["super_agent_session"], json!({"source_event_id":first}));
-    let second = append("input-2").await;
+    let (second, second_ordinal) = append("input-2").await;
     let delta = get(
         &router,
-        &format!("{path}/sync?since_ordinal=0"),
+        &format!("{path}/sync?since_ordinal={first_ordinal}"),
         StatusCode::OK,
     )
     .await;
-    assert_eq!(delta["next_cursor"], 1);
+    assert_eq!(delta["next_cursor"], second_ordinal);
     assert_eq!(delta["rows"].as_array().unwrap().len(), 1);
     assert_eq!(
         delta["rows"][0]["super_agent_session"]["source_event_id"],
@@ -3679,7 +3689,12 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
     .await;
     assert_eq!(rebase["rebased"], true);
     assert_eq!(rebase["rows"], delta["rows"]);
-    let older = get(&router, &format!("{path}?before_ordinal=1"), StatusCode::OK).await;
+    let older = get(
+        &router,
+        &format!("{path}?before_ordinal={second_ordinal}"),
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(older["transcript"], baseline["rows"]);
     let found = get(
         &router,
@@ -3687,7 +3702,7 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
         StatusCode::OK,
     )
     .await;
-    assert_eq!(found["ordinal"], 1);
+    assert_eq!(found["ordinal"], second_ordinal);
 
     let list = get(
         &router,

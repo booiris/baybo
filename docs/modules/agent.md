@@ -519,6 +519,8 @@ coalescing. The mailbox accepts `AgentMessage::SuperAgentSession` and
 `dispatch_one` passes each [session event](../../crates/agent/src/actor/super_agent_session.rs)
 to the Actor. It verifies the owner and destination, looks up the source
 event ID before reading material, and appends directly to the transcript.
+For a new conversation, the AgentLoop [seeds its context](context.md#superagentsession-transcript)
+before the first message. Hidden prompt rows never trigger activity hints or push.
 An accepted input becomes a user row, even when its text starts with a slash.
 A current Work notification becomes an assistant row. Neither append opens
 a Turn. SessionManager owns binding, intake reads user material, and
@@ -533,7 +535,7 @@ when an internal turn starts. [Step 09](../todo/work.md#implementation-plan)
 will route ambiguous input on this Actor after the user row is durable.
 It needs separate decision progress keyed by receipt.
 
-Each new row triggers an owner-channel activity hint. Only new assistant
+Each new inbox message triggers an owner-channel activity hint. Only new assistant
 rows publish their ordinal to the [push task](gateway.md#read-only-superagentsession).
 The Actor confirms the write or durable suppression through the one-shot
 reply. Closing the mailbox releases queued replies so the inbox can retry.

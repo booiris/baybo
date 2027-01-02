@@ -135,22 +135,21 @@ return results before the next inference in the current Turn.
 
 ### SuperAgentSession transcript
 
+Before appending an accepted input or Work notice, the AgentLoop calls
+`ensure_seeded()` just as it does for ordinary Chat. The first append
+persists the system prompt and any skill or deferred-tool listings ahead
+of the message. These hidden rows consume ordinals. A later append or
+model call reuses the leading system row, including after hydration.
+Initialization requires no model call or compaction.
+
 `ContextManager::append_super_agent_session` uses the [checked SuperAgentSession append](storage.md#superagentsession-delivery-evidence).
 It shares the in-memory mirror operation with `append_idempotent`. Only
-`Inserted` extends the active window and its ordinal list. A duplicate
-returns the stored ordinal. Hydration after reaping reads durable rows.
-Appending an accepted input or Work notice leaves the system prompt, model
-budget, memory and compaction untouched. The first visible message gets
-ordinal zero. The same AgentLoop can later seed its prompt and compact
-the active window while the original ordinals remain available to sync.
+`Inserted` extends the active window. A duplicate returns the stored ordinal.
+If only the prompt was committed, the inbox still retries the source event.
 
 ### The system prompt's lifecycle
 
-`messages[0]` is written once, at `ensure_seeded`, and **persisted**. If
-messages predate the first model call, the seed and original messages
-replace the active window together using the compaction transaction.
-This puts instructions first across restarts and preserves the original
-display rows and their source IDs. A session
+`messages[0]` is written once, at `ensure_seeded`, and **persisted**. A session
 outlives the deploy that seeded it, so the row is a snapshot of whatever the
 persona files and the binary's framing text said that day. Three seams keep it
 honest, in ascending order of cost:

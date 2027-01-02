@@ -27,8 +27,6 @@ impl AgentLoop {
             .map_err(|_| anyhow::anyhow!("SuperAgentSession text rejected"))
     }
 
-    /// Keep the first visible ordinal for the committed input or Work notice.
-    /// Seeding a system prompt here would insert an unrelated row before it.
     pub(crate) async fn append_super_agent_session(
         &mut self,
         id: &baybo_model::SessionId,
@@ -39,6 +37,7 @@ impl AgentLoop {
             self.context_manager.session_id() == id,
             "SuperAgentSession context mismatch"
         );
+        self.context_manager.ensure_seeded().await?;
         Ok(self
             .context_manager
             .append_super_agent_session(evidence, message)

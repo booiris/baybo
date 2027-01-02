@@ -1257,32 +1257,7 @@ impl ContextManager {
             .unwrap_or_else(|| crate::prompts::soul::FALLBACK_SYSTEM_PROMPT.to_string());
         let mut content = vec![ContentBlock::Text(prompt)];
         content.extend(instructions);
-        let mut seed = vec![ChatMessage::system(content)];
-        if !skills.is_empty() {
-            seed.push(ChatMessage::skill_listing(vec![ContentBlock::Text(
-                render_skill_reminder(&skills),
-            )]));
-        }
-        if let Some(notice) = self.deferred_tool_notice.clone() {
-            seed.push(ChatMessage::deferred_tool_listing(vec![
-                ContentBlock::Text(notice),
-            ]));
-        }
-        if self.messages.is_empty() {
-            for row in &seed {
-                self.append(row).await?;
-            }
-        } else {
-            // A transcript can predate its first model call. Rebuild the active
-            // window atomically so the prompt leads and source ordinals survive.
-            seed.extend_from_slice(&self.messages);
-            self.sessions
-                .apply_session_compaction(&self.session_id, &seed)
-                .await
-                .map_err(|error| ContextError::Transcript(error.to_string()))?;
-            self.restore_messages(seed);
-            self.persisted_order_diverged = false;
-        }
+        self.append(&ChatMessage::system(content)).await?;
         // Record the version ONLY for a row that really is the assembly of
         // those sources. Stamping it on the fallback would claim the one-liner
         // matches a healthy `SOUL.md` and mute the reconciler for the life of
@@ -1295,6 +1270,20 @@ impl ContextManager {
         if let Some(resolved) = resolved.as_ref() {
             self.system_prompt_version = Some(self.current_system_prompt_version().await);
             self.note_prompt_anchors(resolved).await;
+        }
+        if !skills.is_empty() {
+            self.append(&ChatMessage::skill_listing(vec![ContentBlock::Text(
+                render_skill_reminder(&skills),
+            )]))
+            .await?;
+        }
+        // The deferred-MCP-servers notice, rendered once at construction.
+        // Absent rather than empty when there is nothing deferred.
+        if let Some(notice) = self.deferred_tool_notice.clone() {
+            self.append(&ChatMessage::deferred_tool_listing(vec![
+                ContentBlock::Text(notice),
+            ]))
+            .await?;
         }
         // Stamp only after every row derived from these summaries is durable.
         // A retry must not mistake a failed skill-listing write for a listing
