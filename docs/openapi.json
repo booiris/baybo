@@ -7108,6 +7108,464 @@
         }
       }
     },
+    "/v1/super-agent/inputs": {
+      "post": {
+        "tags": [
+          "super-agent"
+        ],
+        "operationId": "accept_input",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuperAgentInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Input durably accepted. Execution may still be queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InputReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input or target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Denied by live or accepted policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Key conflict or outdated target state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request or text too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Intake capacity exhausted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Intake unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/super-agent/inputs/{receipt_id}": {
+      "get": {
+        "tags": [
+          "super-agent"
+        ],
+        "operationId": "get_input",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "description": "Acceptance event ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pending or assigned receipt and all associated Work in assignment order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InputProgress"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid receipt ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "Unknown receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Intake unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/super-agent/session": {
+      "get": {
+        "tags": [
+          "super-agent"
+        ],
+        "operationId": "get_super_agent_session",
+        "responses": {
+          "200": {
+            "description": "Stable read-only conversation for the authenticated owner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuperAgentSessionAddress"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "503": {
+            "description": "Session binding unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/super-agent/work": {
+      "get": {
+        "tags": [
+          "super-agent"
+        ],
+        "operationId": "list_work",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size from 1 to 100. Defaults to 30.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "All states in Work ID order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Envelope for list endpoints. `next_cursor` is opaque — clients\npass it back as `?cursor=` to fetch the next page, and treat\n`None` as \"no more pages.\" The cursor's internal scheme may change\nacross releases; clients must not parse it.",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "work_id",
+                          "trigger_event_id",
+                          "version",
+                          "access",
+                          "authorized",
+                          "input_seq",
+                          "consumed_seq",
+                          "remaining",
+                          "progress"
+                        ],
+                        "properties": {
+                          "access": {
+                            "$ref": "#/components/schemas/SuperAgentAccess"
+                          },
+                          "authorized": {
+                            "type": "boolean"
+                          },
+                          "consumed_seq": {
+                            "type": "integer",
+                            "format": "int64",
+                            "minimum": 0
+                          },
+                          "input_seq": {
+                            "type": "integer",
+                            "format": "int64",
+                            "minimum": 0
+                          },
+                          "progress": {
+                            "$ref": "#/components/schemas/WorkProgress"
+                          },
+                          "remaining": {
+                            "type": "integer",
+                            "format": "int32",
+                            "minimum": 0
+                          },
+                          "trigger_event_id": {
+                            "type": "string"
+                          },
+                          "version": {
+                            "type": "integer",
+                            "format": "int64",
+                            "minimum": 0
+                          },
+                          "work_id": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "next_cursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid cursor or page size",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "503": {
+            "description": "Intake unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/super-agent/work/{id}": {
+      "get": {
+        "tags": [
+          "super-agent"
+        ],
+        "operationId": "get_work",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Work ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current progress and permitted references",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuperAgentWork"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "Unknown work",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Intake unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/super-agent/work/{id}/cancel": {
+      "post": {
+        "tags": [
+          "super-agent"
+        ],
+        "operationId": "cancel_work",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Work ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Durable stopping, cancelled or terminal state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuperAgentWork"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid ID or unexpected body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "Unknown work",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stop not yet confirmed. Retry by ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/tools": {
       "get": {
         "tags": [
@@ -8340,6 +8798,33 @@
             "description": "Exclusive upper bound used for the aggregation (UTC)."
           }
         }
+      },
+      "AnswerTarget": {
+        "type": "object",
+        "required": [
+          "work_id",
+          "question_id"
+        ],
+        "properties": {
+          "evidence": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OwnerEvidence",
+                "description": "Required only for verify_effects. Describe the observation in content."
+              }
+            ]
+          },
+          "question_id": {
+            "type": "string"
+          },
+          "work_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "ApnsEnvironmentRequest": {
         "type": "string",
@@ -10048,6 +10533,18 @@
           }
         }
       },
+      "FollowUpTarget": {
+        "type": "object",
+        "required": [
+          "work_id"
+        ],
+        "properties": {
+          "work_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "HideManyRequest": {
         "type": "object",
         "description": "Request body for `POST /v1/chat/sessions/hide`.",
@@ -10129,6 +10626,49 @@
             "type": "string"
           }
         }
+      },
+      "InputProgress": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ReceiptDetails"
+          },
+          {
+            "type": "object",
+            "required": [
+              "state",
+              "work"
+            ],
+            "properties": {
+              "state": {
+                "$ref": "#/components/schemas/RoutingState"
+              },
+              "work": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/SuperAgentWork"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "InputReceipt": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ReceiptDetails"
+          },
+          {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "$ref": "#/components/schemas/ReceiptState"
+              }
+            }
+          }
+        ]
       },
       "IssueAttachmentDto": {
         "type": "object",
@@ -11782,6 +12322,13 @@
           "declined:unbound"
         ]
       },
+      "OwnerEvidence": {
+        "type": "string",
+        "enum": [
+          "confirmed_applied",
+          "confirmed_not_applied"
+        ]
+      },
       "PreflightDecision": {
         "type": "string",
         "enum": [
@@ -11950,6 +12497,35 @@
           }
         ]
       },
+      "ReceiptDetails": {
+        "type": "object",
+        "required": [
+          "receipt_id",
+          "super_agent_session_id",
+          "work_ids"
+        ],
+        "properties": {
+          "receipt_id": {
+            "type": "string"
+          },
+          "super_agent_session_id": {
+            "type": "string"
+          },
+          "work_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "In assignment order. Empty while a decision is pending."
+          }
+        }
+      },
+      "ReceiptState": {
+        "type": "string",
+        "enum": [
+          "accepted"
+        ]
+      },
       "RegisterPushRequest": {
         "type": "object",
         "description": "Request body for `POST /v1/push/register`.",
@@ -12058,6 +12634,13 @@
             "$ref": "#/components/schemas/ApprovalDecisionDto"
           }
         }
+      },
+      "RoutingState": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "assigned"
+        ]
       },
       "RunStatusDto": {
         "type": "string",
@@ -12403,6 +12986,168 @@
           "total": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "SuperAgentAccess": {
+        "type": "string",
+        "enum": [
+          "inherit",
+          "read_only",
+          "materials_only",
+          "deny"
+        ]
+      },
+      "SuperAgentInput": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "client_event_id",
+              "content",
+              "intent"
+            ],
+            "properties": {
+              "client_event_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "content": {
+                "type": "string"
+              },
+              "intent": {
+                "type": "string",
+                "enum": [
+                  "new"
+                ]
+              },
+              "restrictions": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/WorkRestrictions"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "client_event_id",
+              "content",
+              "target",
+              "intent"
+            ],
+            "properties": {
+              "client_event_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "content": {
+                "type": "string"
+              },
+              "intent": {
+                "type": "string",
+                "enum": [
+                  "follow_up"
+                ]
+              },
+              "target": {
+                "$ref": "#/components/schemas/FollowUpTarget"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "client_event_id",
+              "content",
+              "target",
+              "intent"
+            ],
+            "properties": {
+              "client_event_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "content": {
+                "type": "string"
+              },
+              "intent": {
+                "type": "string",
+                "enum": [
+                  "answer"
+                ]
+              },
+              "target": {
+                "$ref": "#/components/schemas/AnswerTarget"
+              }
+            }
+          }
+        ]
+      },
+      "SuperAgentSessionAddress": {
+        "type": "object",
+        "required": [
+          "super_agent_session_id"
+        ],
+        "properties": {
+          "super_agent_session_id": {
+            "type": "string"
+          }
+        }
+      },
+      "SuperAgentWork": {
+        "type": "object",
+        "required": [
+          "work_id",
+          "trigger_event_id",
+          "version",
+          "access",
+          "authorized",
+          "input_seq",
+          "consumed_seq",
+          "remaining",
+          "progress"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/SuperAgentAccess"
+          },
+          "authorized": {
+            "type": "boolean"
+          },
+          "consumed_seq": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "input_seq": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "progress": {
+            "$ref": "#/components/schemas/WorkProgress"
+          },
+          "remaining": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "trigger_event_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "work_id": {
+            "type": "string"
           }
         }
       },
@@ -13023,6 +13768,203 @@
           }
         }
       },
+      "WorkDeliverable": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "private_draft"
+        ]
+      },
+      "WorkFailure": {
+        "type": "string",
+        "enum": [
+          "invalid_report",
+          "permission",
+          "budget",
+          "blocked",
+          "retry_limit"
+        ]
+      },
+      "WorkProgress": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "retry_at",
+              "state"
+            ],
+            "properties": {
+              "retry_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "queued"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "running"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "question": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/WorkQuestion"
+                  }
+                ]
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "waiting_user"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "waiting_event"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "stopping"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "deliverable": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/WorkDeliverable"
+                  }
+                ]
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "done"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "reason",
+              "state"
+            ],
+            "properties": {
+              "reason": {
+                "$ref": "#/components/schemas/WorkFailure"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "failed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "cancelled"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "WorkQuestion": {
+        "type": "object",
+        "required": [
+          "question_id",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/WorkQuestionKind"
+          },
+          "question_id": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkQuestionKind": {
+        "type": "string",
+        "enum": [
+          "material",
+          "clarification",
+          "verify_effects"
+        ]
+      },
+      "WorkRestrictions": {
+        "type": "object",
+        "required": [
+          "access"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/SuperAgentAccess"
+          }
+        },
+        "additionalProperties": false
+      },
       "WorkStepKind": {
         "type": "string",
         "description": "Kind of a reconstructed [`ChatWorkStep`] — serialized as\n`\"reasoning\"` / `\"prose\"` / `\"tool\"` / `\"status\"`.",
@@ -13079,6 +14021,10 @@
     {
       "name": "chat",
       "description": "Web and device chat sessions"
+    },
+    {
+      "name": "super-agent",
+      "description": "Owner input receipts and work control"
     },
     {
       "name": "push",

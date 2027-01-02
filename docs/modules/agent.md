@@ -159,6 +159,14 @@ touching either or writing control events. For a running Work,
 records `Stopping` before cancellation and waits for confirmed exit before
 releasing the execution slot.
 
+[`baybo_agent::runtime::owner_material_reader`](super-agent.md#runtime-wiring-for-step-06)
+adapts the scoped intake to `WorkerConfig.read_material`. It returns no text for
+foreign, revoked, missing or inconsistent input, verification or unsupported
+project references. The Worker re-applies inbound sanitization.
+[Appending the owner's own message](super-agent.md#session-consumer-for-step-07b)
+uses a separate reader bound to a committed acceptance event. It remains
+available before assignment and after execution authorization expires.
+
 The brief contains verification evidence first, then the goal, ordered
 inputs and any granted project summary. Read the verification answer once
 even if it also belongs to the batch. The Agent's context window and

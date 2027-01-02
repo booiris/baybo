@@ -20,7 +20,7 @@ bytes = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
 serde_json = { workspace = true }
 
 [features]

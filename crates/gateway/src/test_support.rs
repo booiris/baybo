@@ -297,6 +297,7 @@ pub async fn build_test_deps(admin_bind: SocketAddr) -> TestGateway {
         stores.session.clone(),
     );
     let deps = GatewayDeps {
+        super_agent: None,
         video_posters: Arc::new(crate::channel::VideoPosters::new(process_manager)),
         ask_channels: baybo_human_ask::AskChannels::new(ask_core, ask_queues),
         human_asks,

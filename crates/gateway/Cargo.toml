@@ -62,6 +62,7 @@ baybo-session = { workspace = true }
 baybo-skills = { workspace = true }
 baybo-storage = { workspace = true }
 baybo-store = { workspace = true }
+baybo-super-agent = { workspace = true }
 baybo-tools = { workspace = true }
 baybo-human-ask = { workspace = true }
 baybo-trace = { workspace = true }

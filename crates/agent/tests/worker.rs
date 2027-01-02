@@ -46,6 +46,9 @@ use serde_json::json;
 use tempfile::tempdir;
 use tokio::sync::mpsc;
 
+#[path = "worker/owner.rs"]
+mod owner;
+
 const WAIT: Duration = Duration::from_secs(2);
 const OWNER: &str = "owner";
 const PRIVATE: &str = "draft for owner only";

@@ -10,11 +10,11 @@ use baybo_model::event_log::{EventPosition, EventRef, EventSubject};
 use baybo_model::{ChannelType, Role};
 use baybo_session::DeliveryOrigin;
 use baybo_store::event_log::{Event, EventSubscription, LoggedEvent};
-use baybo_store::work::intake::SuperAgentInputAccepted;
+use baybo_store::work::intake::{InputIntent, SuperAgentInputAccepted, content_digest};
 use baybo_store::work::{NotificationRequested, NotificationSuppressed, SuppressionReason};
 use rusqlite::Connection;
 
-const CLIENT: &str = "client-7";
+const CLIENT: &str = "20c4d240-677e-4cd3-b086-bbbf26241f8a";
 const ECHO: &str = "/stop is literal owner text";
 const LIMIT: usize = 64;
 
@@ -25,6 +25,9 @@ fn test_input(receipt_id: EventId) -> SuperAgentSessionInput {
             owner: OWNER.into(),
             super_agent_session_id: super_agent_session_id(),
             client_event_id: CLIENT.into(),
+            intent: InputIntent::New { access: None },
+            material_id: uuid::Uuid::from_u128(1),
+            content_digest: content_digest(ECHO),
         },
         text: ECHO.into(),
     }
@@ -133,14 +136,12 @@ impl Runtime {
                 receipt_id,
                 EventFact {
                     scope: EventScope(scope.into()),
-                    dedup_key: client_event_id.into(),
+                    dedup_key: SuperAgentInputAccepted::key(client_event_id),
                     cause: None,
                     occurred_at: Utc::now(),
                     event: SuperAgentInputAccepted {
-                        owner: OWNER.into(),
-                        super_agent_session_id: super_agent_session_id(),
-                        receipt_id,
                         client_event_id: client_event_id.into(),
+                        ..test_input(receipt_id).receipt
                     },
                 },
             )

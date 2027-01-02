@@ -5,7 +5,8 @@ use baybo_store::work::{
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{GrantDenial, GrantError};
+use crate::{CurrentGrant, GrantDenial, GrantError, GrantResult};
+
 pub const REPORT_VERSION: u32 = 1;
 const MAX_BACKOFF_EXPONENT: u8 = 8;
 
@@ -89,6 +90,11 @@ impl Execution {
 
 pub fn authorized(grant: &Grant, current: &Grant, now: DateTime<Utc>) -> bool {
     check_grant(grant, Ok(current), now).is_ok()
+}
+
+pub fn check_current(grant: &Grant, id: WorkId, current: &CurrentGrant) -> GrantResult<()> {
+    let live = current(id);
+    check_grant(grant, live.as_ref().map_err(|e| *e), Utc::now())
 }
 
 pub fn check_grant(

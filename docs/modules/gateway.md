@@ -222,9 +222,9 @@ the newest wake-up is retained. Losing the policy disables this source
 while ordinary Turn and ask pushes continue. Push is best effort. History
 stays durable across lag or shutdown.
 
-The [service assembly](super-agent.md#superagentsession-inbox) still requires
-the intake and scheduler branches. Gateway startup on this baseline does
-not launch a consumer or register an intake route.
+The [owner API](#super-agent-owner-api) and [session inbox](super-agent.md#superagentsession-inbox)
+share the same receipt event. Gateway startup leaves intake unavailable
+until the scheduler and inbox are both wired.
 
 ### Web/device chat auth — bearer plus identity claim
 
@@ -829,6 +829,13 @@ GET    /v1/turns/:id
 POST   /v1/turns/:id/cancel
 GET    /v1/background-jobs              long-running background job list
 
+GET    /v1/super-agent/session          resolve the owner conversation
+POST   /v1/super-agent/inputs           accept explicit owner input
+GET    /v1/super-agent/inputs/:receipt_id
+GET    /v1/super-agent/work             ?cursor=&limit=
+GET    /v1/super-agent/work/:id
+POST   /v1/super-agent/work/:id/cancel
+
 GET    /v1/cron                         ?deleted=  live jobs; deleted=true serves the recycle bin
 POST   /v1/cron                         { schedule, user_id, channel?, text, timezone, origin_session_id?, preflight? }
 POST   /v1/cron/preflight/test          { command, workdir?, timeout_seconds?, secret_env? } → runs Bash on the gateway host with the named user secrets and returns the result
@@ -1212,6 +1219,119 @@ restart, surfaced as `requires_restart: true` (the reloader reports
 error). `POST /v1/config/reload` re-reads the file on demand and returns
 a `ReloadOutcome`. If the gateway was booted without a config path
 (pure-default boot), the mutation endpoints return `400 Bad Request`.
+
+### Super Agent owner API
+
+The [router and DTOs](../../crates/gateway/src/api/admin/super_agent.rs)
+require admin auth with a Web or approved device identity. Both resolve to
+the same owner. The [runtime binding](super-agent.md#runtime-wiring-for-step-06)
+must match the server workspace. With `GatewayDeps.super_agent = None`,
+authenticated requests return 503. No production work is admitted until
+the scheduler and SuperAgentSession consumer are assembled.
+
+Call `GET /v1/super-agent/session` for `{super_agent_session_id}` on first
+open and reconnect. The server chooses one read-only conversation per
+instance and owner. Use this address for Chat Sync. Worker `session_id`
+values stay private and clients never derive either address from a path.
+
+Use the generated `SuperAgentSessionAddress`, `SuperAgentInput`, `InputReceipt`, `InputProgress` and
+`SuperAgentWork` types in [the Web client](../../app/web/src/api/schema.d.ts).
+The following request is replayable against an enabled test instance.
+Set `BAYBO_URL` to the admin origin and `BAYBO_TOKEN` to its bearer.
+
+```bash
+curl -sS -X POST "$BAYBO_URL/v1/super-agent/inputs" \
+  -H "Authorization: Bearer $BAYBO_TOKEN" -H 'Content-Type: application/json' \
+  --data '{"client_event_id":"906364a1-cd5d-4039-96eb-412a93533c55","intent":"new","content":"Review the release notes.","restrictions":{"access":"materials_only"}}'
+```
+
+A [Gateway test](../../crates/gateway/tests/super_agent_api.rs) returned HTTP
+202 with this shape. Use the IDs returned by your own request.
+
+```json
+{
+  "receipt_id": "01MB6AC8GTE4C5BAXWAW1TVNBV",
+  "state": "accepted",
+  "super_agent_session_id": "superagent-session-2a9a7fb08e04faa74defd423f251e4fadf5f4274e13f3dba104c624abe77ba01",
+  "work_ids": ["01MB6AC8GTCJW6C3GQDR12RGPM"]
+}
+```
+
+Run `BAYBO_SKIP_WEBUI=1 cargo test -p baybo-gateway --test all web_device_retry_links -- --nocapture`
+to trace the client key through receipt, Work, attempt, preallocated Turn
+and [session source](super-agent.md#session-consumer-for-step-07b).
+The test mounts the real admin router on a temporary SQLite store with a
+controlled policy and stop callback. Session delivery runs separately.
+
+- Supply a new nonzero UUID per user action. Keep the original JSON and
+  resend it with the same key after a lost response, overload or temporary
+  failure. Changed content, intent, target, evidence or restrictions conflict
+  with a committed key. The request limit is 64 KiB. Text must be nonblank
+  and at most 32 KiB before and after `SecurityGateway::sanitize_answer_text`.
+  Unknown fields are rejected, including identity, session address, grants and Blob refs.
+- Only `new` accepts `restrictions`. Omit it for the ordinary Agent ceiling.
+  Use `read_only` or `materials_only` to narrow access. An explicit
+  `inherit` requires that ceiling on the ordinary Agent. A denial or
+  attempted expansion returns 403.
+- Send `follow_up` to queued or running Work with
+  `"target":{"work_id":"<work_id>"}`. Use `answer` with
+  `"target":{"work_id":"<work_id>","question_id":"<current_question_id>"}`.
+  For `verify_effects` only, also put `"evidence":"confirmed_applied"` or
+  `"evidence":"confirmed_not_applied"` inside `target` and describe the
+  owner's observation in `content`. Leave an inconclusive question open.
+- HTTP 400 covers malformed requests, 401 missing authentication, 403
+  insufficient authority, 404 unknown or foreign references, 409 a changed
+  request or stale question, 413 excessive size, 429 capacity and 503
+  unavailable service or policy. On 409 refresh state before choosing a
+  new action. A committed key is replayable even after policy expires.
+
+`GET /v1/super-agent/inputs/{receipt_id}` returns the receipt fields at
+the top level with `state` and a `work` array. A receipt can exist before
+routing. This example illustrates that state.
+
+```json
+{
+  "receipt_id": "01MB6AAQ5WW8TG1064CS9GKSD2",
+  "super_agent_session_id": "superagent-session-2a9a7fb08e04faa74defd423f251e4fadf5f4274e13f3dba104c624abe77ba01",
+  "state": "pending",
+  "work_ids": [],
+  "work": []
+}
+```
+
+All three explicit intents currently assign one Work in the acceptance
+transaction. An assigned response lists every linked ID in assignment
+order and the corresponding Work summaries in `work`. Always iterate
+the arrays. Use the same receipt for later routing updates.
+
+`GET /v1/super-agent/work?limit=30` includes all states in ascending Work
+ID order. Pass `next_cursor` as `cursor` until absent, using 1–100 per
+page. `GET /v1/super-agent/work/{id}` returns one item. The trigger is
+the original receipt for an explicit Work. `access` records the frozen
+ceiling and `authorized` reports the current check. `input_seq` and
+`consumed_seq` measure assignments and consumption. `remaining` counts
+attempts. The projected `progress` is a discriminated union.
+
+| State | Meaning and next action |
+| --- | --- |
+| `accepted` on POST | The input committed. Execution may still be queued. |
+| `pending` on GET | No assignments yet. Keep the input visible and refresh by receipt ID. |
+| `assigned` on GET | One or more Work items are linked. Check their individual progress. |
+| `queued` | Eligible at `retry_at`, subject to capacity and current policy. |
+| `running` | A claim owns a slot. Follow-ups wait for the next batch. |
+| `waiting_user` | Present the permitted `question.kind` and answer with its `question_id`. |
+| `waiting_event` | Await the bound event. Subscription creation remains disabled. |
+| `stopping` | Wait for confirmed exit. Retry the same cancel if needed. |
+| `done` | The permitted deliverable kind and version identify the result. Session delivery obtains the body through the scheduler. |
+| `failed`, `cancelled` | Final. Failed work carries a public `reason` code. |
+
+Send an empty `POST /v1/super-agent/work/{id}/cancel` for that item only.
+The handler bounds the runtime stop wait at two seconds and reads back
+the committed status. Repeat after 503. The original owner can stop work
+after execution permission expires. On reconnect or an invalidation gap,
+refetch receipts and restart pagination, then reconcile temporary bubbles
+by client UUID against read-only SuperAgentSession history in ordinal
+order. Follow the [read-only sync protocol](../sync-protocol.md#read-only-superagentsession). Never resubmit through Chat.
 
 ### Operator cancellation
 

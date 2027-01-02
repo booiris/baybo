@@ -2,6 +2,7 @@
 
 pub mod intake;
 
+use intake::{InputCommit, IntakeLimits, MaterialUsage, SuperAgentInputAccepted};
 use std::num::NonZeroU32;
 
 use async_trait::async_trait;
@@ -286,6 +287,47 @@ pub trait WorkStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<(), StorageError>;
 
+    async fn page(
+        &self,
+        scope: &EventScope,
+        owner: &str,
+        super_agent_session_id: &SessionId,
+        after: Option<WorkId>,
+        limit: u32,
+    ) -> Result<Vec<WorkRow>, StorageError>;
+    async fn accepted(
+        &self,
+        scope: &EventScope,
+        key: uuid::Uuid,
+    ) -> Result<Option<SuperAgentInputAccepted>, StorageError>;
+    /// In assignment log order. A durable receipt can precede all assignments.
+    async fn assigned_work(
+        &self,
+        scope: &EventScope,
+        source: EventId,
+    ) -> Result<Vec<WorkRow>, StorageError>;
+    async fn material_usage(&self, scope: &EventScope) -> Result<MaterialUsage, StorageError>;
+    async fn stage_input(
+        &self,
+        scope: &EventScope,
+        input: &SuperAgentInputAccepted,
+        text: String,
+        planned_creates: u32,
+        limits: IntakeLimits,
+    ) -> Result<InputCommit, StorageError>;
+    async fn read_input(
+        &self,
+        scope: &EventScope,
+        input: &SuperAgentInputAccepted,
+    ) -> Result<Option<String>, StorageError>;
+    async fn accept(
+        &self,
+        scope: &EventScope,
+        input: &SuperAgentInputAccepted,
+        assignments: Vec<(WorkRow, WorkChange)>,
+        limits: IntakeLimits,
+        now: DateTime<Utc>,
+    ) -> Result<InputCommit, StorageError>;
     async fn begin_effect(
         &self,
         scope: &EventScope,

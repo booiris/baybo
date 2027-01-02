@@ -107,44 +107,146 @@ impl SqliteBlobStore {
         self.path_locks[idx].lock().await
     }
 
-    /// Persist the metadata row + return the `BlobRef`. Idempotent:
-    /// `ON CONFLICT … DO UPDATE` keeps the latest mime + bumps the LRU
-    /// timestamp.
-    async fn record_metadata(
-        &self,
+    pub(super) fn insert_metadata(
+        conn: &rusqlite::Connection,
         hex: &str,
         mime_type: &str,
         size: u64,
         uploader_identity: Option<&str>,
-        read_token: &str,
-    ) -> Result<BlobRef> {
+    ) -> anyhow::Result<BlobRef> {
+        let read_token = unique_read_token();
         let blob_id = format!("{SHA256_PREFIX}{hex}.{read_token}");
-        let now = now_unix();
-        let row_id = blob_id.clone();
-        let mime_type = mime_type.to_string();
-        let uploader_identity = uploader_identity.map(|s| s.to_string());
-        let read_token = read_token.to_string();
-        self.pool
-            .interact_write("blobs.record_metadata", move |conn| {
-                conn.execute(
-                    "INSERT INTO blobs (blob_id, mime_type, size, uploader_identity, read_token, created_at, last_accessed_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
-                     ON CONFLICT(blob_id) DO UPDATE SET \
-                        mime_type = excluded.mime_type, \
-                        last_accessed_at = excluded.last_accessed_at",
-                    rusqlite::params![
-                        row_id,
-                        mime_type,
-                        size as i64,
-                        uploader_identity,
-                        read_token,
-                        now,
-                    ],
-                )?;
-                Ok(())
-            })
-            .await?;
+        conn.execute(
+            r#"INSERT INTO blobs
+              (blob_id, mime_type, size, uploader_identity, read_token, created_at, last_accessed_at)
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)"#,
+            rusqlite::params![blob_id, mime_type, i64::try_from(size)?, uploader_identity, read_token, now_unix()],
+        )?;
         Ok(BlobRef { blob_id })
+    }
+
+    pub(super) async fn write_reserved(&self, text: String, mime_type: &str) -> Result<()> {
+        let stream = stream::once(async move { Ok(Bytes::from(text)) }).boxed();
+        let _ = self.write_payload(stream, mime_type, u64::MAX).await?;
+        Ok(())
+    }
+
+    async fn write_payload(
+        &self,
+        mut stream: ByteStream,
+        mime_type: &str,
+        max_bytes: u64,
+    ) -> Result<(String, u64, tokio::sync::MutexGuard<'_, ()>)> {
+        // Hash + size are unknown until the stream drains, so we can't
+        // pick the final shard path up front. Land everything in a
+        // top-level scratch directory first, then rename to
+        // `<root>/<hex[..2]>/<hex>` once the digest settles.
+        let scratch = self.scratch_dir();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&scratch)
+            .map_err(|e| {
+                StorageError::Internal(anyhow::anyhow!(
+                    "create scratch dir {}: {e}",
+                    scratch.display()
+                ))
+            })?;
+        let tmp = scratch.join(unique_tmp_name());
+
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        let cleanup = |path: &Path| {
+            let p = path.to_path_buf();
+            tokio::spawn(async move {
+                let _ = tokio::fs::remove_file(p).await;
+            });
+        };
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .await
+            .map_err(|e| {
+                StorageError::Internal(anyhow::anyhow!("create blob tmp {}: {e}", tmp.display()))
+            })?;
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    cleanup(&tmp);
+                    return Err(StorageError::Internal(anyhow::anyhow!(
+                        "blob upload stream error: {e}"
+                    )));
+                }
+            };
+            let chunk_len = chunk.len() as u64;
+            // Cap is incremental — we never see chunk N+1 if N already
+            // pushed total over the limit, and we don't write the
+            // overflowing chunk so disk usage stays bounded.
+            if total.saturating_add(chunk_len) > max_bytes {
+                cleanup(&tmp);
+                return Err(StorageError::TooLarge {
+                    limit: max_bytes,
+                    actual: total + chunk_len,
+                });
+            }
+            hasher.update(&chunk);
+            if let Err(e) = file.write_all(&chunk).await {
+                cleanup(&tmp);
+                return Err(StorageError::Internal(anyhow::anyhow!(
+                    "write blob tmp {}: {e}",
+                    tmp.display()
+                )));
+            }
+            total += chunk_len;
+        }
+        if let Err(e) = file.sync_all().await {
+            cleanup(&tmp);
+            return Err(StorageError::Internal(anyhow::anyhow!(
+                "fsync blob tmp {}: {e}",
+                tmp.display()
+            )));
+        }
+        drop(file);
+
+        let hex = hex_encode(&hasher.finalize());
+        let ext = mime_extension(mime_type);
+        let final_path = self.blob_path(&hex, ext);
+        let path_guard = self.content_path_guard(&hex, ext).await;
+        // Skip the rename when the canonical path already exists —
+        // some other put or a previous attempt got there first. Either
+        // way the bytes match (content-addressed) so we just clean
+        // up our own scratch file and proceed to metadata.
+        if path_exists(&final_path).await {
+            cleanup(&tmp);
+        } else {
+            if let Some(parent) = final_path.parent() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|e| {
+                        StorageError::Internal(anyhow::anyhow!(
+                            "create blob shard {}: {e}",
+                            parent.display()
+                        ))
+                    })?;
+            }
+            if let Err(e) = tokio::fs::rename(&tmp, &final_path).await {
+                cleanup(&tmp);
+                return Err(StorageError::Internal(anyhow::anyhow!(
+                    "rename blob {} -> {}: {e}",
+                    tmp.display(),
+                    final_path.display()
+                )));
+            }
+        }
+
+        Ok((hex, total, path_guard))
     }
 
     /// Bump the LRU timestamp on read. Best-effort: a touch failure
@@ -337,122 +439,18 @@ impl BlobStore for SqliteBlobStore {
 
     async fn put_stream(
         &self,
-        mut stream: ByteStream,
+        stream: ByteStream,
         mime_type: &str,
         uploader_identity: Option<&str>,
         max_bytes: u64,
     ) -> Result<BlobRef> {
-        // Hash + size are unknown until the stream drains, so we can't
-        // pick the final shard path up front. Land everything in a
-        // top-level scratch directory first, then rename to
-        // `<root>/<hex[..2]>/<hex>` once the digest settles.
-        let scratch = self.scratch_dir();
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&scratch)
-            .map_err(|e| {
-                StorageError::Internal(anyhow::anyhow!(
-                    "create scratch dir {}: {e}",
-                    scratch.display()
-                ))
-            })?;
-        let tmp = scratch.join(unique_tmp_name());
-
-        let mut hasher = Sha256::new();
-        let mut total: u64 = 0;
-        let cleanup = |path: &Path| {
-            let p = path.to_path_buf();
-            tokio::spawn(async move {
-                let _ = tokio::fs::remove_file(p).await;
-            });
-        };
-
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .await
-            .map_err(|e| {
-                StorageError::Internal(anyhow::anyhow!("create blob tmp {}: {e}", tmp.display()))
-            })?;
-        while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(b) => b,
-                Err(e) => {
-                    cleanup(&tmp);
-                    return Err(StorageError::Internal(anyhow::anyhow!(
-                        "blob upload stream error: {e}"
-                    )));
-                }
-            };
-            let chunk_len = chunk.len() as u64;
-            // Cap is incremental — we never see chunk N+1 if N already
-            // pushed total over the limit, and we don't write the
-            // overflowing chunk so disk usage stays bounded.
-            if total.saturating_add(chunk_len) > max_bytes {
-                cleanup(&tmp);
-                return Err(StorageError::TooLarge {
-                    limit: max_bytes,
-                    actual: total + chunk_len,
-                });
-            }
-            hasher.update(&chunk);
-            if let Err(e) = file.write_all(&chunk).await {
-                cleanup(&tmp);
-                return Err(StorageError::Internal(anyhow::anyhow!(
-                    "write blob tmp {}: {e}",
-                    tmp.display()
-                )));
-            }
-            total += chunk_len;
-        }
-        if let Err(e) = file.sync_all().await {
-            cleanup(&tmp);
-            return Err(StorageError::Internal(anyhow::anyhow!(
-                "fsync blob tmp {}: {e}",
-                tmp.display()
-            )));
-        }
-        drop(file);
-
-        let hex = hex_encode(&hasher.finalize());
-        let read_token = unique_read_token();
-        let ext = mime_extension(mime_type);
-        let final_path = self.blob_path(&hex, ext);
-        let _path_guard = self.content_path_guard(&hex, ext).await;
-        // Skip the rename when the canonical path already exists —
-        // some other put or a previous attempt got there first. Either
-        // way the bytes match (content-addressed) so we just clean
-        // up our own scratch file and proceed to metadata.
-        if path_exists(&final_path).await {
-            cleanup(&tmp);
-        } else {
-            if let Some(parent) = final_path.parent() {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .map_err(|e| {
-                        StorageError::Internal(anyhow::anyhow!(
-                            "create blob shard {}: {e}",
-                            parent.display()
-                        ))
-                    })?;
-            }
-            if let Err(e) = tokio::fs::rename(&tmp, &final_path).await {
-                cleanup(&tmp);
-                return Err(StorageError::Internal(anyhow::anyhow!(
-                    "rename blob {} -> {}: {e}",
-                    tmp.display(),
-                    final_path.display()
-                )));
-            }
-        }
-
-        self.record_metadata(&hex, mime_type, total, uploader_identity, &read_token)
+        let (hex, total, _guard) = self.write_payload(stream, mime_type, max_bytes).await?;
+        let mime_type = mime_type.to_owned();
+        let uploader = uploader_identity.map(str::to_owned);
+        self.pool
+            .interact_write("blobs.record_metadata", move |conn| {
+                Self::insert_metadata(conn, &hex, &mime_type, total, uploader.as_deref())
+            })
             .await
     }
 

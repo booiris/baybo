@@ -13,6 +13,7 @@ use baybo_store::event_log::{EventSubscription, LoggedEvent, MAX_EVENT_PAGE};
 use baybo_store::session::SuperAgentSessionIntent;
 use baybo_store::work::NotificationRequested;
 use baybo_store::work::intake::SuperAgentInputAccepted;
+use baybo_super_agent::intake::Intake;
 use baybo_super_agent::super_agent_session::{Delivery, SessionNotification};
 use baybo_super_agent::{CurrentGrant, SuperAgentError, SuperAgentManager};
 use chrono::Utc;
@@ -51,6 +52,20 @@ pub type SuperAgentSessionInputReader = Arc<
         + Send
         + Sync,
 >;
+
+/// Resolve the exact committed acceptance independently of Worker permissions.
+pub fn accepted_input_reader(intake: Intake) -> SuperAgentSessionInputReader {
+    Arc::new(move |reference, receipt| {
+        let intake = intake.clone();
+        Box::pin(async move {
+            let input = intake.read_accepted_input(reference, &receipt).await?;
+            Ok(SuperAgentSessionInput {
+                receipt,
+                text: input.text,
+            })
+        })
+    })
+}
 
 /// Bind to the running scheduler's owner-checked result operation.
 pub type SuperAgentSessionResultReader =

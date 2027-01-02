@@ -6,6 +6,8 @@
 //! cost-aware LLM call wrapper is [`billed_chat`]; the maintenance
 //! companion to the inline compression flow is [`compression`].
 
+pub use worker::owner_material_reader;
+
 pub mod agent_loop;
 pub mod asks;
 pub mod background_jobs;

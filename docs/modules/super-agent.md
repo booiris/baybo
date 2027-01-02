@@ -8,10 +8,10 @@ current responsibilities are recording accepted inputs, questions, results
 and public failures. Each Work has a separate Worker session for execution.
 
 The [implementation plan](../todo/work.md#implementation-plan) covers
-Work, native execution and ordered delivery. Tests drive the Worker today.
+intake, Work, native execution and ordered delivery.
 [Cron](cron.md#durable-handoff-to-super-agent) can commit a targeted alarm
-to the log. The Gateway still needs the scheduler, public intake and
-[session inbox](#superagentsession-inbox). Project issues
+to the log. Production activation still requires wiring the scheduler to
+[owner intake](#explicit-owner-intake) and the [session inbox](#superagentsession-inbox). Project issues
 retain their own lifecycle and [Task](task.md) remains a session checklist.
 
 The [native Worker](agent.md#native-worker) runs the ordinary Agent loop.
@@ -28,14 +28,17 @@ from the runtime. A model cannot set them or classify its own retry safety.
 - **Routing** calls `create` with a stable Work ID and a `WorkSpec`. The goal
   references a committed event in the same scope. The spec fixes the required
   summary or private draft, permission ceiling, attempt and retry limits,
-  SuperAgentSession and completion notification choice. Reusing the same ID and
+  `super_agent_session_id` and completion notification choice. Reusing the same ID and
   spec returns success. A different spec conflicts. Receipt deduplication
   before a Work ID exists belongs to intake.
 - **Targeted input** uses `assign` or `answer`. Both return the Work-local
   assignment number. The source must exist in scope. Routing must authorize
-  it for this target. A source can feed several items, once each. A repeat
-  returns the original number without waking the item. An answer supplies
-  data only. It cannot approve a tool or modify the grant.
+  it for this target. Shared sources can feed several items, once each.
+  A targeted owner input is restricted to the specified Work. Explicit
+  intake uses the same transition rules in its own transaction.
+  A repeat returns the original number
+  without waking the item. An answer supplies data only. It cannot approve
+  a tool or modify the grant.
 - **Scheduling** reads `candidates(now, after)` in pages of up to 128 IDs.
   Pass the last ID as the exclusive next key and restart scans periodically.
   Candidates include due queued items and outstanding claims. Check
@@ -52,6 +55,118 @@ from the runtime. A model cannot set them or classify its own retry safety.
   The manager checks the authenticated owner against the stored grant before
   changing state or returning a cancellation target. An expired or revoked
   grant still permits its owner to stop the Work.
+
+## Explicit owner intake
+
+One receipt names one durable input. The [acceptance event](../../crates/store/src/work/intake.rs)
+has producer `intake`, kind `SuperAgentInputAccepted`, version 1, key
+`accept:{client_event_id}` and subject `receipt`. Its event ID is
+`receipt_id`. It has no cause. A targeted intent names the requested Work
+and, for an answer, its current question. Only `WorkInputAssigned` facts
+establish actual associations. Each has the receipt as both cause and
+`source_event_id`, a Work subject, a Work-local sequence number and the
+key `input:{work_id}:{receipt_id}`.
+
+[Explicit requests](gateway.md#super-agent-owner-api) currently choose one
+Work. `new` allocates its ID before the first policy lookup. `follow_up`
+and `answer` use the authenticated target's ID. Intake stages sanitized
+material and rechecks the frozen ceiling with `check_current` and that
+same ID immediately before submitting the [SQLite write](storage.md#owner-inputs-and-blob-quota).
+The transaction commits the acceptance followed by its assignment facts,
+including any Work creation or wake. A stale version rolls back the whole
+write and retries with the staged material. No model, Worker or Session
+Actor participates. Only a winning commit sends a scheduler hint.
+
+A retry compares the sanitized content digest and the entire typed intent,
+including restrictions, target, question and evidence, against the first
+committed event. It returns the same receipt even if the question closed
+or execution authorization expired. `Intake::receipt` and replay resolve
+all assignments in log order. The arrays can be empty during routing and
+can grow as more Work is assigned. Automatic routing, clarification and
+task decomposition are deferred to step 09.
+
+### Runtime wiring for step 06
+
+In the long-lived Gateway, use the result of `OwnerWork::prepare` under
+the workspace lock. Its manager carries the scope for the persistent node
+and authenticated owner. Pass `owner.manager.clone()`, `owner.owner`, the
+absolute server workspace, `owner.current_grant.clone()`, the intake limits
+and execution budgets to [`Intake::from_config`](../../crates/super-agent/src/intake.rs).
+`Intake::scope()` exposes the manager scope. Only that scope determines
+`super_agent_session_id`. Worker `session_id` values remain private.
+
+Use the shared `CurrentGrant` callback for both admission and execution.
+Temporary policy unavailability returns 503. Revocation, expiration or
+attempted expansion returns 403. Accepted Work keeps its original grant
+and expiry. `DEFAULT_LIMITS` allows 256 open items and 256 pending inputs
+per item. A matching answer can resume a full batch.
+
+The following assembly goes after [session binding](#session-consumer-for-step-07b).
+Keep the running scheduler until shutdown. Install `Some(api)` in
+`GatewayDeps.super_agent` only with a working consumer and scheduler.
+The standalone intake branch leaves this dependency unset.
+
+```rust
+let reader = baybo_agent::runtime::owner_material_reader(intake.clone());
+let running = owner.start(&graph, &run_handle.cold, Some(reader), &shutdown).await;
+if let Some(running) = &running {
+    let wake = running.control.clone();
+    let stop = running.control.clone();
+    let api = SuperAgentApi {
+        intake: intake.clone(),
+        wake: Arc::new(move || wake.wake()),
+        stop: Arc::new(move |owner, id, budget| {
+            let control = stop.clone();
+            Box::pin(async move { control.stop(owner, id, budget).await })
+        }),
+    };
+    // Install api with the session consumer in the Gateway dependencies.
+}
+```
+
+`Intake::accept` borrows a one-shot wake callback so the Worker reader
+does not retain its own scheduler. A recovery scan can replace a lost hint.
+Stop goes through the same `WorkControl` that owns the active execution.
+
+The [material reader](../../crates/agent/src/runtime/worker.rs) resolves a
+`Material::Input` only for the Work's goal or the running attempt's frozen
+batch. It checks the exact assignment, owner, channel, session and live
+authority. `Material::Verification` additionally requires a matching
+`VerifyEffects` question, answer, conclusive owner evidence and the
+manager's reconstructed proof. Authority is checked before and after
+reading bytes. Missing, unsupported and unauthorized materials yield no text.
+
+### Session consumer for step 07B
+
+Call `sessions.get_or_create_super_agent_session(intake.super_agent_session_id(), intake.owner())`
+and verify the binding before exposing the address. Subscribe to
+`baybo_store::work::intake::SuperAgentInputAccepted` in `intake.scope()`.
+The acceptance itself is the sole source of a user message, including
+when routing is pending. Use its event ID for transcript idempotency and
+the client UUID to reconcile a pending message. Never append per assignment.
+
+The [restricted reader](../../crates/super-agent/src/intake/read.rs)
+reloads the typed event and verifies the full reference, payload, key,
+owner, destination and material. Reading one's own input needs no Work
+or execution grant. A missing or inconsistent source cannot confirm
+delivery. Keep the consumer cursor recoverable across write failures.
+
+Pass `accepted_input_reader(intake.clone())` to the [session inbox](#superagentsession-inbox).
+The adapter returns the verified event and its sanitized text together.
+
+`NotificationRequested` remains an independent request for a Work result,
+question or failure. Verify the current version, authority and destination
+at delivery. Confirm a durable transcript append or its existing ordinal
+before advancing the checkpoint.
+
+[File-backed intake tests](../../crates/super-agent/tests/intake.rs)
+cover reopening before any session append, concurrent keys, quota, zero
+and multiple assignments, scope, expiry and evidence checks. The
+[native Worker tests](../../crates/agent/tests/worker/owner.rs) trace
+receipt, Work, claim, Turn and notification through cold settlement. Run
+`cargo test -p baybo-agent --test worker owner:: -- --nocapture` for IDs.
+The same suite reopens the database and delivers a committed owner input
+through the inbox after execution permission expires.
 
 ## Authority at acceptance
 
@@ -74,7 +189,7 @@ See [the adapter rules](agent.md#native-worker).
 ## Native execution and step 06 handoff
 
 [Worker](../../crates/agent/src/runtime/worker.rs) runs one claim on demand.
-No scheduler starts it yet. The following operations share one scoped manager
+The following operations share one scoped manager
 and the **same** process-wide Turn lifecycle, including the cancellation registry.
 
 1. Assemble `Worker::from_config(WorkerConfig { ... })` with that manager and
@@ -86,7 +201,7 @@ and the **same** process-wide Turn lifecycle, including the cancellation registr
    Work ID. The owner-scoped `read_material` callback must return text for
    the exact Work and event or granted run. A missing
    object aborts inference. The file-backed tests use a controlled reader.
-   Step 07 supplies owner materials. Project routing must resolve the exact
+   Explicit intake supplies owner materials. Project routing must resolve the exact
    authorized run before returning a summary.
 2. Pass the unmodified `claim` result to `deliver`. Its `turn_spec()` freezes
    every field, including ordered input references. A forged request cannot
@@ -248,38 +363,19 @@ The inbox needs only the owner-checked result operation from its running
 authenticated intake address before exposing it and subscribe to assistant
 ordinals before starting the inbox.
 
-The following assembly example targets 06 and 07A. This standalone branch
-defines the [receipt identity fields](../../crates/store/src/work/intake.rs)
-used by the inbox and SQLite. Tests publish those facts through the test
-publisher. Reconcile the shared payload with Intake when 07A lands.
+The inbox and [intake](#explicit-owner-intake) share a single
+[acceptance event](../../crates/store/src/work/intake.rs). Supply the intake
+reader and the running scheduler’s result operation at assembly.
 
 ```rust
 use std::sync::Arc;
 use baybo_agent::actor::super_agent_session::{
-    SuperAgentSessionConfig, SuperAgentSessionInbox, SuperAgentSessionInput,
-    SuperAgentSessionInputReader,
+    SuperAgentSessionConfig, SuperAgentSessionInbox, accepted_input_reader,
 };
 use baybo_gateway::push::SuperAgentSessionPush;
-use baybo_store::work::intake::SuperAgentInputAccepted;
 
 let super_agent_session_id = intake.super_agent_session_id().clone();
 sessions.get_or_create_super_agent_session(&super_agent_session_id, owner).await?;
-let read_accepted_input: SuperAgentSessionInputReader =
-    Arc::new(move |reference, input| {
-        let intake = intake.clone();
-        Box::pin(async move {
-            let message = intake.read_accepted_input(reference, &input).await?;
-            Ok(SuperAgentSessionInput {
-                receipt: SuperAgentInputAccepted {
-                    receipt_id: input.receipt_id,
-                    super_agent_session_id: message.super_agent_session_id,
-                    owner: message.owner,
-                    client_event_id: message.client_event_id.to_string(),
-                },
-                text: message.text,
-            })
-        })
-    });
 let control = running.control.clone();
 let inbox = SuperAgentSessionInbox::subscribe(
     &stores.events,
@@ -297,7 +393,7 @@ let inbox = SuperAgentSessionInbox::subscribe(
         spawn,
         channel,
     },
-    read_accepted_input,
+    accepted_input_reader(intake.clone()),
 )?;
 let replies = SuperAgentSessionPush::subscribe(&inbox, quiet_hours);
 task_tracker.track(baybo_gateway::push::spawn(

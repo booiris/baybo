@@ -555,6 +555,51 @@ for the original version. Super Agent compares the claim's upper bound with
 the consumed position to identify [pending verification](super-agent.md#decisions-and-recovery).
 This uses existing version 1 events and needs no schema change or backfill.
 
+### Owner inputs and Blob quota
+
+[Explicit intake](super-agent.md#explicit-owner-intake) uses the existing
+`blobs`, `event_log` and `work_items` tables. See [delivery evidence](#superagentsession-delivery-evidence) for the owner session column and earlier development builds.
+
+[The adapter](../../crates/storage/src/sqlite/super_agent/intake.rs)
+checks the producer key before staging and again under the acceptance writer
+lock. A winner already in the log returns its original typed fact for request
+comparison. A retry never proposes a fresh timestamp or Blob reference to
+`append_in_tx` for an existing key.
+
+Each staged write gets a random material UUID. Its exact uploader identity
+includes the owner event scope, material UUID and proposed receipt ID. An
+immediate transaction reserves a normal Blob metadata row against both
+count and byte limits. The shared Blob writer persists the sanitized bytes
+outside the transaction. Metadata and the token-bearing Blob ID stay in
+the adapter. Reads require one matching metadata row, a valid token,
+nonempty UTF-8 and a matching digest. Physical files can be shared by
+several capabilities for the same content.
+
+After staging, another immediate transaction rechecks the actual number of
+creations, applies all conditional Work writes and appends
+`SuperAgentInputAccepted` followed by zero or more `WorkInputAssigned` facts.
+A stale version or failed append rolls back the entire batch. The domain
+can retry with the same staged material. The acceptance event ID serves
+as the receipt ID. `idx_event_log_cause` on `(scope, cause_id, seq)`
+locates assignments in log order. Their Work subjects join current rows
+in the same scope. A missing or inconsistent row fails the read so it
+cannot masquerade as a pending routing decision. The session writer reads
+the acceptance directly. No separate receipt, delivery or history table
+is required.
+
+A failed file write, interrupted request or losing race may leave reserved
+metadata without a receipt. `Intake::material_usage` compares the indexed
+uploader range with accepted references to report total and unreferenced
+object counts and bytes, including in-flight writes. The default quota is
+100,000 objects and 512 MiB per scope including those reservations. There
+is no automatic deletion. A missing reference during a scan alone cannot
+prove the object is safe to reclaim.
+
+The Work overview uses the scoped primary key with an exclusive Work ID
+cursor and checks the stored owner, destination and channel before limiting.
+It includes waiting, stopping and terminal items. Execution scans retain
+their own due and active filters.
+
 ### SuperAgentSession delivery evidence
 
 `work_items.super_agent_session_id` identifies the owner's conversation.
