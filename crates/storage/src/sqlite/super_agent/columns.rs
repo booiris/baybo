@@ -57,6 +57,7 @@ pub(super) const WORK: RowDecoder<WorkRow> = RowDecoder {
             session_id: SessionId::from(row.get_ref("session_id")?.as_str()?),
             remaining: row.get("remaining")?,
             retries: row.get("retries")?,
+            denial: None,
             effect_turn: row
                 .get::<_, Option<String>>("effect_turn")?
                 .map(|id| id.parse())

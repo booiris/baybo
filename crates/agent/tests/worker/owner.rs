@@ -41,7 +41,12 @@ impl Tool for Pause {
 }
 
 impl Fixture {
-    fn owner_intake(&mut self) -> Intake {
+    pub(super) fn owner_intake(&mut self) -> Intake {
+        let policy = self.policy.clone();
+        self.intake_with_policy(Arc::new(move |_| Ok(policy.read().clone())))
+    }
+
+    fn intake_with_policy(&mut self, current_grant: CurrentGrant) -> Intake {
         self.manager = SuperAgentManager::new(
             self.store.work.clone(),
             EventScope(format!("super-agent/fixture/{OWNER}")),
@@ -56,7 +61,7 @@ impl Fixture {
             owner: OWNER.into(),
             workspace: self.paths.root().to_owned(),
             limits: DEFAULT_LIMITS,
-            current_grant: Arc::new(move |_| Ok(policy.read().clone())),
+            current_grant,
             attempt_limit: NonZeroU32::new(5).unwrap(),
             calls_per_attempt: NonZeroU32::new(self.calls).unwrap(),
             retry_limit: 1,
@@ -83,7 +88,78 @@ impl Fixture {
     }
 }
 
-async fn submit(intake: &Intake, text: &str) -> Receipt {
+#[tokio::test]
+async fn material_denial_survives_immediate_policy_restoration() {
+    let dir = tempdir().unwrap();
+    let mut db = Fixture::open(&dir.path().join("db")).await;
+    let policy = db.policy.clone();
+    let deny_once = Arc::new(AtomicBool::new(false));
+    let intake = db.intake_with_policy({
+        let deny_once = deny_once.clone();
+        Arc::new(move |_| {
+            if deny_once.swap(false, Ordering::AcqRel) {
+                return Err(GrantError::Denied(GrantDenial::Revoked));
+            }
+            Ok(policy.read().clone())
+        })
+    });
+    let receipt = submit(&intake, "read this once").await;
+    let request = db.claim_receipt(&receipt).await;
+    let worker = db.worker_with(owner_material_reader(intake));
+    deny_once.store(true, Ordering::Release);
+    assert!(worker.deliver(&request).await.is_err());
+    assert!(!deny_once.load(Ordering::Acquire));
+    assert_eq!(
+        worker.settle(&request, WAIT).await.unwrap(),
+        Some(Settlement::Applied(Decision::Failed(Failure::Permission)))
+    );
+    let snapshot = db.manager.snapshot(request.work_id).await.unwrap();
+    assert_eq!(snapshot.denial.unwrap().reason, GrantDenial::Revoked);
+    assert_eq!(db.attempt_events(request.work_id).await.0.len(), 1);
+    assert!(db.stub.captured_requests().is_empty());
+}
+
+#[tokio::test]
+async fn policy_pause_during_material_read_resumes_the_same_attempt() {
+    let dir = tempdir().unwrap();
+    let mut db = Fixture::open(&dir.path().join("db")).await;
+    let policy = db.policy.clone();
+    let paused = Arc::new(AtomicBool::new(false));
+    let unavailable = Arc::new(Notify::new());
+    let intake = db.intake_with_policy({
+        let paused = paused.clone();
+        let unavailable = unavailable.clone();
+        Arc::new(move |_| {
+            if paused.load(Ordering::Acquire) {
+                unavailable.notify_one();
+                return Err(GrantError::Unavailable);
+            }
+            Ok(policy.read().clone())
+        })
+    });
+    let receipt = submit(&intake, "read this once").await;
+    let request = db.claim_receipt(&receipt).await;
+    let worker = db.worker_with(owner_material_reader(intake));
+    db.stub.push_response(reply(ready()));
+    paused.store(true, Ordering::Release);
+    let restore = async {
+        tokio::time::timeout(WAIT, unavailable.notified())
+            .await
+            .unwrap();
+        assert!(db.stub.captured_requests().is_empty());
+        paused.store(false, Ordering::Release);
+    };
+    let (delivery, ()) = tokio::join!(worker.deliver(&request), restore);
+    assert_eq!(delivery.unwrap(), Delivery::Executed);
+    assert_eq!(
+        worker.settle(&request, WAIT).await.unwrap(),
+        Some(Settlement::Applied(Decision::Completed))
+    );
+    assert_eq!(db.attempt_events(request.work_id).await.0.len(), 1);
+    assert_eq!(db.stub.captured_requests().len(), 1);
+}
+
+pub(super) async fn submit(intake: &Intake, text: &str) -> Receipt {
     intake
         .accept(
             uuid::Uuid::new_v4(),
@@ -436,6 +512,7 @@ async fn verification_reader_supplies_only_the_bound_owner_evidence() {
     assert!(
         reader(WorkId::new(), Material::Verification(proof))
             .await
+            .unwrap()
             .is_none()
     );
     assert!(
@@ -444,6 +521,7 @@ async fn verification_reader_supplies_only_the_bound_owner_evidence() {
             Material::ProjectSummary(IssueRunId::from("other"))
         )
         .await
+        .unwrap()
         .is_none()
     );
     let worker = db.worker_with(reader);

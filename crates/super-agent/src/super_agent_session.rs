@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 
 use crate::{
     CurrentGrant, Error, Failure, Grant, GrantError, GrantResult, Question, Result,
-    SuperAgentManager, WorkState, check_grant,
+    SuperAgentManager, WorkState, decision::check_row_grant,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +149,7 @@ impl SuperAgentManager {
             SuppressionReason::Stopped
         } else if row.version > request.result_version {
             SuppressionReason::Superseded
-        } else if let Err(error) = check_grant(grant, current, now) {
+        } else if let Err(error) = check_row_grant(&row, current, now) {
             match error {
                 GrantError::Unavailable => return Err(error.into()),
                 GrantError::Denied(_) => SuppressionReason::Unauthorized,

@@ -6,8 +6,9 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, ensure};
 use baybo_model::{ContentBlock, EventId, IssueRunId, Session, SessionId, TurnId, WorkId};
 use baybo_super_agent::{
-    Decision, Deliverable, ExecutionRequest, Grant, Settlement, SuperAgentManager, Verification,
-    WorkState, WorkerOutput,
+    CurrentGrant, Decision, Deliverable, ExecutionRequest, Grant, GrantError, GrantResult,
+    MissingTurn, Settlement, SuperAgentError, SuperAgentManager, Verification, WorkState,
+    WorkerOutput, check_current,
 };
 use baybo_trace::SpanRecorder;
 use baybo_turn::{CancelReason, TurnCancellationGuard, TurnIdle, TurnLifecycle, TurnOutput};
@@ -17,7 +18,7 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::runtime::agent_loop::PendingMemoryWrite;
-use crate::runtime::execution::ExecutionContext;
+use crate::runtime::execution::{ExecutionContext, POLICY_POLL};
 use crate::runtime::scope::{self, TurnRun};
 use crate::{AgentLoop, SecurityGateway, SessionManager};
 
@@ -39,9 +40,10 @@ pub enum Material {
 
 /// The reader is scoped to one authenticated owner and must resolve the
 /// exact (Work, object) pair. For verification return evidence only when
-/// conclusive. None stops the attempt before inference.
+/// conclusive. Report policy errors separately so a later lookup cannot
+/// hide a denial observed on either side of a read.
 pub type MaterialReader =
-    Arc<dyn Fn(WorkId, Material) -> BoxFuture<'static, Option<String>> + Send + Sync>;
+    Arc<dyn Fn(WorkId, Material) -> BoxFuture<'static, GrantResult<Option<String>>> + Send + Sync>;
 
 pub struct WorkerConfig {
     pub manager: SuperAgentManager,
@@ -52,8 +54,9 @@ pub struct WorkerConfig {
     pub build_agent_loop: Arc<dyn Fn(&Session) -> AgentLoop + Send + Sync>,
     pub security: Arc<SecurityGateway>,
     pub build_span_recorder: Arc<dyn Fn(&SessionId) -> SpanRecorder + Send + Sync>,
-    pub current_grant: Arc<dyn Fn(WorkId) -> Grant + Send + Sync>,
-    pub read_material: MaterialReader,
+    pub current_grant: CurrentGrant,
+    /// Without authenticated intake the Worker can still settle and stop existing Turns.
+    pub read_material: Option<MaterialReader>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +67,7 @@ pub enum Delivery {
 }
 
 pub struct Worker {
-    config: WorkerConfig,
-    // Like Chat's completion hook, best-effort and never replayed after a crash.
+    pub(super) config: WorkerConfig,
     pending_memory_writes: Mutex<HashMap<TurnId, (ExecutionContext, PendingMemoryWrite)>>,
 }
 
@@ -100,7 +102,10 @@ impl<'a> WorkClaim<'a> {
         }
     }
 
-    async fn execute(&self) -> Result<(TurnOutput, Option<PendingMemoryWrite>)> {
+    async fn execute(
+        &self,
+        read_material: &MaterialReader,
+    ) -> Result<(TurnOutput, Option<PendingMemoryWrite>)> {
         let request = self.request;
         self.execution.check().await?;
         let agent = &request.grant.agent;
@@ -115,7 +120,7 @@ impl<'a> WorkClaim<'a> {
                 agent.profile.clone(),
             )
             .await?;
-        let Some(brief) = self.brief().await? else {
+        let Some(brief) = self.brief(read_material).await? else {
             let verification = request
                 .verification
                 .as_ref()
@@ -140,7 +145,7 @@ impl<'a> WorkClaim<'a> {
         Ok(result)
     }
 
-    async fn brief(&self) -> Result<Option<Vec<ContentBlock>>> {
+    async fn brief(&self, read_material: &MaterialReader) -> Result<Option<Vec<ContentBlock>>> {
         let request = self.request;
         let mut messages = Vec::new();
         let answer_seq = request.verification.as_ref().map(|v| v.answer.input_seq);
@@ -168,8 +173,20 @@ impl<'a> WorkClaim<'a> {
                     .map(Material::ProjectSummary),
             );
         for object in materials {
-            self.execution.check().await?;
-            let raw = (self.config.read_material)(request.work_id, object.clone()).await;
+            let raw = loop {
+                self.execution.check().await?;
+                match read_material(request.work_id, object.clone()).await {
+                    Ok(raw) => break raw,
+                    Err(GrantError::Unavailable) => tokio::time::sleep(POLICY_POLL).await,
+                    Err(error @ GrantError::Denied(reason)) => {
+                        self.execution.revoke(reason);
+                        return Err(error.into());
+                    }
+                }
+            };
+            if raw.is_none() {
+                self.execution.check().await?;
+            }
             if matches!(object, Material::Verification(_))
                 && raw.as_ref().is_none_or(|s| s.trim().is_empty())
             {
@@ -241,18 +258,48 @@ impl Worker {
         Ok(())
     }
 
+    pub(super) fn authorization(&self, request: &ExecutionRequest) -> GrantResult<()> {
+        check_current(&request.grant, request.work_id, &self.config.current_grant)
+    }
+
+    /// Fence late arrivals on the same Turn ID, even before delivery.
+    pub(super) async fn fence(
+        &self,
+        request: &ExecutionRequest,
+        reason: CancelReason,
+    ) -> Result<()> {
+        self.check_owner(&request.grant)?;
+        self.config
+            .turns
+            .cancel_or_create(request.attempt.turn_id, request.turn_spec(), reason)
+            .await?;
+        Ok(())
+    }
+
     /// Delivery and settlement are separate crash boundaries. Never return a
     /// private result to the dispatcher, including on terminal redelivery.
     pub async fn deliver(&self, request: &ExecutionRequest) -> Result<Delivery> {
         self.check_owner(&request.grant)?;
+        let read_material = self
+            .config
+            .read_material
+            .as_ref()
+            .ok_or_else(|| anyhow!("Work material reader unavailable"))?;
         let id = request.attempt.turn_id;
         let spec = request.turn_spec();
         // A forged request must not consume a legitimate preallocated ID.
         if self.config.turns.get(&id).await?.is_none() {
+            let (original, evidence) = self.config.manager.missing_turn(request.work_id).await?;
             ensure!(
-                self.config.manager.running_request(request.work_id).await? == *request,
+                original == *request && evidence == MissingTurn::Unstarted,
                 "worker claim mismatch"
             );
+            if let Err(error) = self.authorization(request) {
+                if let GrantError::Denied(reason) = error {
+                    self.fence(request, reason.into()).await?;
+                }
+                return Err(error.into());
+            }
         }
         let token = CancellationToken::new();
         // Drop the claim only after the Turn has classified its exit.
@@ -260,14 +307,20 @@ impl Worker {
         let mut admitted = None;
         let run = scope::with_turn_id(&self.config.turns, id, token.clone(), spec, |_| async {
             let claim = admitted.insert(WorkClaim::new(&self.config, request, token));
-            let (output, write) = claim
+            let result = claim
                 .execution
-                .while_authorized(Box::pin(claim.execute()))
-                .await??;
+                .while_authorized(Box::pin(claim.execute(read_material)))
+                .await;
+            if let Some(reason) = claim.execution.denial()
+                && let Some(guard) = &claim.reservation
+            {
+                guard.request_cancel(reason.into());
+            }
+            let (output, write) = result??;
             Ok((output, write.map(|write| (claim.execution.clone(), write))))
         })
-        .await?;
-        Ok(match run {
+        .await;
+        Ok(match run? {
             TurnRun::Executed(pending) => {
                 if let Some(pending) = pending {
                     self.pending_memory_writes.lock().insert(id, pending);
@@ -279,56 +332,78 @@ impl Worker {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn settle(
         &self,
         request: &ExecutionRequest,
         timeout: Duration,
     ) -> Result<Option<Settlement>> {
+        let Some((settlement, write)) = self.settle_deferred(request, timeout).await? else {
+            return Ok(None);
+        };
+        if let Some(write) = write {
+            write.await;
+        }
+        Ok(Some(settlement))
+    }
+
+    pub(super) async fn settle_deferred(
+        &self,
+        request: &ExecutionRequest,
+        timeout: Duration,
+    ) -> Result<Option<(Settlement, Option<PendingMemoryWrite>)>> {
         self.check_owner(&request.grant)?;
         let id = request.attempt.turn_id;
         let Some(turn) = self.config.turns.get(&id).await? else {
             return Ok(None);
         };
         if !turn.is_terminal()
-            || self.config.turns.wait_until_idle(&id, timeout).await? != TurnIdle::Exited
+            || self.config.turns.wait_until_tree_idle(&id, timeout).await? != TurnIdle::Exited
         {
             return Ok(None);
         }
-        let current = (self.config.current_grant)(request.work_id);
         let settlement = self
             .config
             .manager
-            .settle_turn(request, &turn, &current, Utc::now())
-            .await?;
+            .settle_turn(request, &turn, &self.config.current_grant)
+            .await;
+        let settlement = match settlement {
+            Err(SuperAgentError::Grant(GrantError::Unavailable)) => return Ok(None),
+            other => other?,
+        };
         // Only the writer of the winning Work transition may consume the hook.
-        if let Settlement::Applied(decision) = settlement {
-            let pending = self.pending_memory_writes.lock().remove(&id);
-            if decision == Decision::Completed
-                && let Some((execution, write)) = pending
-            {
+        let mut deferred: Option<PendingMemoryWrite> = None;
+        if let Settlement::Applied(decision) = settlement
+            && let Some((execution, write)) = self.pending_memory_writes.lock().remove(&id)
+            && decision == Decision::Completed
+        {
+            deferred = Some(Box::pin(async move {
                 let _ = execution.while_authorized(write).await;
-            }
+            }));
         }
-        Ok(Some(settlement))
+        Ok(Some((settlement, deferred)))
     }
 
-    pub async fn result(&self, id: WorkId) -> Result<String> {
-        let WorkState::Done { result } = self.config.manager.snapshot(id).await?.state else {
-            anyhow::bail!("no completed result");
+    pub async fn result(&self, id: WorkId) -> Result<String, SuperAgentError> {
+        let config = &self.config;
+        let WorkState::Done { result } = config
+            .manager
+            .authorized_snapshot(id, &config.owner, &config.current_grant)
+            .await?
+            .state
+        else {
+            return Err(SuperAgentError::InvalidInput);
         };
         let turn = self
             .config
             .turns
             .get(&result)
             .await?
-            .ok_or_else(|| anyhow!("worker result missing"))?;
-        let current = (self.config.current_grant)(id);
-        self.check_owner(&current)?;
-        Ok(self
-            .config
+            .ok_or(SuperAgentError::NotFound)?;
+        config
             .manager
-            .completed_body(id, &turn, &current, Utc::now())
-            .await?)
+            .completed_body(id, &turn, &config.owner, &config.current_grant)
+            .await
     }
 
     pub async fn stop(&self, id: WorkId, timeout: Duration) -> Result<Option<TurnIdle>> {
@@ -341,11 +416,12 @@ impl Worker {
             return Ok(None);
         };
         let turn = request.attempt.turn_id;
-        self.config
+        self.fence(&request, CancelReason::UserStopped).await?;
+        let idle = self
+            .config
             .turns
-            .cancel_or_create(turn, request.turn_spec(), CancelReason::UserStopped)
+            .wait_until_tree_idle(&turn, timeout)
             .await?;
-        let idle = self.config.turns.wait_until_idle(&turn, timeout).await?;
         self.pending_memory_writes.lock().remove(&turn);
         self.config
             .manager

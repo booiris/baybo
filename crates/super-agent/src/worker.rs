@@ -4,10 +4,11 @@ use baybo_turn::{Turn, TurnInput, TurnLifecycle, TurnOutput, TurnStatus};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::decision::check_grant;
+use crate::decision::{SettlementGrant, check_grant, has_effect_marker};
 use crate::{
-    Attempt, Decision, Error, Execution, ExecutionRequest, Grant, Outcome, Question,
-    REPORT_VERSION, Result, Settlement, SuperAgentManager, Verification, WorkState, WorkerReport,
+    Attempt, CurrentGrant, Decision, Error, Execution, ExecutionRequest, Grant, MissingTurn,
+    Outcome, Question, REPORT_VERSION, Result, Settlement, SuperAgentManager, Verification,
+    WorkState, WorkerReport, check_current,
 };
 
 /// Untrusted proposal. The runtime supplies all identifiers from the admitted claim.
@@ -137,6 +138,25 @@ impl SuperAgentManager {
         self.request(&row, active).await
     }
 
+    /// A missing root alone cannot prove delivery never crossed an adapter.
+    /// The dispatcher also checks local ownership and persisted descendants.
+    pub async fn missing_turn(&self, id: WorkId) -> Result<(ExecutionRequest, MissingTurn)> {
+        let (row, active) = self.running(id).await?;
+        let claim = self
+            .store
+            .load_claim(&self.scope, id, active.attempt_id)
+            .await?;
+        if !claim.matches_attempt(id, active) || claim.session_id != row.session_id {
+            return Err(Error::StaleAttempt);
+        }
+        let evidence = if has_effect_marker(&row, active) {
+            MissingTurn::UncertainEffects
+        } else {
+            MissingTurn::Unstarted
+        };
+        Ok((self.request(&row, active).await?, evidence))
+    }
+
     /// Recheck an already admitted request against current state. Only admission
     /// and recovery need to reconstruct its immutable input range from the log.
     pub async fn check_running(&self, request: &ExecutionRequest) -> Result<()> {
@@ -170,8 +190,7 @@ impl SuperAgentManager {
         &self,
         request: &ExecutionRequest,
         turn: &Turn,
-        current: &Grant,
-        now: DateTime<Utc>,
+        current: &CurrentGrant,
     ) -> Result<Settlement> {
         let id = request.work_id;
         let attempt = request.attempt;
@@ -203,7 +222,15 @@ impl SuperAgentManager {
             TurnStatus::Failed(_) | TurnStatus::Cancelled(_) => Execution::RetrySafe,
             _ => return Err(Error::StaleAttempt),
         };
-        self.settle(id, attempt, execution, current, now).await
+        let authority = if let TurnStatus::Cancelled(details) = &turn.status
+            && let Some(reason) = details.reason.work_denial()
+        {
+            SettlementGrant::LatchedDenial(reason)
+        } else {
+            SettlementGrant::Live(current)
+        };
+        self.finish(id, attempt, Some((&execution, authority)), Utc::now())
+            .await
     }
 
     /// Resolve only the current winning result, never an obsolete draft.
@@ -211,15 +238,16 @@ impl SuperAgentManager {
         &self,
         id: WorkId,
         turn: &Turn,
-        current: &Grant,
-        now: DateTime<Utc>,
+        owner: &str,
+        current: &CurrentGrant,
     ) -> Result<String> {
-        let row = self.row(id).await?;
-        check_grant(&row.spec.grant, Ok(current), now)?;
+        let row = self.owned(id, owner).await?;
         if row.state != (WorkState::Done { result: turn.id }) {
             return Err(Error::StaleAttempt);
         }
-        self.settled_body(&row, turn, Decision::Completed).await
+        let body = self.settled_body(&row, turn, Decision::Completed).await?;
+        check_current(&row.spec.grant, id, current)?;
+        Ok(body)
     }
 
     /// Read only the question for the active waiting decision. Verification

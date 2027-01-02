@@ -407,7 +407,7 @@ async fn start(config: Arc<BayboConfig>) -> anyhow::Result<()> {
     let workspace_paths =
         baybo_workspace::WorkspacePaths::new(PathBuf::from(&config.workspace.path));
     baybo_workspace::ensure_layout(&workspace_paths).await?;
-    let _workspace_lock = baybo_workspace::acquire_workspace_lock(workspace_paths.root())?;
+    let workspace_lock = baybo_workspace::acquire_workspace_lock(workspace_paths.root())?;
 
     // Register SIGHUP **before** the long boot work below (manager build,
     // sidecar install, router wiring). Until a signal stream exists SIGHUP
@@ -643,6 +643,23 @@ async fn start(config: Arc<BayboConfig>) -> anyhow::Result<()> {
         }));
     }
 
+    // No jobs may be in flight when Cron accounts for the prior runtime.
+    run_handle.router.report_lost_cron_background_work().await;
+    let owner_work = match runtime::work::BoundOwnerWork::bind(
+        &graph,
+        &workspace_lock,
+        &run_handle,
+        &shutdown,
+    )
+    .await
+    {
+        Ok(work) => Some(work),
+        Err(error) => {
+            tracing::warn!(%error, "owner Work binding unavailable, dispatch and intake disabled");
+            None
+        }
+    };
+
     // Blind remote-host push: on every completed real user turn, encrypt a
     // per-target preview and POST it to the remote host (C). Always wired — the
     // dispatcher self-gates on its targets: approved device rows (relay path,
@@ -670,19 +687,28 @@ async fn start(config: Arc<BayboConfig>) -> anyhow::Result<()> {
         // path to the dispatcher. The relay itself is built in
         // `build_managers`, ahead of the boot reload whose edges it must see.
         let ask_stream = graph.ask_push_stream.take();
-        let ask_pushes = ask_stream.is_some();
+        // No quiet hours are configured. Keep the sender alive for the full
+        // push lifetime, including the inbox's initial recovery pass.
+        let (quiet_policy, quiet) = tokio::sync::watch::channel(false);
+        let replies = owner_work
+            .as_ref()
+            .map(|work| baybo_gateway::push::SuperAgentSessionPush::subscribe(&work.inbox, quiet));
+        tracing::debug!(
+            ask_pushes = ask_stream.is_some(),
+            session_pushes = replies.is_some(),
+            "push: starting dispatcher"
+        );
         let push_shutdown = shutdown.clone();
         task_tracker.track(baybo_gateway::push::spawn(
             dispatcher,
             Arc::clone(&graph.turn_lifecycle),
             ask_stream,
-            None,
-            async move { push_shutdown.wait().await },
+            replies,
+            async move {
+                push_shutdown.wait().await;
+                drop(quiet_policy);
+            },
         ));
-        tracing::debug!(
-            ask_pushes,
-            "push: dispatcher started (turn lifecycle bus + ask queue)"
-        );
     }
 
     // Deck services: boot starts every enabled card (with the
@@ -722,9 +748,11 @@ async fn start(config: Arc<BayboConfig>) -> anyhow::Result<()> {
         }));
     }
 
+    let (super_agent, scheduler) = owner_work.map(runtime::work::BoundOwnerWork::start).unzip();
+
     // Build the axum server from the assembled graph.
     let deps = GatewayDeps {
-        super_agent: None,
+        super_agent,
         video_posters: Arc::new(baybo_gateway::channel::VideoPosters::new(Arc::clone(
             &graph.process_manager,
         ))),
@@ -852,10 +880,6 @@ async fn start(config: Arc<BayboConfig>) -> anyhow::Result<()> {
         "gateway start: all components initialized"
     );
 
-    // Before the router takes traffic, so no background job can be in flight:
-    // a recurring cron fire still waiting on one lost it to the restart.
-    run_handle.router.report_lost_cron_background_work().await;
-
     let admin_shutdown = shutdown.clone();
     let channel_shutdown = shutdown.clone();
     let router_shutdown = shutdown.clone();
@@ -893,6 +917,13 @@ async fn start(config: Arc<BayboConfig>) -> anyhow::Result<()> {
         runtime_cfg.shutdown_grace,
     );
 
+    if let Some(scheduler) = scheduler {
+        // Keep the remaining half of the common budget for actor and process cleanup.
+        let now = tokio::time::Instant::now();
+        scheduler
+            .shutdown(now + manager_shutdown_deadline.saturating_duration_since(now) / 2)
+            .await;
+    }
     graph.shutdown(manager_shutdown_deadline).await;
     task_tracker.shutdown().await;
     tracing::info!("gateway shutdown complete");

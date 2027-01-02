@@ -134,6 +134,59 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn restored_policy_does_not_reauthorize_a_denied_receipt_or_pending_notice() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let receipt = db.submit(NEW).await;
+    let id = receipt.work_ids[0];
+    let revoked: CurrentGrant = Arc::new(|_| Err(GrantError::Denied(GrantDenial::Revoked)));
+    db.manager
+        .reconcile_queued(id, OWNER, &revoked, true)
+        .await
+        .unwrap();
+    let view = db
+        .intake
+        .receipt(receipt.receipt_id)
+        .await
+        .unwrap()
+        .1
+        .remove(0);
+    assert!(!view.authorized);
+    assert!(!db.intake.work(id).await.unwrap().authorized);
+    assert!(!db.intake.page(None, 10).await.unwrap().items[0].authorized);
+    assert_eq!(
+        view.status,
+        WorkStatus::Failed {
+            reason: Failure::Permission,
+            needs_effect_verification: false,
+        }
+    );
+    let history = db.history().await;
+    let event = history.last().unwrap();
+    let notice = event.decode::<NotificationRequested>().unwrap().unwrap();
+    let delivery = db
+        .manager
+        .super_agent_session_notice(
+            event.reference.id,
+            &notice,
+            db.intake.super_agent_session_id(),
+            OWNER,
+            Ok(&db.grant),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert!(delivery.is_none());
+    assert!(
+        !db.store
+            .work
+            .notification_pending(db.intake.scope(), event.reference.id, &notice)
+            .await
+            .unwrap()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_duplicates_share_a_receipt_and_reopen_before_session_append() {
     let dir = tempdir().unwrap();

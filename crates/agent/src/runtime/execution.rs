@@ -1,16 +1,21 @@
 //! Authority and task ownership shared by a turn and its native children.
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use baybo_llm::{LlmCallGuard, LlmError};
+use baybo_llm::{
+    LlmError,
+    guard::{AttemptGuard, CallReservation},
+};
 use baybo_model::{
     ContentBlock, PendingBackgroundResult, Session, SessionId, SubagentBackend, TriggerSource,
-    WorkId,
 };
 use baybo_store::StoredMessage;
-use baybo_super_agent::{ExecutionRequest, Grant, SuperAgentManager, WorkAccess, authorized};
+use baybo_super_agent::{
+    CurrentGrant, ExecutionRequest, GrantDenial, GrantError, GrantResult, SuperAgentManager,
+    WorkAccess, check_current,
+};
 use baybo_tools::background::DispatchRecord;
 use baybo_tools::{
     ApprovalDecision, READ_TOOL_NAME, ReadPolicy, Tool, ToolContext, ToolError, ToolRegistry,
@@ -18,7 +23,6 @@ use baybo_tools::{
 };
 use baybo_turn::{TurnCancellationGuard, TurnInput};
 use baybo_workspace::WorkspacePaths;
-use chrono::Utc;
 use parking_lot::Mutex;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -27,7 +31,7 @@ use super::virtual_read::{SessionTranscript, SessionTranscriptReader};
 use super::worker::WorkerConfig;
 use crate::{SecurityGateway, SessionManager};
 
-const POLICY_POLL: Duration = Duration::from_millis(100);
+pub(super) const POLICY_POLL: Duration = Duration::from_millis(100);
 
 /// Ordinary turns have no additional constraints. A Worker and its native
 /// descendants share the same cancellation, call budget and task tracker.
@@ -39,7 +43,8 @@ pub struct ExecutionContext {
 struct WorkExecution {
     request: ExecutionRequest,
     manager: SuperAgentManager,
-    current_grant: Arc<dyn Fn(WorkId) -> Grant + Send + Sync>,
+    current_grant: CurrentGrant,
+    denial: OnceLock<GrantDenial>,
     sessions: Arc<SessionManager>,
     security: Arc<SecurityGateway>,
     cancel: CancellationToken,
@@ -50,34 +55,64 @@ struct WorkExecution {
 }
 
 impl WorkExecution {
-    fn authorized(&self) -> bool {
-        !self.cancel.is_cancelled()
-            && authorized(
-                &self.request.grant,
-                &(self.current_grant)(self.request.work_id),
-                Utc::now(),
-            )
+    fn authorization(&self) -> GrantResult<()> {
+        if let Some(reason) = self.denial.get() {
+            return Err(GrantError::Denied(*reason));
+        }
+        let access = check_current(
+            &self.request.grant,
+            self.request.work_id,
+            &self.current_grant,
+        );
+        if let Err(GrantError::Denied(reason)) = access {
+            self.revoke(reason);
+        }
+        access
+    }
+
+    fn revoke(&self, reason: GrantDenial) {
+        let _ = self.denial.set(reason);
+        self.cancel.cancel();
+    }
+
+    async fn wait_for_policy(&self) -> Result<()> {
+        loop {
+            ensure!(!self.cancel.is_cancelled(), "worker cancelled");
+            match self.authorization() {
+                Ok(()) => return Ok(()),
+                Err(GrantError::Unavailable) => tokio::select! {
+                    _ = self.cancel.cancelled() => anyhow::bail!("worker cancelled"),
+                    _ = tokio::time::sleep(POLICY_POLL) => {}
+                },
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     async fn check(&self) -> Result<()> {
-        ensure!(self.authorized(), "worker access denied");
+        self.wait_for_policy().await?;
         self.manager.check_running(&self.request).await?;
-        ensure!(self.authorized(), "worker access denied");
-        Ok(())
+        self.wait_for_policy().await
     }
 
     fn block(&self) {
         self.blocked.store(true, Ordering::Release);
     }
 
-    fn reserve_call(&self) -> Result<(), LlmError> {
-        if !self.authorized() {
-            self.cancel.cancel();
-            return Err(LlmError::GuardRejected("Work revoked".into()));
+    fn reserve_call(&self) -> Result<CallReservation, LlmError> {
+        match self.authorization() {
+            Ok(()) => {}
+            Err(GrantError::Unavailable) => return Ok(CallReservation::WaitForPolicy),
+            Err(GrantError::Denied(_)) => {
+                return Err(LlmError::GuardRejected("Work no longer authorized".into()));
+            }
+        }
+        if self.cancel.is_cancelled() {
+            return Err(LlmError::GuardRejected("Work cancelled".into()));
         }
         self.remaining_calls
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .map(|_| ())
+            .map(|_| CallReservation::Reserved)
             .map_err(|_| {
                 self.block();
                 LlmError::GuardRejected("Work call budget exhausted".into())
@@ -102,6 +137,7 @@ impl ExecutionContext {
                 request: request.clone(),
                 manager: config.manager.clone(),
                 current_grant: config.current_grant.clone(),
+                denial: OnceLock::new(),
                 sessions: config.sessions.clone(),
                 security: config.security.clone(),
                 cancel,
@@ -158,8 +194,30 @@ impl ExecutionContext {
         let Some(work) = self.work.clone() else {
             return future.await;
         };
-        let guard: LlmCallGuard = Arc::new(move || work.reserve_call());
+        let policy = work.clone();
+        let guard = AttemptGuard {
+            wait: Arc::new(move || {
+                let policy = policy.clone();
+                Box::pin(async move {
+                    policy
+                        .wait_for_policy()
+                        .await
+                        .map_err(|_| LlmError::GuardRejected("Work no longer authorized".into()))
+                })
+            }),
+            reserve: Arc::new(move || work.reserve_call()),
+        };
         baybo_llm::guard::with_call_guard(guard, future).await
+    }
+
+    pub(super) fn denial(&self) -> Option<GrantDenial> {
+        self.work.as_ref()?.denial.get().copied()
+    }
+
+    pub(super) fn revoke(&self, reason: GrantDenial) {
+        if let Some(work) = &self.work {
+            work.revoke(reason);
+        }
     }
 
     pub(super) async fn while_authorized<F: Future>(&self, future: F) -> Result<F::Output> {
@@ -168,16 +226,17 @@ impl ExecutionContext {
         };
         // A deferred memory write runs after Work settlement, so it needs the
         // live grant without requiring the attempt to still be Running.
-        ensure!(work.authorized(), "worker access denied");
         let body = self.with_call_guard(future);
         tokio::pin!(body);
         let mut tick = tokio::time::interval(POLICY_POLL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            work.wait_for_policy().await?;
             tokio::select! {
                 biased;
                 _ = work.cancel.cancelled() => anyhow::bail!("worker cancelled"),
                 result = &mut body => return Ok(result),
-                _ = tick.tick() => if !work.authorized() { work.cancel.cancel(); }
+                _ = tick.tick() => {}
             }
         }
     }

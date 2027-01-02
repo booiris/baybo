@@ -299,11 +299,15 @@ Rate-limit retries are not handled in `llm`. They are managed by `AgentLoop` thr
 
 ### Attempt budgets
 
-`guard::with_call_guard` adds an execution-local limit to the normal billing
-guard. A client bound inside this scope retains the additional check when
-a tool moves it into another task. Each chat and stream opening draws from
-the same allowance. [Workers](agent.md#native-worker) explicitly propagate
-the scope into native child actors. A rejected call never reaches a provider.
+`guard::with_call_guard` adds an execution-local `AttemptGuard` to the normal
+billing guard. A client bound inside this scope retains the check when a
+tool moves it into another task. Each chat and stream opening first awaits
+policy readiness, then checks cost and rechecks live authority when reserving
+a call. If policy became unavailable during the cost check, admission waits
+and repeats both checks. Waiting or a rejection spends no attempt allowance.
+[Workers](agent.md#native-worker)
+propagate the same allowance into native child actors. A rejected call never
+reaches a provider.
 
 ## Constraints
 

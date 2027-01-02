@@ -4305,6 +4305,8 @@ export interface components {
             /** @enum {string} */
             state: "done";
         } | {
+            /** @description Check for external changes before submitting the goal again. */
+            needs_effect_verification: boolean;
             reason: components["schemas"]["WorkFailure"];
             /** @enum {string} */
             state: "failed";

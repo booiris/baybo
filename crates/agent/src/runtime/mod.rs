@@ -20,9 +20,15 @@ pub(crate) mod progress_ledger;
 pub mod progress_observer;
 pub mod running_calls;
 pub mod sandbox;
+pub mod scheduler;
 pub mod scope;
 pub mod subagent_spawner;
 pub mod title;
 pub mod tool_executor;
 pub mod virtual_read;
-pub mod worker;
+mod worker;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    pub use super::worker::{Delivery, Worker};
+}

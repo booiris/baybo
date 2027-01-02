@@ -266,6 +266,8 @@ enum WorkProgress {
     },
     Failed {
         reason: WorkFailure,
+        /// Check for external changes before submitting the goal again.
+        needs_effect_verification: bool,
     },
     Cancelled,
 }
@@ -306,7 +308,11 @@ impl From<WorkView> for SuperAgentWork {
                     Deliverable::PrivateDraft => WorkDeliverable::PrivateDraft,
                 }),
             },
-            WorkStatus::Failed { reason } => WorkProgress::Failed {
+            WorkStatus::Failed {
+                reason,
+                needs_effect_verification,
+            } => WorkProgress::Failed {
+                needs_effect_verification,
                 reason: match reason {
                     Failure::InvalidReport => WorkFailure::InvalidReport,
                     Failure::Permission => WorkFailure::Permission,

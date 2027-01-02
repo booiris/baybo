@@ -1,8 +1,9 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{
     Tool, ToolConcurrency, ToolContext, ToolDefinition, ToolManifest, ToolOutput, ToolSchemaContext,
@@ -16,6 +17,8 @@ pub struct ToolRegistry {
 
 #[derive(Default)]
 struct DynamicState {
+    policy: OnceLock<Option<[u8; 32]>>,
+    mcp_identity: HashMap<String, u64>,
     tools: HashMap<String, Arc<dyn Tool>>,
     manifests: HashMap<String, ToolManifest>,
     by_source: HashMap<String, Vec<String>>,
@@ -65,6 +68,7 @@ impl ToolRegistry {
     /// Builtin registration is single-writer at startup; only the last
     /// registration for a given name wins.
     pub fn register(&mut self, tool: Arc<dyn Tool>, manifest: ToolManifest) {
+        self.dynamic.write().policy.take();
         let name = tool.name().to_string();
         debug_assert_eq!(
             name, manifest.name,
@@ -72,6 +76,37 @@ impl ToolRegistry {
         );
         self.builtin_manifests.insert(name.clone(), manifest);
         self.builtin.insert(name, tool);
+    }
+
+    /// Stable across registration order and restarts. Cache under the same
+    /// lock as replacement so synchronous call guards never see stale policy.
+    pub fn policy_digest(&self) -> Option<[u8; 32]> {
+        let state = self.dynamic.read();
+        *state.policy.get_or_init(|| {
+            let mut digest = Sha256::new();
+            for (tools, manifests) in [
+                (&self.builtin, &self.builtin_manifests),
+                (&state.tools, &state.manifests),
+            ] {
+                let mut names = tools.keys().collect::<Vec<_>>();
+                names.sort_unstable();
+                digest.update((names.len() as u64).to_le_bytes());
+                for name in names {
+                    let manifest = manifests.get(name)?;
+                    let policy = (
+                        name,
+                        &manifest.trust_level,
+                        &manifest.channels,
+                        &manifest.capabilities,
+                        tools[name].trigger_scope(),
+                        tools[name].is_native_read(),
+                        state.mcp_identity.get(name),
+                    );
+                    digest.update(serde_json::to_vec(&policy).ok()?);
+                }
+            }
+            Some(digest.finalize().into())
+        })
     }
 
     /// Whether `name` is registered with its schema withheld from the LLM
@@ -109,7 +144,7 @@ impl ToolRegistry {
     /// for [`Self::unregister_for_source`]; tools should be named with a
     /// `<source>/<tool>` convention to avoid colliding with builtins.
     pub fn register_dynamic(&self, source: &str, tool: Arc<dyn Tool>, manifest: ToolManifest) {
-        self.register_dynamic_inner(source, tool, manifest, false);
+        self.register_dynamic_inner(source, tool, manifest, false, None);
     }
 
     /// [`Self::register_dynamic`], but with the tool's schema withheld from
@@ -121,15 +156,16 @@ impl ToolRegistry {
         tool: Arc<dyn Tool>,
         manifest: ToolManifest,
     ) {
-        self.register_dynamic_inner(source, tool, manifest, true);
+        self.register_dynamic_inner(source, tool, manifest, true, None);
     }
 
-    fn register_dynamic_inner(
+    pub(crate) fn register_dynamic_inner(
         &self,
         source: &str,
         tool: Arc<dyn Tool>,
         manifest: ToolManifest,
         deferred: bool,
+        mcp_identity: Option<u64>,
     ) {
         let name = tool.name().to_string();
         debug_assert_eq!(
@@ -146,6 +182,12 @@ impl ToolRegistry {
         }
 
         let mut state = self.dynamic.write();
+        state.policy.take();
+        if let Some(identity) = mcp_identity {
+            state.mcp_identity.insert(name.clone(), identity);
+        } else {
+            state.mcp_identity.remove(&name);
+        }
         state.tools.insert(name.clone(), tool);
         state.manifests.insert(name.clone(), manifest);
         if deferred {
@@ -176,7 +218,9 @@ impl ToolRegistry {
         tools: Vec<(Arc<dyn Tool>, ToolManifest)>,
     ) -> Vec<String> {
         let mut state = self.dynamic.write();
+        state.policy.take();
         for name in state.by_source.remove(source).unwrap_or_default() {
+            state.mcp_identity.remove(&name);
             state.tools.remove(&name);
             state.manifests.remove(&name);
             state.deferred.remove(&name);
@@ -211,8 +255,10 @@ impl ToolRegistry {
     /// Returns the names that were removed.
     pub fn unregister_for_source(&self, source: &str) -> Vec<String> {
         let mut state = self.dynamic.write();
+        state.policy.take();
         let names = state.by_source.remove(source).unwrap_or_default();
         for name in &names {
+            state.mcp_identity.remove(name);
             state.tools.remove(name);
             state.manifests.remove(name);
             state.deferred.remove(name);
@@ -1154,6 +1200,32 @@ mod tests {
         let tool = crate::test_support::RecordingTool::new(name);
         let manifest = tool.manifest();
         (Arc::new(tool), manifest)
+    }
+
+    #[test]
+    fn policy_digest_tracks_governance_and_mcp_rebinding_across_reloads() {
+        let mut registry = ToolRegistry::new();
+        let empty = registry.policy_digest().unwrap();
+        let (tool, manifest) = recording("a");
+        registry.register(tool, manifest);
+        let builtin = registry.policy_digest().unwrap();
+        assert_ne!(builtin, empty);
+        registry.replace_source("s", vec![recording("b"), recording("c")]);
+        let first = registry.policy_digest().unwrap();
+        assert_ne!(first, builtin);
+        registry.replace_source("s", vec![recording("c"), recording("b")]);
+        assert_eq!(registry.policy_digest(), Some(first));
+        let (tool, mut manifest) = recording("b");
+        manifest.channels.push(baybo_model::ChannelType::owner());
+        registry.replace_source("s", vec![recording("c"), (tool, manifest)]);
+        assert_ne!(registry.policy_digest(), Some(first));
+        registry.unregister_for_source("s");
+        assert_eq!(registry.policy_digest(), Some(builtin));
+        let (tool, manifest) = recording("s/d");
+        registry.register_dynamic_inner("s", tool.clone(), manifest.clone(), true, Some(42));
+        let connected = registry.policy_digest().unwrap();
+        registry.register_dynamic_inner("s", tool, manifest, true, Some(43));
+        assert_ne!(registry.policy_digest(), Some(connected));
     }
 
     #[test]

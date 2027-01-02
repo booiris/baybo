@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use baybo_security::SecretVault;
 use baybo_store::BlobStore;
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::approval::ResourceAccess;
@@ -113,6 +113,7 @@ pub struct McpReconciler {
     proxy: Option<baybo_security::http::ProxySettings>,
     cancel: CancellationToken,
     notify: Arc<Notify>,
+    policy_ready: watch::Sender<bool>,
     state: Mutex<HashMap<String, Connected>>,
     backoff: Mutex<HashMap<String, EmbeddedBackoff>>,
 }
@@ -139,6 +140,7 @@ impl McpReconciler {
             proxy: config.proxy,
             cancel: CancellationToken::new(),
             notify: Arc::new(Notify::new()),
+            policy_ready: watch::Sender::new(false),
             state: Mutex::new(HashMap::new()),
             backoff: Mutex::new(HashMap::new()),
         })
@@ -152,6 +154,14 @@ impl McpReconciler {
         self.notify.notify_one();
     }
 
+    fn set_policy_ready(&self, ready: bool) {
+        self.policy_ready.send_if_modified(|current| {
+            let changed = *current != ready;
+            *current = ready;
+            changed
+        });
+    }
+
     /// Run one reconciliation pass. Returns the names of servers
     /// connected after the pass.
     pub async fn tick(self: Arc<Self>) -> Vec<String> {
@@ -162,6 +172,9 @@ impl McpReconciler {
         // user MCP server until the operator notices and fixes it.
         let user_load = McpFile::load(&self.workspace_root).await;
         let user_entries_loaded = user_load.is_ok();
+        if !user_entries_loaded {
+            self.set_policy_ready(false);
+        }
         let user_entries = match user_load {
             Ok(f) => f.servers,
             Err(e) => {
@@ -221,6 +234,7 @@ impl McpReconciler {
             // authoritatively absent when the file actually loaded; a
             // load failure must not propagate as "user removed this".
             if should_disconnect(name, user_entries_loaded, &embedded_names) {
+                self.set_policy_ready(false);
                 self.disconnect_server(name).await;
             }
         }
@@ -271,6 +285,7 @@ impl McpReconciler {
         // deterministic for the connect loop below.
         for (name, failure) in futures::future::join_all(probes).await {
             if let Some(error) = failure {
+                self.set_policy_ready(false);
                 tracing::warn!(
                     server = %name,
                     %error,
@@ -293,6 +308,7 @@ impl McpReconciler {
             if !needs_reconnect {
                 continue;
             }
+            self.set_policy_ready(false);
 
             // Embedded entries respect their own backoff schedule so a
             // server that immediately crashes after spawn doesn't burn
@@ -334,11 +350,16 @@ impl McpReconciler {
             }
         }
 
-        self.state.lock().keys().cloned().collect()
+        let connected = self.state.lock();
+        self.set_policy_ready(
+            user_entries_loaded && desired.keys().all(|name| connected.contains_key(name)),
+        );
+        connected.keys().cloned().collect()
     }
 
     pub fn start(self: &Arc<Self>) -> McpRuntime {
         let cancel = self.cancel.clone();
+        let ready = self.policy_ready.subscribe();
         let this = Arc::clone(self);
         let task = tokio::spawn(async move {
             loop {
@@ -354,9 +375,10 @@ impl McpReconciler {
                     _ = this.notify.notified() => {}
                 }
             }
+            this.set_policy_ready(false);
             this.shutdown().await;
         });
-        McpRuntime::new(cancel, task)
+        McpRuntime::new(cancel, task, ready)
     }
 
     pub async fn shutdown(self: Arc<Self>) {
@@ -445,13 +467,13 @@ impl McpReconciler {
                 trust_level.clone(),
                 entry.capabilities.clone(),
             );
-            if entry.defer {
-                self.registry
-                    .register_dynamic_deferred(&entry.name, Arc::new(tool), manifest);
-            } else {
-                self.registry
-                    .register_dynamic(&entry.name, Arc::new(tool), manifest);
-            }
+            self.registry.register_dynamic_inner(
+                &entry.name,
+                Arc::new(tool),
+                manifest,
+                entry.defer,
+                Some(identity_hash),
+            );
         }
 
         self.state.lock().insert(
@@ -580,9 +602,47 @@ fn should_disconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use baybo_security::EncryptionKey;
+    use baybo_security::test_support::MemorySecretStore;
 
     fn names<I: IntoIterator<Item = &'static str>>(names: I) -> HashSet<String> {
         names.into_iter().map(String::from).collect()
+    }
+
+    fn reconciler(workspace_root: PathBuf) -> Arc<McpReconciler> {
+        McpReconciler::from_config(McpReconcilerConfig {
+            workspace_root,
+            registry: Arc::new(ToolRegistry::new()),
+            vault: Arc::new(SecretVault::new(
+                EncryptionKey::new(b"test-master-key-32-bytes-long!!!".to_vec())
+                    .expect("test encryption key"),
+                Arc::new(MemorySecretStore::new()),
+            )),
+            process_manager: baybo_process::ProcessManager::transient(),
+            blob_store: None,
+            embedded: Vec::new(),
+            proxy: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn unreadable_policy_is_unavailable_until_a_successful_reload() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let mcp = reconciler(root.to_path_buf());
+        let ready = mcp.policy_ready.subscribe();
+        assert!(!*ready.borrow());
+        McpFile::default().write(root).await.unwrap();
+        for _ in 0..2 {
+            tokio::fs::write(McpFile::path_for(root), "{")
+                .await
+                .unwrap();
+            mcp.clone().tick().await;
+            assert!(!*ready.borrow());
+            McpFile::default().write(root).await.unwrap();
+            mcp.clone().tick().await;
+            assert!(*ready.borrow());
+        }
     }
 
     /// A user server whose handshake never answers must cost one tick, not
@@ -599,9 +659,6 @@ mod tests {
     /// `initialize` write succeeds and the read for its reply never returns.
     #[tokio::test(start_paused = true)]
     async fn a_user_server_that_never_answers_does_not_wedge_the_tick() {
-        use baybo_security::EncryptionKey;
-        use baybo_security::test_support::MemorySecretStore;
-
         let workspace = tempfile::tempdir().expect("tempdir");
         let root = workspace.path().to_path_buf();
         McpFile {
@@ -624,23 +681,13 @@ mod tests {
         .await
         .expect("seed .mcp.json");
 
-        let reconciler = McpReconciler::from_config(McpReconcilerConfig {
-            workspace_root: root,
-            registry: Arc::new(ToolRegistry::new()),
-            vault: Arc::new(SecretVault::new(
-                EncryptionKey::new(b"test-master-key-32-bytes-long!!!".to_vec())
-                    .expect("test encryption key"),
-                Arc::new(MemorySecretStore::new()),
-            )),
-            process_manager: baybo_process::ProcessManager::transient(),
-            blob_store: None,
-            embedded: Vec::new(),
-            proxy: None,
-        });
+        let reconciler = reconciler(root);
+        let ready = reconciler.policy_ready.subscribe();
 
         // The assertion is simply that this returns. Before the timeout it
         // would hang here forever, and so would every later tick.
         let connected = reconciler.tick().await;
+        assert!(!*ready.borrow());
         assert!(
             connected.is_empty(),
             "a server that never handshakes must not be reported as connected"

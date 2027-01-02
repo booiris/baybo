@@ -54,9 +54,16 @@ impl<T> RowDecoder<T> {
         rows.next()?.map(|row| self.read(row)).transpose()
     }
 
-    pub(super) fn list(&self, mut rows: Rows<'_>) -> anyhow::Result<Vec<T>> {
+    pub(super) fn list(&self, rows: Rows<'_>) -> anyhow::Result<Vec<T>> {
+        self.list_limited(rows, usize::MAX)
+    }
+
+    /// Bound the number of usable rows. Applying a SQL LIMIT before
+    /// decoding could make a page of damaged rows look like end-of-list.
+    pub(super) fn list_limited(&self, mut rows: Rows<'_>, limit: usize) -> anyhow::Result<Vec<T>> {
         let mut values = Vec::new();
-        while let Some(row) = rows.next()? {
+        while values.len() < limit {
+            let Some(row) = rows.next()? else { break };
             match self.read(row) {
                 Ok(value) => values.push(value),
                 Err(error) => match error.downcast_ref() {

@@ -136,7 +136,7 @@ Both are infallible to prepare.
 | Non-default LLM entry fails to build | Drop it with `warn!`; reload proceeds (mirrors boot). |
 | `update_model` rotates a key, then `dry_run` rejects | **Known partial application:** the new vault secret is already staged (providers need it at client construction) and is **not** rolled back — staging overwrites the prior secret in place, so there is no old value to restore (and this path deliberately performs no vault delete). The config file is untouched (dry-run runs before the write), but a later reload will resolve the staged key. Scoped to the credential only. |
 | Two reloads race | Serialized by the reload `Mutex`; the second sees the first's result as the new `old`. |
-| Turn in flight during commit | Finishes on its turn-start client; next turn re-resolves. Commit is four sub-publishes — pool, cost limits + rate atomics, the Bash permission mode, then the config handle — each individually valid, so a turn starting mid-commit may read new-pool + old-limits for a few ns — no torn state, but not a single atomic publish (see the Atomic-swap note above). |
+| Turn in flight during commit | An ordinary Turn finishes on its turn-start client and the next Turn resolves again. [Owner Work](modules/super-agent.md#authorization-lifecycle) uses a nonblocking read of applied model and search bindings under the live commit lock. A busy writer makes policy temporarily unavailable. After commit, a changed revision invalidates the frozen grant. |
 
 ### Baseline advances on a non-hot reload
 

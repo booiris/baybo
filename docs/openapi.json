@@ -13900,9 +13900,14 @@
             "type": "object",
             "required": [
               "reason",
+              "needs_effect_verification",
               "state"
             ],
             "properties": {
+              "needs_effect_verification": {
+                "type": "boolean",
+                "description": "Check for external changes before submitting the goal again."
+              },
               "reason": {
                 "$ref": "#/components/schemas/WorkFailure"
               },

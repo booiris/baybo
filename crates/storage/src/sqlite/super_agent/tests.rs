@@ -41,6 +41,7 @@ fn insert_item(conn: &mut Connection, state: WorkState) -> WorkRow {
         remaining: 6,
         retries: 2,
         effect_turn: None,
+        denial: None,
         state,
     };
     let tx = conn.transaction().unwrap();
@@ -56,6 +57,48 @@ fn attempt() -> Attempt {
         after_seq: 2,
         through_seq: 4,
     }
+}
+
+#[tokio::test]
+async fn bad_candidate_keys_cannot_end_or_repeat_a_page() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut conn = Connection::open(&path).unwrap();
+    init_db(&mut conn).unwrap();
+    let now = Utc::now();
+    let queued = WorkState::Queued { retry_at: now };
+    for bad_key in ["!broken", "7zzzzzzzzzzzzzzzzzzzzzzzzz"] {
+        let row = insert_item(&mut conn, queued.clone());
+        conn.execute(
+            "UPDATE work_items SET work_id=?1 WHERE work_id=?2",
+            params![bad_key, row.id.to_string()],
+        )
+        .unwrap();
+    }
+    let first = insert_item(&mut conn, queued.clone());
+    let second = insert_item(&mut conn, queued);
+    let mut expected = [first.id, second.id];
+    expected.sort();
+    drop(conn);
+    let store = Store::open(&path).await.unwrap();
+    let mut after = None;
+    for id in expected {
+        let page = store
+            .work
+            .candidates(&first.scope, now, after, 1)
+            .await
+            .unwrap();
+        assert_eq!(page, [id]);
+        after = Some(id);
+    }
+    assert!(
+        store
+            .work
+            .candidates(&first.scope, now, after, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

@@ -28,7 +28,14 @@ pub struct ProcessManagerConfig {
 #[derive(Debug)]
 pub struct ProcessManager {
     ledger_dir: Option<PathBuf>,
+    prior: PriorProcesses,
     tracked: Mutex<BTreeMap<i32, TrackedProcess>>,
+}
+
+#[derive(Debug, Default)]
+struct PriorProcesses {
+    incomplete: bool,
+    signalled: Vec<(i32, String)>,
 }
 
 #[derive(Debug)]
@@ -46,6 +53,7 @@ struct PersistedProcess {
 
 impl ProcessManager {
     pub fn from_config(config: ProcessManagerConfig) -> Arc<Self> {
+        let mut prior = PriorProcesses::default();
         let ledger_dir = config.ledger_dir.and_then(|dir| {
             if let Err(error) = std::fs::create_dir_all(&dir) {
                 tracing::warn!(
@@ -55,7 +63,8 @@ impl ProcessManager {
                 );
                 return None;
             }
-            let reaped = reap_stale_ledger(&dir);
+            prior = recover_ledger(&dir, group_has_token);
+            let reaped = prior.signalled.len();
             if reaped > 0 {
                 tracing::warn!(reaped, path = %dir.display(), "reaped process groups from a prior runtime");
             }
@@ -63,8 +72,28 @@ impl ProcessManager {
         });
         Arc::new(Self {
             ledger_dir,
+            prior,
             tracked: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Check only the groups found at boot. A new scan of the ledger would
+    /// also include legitimate children of the current process.
+    pub async fn prior_processes_exited(&self) -> bool {
+        if self.ledger_dir.is_none() || self.prior.incomplete {
+            return false;
+        }
+        if self.prior.signalled.is_empty() {
+            return true;
+        }
+        let groups = self.prior.signalled.clone();
+        tokio::task::spawn_blocking(move || {
+            groups
+                .iter()
+                .all(|(pgid, token)| matches!(group_has_token(*pgid, token), Ok(false)))
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub fn transient() -> Arc<Self> {
@@ -330,85 +359,162 @@ fn group_alive(pgid: i32) -> bool {
     result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-pub fn reap_stale_ledger(dir: &Path) -> usize {
+fn recover_ledger(dir: &Path, identify: impl Fn(i32, &str) -> io::Result<bool>) -> PriorProcesses {
+    let mut prior = PriorProcesses::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+        prior.incomplete = true;
+        return prior;
     };
-    let mut reaped = 0;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            prior.incomplete = true;
+            continue;
+        };
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(record) = serde_json::from_slice::<PersistedProcess>(&bytes)
-            && group_has_token(record.pgid, &record.token)
-        {
-            signal_group(record.pgid, libc::SIGKILL);
-            reaped += 1;
+        let Some(record) = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PersistedProcess>(&bytes).ok())
+            .filter(|record| record.pgid > 0 && !record.token.is_empty())
+        else {
+            prior.incomplete = true;
+            tracing::warn!("unreadable process crash ledger entry");
+            continue;
+        };
+        match identify(record.pgid, &record.token) {
+            Ok(true) => {
+                signal_group(record.pgid, libc::SIGKILL);
+                prior.signalled.push((record.pgid, record.token));
+            }
+            Ok(false) => {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(error) => {
+                prior.incomplete = true;
+                tracing::warn!(pgid = record.pgid, %error, "prior process identity unconfirmed");
+            }
         }
-        let _ = std::fs::remove_file(path);
     }
-    reaped
+    prior
+}
+
+fn group_has_token(pgid: i32, token: &str) -> io::Result<bool> {
+    let gone = || unsafe { libc::kill(-pgid, 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    if gone() {
+        return Ok(false);
+    }
+    let needle = format!("{PROCESS_TOKEN_ENV}={token}");
+    let result = check_group_members(pgid, process_ids()?, |pid| {
+        match has_token(pid, &needle) {
+            // A dead leader can remain in the group until its parent reaps it.
+            Err(_) if is_zombie(pid) => Ok(false),
+            other => other,
+        }
+    });
+    if result.is_err() && gone() {
+        return Ok(false);
+    }
+    result
+}
+
+fn check_group_members(
+    pgid: i32,
+    pids: Vec<i32>,
+    inspect: impl Fn(i32) -> io::Result<bool>,
+) -> io::Result<bool> {
+    // One positive match proves ownership. A negative needs a complete scan.
+    let mut inspected = false;
+    let mut failure = None;
+    for pid in pids {
+        let group = unsafe { libc::getpgid(pid) };
+        if group < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                failure = Some(error);
+            }
+        } else if group == pgid {
+            match inspect(pid) {
+                Ok(true) => return Ok(true),
+                Ok(false) => inspected = true,
+                Err(error) => failure = Some(error),
+            }
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None if inspected => Ok(false),
+        None => Err(io::Error::other("no visible process group members")),
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn group_has_token(pgid: i32, token: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    let needle = format!("{PROCESS_TOKEN_ENV}={token}");
-    entries.flatten().any(|entry| {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<i32>().ok())
-        else {
-            return false;
-        };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return false;
-        };
-        if proc_stat_field(&stat, 5).and_then(|value| value.parse::<i32>().ok()) != Some(pgid) {
-            return false;
+fn process_ids() -> io::Result<Vec<i32>> {
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        if let Some(pid) = entry?.file_name().to_str().and_then(|s| s.parse().ok()) {
+            pids.push(pid);
         }
-        std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| {
-            env.split(|byte| *byte == 0)
-                .any(|item| item == needle.as_bytes())
-        })
+    }
+    Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+fn is_zombie(pid: i32) -> bool {
+    std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit(|byte| *byte == b')')
+            .next()
+            .is_some_and(|fields| fields.starts_with(b" Z "))
     })
 }
 
 #[cfg(target_os = "linux")]
-fn proc_stat_field(stat: &str, field: usize) -> Option<&str> {
-    let after_comm = stat.get(stat.rfind(')')? + 1..)?.trim_start();
-    after_comm.split_whitespace().nth(field.checked_sub(3)?)
+fn has_token(pid: i32, needle: &str) -> io::Result<bool> {
+    let env = std::fs::read(format!("/proc/{pid}/environ"))?;
+    Ok(env
+        .split(|byte| *byte == 0)
+        .any(|item| item == needle.as_bytes()))
 }
 
 #[cfg(target_os = "macos")]
-fn group_has_token(pgid: i32, token: &str) -> bool {
+fn process_ids() -> io::Result<Vec<i32>> {
     const PROC_ALL_PIDS: u32 = 1;
     let bytes = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
     if bytes <= 0 {
-        return false;
+        return Err(io::Error::last_os_error());
     }
     let mut pids = vec![0_i32; bytes as usize / std::mem::size_of::<i32>() + 32];
     let capacity = (pids.len() * std::mem::size_of::<i32>()) as i32;
     let read = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, pids.as_mut_ptr().cast(), capacity) };
-    if read <= 0 {
-        return false;
+    if read <= 0 || read >= capacity {
+        return Err(io::Error::other("incomplete process enumeration"));
     }
     let count = read as usize / std::mem::size_of::<i32>();
-    let needle = format!("{PROCESS_TOKEN_ENV}={token}");
-    pids.into_iter().take(count).any(|pid| {
-        pid > 0
-            && unsafe { libc::getpgid(pid) } == pgid
-            && macos_process_env(pid).iter().any(|item| item == &needle)
-    })
+    pids.truncate(count);
+    pids.retain(|pid| *pid > 0);
+    Ok(pids)
 }
 
 #[cfg(target_os = "macos")]
-fn macos_process_env(pid: i32) -> Vec<String> {
+fn is_zombie(pid: i32) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        ) == size
+            && info.assume_init().pbi_status == libc::SZOMB
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn has_token(pid: i32, needle: &str) -> io::Result<bool> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size = 0_usize;
     if unsafe {
@@ -423,7 +529,7 @@ fn macos_process_env(pid: i32) -> Vec<String> {
     } != 0
         || size < std::mem::size_of::<i32>()
     {
-        return Vec::new();
+        return Err(io::Error::other("process environment unavailable"));
     }
     let mut buffer = vec![0_u8; size];
     if unsafe {
@@ -437,20 +543,20 @@ fn macos_process_env(pid: i32) -> Vec<String> {
         )
     } != 0
     {
-        return Vec::new();
+        return Err(io::Error::last_os_error());
     }
     buffer.truncate(size);
-    let argc = i32::from_ne_bytes(buffer[..4].try_into().unwrap_or_default()).max(0) as usize;
-    let mut fields = buffer[4..]
-        .split(|byte| *byte == 0)
-        .filter(|field| !field.is_empty());
-    let _ = fields.next();
+    let truncated = || io::Error::other("truncated process arguments");
+    let (count, data) = buffer.split_first_chunk::<4>().ok_or_else(truncated)?;
+    let argc = usize::try_from(i32::from_ne_bytes(*count)).map_err(|_| truncated())?;
+    let path_end = data.iter().position(|b| *b == 0).ok_or_else(truncated)?;
+    let data = &data[path_end..];
+    let start = data.iter().position(|b| *b != 0).ok_or_else(truncated)?;
+    let mut fields = data[start..].split(|byte| *byte == 0);
     for _ in 0..argc {
-        let _ = fields.next();
+        fields.next().ok_or_else(truncated)?;
     }
-    fields
-        .filter_map(|field| std::str::from_utf8(field).ok().map(str::to_string))
-        .collect()
+    Ok(fields.any(|field| field == needle.as_bytes()))
 }
 
 #[cfg(test)]
@@ -533,13 +639,57 @@ mod tests {
         let grandchild = wait_for_pid_file(&pid_file).await;
         std::mem::forget(child);
 
-        let _next = ProcessManager::from_config(ProcessManagerConfig {
+        let next = ProcessManager::from_config(ProcessManagerConfig {
             ledger_dir: Some(ledger),
         });
         if !wait_until_gone(grandchild).await {
             manager.kill_all_now();
             panic!("grandchild {grandchild} survived crash-ledger reap");
         }
+        assert!(next.prior_processes_exited().await);
+    }
+
+    #[tokio::test]
+    async fn unreadable_live_member_preserves_a_valid_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = PersistedProcess {
+            pgid: unsafe { libc::getpgrp() },
+            label: "test".into(),
+            token: next_token(),
+        };
+        let path = ledger_path(dir.path(), &record.token);
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let pid = std::process::id() as i32;
+        let prior = recover_ledger(dir.path(), |pgid, _| {
+            check_group_members(pgid, vec![pid], |_| {
+                Err(io::ErrorKind::PermissionDenied.into())
+            })
+        });
+        assert!(prior.incomplete);
+        assert!(prior.signalled.is_empty());
+        assert!(path.exists());
+        assert!(check_group_members(record.pgid, vec![], |_| Ok(false)).is_err());
+        let manager = ProcessManager {
+            prior,
+            ledger_dir: Some(dir.path().to_owned()),
+            tracked: Mutex::default(),
+        };
+        assert!(!manager.prior_processes_exited().await);
+        let retry = recover_ledger(dir.path(), |_, _| Ok(false));
+        assert!(!retry.incomplete);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn unreadable_prior_execution_cannot_confirm_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.json");
+        std::fs::write(&path, b"{").unwrap();
+        let manager = ProcessManager::from_config(ProcessManagerConfig {
+            ledger_dir: Some(dir.path().to_owned()),
+        });
+        assert!(!manager.prior_processes_exited().await);
+        assert!(path.exists());
     }
 
     #[test]

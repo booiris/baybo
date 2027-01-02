@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     CurrentGrant, Deliverable, Error, Grant, MAX_CONFLICTS, Question, Result, SuperAgentManager,
-    WorkAccess, WorkSpec, WorkState, check_current,
+    WorkAccess, WorkSpec, WorkState, decision::check_row_grant,
 };
 
 mod read;
@@ -127,7 +127,8 @@ impl Intake {
         if row.spec.grant.agent.workspace != self.config.workspace {
             return Err(Error::Denied);
         }
-        check_current(&row.spec.grant, row.id, &self.config.current_grant)?;
+        let current = (self.config.current_grant)(row.id);
+        check_row_grant(row, current.as_ref().map_err(|e| *e), Utc::now())?;
         Ok(())
     }
 
@@ -301,6 +302,7 @@ impl Intake {
                 .await?
             {
                 InputCommit::Saved => {
+                    self.config.manager.session_wake().notify_one();
                     wake();
                     return Ok(Receipt {
                         receipt_id: input.receipt_id,

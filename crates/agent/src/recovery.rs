@@ -117,9 +117,28 @@ impl TurnRecovery {
     pub async fn on_startup(&self) -> RecoverySummary {
         let turns = match self.turn_lifecycle.list_recoverable().await {
             Ok(turns) => turns,
-            Err(e) => {
-                warn!(error = %e, "recovery sweep: failed to list recoverable turns");
-                return RecoverySummary::default();
+            Err(_) => {
+                // A damaged payload can break the full scan. Keep each
+                // session read strict so healthy sessions can still recover.
+                warn!("recovery sweep incomplete, retrying by session");
+                let Ok(sessions) = self.turn_lifecycle.sessions_with_live_turns().await else {
+                    warn!("recovery sweep could not enumerate active sessions");
+                    return RecoverySummary::default();
+                };
+                let mut turns = Vec::new();
+                for session_id in sessions {
+                    match self
+                        .turn_lifecycle
+                        .list_active_by_session(&session_id)
+                        .await
+                    {
+                        Ok(active) => turns.extend(active),
+                        Err(_) => {
+                            warn!(%session_id, "session recovery deferred, active Turns unreadable")
+                        }
+                    }
+                }
+                turns
             }
         };
 

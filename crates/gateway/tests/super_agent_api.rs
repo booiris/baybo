@@ -541,9 +541,61 @@ async fn two_full_slots_still_accept_queue_follow_up_answer_and_precise_stop() {
         .unwrap();
     assert_eq!(
         db.cancel(b).await["progress"],
-        json!({"state":"failed","reason":"invalid_report"})
+        json!({"state":"failed","reason":"invalid_report","needs_effect_verification":false})
     );
     assert_eq!(db.stops.lock().as_slice(), &[c, a]);
+}
+
+#[tokio::test]
+async fn denied_work_discloses_only_the_need_to_verify_external_changes() {
+    let db = Fixture::new().await;
+    for effect in [false, true] {
+        let receipt = db.post(new_input(), StatusCode::ACCEPTED).await;
+        let work = id(&receipt);
+        let request = db.claim(work).await;
+        if effect {
+            db.manager.begin_effect(&request).await.unwrap();
+        }
+        let mut revoked = request.grant.clone();
+        revoked.revision += 1;
+        db.manager
+            .settle(
+                work,
+                request.attempt,
+                Execution::RetrySafe,
+                &revoked,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let item = db.get(&format!("/work/{work}")).await;
+        assert_eq!(item["authorized"], false);
+        assert_eq!(
+            item["progress"],
+            json!({
+                "state": "failed", "reason": "permission", "needs_effect_verification": effect
+            })
+        );
+        assert!(
+            !item
+                .to_string()
+                .contains(&request.attempt.attempt_id.to_string())
+        );
+        let saved = db
+            .get(&format!(
+                "/inputs/{}",
+                receipt["receipt_id"].as_str().unwrap()
+            ))
+            .await;
+        assert_eq!(saved["work"][0], item);
+        assert_eq!(db.cancel(work).await, item);
+        assert!(
+            db.get("/work").await["items"]
+                .as_array()
+                .unwrap()
+                .contains(&item)
+        );
+    }
 }
 
 #[tokio::test]

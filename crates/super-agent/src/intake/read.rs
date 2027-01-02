@@ -23,6 +23,7 @@ pub enum WorkStatus {
     },
     Failed {
         reason: Failure,
+        needs_effect_verification: bool,
     },
     Cancelled,
 }
@@ -79,7 +80,10 @@ impl Intake {
             WorkState::Done { .. } => WorkStatus::Done {
                 deliverable: authorized.then_some(row.spec.required),
             },
-            WorkState::Failed { reason } => WorkStatus::Failed { reason },
+            WorkState::Failed { reason } => WorkStatus::Failed {
+                reason,
+                needs_effect_verification: row.denial.is_some_and(|d| d.verify_effects.is_some()),
+            },
             WorkState::Cancelled => WorkStatus::Cancelled,
         };
         WorkView {

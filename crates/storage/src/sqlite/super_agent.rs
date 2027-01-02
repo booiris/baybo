@@ -63,6 +63,30 @@ fn decision_key(id: WorkId, attempt: Attempt) -> String {
     format!("decision:{id}:{}:{}", attempt.attempt_id, attempt.after_seq)
 }
 
+fn denial_key(id: WorkId, version: u64) -> String {
+    format!("denied:{id}:{version}")
+}
+
+fn restore_denials(conn: &Connection, rows: &mut [WorkRow]) -> anyhow::Result<()> {
+    for row in rows {
+        if matches!(
+            row.state,
+            WorkState::Failed {
+                reason: Failure::Permission
+            }
+        ) && let Some(event) = lookup(conn, &row.scope, denial_key(row.id, row.version))?
+        {
+            let fact: WorkExecutionDenied = decode(&event)?;
+            anyhow::ensure!(
+                fact.work_id == row.id && fact.version == row.version,
+                "mismatched work denial"
+            );
+            row.denial = Some(fact.denial);
+        }
+    }
+    Ok(())
+}
+
 fn lookup(
     conn: &Connection,
     scope: &EventScope,
@@ -95,7 +119,7 @@ fn load_claim(
     attempt: AttemptId,
 ) -> anyhow::Result<AttemptClaimed> {
     let event = lookup(conn, scope, claim_key(id, attempt))?
-        .ok_or_else(|| anyhow::anyhow!("missing claim for settled attempt"))?;
+        .ok_or_else(|| anyhow::anyhow!("missing claim for Work attempt"))?;
     decode(&event)
 }
 
@@ -194,14 +218,16 @@ impl WorkStore for SqliteWorkStore {
                          AND grant_channel=?4 AND work_id>?5
                        ORDER BY work_id LIMIT ?6"#,
                 )?;
-                WORK.complete(stmt.query(params![
+                let mut rows = WORK.complete(stmt.query(params![
                     scope.0,
                     owner,
                     super_agent_session_id.as_str(),
                     ChannelType::OWNER,
                     after.map(|id| id.to_string()).unwrap_or_default(),
                     limit,
-                ])?)
+                ])?)?;
+                restore_denials(conn, &mut rows)?;
+                Ok(rows)
             })
             .await
     }
@@ -227,7 +253,9 @@ impl WorkStore for SqliteWorkStore {
         let scope = scope.clone();
         self.pool
             .interact("work.assigned_work", move |conn| {
-                intake::assigned_work(conn, &scope, source)
+                let mut rows = intake::assigned_work(conn, &scope, source)?;
+                restore_denials(conn, &mut rows)?;
+                Ok(rows)
             })
             .await
     }
@@ -349,20 +377,25 @@ impl WorkStore for SqliteWorkStore {
                     r#"SELECT work_id FROM work_items
                    WHERE scope=?1 AND work_id>?2
                    AND (attempt_id IS NOT NULL OR (state='Queued' AND retry_at<=?3))
-                   ORDER BY work_id LIMIT ?4"#,
+                   ORDER BY work_id"#,
                 )?;
                 let rows = stmt.query(params![
                     scope.0,
                     after.map(|id| id.to_string()).unwrap_or_default(),
-                    to_us(now),
-                    limit
+                    to_us(now)
                 ])?;
                 RowDecoder {
                     table: WORK.table,
                     key: WORK.key,
-                    decode: |row| Ok(row.get::<_, String>("work_id")?.parse()?),
+                    decode: |row| {
+                        let raw = row.get_ref(WORK.key)?.as_str()?;
+                        let id: WorkId = raw.parse()?;
+                        // The next exclusive cursor must sort exactly like the stored key.
+                        anyhow::ensure!(id.to_string() == raw, "noncanonical Work ID");
+                        Ok(id)
+                    },
                 }
-                .complete(rows)
+                .list_limited(rows, limit as usize)
             })
             .await
     }
@@ -373,7 +406,9 @@ impl WorkStore for SqliteWorkStore {
             .interact("work.load", move |conn| {
                 let mut stmt =
                     conn.prepare("SELECT * FROM work_items WHERE scope=?1 AND work_id=?2")?;
-                WORK.optional(stmt.query(params![scope.0, id.to_string()])?)
+                let mut item = WORK.optional(stmt.query(params![scope.0, id.to_string()])?)?;
+                restore_denials(conn, item.as_mut_slice())?;
+                Ok(item)
             })
             .await
     }
@@ -526,11 +561,7 @@ impl WorkStore for SqliteWorkStore {
                     return Ok(None);
                 };
                 let claim = load_claim(conn, &scope, id, attempt.attempt_id)?;
-                if claim.work_id != id
-                    || claim.attempt_id != attempt.attempt_id
-                    || claim.turn_id != attempt.turn_id
-                    || claim.through_seq != attempt.through_seq
-                {
+                if !claim.matches_attempt(id, attempt) {
                     return Ok(None);
                 }
                 if saved.decode::<WorkCompleted>()?.is_some() {
@@ -568,6 +599,7 @@ struct Write {
     change: WorkChange,
     now: DateTime<Utc>,
     primary: EventId,
+    denial_id: Option<EventId>,
     conclusion: EventId,
     notification: EventId,
 }
@@ -575,6 +607,7 @@ struct Write {
 impl Write {
     fn new(row: WorkRow, change: WorkChange, now: DateTime<Utc>) -> Self {
         Self {
+            denial_id: row.denial.map(|_| EventId::new()),
             row,
             change,
             now,
@@ -643,6 +676,12 @@ impl Write {
                     ],
                 )?
             }
+            WorkChange::DenyQueued => tx.execute(
+                r#"UPDATE work_items SET version=?3, state='Failed', retry_at=NULL,
+                          failure_reason='Permission'
+                   WHERE scope=?1 AND work_id=?2 AND version=?3-1 AND state='Queued'"#,
+                params![scope, id, version],
+            )?,
             WorkChange::Stop(Decision::Stopping) => tx.execute(
                 r#"UPDATE work_items SET version=?3, state='Stopping'
                    WHERE scope=?1 AND work_id=?2 AND version=?3-1 AND state='Running'"#,
@@ -725,6 +764,21 @@ impl Write {
                     },
                 )?;
             }
+            WorkChange::DenyQueued => {
+                let cause = self.denial(tx, None)?;
+                let changed = self.append(
+                    tx,
+                    self.conclusion,
+                    format!("reject:{work_id}:{version}"),
+                    Some(cause),
+                    WorkStateChanged {
+                        work_id,
+                        version,
+                        decision: Decision::Failed(Failure::Permission),
+                    },
+                )?;
+                self.notify(tx, changed)?;
+            }
             WorkChange::Stop(decision) => {
                 self.append(
                     tx,
@@ -755,13 +809,18 @@ impl Write {
                         turn_id: attempt.turn_id,
                     },
                 )?;
+                let cause = if row.denial.is_some() {
+                    self.denial(tx, Some(ended))?
+                } else {
+                    ended
+                };
                 let key = decision_key(work_id, attempt);
                 let cause = if decision == Decision::Completed {
                     self.append(
                         tx,
                         self.conclusion,
                         key,
-                        Some(ended),
+                        Some(cause),
                         WorkCompleted {
                             work_id,
                             result_version: version,
@@ -772,7 +831,7 @@ impl Write {
                         tx,
                         self.conclusion,
                         key,
-                        Some(ended),
+                        Some(cause),
                         WorkStateChanged {
                             work_id,
                             version,
@@ -781,21 +840,45 @@ impl Write {
                     )?
                 };
                 if notify {
-                    self.append(
-                        tx,
-                        self.notification,
-                        notification_key(work_id, version),
-                        Some(cause),
-                        NotificationRequested {
-                            work_id,
-                            result_version: version,
-                            super_agent_session_id: row.spec.super_agent_session_id.clone(),
-                        },
-                    )?;
+                    self.notify(tx, cause)?;
                 }
             }
         }
         Ok(())
+    }
+
+    fn denial(&self, tx: &Transaction<'_>, cause: Option<EventId>) -> anyhow::Result<EventId> {
+        let row = &self.row;
+        let (id, denial) = self
+            .denial_id
+            .zip(row.denial)
+            .ok_or_else(|| anyhow::anyhow!("missing work denial"))?;
+        self.append(
+            tx,
+            id,
+            denial_key(row.id, row.version),
+            cause,
+            WorkExecutionDenied {
+                work_id: row.id,
+                version: row.version,
+                denial,
+            },
+        )
+    }
+
+    fn notify(&self, tx: &Transaction<'_>, cause: EventId) -> anyhow::Result<EventId> {
+        let row = &self.row;
+        self.append(
+            tx,
+            self.notification,
+            notification_key(row.id, row.version),
+            Some(cause),
+            NotificationRequested {
+                work_id: row.id,
+                result_version: row.version,
+                super_agent_session_id: row.spec.super_agent_session_id.clone(),
+            },
+        )
     }
 }
 

@@ -19,8 +19,8 @@ use baybo_turn::TurnIdle;
 use chrono::{DateTime, Utc};
 
 pub use baybo_store::work::{
-    AgentGrant, Attempt, Decision, Deliverable, Failure, Grant, GrantDenial, Question, WorkAccess,
-    WorkSpec, WorkState,
+    AgentGrant, Attempt, Decision, Deliverable, ExecutionDenial, Failure, Grant, GrantDenial,
+    Question, WorkAccess, WorkSpec, WorkState,
 };
 pub use baybo_turn::{SuperAgentRunInput as ExecutionRequest, Verification};
 pub use decision::{
@@ -30,7 +30,7 @@ pub use error::{GrantError, SuperAgentError};
 pub use worker::WorkerOutput;
 
 use SuperAgentError as Error;
-use decision::conclude;
+use decision::{SettlementGrant, conclude, deny};
 
 type Result<T> = std::result::Result<T, SuperAgentError>;
 pub type GrantResult<T> = std::result::Result<T, GrantError>;
@@ -45,7 +45,27 @@ pub struct WorkSnapshot {
     pub input_seq: u64,
     pub consumed_seq: u64,
     pub remaining: u32,
+    pub denial: Option<ExecutionDenial>,
     pub state: WorkState,
+}
+
+impl From<WorkRow> for WorkSnapshot {
+    fn from(row: WorkRow) -> Self {
+        Self {
+            version: row.version,
+            input_seq: row.input_seq,
+            consumed_seq: row.consumed_seq,
+            remaining: row.remaining,
+            denial: row.denial,
+            state: row.state,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingTurn {
+    Unstarted,
+    UncertainEffects,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +80,7 @@ pub struct SuperAgentManager {
     store: Arc<dyn WorkStore>,
     scope: EventScope,
     active_limit: NonZeroU32,
+    session_wake: Arc<tokio::sync::Notify>,
 }
 
 impl SuperAgentManager {
@@ -69,7 +90,17 @@ impl SuperAgentManager {
             store,
             scope,
             active_limit,
+            session_wake: Arc::default(),
         }
+    }
+
+    /// One consumer per scope. Hints coalesce, the durable cursor owns ordering.
+    pub fn session_wake(&self) -> &tokio::sync::Notify {
+        &self.session_wake
+    }
+
+    pub fn active_limit(&self) -> NonZeroU32 {
+        self.active_limit
     }
 
     async fn row(&self, id: WorkId) -> Result<WorkRow> {
@@ -93,14 +124,30 @@ impl SuperAgentManager {
     }
 
     pub async fn snapshot(&self, id: WorkId) -> Result<WorkSnapshot> {
+        Ok(self.row(id).await?.into())
+    }
+
+    async fn owned(&self, id: WorkId, owner: &str) -> Result<WorkRow> {
         let row = self.row(id).await?;
-        Ok(WorkSnapshot {
-            version: row.version,
-            input_seq: row.input_seq,
-            consumed_seq: row.consumed_seq,
-            remaining: row.remaining,
-            state: row.state,
-        })
+        if row.spec.grant.agent.owner != owner {
+            return Err(Error::Denied);
+        }
+        Ok(row)
+    }
+
+    pub async fn owner_snapshot(&self, id: WorkId, owner: &str) -> Result<WorkSnapshot> {
+        Ok(self.owned(id, owner).await?.into())
+    }
+
+    pub async fn authorized_snapshot(
+        &self,
+        id: WorkId,
+        owner: &str,
+        current: &CurrentGrant,
+    ) -> Result<WorkSnapshot> {
+        let row = self.owned(id, owner).await?;
+        decision::check_row_grant(&row, current(id).as_ref().map_err(|e| *e), Utc::now())?;
+        Ok(row.into())
     }
 
     fn new_row(&self, id: WorkId, spec: WorkSpec, now: DateTime<Utc>) -> Result<WorkRow> {
@@ -128,6 +175,7 @@ impl SuperAgentManager {
             remaining: spec.attempt_limit,
             retries: 0,
             effect_turn: None,
+            denial: None,
             state: WorkState::Queued { retry_at: now },
             spec,
         })
@@ -318,7 +366,7 @@ impl SuperAgentManager {
         current: &Grant,
         now: DateTime<Utc>,
     ) -> Result<Option<ExecutionRequest>> {
-        let mut row = self.row(id).await?;
+        let row = self.row(id).await?;
         if !matches!(row.state, WorkState::Queued {retry_at} if retry_at <= now)
             || row.remaining == 0
         {
@@ -327,6 +375,42 @@ impl SuperAgentManager {
         if !authorized(&row.spec.grant, current, now) {
             return Err(Error::Denied);
         }
+        self.claim_row(row, now).await
+    }
+
+    /// Only the owner scheduler's authoritative lookup may retire queued work.
+    /// An untrusted or stale claim request must never cause that transition.
+    pub async fn reconcile_queued(
+        &self,
+        id: WorkId,
+        owner: &str,
+        current: &CurrentGrant,
+        dispatch: bool,
+    ) -> Result<Option<ExecutionRequest>> {
+        let mut row = self.owned(id, owner).await?;
+        let now = Utc::now();
+        if !matches!(row.state, WorkState::Queued {retry_at} if retry_at <= now) {
+            return Ok(None);
+        }
+        match check_current(&row.spec.grant, id, current) {
+            Ok(()) if dispatch && row.remaining > 0 => self.claim_row(row, now).await,
+            Ok(()) | Err(GrantError::Unavailable) => Ok(None),
+            Err(GrantError::Denied(reason)) => {
+                deny(&mut row, reason, None);
+                row.version += 1;
+                if self.store.commit(row, WorkChange::DenyQueued, now).await? == Commit::Saved {
+                    self.session_wake.notify_one();
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    async fn claim_row(
+        &self,
+        mut row: WorkRow,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ExecutionRequest>> {
         let active = Attempt {
             attempt_id: AttemptId::new(),
             turn_id: TurnId::new(),
@@ -350,14 +434,14 @@ impl SuperAgentManager {
         current: &Grant,
         now: DateTime<Utc>,
     ) -> Result<ExecutionRequest> {
-        let (row, active) = self.running(id).await?;
-        if active != attempt {
+        let (request, evidence) = self.missing_turn(id).await?;
+        if request.attempt != attempt || evidence != MissingTurn::Unstarted {
             return Err(Error::StaleAttempt);
         }
-        if !authorized(&row.spec.grant, current, now) {
+        if !authorized(&request.grant, current, now) {
             return Err(Error::Denied);
         }
-        self.request(&row, attempt).await
+        Ok(request)
     }
 
     /// Return the original request so the runtime can fence even an undelivered Turn.
@@ -368,11 +452,8 @@ impl SuperAgentManager {
         now: DateTime<Utc>,
     ) -> Result<Option<ExecutionRequest>> {
         for _ in 0..MAX_CONFLICTS {
-            let mut row = self.row(id).await?;
             // Revoking execution authority must not prevent the owner from stopping work.
-            if row.spec.grant.agent.owner != owner {
-                return Err(Error::Denied);
-            }
+            let mut row = self.owned(id, owner).await?;
             let (state, decision) = match row.state {
                 WorkState::Done { .. } | WorkState::Cancelled | WorkState::Failed { .. } => {
                     return Ok(None);
@@ -424,22 +505,32 @@ impl SuperAgentManager {
         current: &Grant,
         now: DateTime<Utc>,
     ) -> Result<Settlement> {
-        self.finish(id, attempt, Some((&execution, current)), now)
-            .await
+        self.finish(
+            id,
+            attempt,
+            Some((&execution, SettlementGrant::Snapshot(current))),
+            now,
+        )
+        .await
     }
 
     async fn finish(
         &self,
         id: WorkId,
         attempt: Attempt,
-        execution: Option<(&Execution, &Grant)>,
+        mut execution: Option<(&Execution, SettlementGrant<'_>)>,
         now: DateTime<Utc>,
     ) -> Result<Settlement> {
         for _ in 0..MAX_CONFLICTS {
             let mut row = self.row(id).await?;
             let decision = match (&row.state, execution) {
                 (WorkState::Running { active }, Some((result, grant))) if *active == attempt => {
-                    conclude(&mut row, attempt, result, grant, now)?
+                    let decision = conclude(&mut row, attempt, result, grant, now)?;
+                    // A conflicting write can add effect evidence. It cannot undo a denial.
+                    if let Some(denial) = row.denial {
+                        execution = Some((result, SettlementGrant::LatchedDenial(denial.reason)));
+                    }
+                    decision
                 }
                 (WorkState::Stopping { active }, _) if *active == attempt => {
                     if execution.is_some() {
@@ -469,6 +560,9 @@ impl SuperAgentManager {
                 notify,
             };
             if self.store.commit(row, change, now).await? == Commit::Saved {
+                if notify {
+                    self.session_wake.notify_one();
+                }
                 return Ok(Settlement::Applied(decision));
             }
         }

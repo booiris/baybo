@@ -34,6 +34,7 @@ use baybo_config::{BayboConfig, LlmEntryName};
 use baybo_context::{ContextManager, ContextManagerConfig, HeuristicTokenizer, Tokenizer};
 use baybo_cost::{CostManager, SpendingLimits};
 use baybo_memory::Memory;
+use baybo_model::{LlmPin, Session, SessionId};
 use baybo_security::{LeakDetectionRule, LeakDetector};
 use baybo_skills::SkillRegistry;
 use baybo_skills_assessor::SkillAssessor;
@@ -45,10 +46,11 @@ use baybo_trace::{SpanRecorder, TraceEventStream};
 use baybo_turn::TurnLifecycle;
 use regex::Regex;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use crate::boot;
+
+pub(crate) mod work;
 
 /// Build a [`LeakDetector`] seeded from config, optionally registering
 /// extra `LeakAction::Replace` rules for the listed gateway-owned
@@ -122,6 +124,8 @@ pub async fn build_bot_registry_deps(
 pub struct ManagerGraph {
     mcp_runtime: McpRuntime,
     sandbox_runner: Option<Arc<dyn baybo_sandbox::SandboxRunner>>,
+    permission: Arc<baybo_tools::builtin::LivePermissionMode>,
+    work_bindings: work::AppliedBindings,
     pub process_manager: Arc<baybo_process::ProcessManager>,
     pub config: Arc<BayboConfig>,
     pub session_manager: Arc<SessionManager>,
@@ -810,6 +814,7 @@ pub async fn build_managers(
     // Hot-reload orchestrator. Built here rather than beside its LLM/cost
     // consumers because the web-search consumer republishes into the frozen
     // registry above.
+    let work_bindings = work::AppliedBindings::new(&config);
     let config_reloader: Arc<dyn baybo_gateway::ConfigReloader> =
         Arc::new(crate::reload::RuntimeConfigReloader::from_config(
             crate::reload::RuntimeConfigReloaderConfig {
@@ -823,6 +828,7 @@ pub async fn build_managers(
                     proxy.clone(),
                 ),
                 bash_permission: Arc::clone(&bash_permission),
+                work_bindings: work_bindings.clone(),
             },
         ));
 
@@ -911,6 +917,8 @@ pub async fn build_managers(
     Ok(ManagerGraph {
         mcp_runtime,
         sandbox_runner,
+        permission: bash_permission,
+        work_bindings,
         process_manager,
         config,
         session_manager,
@@ -957,10 +965,21 @@ pub async fn build_managers(
 /// router's background actor spawner, so callers should either drive it
 /// or drop the whole graph together.
 pub struct RouterRunHandle {
+    pub cold: ColdAgentFactory,
+    pub spawn: baybo_agent::ActorSpawner,
     pub router: Router,
     pub incoming_tx: mpsc::Sender<RouterInbound>,
     pub incoming_rx: mpsc::Receiver<RouterInbound>,
     pub response_rx: mpsc::Receiver<AgentOutput>,
+}
+
+type LoopBuilder = Arc<dyn Fn(&Session, LlmPin) -> AgentLoop + Send + Sync>;
+type RecorderBuilder = Arc<dyn Fn(&SessionId, &str) -> SpanRecorder + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ColdAgentFactory {
+    build_loop: LoopBuilder,
+    recorder: RecorderBuilder,
 }
 
 const WIRE_ROUTER_TWICE: &str = "wire_router called twice; its one-shot receivers are consumed";
@@ -1002,9 +1021,7 @@ pub async fn wire_router(graph: &mut ManagerGraph) -> anyhow::Result<RouterRunHa
     let llm_pool = Arc::clone(&graph.llm_pool);
     let cron_ledger = baybo_cron::CronDeliveryLedger::new(Arc::clone(&graph.stores.cron));
 
-    // Single `Arc`-shared actor factory: used by the router for top-level
-    // user/cron actors and by the subagent spawner for child actors.
-    let spawn_actor_for: baybo_agent::router::ActorSpawner = {
+    let cold = {
         let llm_pool = Arc::clone(&llm_pool);
         let tool_registry = Arc::clone(&graph.tool_registry);
         let skill_registry = Arc::clone(&graph.skill_registry);
@@ -1012,20 +1029,13 @@ pub async fn wire_router(graph: &mut ManagerGraph) -> anyhow::Result<RouterRunHa
         let tool_executor = Arc::clone(&graph.tool_executor);
         let trace_store = graph.stores.trace.clone();
         let task_store = graph.stores.task.clone();
-        let turn_lifecycle = Arc::clone(&graph.turn_lifecycle);
         let security_gateway = Arc::clone(&graph.security_gateway);
         let tokenizer = Arc::clone(&tokenizer);
         let trace_event_stream = trace_event_stream.clone();
 
         let sessions = Arc::clone(&graph.session_manager);
-        // The actor stamps a one-shot cron result's delivery here once it has
-        // appended it to the scheduling conversation.
-        let cron_ledger = cron_ledger.clone();
         let subagent_registry = Arc::clone(&graph.subagent_registry);
-        let workspace_paths_arc = Arc::new(baybo_workspace::WorkspacePaths::new(
-            graph.workspace.root().to_path_buf(),
-        ));
-        let supervisor_for_spawn = supervisor.clone();
+        let workspace_paths_arc = Arc::clone(&graph.workspace);
         // Memory subsystem. Constructed in `build_managers` via
         // `baybo_memory::boot::build_memory_backend` so the impl's
         // `tools()` could be registered as builtins while `tool_registry`
@@ -1042,12 +1052,8 @@ pub async fn wire_router(graph: &mut ManagerGraph) -> anyhow::Result<RouterRunHa
                 &graph.channels_registry,
             )),
         ));
-        Arc::new(
-            move |session: baybo_model::Session,
-                  pins: baybo_model::LlmPin,
-                  registry: Option<AgentSupervisor>,
-                  response_tx: mpsc::Sender<AgentOutput>,
-                  actor_token: CancellationToken| {
+        ColdAgentFactory {
+            build_loop: Arc::new(move |session, pins| {
                 // Loaded lazily, here, because the set of agents is DB
                 // state: boot can only scan the built-in's folder, not
                 // enumerate the rest, and nothing else populates the map that
@@ -1055,7 +1061,7 @@ pub async fn wire_router(graph: &mut ManagerGraph) -> anyhow::Result<RouterRunHa
                 let agent_id = session.state.agent_id_or_builtin();
                 skill_registry.ensure_agent_skills(&agent_id, &workspace_paths_arc);
 
-                let agent_loop = AgentLoop::from_config(AgentLoopConfig {
+                AgentLoop::from_config(AgentLoopConfig {
                     llm_pool: Arc::clone(&llm_pool),
                     initial_llm: pins.entry,
                     initial_model: pins.model,
@@ -1098,32 +1104,44 @@ pub async fn wire_router(graph: &mut ManagerGraph) -> anyhow::Result<RouterRunHa
                     task_store: task_store.clone(),
                     title_sink: title_sink.clone(),
                     asks: Arc::clone(&human_asks),
-                });
-
-                let span_recorder = Arc::new(SpanRecorder::new(
-                    session.id.clone(),
-                    session.user.id.clone(),
+                })
+            }),
+            recorder: Arc::new(move |id, owner| {
+                SpanRecorder::new(
+                    id.clone(),
+                    owner.to_owned(),
                     Arc::clone(&trace_store),
                     trace_event_stream.clone(),
-                ));
-
-                let actor = AgentActor::from_parts(
-                    baybo_agent::state::DurableActorState::new(session),
-                    baybo_agent::state::VolatileResources {
-                        agent_loop,
-                        response_tx,
-                        turn_lifecycle: Arc::clone(&turn_lifecycle),
-                        span_recorder,
-                        actor_token,
-                        supervisor: registry,
-                        session_manager: Arc::clone(&sessions),
-                        cron_ledger: cron_ledger.clone(),
-                        workspace: Arc::clone(&workspace_paths_arc),
-                    },
-                );
-                supervisor_for_spawn.spawn_actor(actor, baybo_agent::mailbox::DEFAULT_CAPACITY)
-            },
-        )
+                )
+            }),
+        }
+    };
+    let spawn_actor_for: baybo_agent::router::ActorSpawner = {
+        let cold = cold.clone();
+        let turn_lifecycle = Arc::clone(&graph.turn_lifecycle);
+        let sessions = Arc::clone(&graph.session_manager);
+        let cron_ledger = cron_ledger.clone();
+        let workspace_paths_arc = Arc::clone(&graph.workspace);
+        let supervisor_for_spawn = supervisor.clone();
+        Arc::new(move |session, pins, registry, response_tx, actor_token| {
+            let agent_loop = (cold.build_loop)(&session, pins);
+            let span_recorder = Arc::new((cold.recorder)(&session.id, &session.user.id));
+            let actor = AgentActor::from_parts(
+                baybo_agent::state::DurableActorState::new(session),
+                baybo_agent::state::VolatileResources {
+                    agent_loop,
+                    response_tx,
+                    turn_lifecycle: Arc::clone(&turn_lifecycle),
+                    span_recorder,
+                    actor_token,
+                    supervisor: registry,
+                    session_manager: Arc::clone(&sessions),
+                    cron_ledger: cron_ledger.clone(),
+                    workspace: Arc::clone(&workspace_paths_arc),
+                },
+            );
+            supervisor_for_spawn.spawn_actor(actor, baybo_agent::mailbox::DEFAULT_CAPACITY)
+        })
     };
 
     // `take` the cron rx eagerly — a caller who forgot to plumb it would
@@ -1157,9 +1175,7 @@ pub async fn wire_router(graph: &mut ManagerGraph) -> anyhow::Result<RouterRunHa
         supervisor.root_token(),
     );
 
-    let workspace_paths_for_router = Arc::new(baybo_workspace::WorkspacePaths::new(
-        graph.workspace.root().to_path_buf(),
-    ));
+    let workspace_paths_for_router = Arc::clone(&graph.workspace);
 
     // External-agent registry: every kind is `enabled` by default, so
     // this probes PATH and registers whichever of claude / codex is
@@ -1206,7 +1222,7 @@ pub async fn wire_router(graph: &mut ManagerGraph) -> anyhow::Result<RouterRunHa
         channels: Arc::clone(&graph.channels_registry),
         security_gateway: Arc::clone(&graph.security_gateway),
         cost_manager: Arc::clone(&cost_manager),
-        actor_spawner: spawn_actor_for,
+        actor_spawner: spawn_actor_for.clone(),
         turn_lifecycle: Arc::clone(&graph.turn_lifecycle),
         cron_ledger,
         cron_trigger_rx,
@@ -1218,6 +1234,8 @@ pub async fn wire_router(graph: &mut ManagerGraph) -> anyhow::Result<RouterRunHa
     });
 
     Ok(RouterRunHandle {
+        cold,
+        spawn: spawn_actor_for,
         router,
         incoming_tx,
         incoming_rx,

@@ -34,6 +34,7 @@ baybo-trace = { workspace = true }
 baybo-security = { workspace = true }
 baybo-sandbox = { workspace = true }
 baybo-agent = { workspace = true }
+baybo-super-agent = { workspace = true }
 baybo-session = { workspace = true }
 baybo-cron = { workspace = true }
 baybo-deck = { workspace = true }
@@ -64,6 +65,7 @@ serde_json = { workspace = true }
 reqwest = { workspace = true }
 async-trait = { workspace = true }
 hex = { workspace = true }
+sha2 = { workspace = true }
 uuid = { workspace = true }
 clap = { workspace = true }
 parking_lot = { workspace = true }
@@ -71,5 +73,8 @@ regex = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
 # `SecretVault` over an in-memory store, for the hot-reload consumer tests.
 baybo-security = { workspace = true, features = ["test-support"] }

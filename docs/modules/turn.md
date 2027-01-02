@@ -49,6 +49,8 @@ Changing status or completing a turn leaves its input untouched.
 `active_chat_turn_ids` filter these headers with `TurnInputKind::is_chat_turn`.
 `active_child_ids` selects only live descendants one level at a time.
 `wait_until_idle` combines the header with the local execution registry.
+`is_execution_tracked` covers contenders before insert and cleanup guards
+after a terminal write. Absence by itself cannot prove an execution exited.
 Duplicate delivery still loads the full row to check the original input.
 
 ### A Turn is the row; a chat turn is the subset the user sees
@@ -282,6 +284,26 @@ wait for the last guard to drop, including error and panic unwinds.
 Only `Exited` confirms local exit. Keep reservations and reconcile on all
 other outcomes. A timeout grants no right to rerun. Detached jobs and
 other processes have independent lifetimes.
+
+The [Work scheduler](super-agent.md#gateway-scheduling) also needs evidence
+after a partial boot repair. `wait_until_tree_idle` drains the root and
+visits every descendant under one deadline, including children of terminal
+parents. An open child or a remaining cleanup guard prevents release.
+The Worker holds its root reservation through owned Job cleanup.
+
+For an active Work execution, `TurnCancellationGuard::request_cancel`
+signals the local token and latches the first cause. The owning scope
+still writes the terminal state through its lifecycle. A denied claim
+that has yet to start uses `cancel_or_create` on the original ID and spec.
+Both paths preserve `WorkGrantRevoked` or `WorkGrantExpired` for recovery,
+so a later grant cannot turn an interrupted denial into a safe retry.
+The scheduler still requires terminal evidence and a drained tree before
+releasing capacity.
+
+These Work-only cancellation reasons use the existing serialized Turn
+status. Deploy readers that recognize `work_grant_revoked` and
+`work_grant_expired` before enabling intake. Older readers cannot decode
+Turns with those reasons.
 
 ### Recovery
 

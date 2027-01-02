@@ -34,6 +34,10 @@ pub(crate) struct TurnCancellationRegistry {
 }
 
 impl TurnCancellationRegistry {
+    pub(crate) fn tracks(&self, id: &TurnId) -> bool {
+        self.entries.lock().contains_key(id)
+    }
+
     // All candidates are counted before their first await. Only the durable
     // insert winner can install a token. No gap between starting and running.
     pub(crate) fn track(self: &Arc<Self>, id: TurnId) -> TurnCancellationGuard {
@@ -90,6 +94,12 @@ pub struct TurnCancellationGuard {
 }
 
 impl TurnCancellationGuard {
+    /// Signal the owning scope and latch the first cause for its terminal write.
+    /// The scope must still settle through the same TurnLifecycle.
+    pub fn request_cancel(&self, reason: CancelReason) {
+        self.registry.cancel(&self.id, reason, Vec::new());
+    }
+
     pub(crate) fn register(&self, token: &CancellationToken) -> crate::Result<()> {
         let cancelled = {
             let mut entries = self.registry.entries.lock();

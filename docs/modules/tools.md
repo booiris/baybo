@@ -173,6 +173,18 @@ ready without having to invent the tool name/schema at that point.
 
 ### Unified abstraction across execution surfaces
 
+`ToolRegistry::policy_digest` fingerprints the registered names and their
+governance, channel and trigger constraints, native Read status and MCP
+connection identities in deterministic order. Registration, replacement
+and removal invalidate the cache under the same lock as the change.
+[Owner Work](super-agent.md#authorization-lifecycle) observes
+`McpRuntime::policy_ready()` throughout the Gateway lifetime. The watch
+starts false and becomes true after a successful configuration read and
+connection of all desired servers. An unreadable file, teardown or pending
+reconnection makes the policy temporarily unavailable. Work compares
+revisions only after the tool set stabilizes. The executor continues
+checking each live call.
+
 `ToolRegistry` exposes a single `Tool` interface: Rust tools implement it directly. This keeps `AgentLoop` independent of execution shape.
 
 ### Secret access

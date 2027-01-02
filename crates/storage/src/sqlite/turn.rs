@@ -308,7 +308,7 @@ impl TurnStore for SqliteTurnStore {
     async fn list_children(&self, parent_turn_id: &TurnId) -> Result<Vec<TurnRow>> {
         self.collect(
             "turns.list_children",
-            RowDecoder::list,
+            RowDecoder::complete,
             "SELECT * FROM turns_read WHERE parent_turn_id = ?1 ORDER BY created_at".to_string(),
             vec![Value::from(parent_turn_id.to_string())],
         )

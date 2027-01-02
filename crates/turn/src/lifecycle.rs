@@ -67,10 +67,8 @@ impl TurnPhase {
 /// filter without going back to the store: the `TurnId`, its session, and
 /// the optional parent for hierarchy-scoped waits (subagent path).
 ///
-/// Two consumers today: the subagent runtime waits for a child's terminal
-/// edge (`phase.terminal_status()`), and the turn-state projector
-/// recomputes a session's turn activity on any edge (it ignores `phase` —
-/// every edge just means "recompute this session now").
+/// Subagent waiters and Work scheduling observe terminal edges. The
+/// turn-state projector recomputes activity on either edge.
 #[derive(Debug, Clone)]
 pub struct TurnLifecycleEvent {
     pub turn_id: TurnId,
@@ -139,6 +137,13 @@ impl TurnLifecycle {
     /// Call only from inside the admitted Turn scope.
     pub fn retain_execution(&self, id: TurnId) -> TurnCancellationGuard {
         self.cancellation.track(id)
+    }
+
+    /// Includes delivery before insert and cleanup after the terminal write.
+    /// Absence alone is not an exit fence. Only the sole dispatcher may use
+    /// it to re-send a *missing* Turn with the original identity.
+    pub fn is_execution_tracked(&self, id: &TurnId) -> bool {
+        self.cancellation.tracks(id)
     }
 
     /// Only the insert winner may enter execution. Keep its guard until
@@ -359,6 +364,37 @@ impl TurnLifecycle {
                 outcome => outcome,
             },
         )
+    }
+
+    /// Check descendants after the root has drained. A crash can leave a
+    /// terminal parent with an open grandchild if boot repair only partly
+    /// succeeded. A terminal child may itself still hold a cleanup guard.
+    pub async fn wait_until_tree_idle(
+        &self,
+        id: &TurnId,
+        timeout: std::time::Duration,
+    ) -> Result<TurnIdle> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let check = async {
+            let mut pending = vec![*id];
+            while let Some(parent) = pending.pop() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let idle = self.wait_until_idle(&parent, remaining).await?;
+                if idle != TurnIdle::Exited {
+                    return Ok(idle);
+                }
+                for child in self.list_children(&parent).await? {
+                    if !child.is_terminal() {
+                        return Ok(TurnIdle::Unconfirmed);
+                    }
+                    pending.push(child.id);
+                }
+            }
+            Ok(TurnIdle::Exited)
+        };
+        tokio::time::timeout_at(deadline, check)
+            .await
+            .unwrap_or(Ok(TurnIdle::TimedOut))
     }
 
     pub async fn stuck(&self, turn_id: &TurnId, reason: impl Into<String>) -> Result<()> {

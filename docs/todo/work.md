@@ -6,7 +6,8 @@ on the [shared log](event-log.md). Step 04 has delivered the
 [native Worker](../modules/super-agent.md#native-execution-and-step-06-handoff)
 on demand through the ordinary Agent loop with
 [per-item restrictions](super-agent.md#worker-permissions).
-Step 06 adds persistent scheduling and recovery.
+Step 06 starts [scheduling and recovery](../modules/super-agent.md#gateway-scheduling)
+automatically in the resident Gateway.
 
 This plan covers work that spans turns, the first Super Agent execution contract
 and the order of delivery for one workspace, one long-running Gateway and SQLite.
@@ -296,6 +297,8 @@ proceed. `baybo prompt` leaves the scheduler off.
 | Interrupted write | Query domain state or the original receipt. Verify uncertain effects before proceeding. | Inferring that a failed Turn never wrote |
 | Child execution or Job still pending | Reconcile owned children by item and attempt. Recover waiting or cancellation. | Duplicate children or premature success |
 | Completed Turn, running work item | Settle from the durable result. Suppress the report if stopping committed first. | Another model call |
+| Live policy temporarily unavailable | Pause affected execution and delivery. Keep the original claim and SuperAgentSession cursor. | Discarding a valid notification during MCP initialization |
+| Execution revoked or expired | Preserve the Turn cause and the Work denial. Release capacity after exit and retain any verification reference. | Replaying a forbidden attempt or ending a longer watch |
 | Late alarm or report after stop | Record suppression against the schedule revision and attempt ID | Reopening terminal work |
 | Message appended, cursor unconfirmed | Find the original row by notification event ID and acknowledge it | A duplicate message |
 
@@ -304,7 +307,10 @@ attempts, reuse the same business operation key and check durable receipts.
 The runtime can classify an authorized action as safe to repeat when it was
 read-only, demonstrably never ran or supports idempotent replay. Failure,
 cancellation and timeout alone cannot establish `RetrySafe`. Reconcile
-confirmed effects and use `UncertainEffects` for unresolved ones.
+confirmed effects and use `UncertainEffects` for unresolved ones. Keep
+[`VerifyEffects`](../modules/super-agent.md#decisions-and-recovery) even
+when the attempt budget reaches zero. A verification answer cannot add
+attempts or extend the execution grant.
 
 **Stopping and releasing capacity.** Block new calls and children, disable
 subscriptions and invalidate schedules and unsent reports. Cancel directly
@@ -421,7 +427,8 @@ flowchart TB
 
 **06 Persistent scheduling, cancellation and recovery** depends on 05.
 
-- Connect a feature-gated scheduler at [Gateway startup](../modules/bootstrap.md).
+- Start the scheduler at [Gateway startup](../modules/bootstrap.md#owner-work).
+  Require authenticated material access and live policy before dispatch.
   Implement bounded concurrency, reservations, stopping, backoff, startup
   reconciliation and occasional scans. Check owned executions and receipts.
   Settle from durable results. Broadcasts reduce latency only.
@@ -514,8 +521,10 @@ Project and Cron.
 | Explicit dispatch | Intake latency, oldest queued item, active attempts, unconfirmed exits and pending deliveries | Pause intake and claims. Keep queries, stops, in-flight settlement and promised deliveries. |
 | Proactive follow-up | Trigger latency, suppression reasons, duplicate analyses, spend and overdue reminders | Stop creating watches and list active commitments. Transfer existing alarms to a compatible consumer or mark them paused. |
 
-Enable capabilities incrementally behind switches that default to off. Use
-incremental migrations. Test upgrades and restarts with unfinished work.
+The [Gateway](../modules/bootstrap.md#owner-work) starts explicit owner
+intake, the scheduler and the SuperAgentSession consumer together.
+Proactive triggers remain a separate rollout. Use incremental migrations.
+Test upgrades and restarts with unfinished work.
 Verify reader support before writing new enum variants. Keep a compatible
 reader for outstanding data when older versions cannot parse it. Never fall
 back to ordinary Cron inference for Super Agent schedules. Preserve sessions,
