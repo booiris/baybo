@@ -1648,18 +1648,23 @@ async fn attach_super_agent_session_links(
         .super_agent_session_message_links(&session.id, first, last)
         .await
         .map_err(|e| GatewayError::Internal(format!("SuperAgentSession references: {e}")))?;
-    if links.len() != rows.len() {
-        return Err(missing());
-    }
-    for (row, link) in rows.iter_mut().zip(links) {
-        if row.ordinal != Some(link.ordinal) {
-            return Err(missing());
-        }
+    // AgentLoop replies can sit between inbox rows without a source event.
+    let mut links = links.into_iter().peekable();
+    for row in &mut rows {
+        let Some(link) = links.next_if(|link| row.ordinal == Some(link.ordinal)) else {
+            if row.role == Role::User.as_str() {
+                return Err(missing());
+            }
+            continue;
+        };
         row.super_agent_session = Some(ChatSuperAgentSessionLink {
             source_event_id: link.source.to_string(),
             work_id: link.work.map(|id| id.to_string()),
             question_id: link.question.map(|id| id.to_string()),
         });
+    }
+    if links.next().is_some() {
+        return Err(missing());
     }
     Ok(rows)
 }

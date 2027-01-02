@@ -1288,23 +1288,23 @@ async fn expired_frozen_grant_is_conclusive_even_before_live_policy_loads() {
 }
 
 #[tokio::test]
-async fn a_later_internal_turn_reuses_the_prompt_without_rewriting_the_input() {
+async fn user_chat_can_run_on_an_accepted_input_without_appending_it_again() {
     use baybo_turn::{ContentInput, TurnInput};
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
     let id = super_agent_session_id();
-    let accepted = {
+    let (accepted, content) = {
         let rt = Runtime::open(&path).await;
         let accepted = rt.accept(OWNER, CLIENT).await;
         let conn = Connection::open(&path).unwrap();
         fail_ack(&conn, accepted.position);
         assert!(rt.inbox.process_page(LIMIT).await.is_err());
-        assert_eq!(rt.messages_after_prompt().await.len(), 1);
+        let [message]: [ChatMessage; 1] = rt.messages_after_prompt().await.try_into().unwrap();
         assert!(rt.db.stub.captured_requests().is_empty());
         rt.supervisor.shutdown_all().await;
         conn.execute_batch("DROP TRIGGER fail_ack").unwrap();
-        accepted
+        (accepted, message.content)
     };
     {
         let db = Fixture::open(&path).await;
@@ -1313,40 +1313,34 @@ async fn a_later_internal_turn_reuses_the_prompt_without_rewriting_the_input() {
         let mut agent = (config.build_agent_loop)(&session);
         agent.restore_transcript_from_store().await;
         let recorder = Arc::new((config.build_span_recorder)(&id));
-        let input = ContentInput {
-            content: vec![ContentBlock::Text("input".to_owned())],
-        };
         db.stub.push_response(LlmResponse {
             content: "A normal reply".into(),
             ..reply(ready())
         });
-        // Exercise the regular loop with an existing internal turn kind. The inbox starts neither turn.
-        for (kind, allowed) in [
-            (TurnInput::UserChat(input.clone()), false),
-            (TurnInput::SubagentNotification(input), true),
-        ] {
-            let result = Box::pin(agent.run(
-                &mut session,
-                kind,
-                &db.turns,
-                &recorder,
-                None,
-                None,
-                baybo_tools::TurnTokens {
-                    turn: Default::default(),
-                    release: Default::default(),
-                },
-                None,
-                None,
-            ))
-            .await;
-            assert_eq!(result.is_ok(), allowed, "{result:?}");
-        }
+        Box::pin(agent.run(
+            &mut session,
+            TurnInput::UserChat(ContentInput { content }),
+            &db.turns,
+            &recorder,
+            None,
+            None,
+            baybo_tools::TurnTokens {
+                turn: Default::default(),
+                release: Default::default(),
+            },
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
         let calls = db.stub.captured_requests();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].messages[0].role, Role::System);
-        assert_eq!(calls[0].messages.last().unwrap().role, Role::User);
+        let last = calls[0].messages.last().unwrap();
+        assert_eq!(last.role, Role::User);
+        assert_eq!(baybo_llm::multimodal::extract_text(&last.content), ECHO);
         let active = db.sessions.load_active_session_messages(&id).await.unwrap();
+        assert_eq!(active.len(), 3);
         assert_eq!(active[0].role, Role::System);
         assert_eq!(active[1].platform_msg_id(), CLIENT);
         assert_eq!(active.last().unwrap().role, Role::Assistant);

@@ -632,6 +632,8 @@ Each message keeps its usual `id` and `ordinal`. Hidden prompt rows occupy
 ordinals before the first visible message. Use the returned `next_cursor`
 even when a sync page has no visible rows. SuperAgentSession history
 rows written by the inbox also include a `super_agent_session` object.
+An ordinary AgentLoop reply has no source event and omits this object.
+Sync matches references by ordinal so both kinds of row can share a page.
 
 | Field | How to use it |
 | --- | --- |

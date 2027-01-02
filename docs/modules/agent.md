@@ -168,8 +168,10 @@ read tracker for each new claim. Seed the requested deliverable and
 in the root system message so trace replay and the model see the same
 instructions across compaction. The runtime binds identifiers from the
 claim. The final assistant row contains the validated, sanitized answer,
-specific question or typed outcome. NeedInput ends this Turn. Only a
-Ready proposal can prepare a memory write.
+specific question or typed outcome. NeedInput ends this Turn. For a validated
+body the loop can prepare a deferred memory write. Only `Worker::settle` runs
+it after `Applied(Completed)` and a live authorization check. Questions and
+superseded drafts never reach memory.
 SuperAgentSession delivery, titles, push and progress narration stay separate.
 
 The [execution context](#execution-context) rechecks authority at
@@ -529,9 +531,10 @@ The Actor holds an owner-scoped result reader bound to the running
 scheduler and uses its existing AgentLoop security gateway.
 
 This conversation can use the normal AgentLoop and context compaction.
-Ordinary `UserChat` turns cannot enter it. Only a Chat user turn expands
-slash skills, so previously recorded owner text cannot become a command
-when an internal turn starts. [Step 09](../todo/work.md#implementation-plan)
+Gateway and the Actor reject direct Chat input. Once the inbox has recorded
+an accepted input, an internal caller can run a normal `UserChat` turn on
+that transcript without appending the input again. The inbox itself starts
+no Turn and expands no slash skills. [Step 09](../todo/work.md#implementation-plan)
 will route ambiguous input on this Actor after the user row is durable.
 It needs separate decision progress keyed by receipt.
 

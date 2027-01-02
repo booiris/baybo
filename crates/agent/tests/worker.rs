@@ -2076,6 +2076,31 @@ async fn worker_child_has_a_searchable_title_and_a_replayable_trace() {
 }
 
 #[tokio::test]
+async fn worker_questions_with_a_body_do_not_reach_memory_on_settlement() {
+    for proposal in [
+        json!({"outcome":"NeedInput","question":"Clarification","body":"Which quarter?"}),
+        json!({"outcome":"Blocked","missing":"Material","body":"Which invoice?"}),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut db = Fixture::open(&dir.path().join("db")).await;
+        let memory = Arc::new(baybo_memory::test_support::RecordingMemory::new());
+        db.memory = Some(memory.clone());
+        db.authorize(WorkAccess::Inherit);
+        let worker = db.worker();
+        let req = db.claim().await;
+        db.stub.push_response(reply(proposal));
+        worker.deliver(&req).await.unwrap();
+        assert_eq!(memory.recall_count(), 1);
+        assert_eq!(memory.turn_complete_count(), 0);
+        assert_eq!(
+            worker.settle(&req, WAIT).await.unwrap(),
+            Some(Settlement::Applied(Decision::WaitingUser))
+        );
+        assert_eq!(memory.turn_complete_count(), 0);
+    }
+}
+
+#[tokio::test]
 async fn superseded_draft_stays_out_of_shared_memory() {
     let dir = tempdir().unwrap();
     let mut db = Fixture::open(&dir.path().join("db")).await;

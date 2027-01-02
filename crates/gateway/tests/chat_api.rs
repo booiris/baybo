@@ -3668,6 +3668,8 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
     assert_eq!(row["ordinal"], first_ordinal);
     assert_eq!(row["platform_msg_id"], "input-1");
     assert_eq!(row["super_agent_session"], json!({"source_event_id":first}));
+    let reply = ChatMessage::assistant(vec![ContentBlock::Text("A normal reply".into())]);
+    let reply_ordinal = sessions.append_session_message(&id, &reply).await.unwrap();
     let (second, second_ordinal) = append("input-2").await;
     let delta = get(
         &router,
@@ -3676,9 +3678,12 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
     )
     .await;
     assert_eq!(delta["next_cursor"], second_ordinal);
-    assert_eq!(delta["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(delta["rows"][0]["ordinal"], reply_ordinal);
+    assert_eq!(delta["rows"][0]["text"], "A normal reply");
+    assert!(delta["rows"][0].get("super_agent_session").is_none());
     assert_eq!(
-        delta["rows"][0]["super_agent_session"]["source_event_id"],
+        delta["rows"][1]["super_agent_session"]["source_event_id"],
         second
     );
     let rebase = get(
@@ -3688,14 +3693,14 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
     )
     .await;
     assert_eq!(rebase["rebased"], true);
-    assert_eq!(rebase["rows"], delta["rows"]);
+    assert_eq!(rebase["rows"], json!([delta["rows"][1]]));
     let older = get(
         &router,
         &format!("{path}?before_ordinal={second_ordinal}"),
         StatusCode::OK,
     )
     .await;
-    assert_eq!(older["transcript"], baseline["rows"]);
+    assert_eq!(older["transcript"], json!([row, delta["rows"][0]]));
     let found = get(
         &router,
         &format!("{path}/messages?platform_msg_id=input-2"),
