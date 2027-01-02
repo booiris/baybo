@@ -567,11 +567,15 @@ comparison. A retry never proposes a fresh timestamp or Blob reference to
 `append_in_tx` for an existing key.
 
 Each staged write gets a random material UUID. Its exact uploader identity
-includes the owner event scope, material UUID and proposed receipt ID. An
-immediate transaction reserves a normal Blob metadata row against both
-count and byte limits. The shared Blob writer persists the sanitized bytes
-outside the transaction. Metadata and the token-bearing Blob ID stay in
-the adapter. Reads require one matching metadata row, a valid token,
+includes the owner event scope, material UUID and proposed receipt ID.
+An immediate transaction reserves a normal Blob metadata row against both
+count and byte limits.
+
+The shared Blob writer flushes pending writes and syncs the temporary
+file outside the transaction. It atomically replaces the digest path,
+repairing any damaged copy before acceptance. A write, flush, sync or
+rename error prevents acceptance. Metadata and the token-bearing Blob ID
+stay in the adapter. Reads require one matching metadata row, a valid token,
 nonempty UTF-8 and a matching digest. Physical files can be shared by
 several capabilities for the same content.
 

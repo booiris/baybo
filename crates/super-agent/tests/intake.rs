@@ -338,6 +338,87 @@ async fn failed_last_append_rolls_back_everything_and_charges_unreferenced_bytes
 }
 
 #[tokio::test]
+async fn intake_replaces_damaged_shared_bytes_before_issuing_a_receipt() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Fixture::open(&path).await;
+    let blob = db
+        .store
+        .blob
+        .put(NOTE.as_bytes(), "text/plain", None)
+        .await
+        .unwrap();
+    let file = db
+        .store
+        .blob
+        .local_path(&blob.blob_id)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::write(&file, vec![b'!'; NOTE.len()]).unwrap();
+
+    let receipt = db.submit(NEW).await;
+    drop(db);
+    let cold = Fixture::open(&path).await;
+    assert_eq!(
+        cold.read(&cold.history().await[0]).await.unwrap().text,
+        NOTE
+    );
+    assert_eq!(
+        cold.store.blob.get(&blob.blob_id).await.unwrap(),
+        NOTE.as_bytes()
+    );
+    let id = receipt.work_ids[0];
+    cold.claim(id).await;
+    assert_eq!(
+        cold.intake
+            .read_input(id, receipt.receipt_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(NOTE)
+    );
+}
+
+#[tokio::test]
+async fn failed_blob_install_leaves_no_receipt_or_work_and_can_be_retried() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let blob = db
+        .store
+        .blob
+        .put(NOTE.as_bytes(), "text/plain", None)
+        .await
+        .unwrap();
+    let file = db
+        .store
+        .blob
+        .local_path(&blob.blob_id)
+        .await
+        .unwrap()
+        .unwrap();
+    db.store.blob.delete(&blob.blob_id).await.unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let key = Uuid::new_v4();
+    assert!(matches!(
+        db.accept(key, NEW, NOTE.into()).await,
+        Err(SuperAgentError::Storage(_))
+    ));
+    assert!(db.history().await.is_empty());
+    assert!(db.intake.page(None, 1).await.unwrap().items.is_empty());
+    assert_eq!(db.wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        db.intake.material_usage().await.unwrap().unreferenced_count,
+        1
+    );
+    std::fs::remove_dir(&file).unwrap();
+    let receipt = db.accept(key, NEW, NOTE.into()).await.unwrap();
+    assert_eq!(db.accept(key, NEW, NOTE.into()).await.unwrap(), receipt);
+    assert_eq!(db.read(&db.history().await[0]).await.unwrap().text, NOTE);
+    assert_eq!(db.wakes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn owner_scope_and_claim_range_protect_identical_materials() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
