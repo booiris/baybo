@@ -243,7 +243,7 @@ impl SuperAgentSessionInbox {
             .get_or_create_super_agent_session(&target.session_id, &target.owner)
             .await?;
         let (reply, result) = oneshot::channel();
-        let message = AgentMessage::SuperAgentSession(Box::new(SuperAgentSessionEvent {
+        let message = AgentMessage::AppendSuperAgentMessage(Box::new(AppendRequest {
             reference,
             target: target.clone(),
             intent,
@@ -375,27 +375,24 @@ type Confirmation = Result<Option<SessionMessageAppendOutcome>>;
 
 /// Only the scoped consumer can construct an envelope. The mailbox owns
 /// the one-shot reply until the durable outcome is known.
-pub struct SuperAgentSessionEvent {
+pub struct AppendRequest {
     reference: EventRef,
     target: Arc<SuperAgentSessionTarget>,
     intent: Pending,
     reply: oneshot::Sender<Confirmation>,
 }
 
-impl std::fmt::Debug for SuperAgentSessionEvent {
+impl std::fmt::Debug for AppendRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SuperAgentSessionEvent")
+        f.debug_struct("AppendRequest")
             .field("reference", &self.reference)
             .finish_non_exhaustive()
     }
 }
 
 impl AgentActor {
-    pub(super) async fn handle_super_agent_session_event(
-        &mut self,
-        request: SuperAgentSessionEvent,
-    ) {
-        let SuperAgentSessionEvent {
+    pub(super) async fn append_super_agent_message(&mut self, request: AppendRequest) {
+        let AppendRequest {
             target,
             reference,
             intent,
@@ -471,16 +468,16 @@ impl AgentActor {
 
 type RouteFuture = BoxFuture<'static, Result<Option<baybo_turn::TurnSpec>>>;
 
-pub struct RouteEvent {
+pub struct DecisionRequest {
     owner: String,
-    request: RouteRequest,
+    route: RouteRequest,
     run: oneshot::Sender<RouteFuture>,
 }
 
-impl std::fmt::Debug for RouteEvent {
+impl std::fmt::Debug for DecisionRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RouteEvent")
-            .field("attempt", &self.request.attempt)
+        f.debug_struct("DecisionRequest")
+            .field("attempt", &self.route.attempt)
             .finish_non_exhaustive()
     }
 }
@@ -502,9 +499,9 @@ impl SuperAgentSessionInbox {
             .get_or_create_super_agent_session(&target.session_id, &target.owner)
             .await?;
         let (run, admission) = oneshot::channel();
-        let request = AgentMessage::SuperAgentRoute(Box::new(RouteEvent {
+        let request = AgentMessage::PrepareSuperAgentDecision(Box::new(DecisionRequest {
             owner: target.owner.clone(),
-            request: RouteRequest {
+            route: RouteRequest {
                 context,
                 attempt,
                 shutdown,
@@ -531,9 +528,9 @@ impl SuperAgentSessionInbox {
 }
 
 impl AgentActor {
-    pub(super) fn handle_route(&mut self, event: RouteEvent) {
+    pub(super) fn prepare_super_agent_decision(&mut self, request: DecisionRequest) {
         let session = &self.durable.session;
-        if event.run.is_closed() || !session.is_super_agent_session_for(&event.owner) {
+        if request.run.is_closed() || !session.is_super_agent_session_for(&request.owner) {
             return;
         }
         let resources = &mut self.volatile;
@@ -544,8 +541,8 @@ impl AgentActor {
             resources.turn_lifecycle.clone(),
             resources.span_recorder.clone(),
             resources.actor_token.child_token(),
-            event.request,
+            request.route,
         );
-        let _ = event.run.send(run);
+        let _ = request.run.send(run);
     }
 }
