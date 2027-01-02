@@ -107,7 +107,7 @@ Keep the running scheduler until shutdown. Install `Some(api)` in
 The standalone intake branch leaves this dependency unset.
 
 ```rust
-let reader = baybo_agent::runtime::owner_material_reader(intake.clone());
+let reader = baybo_agent::runtime::intake::owner_material_reader(intake.clone());
 let running = owner.start(&graph, &run_handle.cold, Some(reader), &shutdown).await;
 if let Some(running) = &running {
     let wake = running.control.clone();
@@ -151,7 +151,7 @@ owner, destination and material. Reading one's own input needs no Work
 or execution grant. A missing or inconsistent source cannot confirm
 delivery. Keep the consumer cursor recoverable across write failures.
 
-Pass `baybo_agent::runtime::accepted_input_reader(intake.clone())` to the
+Pass `baybo_agent::runtime::intake::accepted_input_reader(intake.clone())` to the
 [session inbox](#superagentsession-inbox). The [runtime adapter](../../crates/agent/src/runtime/intake.rs)
 binds intake at assembly so the Actor receives only the operation that
 returns the verified event and its sanitized text.
@@ -372,7 +372,7 @@ reader and the running scheduler’s result operation at assembly.
 ```rust
 use std::sync::Arc;
 use baybo_agent::actor::super_agent_session::{SuperAgentSessionConfig, SuperAgentSessionInbox};
-use baybo_agent::runtime::accepted_input_reader;
+use baybo_agent::runtime::intake::accepted_input_reader;
 use baybo_gateway::push::SuperAgentSessionPush;
 
 let super_agent_session_id = intake.super_agent_session_id().clone();

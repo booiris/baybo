@@ -6,8 +6,6 @@
 //! cost-aware LLM call wrapper is [`billed_chat`]; the maintenance
 //! companion to the inline compression flow is [`compression`].
 
-pub use intake::{accepted_input_reader, owner_material_reader};
-
 pub mod agent_loop;
 pub mod asks;
 pub mod background_jobs;
@@ -16,7 +14,7 @@ pub mod compression;
 pub mod cron_report_turn;
 pub mod error_recovery;
 pub mod execution;
-mod intake;
+pub mod intake;
 pub mod llm_pool;
 pub(crate) mod progress_ledger;
 pub mod progress_observer;
