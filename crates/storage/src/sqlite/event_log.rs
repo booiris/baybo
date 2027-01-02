@@ -42,6 +42,15 @@ pub(super) const EVENT: RowDecoder<LoggedEvent> = RowDecoder {
     },
 };
 
+pub(super) fn event_by_id(
+    conn: &Connection,
+    scope: &EventScope,
+    id: EventId,
+) -> anyhow::Result<Option<LoggedEvent>> {
+    let mut stmt = conn.prepare("SELECT * FROM event_log WHERE scope=?1 AND event_id=?2")?;
+    EVENT.optional(stmt.query(params![scope.0, id.to_string()])?)
+}
+
 /// Call after winning the domain write. Propagate errors out of the transaction.
 /// The proposed ID is not part of the fact. Always use the returned ID for causes.
 pub(super) fn append_in_tx<E: Event + PartialEq>(
@@ -294,7 +303,14 @@ impl SqliteEventLog {
         &self,
         event: EventFact<E>,
     ) -> Result<EventRef, StorageError> {
-        let id = EventId::new();
+        self.publish_with_id_for_test(EventId::new(), event).await
+    }
+
+    pub async fn publish_with_id_for_test<E: Event + PartialEq + Send + Sync + 'static>(
+        &self,
+        id: EventId,
+        event: EventFact<E>,
+    ) -> Result<EventRef, StorageError> {
         self.pool
             .interact_write("test.publish", move |conn| {
                 let tx = conn.transaction()?;

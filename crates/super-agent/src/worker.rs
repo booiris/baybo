@@ -87,35 +87,37 @@ impl WorkerOutput {
     }
 
     pub fn valid_for(&self, request: &ExecutionRequest) -> bool {
-        self.report
-            .belongs_to(request.work_id, &request.session_id, request.attempt)
-            && self.report.valid_proposal(request.required, &request.grant)
-            && match self.report.outcome {
-                Outcome::Ready { .. }
-                | Outcome::NeedInput { .. }
-                | Outcome::Blocked { missing: Some(_) } => {
-                    self.body.as_ref().is_some_and(|s| !s.trim().is_empty())
-                }
-                _ => self.body.is_none(),
-            }
+        self.proposed_state(request).is_some()
     }
 
-    fn from_turn(turn: &Turn, request: &ExecutionRequest) -> Option<Self> {
+    fn proposed_state(&self, request: &ExecutionRequest) -> Option<WorkState> {
+        if !self
+            .report
+            .belongs_to(request.work_id, &request.session_id, request.attempt)
+        {
+            return None;
+        }
+        let state = self
+            .report
+            .proposed_state(request.required, &request.grant)?;
+        match (&state, self.body.as_deref()) {
+            (WorkState::Done { .. } | WorkState::WaitingUser { .. }, Some(body))
+                if !body.trim().is_empty() =>
+            {
+                Some(state)
+            }
+            (WorkState::WaitingEvent { .. } | WorkState::Failed { .. }, None) => Some(state),
+            _ => None,
+        }
+    }
+
+    fn from_turn(turn: &Turn, request: &ExecutionRequest) -> Option<(Self, WorkState)> {
         let TurnOutput::Structured { value } = turn.final_result.as_ref()? else {
             return None;
         };
         let output = Self::deserialize(value).ok()?;
-        output.valid_for(request).then_some(output)
-    }
-
-    fn question(&self) -> Option<Question> {
-        match self.report.outcome {
-            Outcome::NeedInput { question }
-            | Outcome::Blocked {
-                missing: Some(question),
-            } => Some(question),
-            _ => None,
-        }
+        let state = output.proposed_state(request)?;
+        Some((output, state))
     }
 }
 
@@ -195,7 +197,9 @@ impl SuperAgentManager {
                 Execution::UncertainEffects
             }
             TurnStatus::Completed => WorkerOutput::from_turn(turn, request)
-                .map_or(Execution::InvalidReport, |o| Execution::Report(o.report)),
+                .map_or(Execution::InvalidReport, |(output, _)| {
+                    Execution::Report(output.report)
+                }),
             TurnStatus::Failed(_) | TurnStatus::Cancelled(_) => Execution::RetrySafe,
             _ => return Err(Error::StaleAttempt),
         };
@@ -215,11 +219,7 @@ impl SuperAgentManager {
         if row.state != (WorkState::Done { result: turn.id }) {
             return Err(Error::StaleAttempt);
         }
-        let output = self.settled_output(&row, turn, Decision::Completed).await?;
-        if !matches!(output.report.outcome, Outcome::Ready { .. }) {
-            return Err(Error::InvalidInput);
-        }
-        output.body.ok_or(Error::InvalidInput)
+        self.settled_body(&row, turn, Decision::Completed).await
     }
 
     /// Read only the question for the active waiting decision. Verification
@@ -257,21 +257,10 @@ impl SuperAgentManager {
             return Err(Error::StaleAttempt);
         }
         let turn = turns.get(&claim.turn_id).await?.ok_or(Error::NotFound)?;
-        let output = self
-            .settled_output(&row, &turn, Decision::WaitingUser)
-            .await?;
-        if output.report.attempt.attempt_id != question_id || output.question() != Some(question) {
-            return Err(Error::StaleAttempt);
-        }
-        output.body.ok_or(Error::InvalidInput)
+        self.settled_body(&row, &turn, Decision::WaitingUser).await
     }
 
-    async fn settled_output(
-        &self,
-        row: &WorkRow,
-        turn: &Turn,
-        decision: Decision,
-    ) -> Result<WorkerOutput> {
+    async fn settled_body(&self, row: &WorkRow, turn: &Turn, decision: Decision) -> Result<String> {
         let TurnInput::SuperAgentRun(request) = &turn.input else {
             return Err(Error::StaleAttempt);
         };
@@ -287,6 +276,11 @@ impl SuperAgentManager {
         {
             return Err(Error::StaleAttempt);
         }
-        WorkerOutput::from_turn(turn, request).ok_or(Error::InvalidInput)
+        let (output, proposed) =
+            WorkerOutput::from_turn(turn, request).ok_or(Error::InvalidInput)?;
+        if proposed != row.state {
+            return Err(Error::StaleAttempt);
+        }
+        output.body.ok_or(Error::InvalidInput)
     }
 }

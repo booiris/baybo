@@ -6,18 +6,15 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use baybo_channels::{Channel, wire::ActivityKind};
 use baybo_model::event_log::EventRef;
-use baybo_model::{
-    ChannelType, ChatMessage, ContentBlock, EventId, LlmPin, Role, SessionId, WorkId,
-};
+use baybo_model::{ChannelType, ChatMessage, ContentBlock, LlmPin, SessionId, WorkId};
 use baybo_session::{SessionManager, SessionMessageAppendOutcome, SuperAgentSessionAppend};
 use baybo_storage::sqlite::SqliteEventLog;
-use baybo_store::event_log::{Event, EventSubscription, LoggedEvent, MAX_EVENT_PAGE};
+use baybo_store::event_log::{EventSubscription, LoggedEvent, MAX_EVENT_PAGE};
 use baybo_store::session::SuperAgentSessionIntent;
 use baybo_store::work::NotificationRequested;
-use baybo_super_agent::super_agent_session::SuperAgentSessionNotice;
-use baybo_super_agent::{
-    CurrentGrant, Failure, Grant, GrantError, GrantResult, SuperAgentError, SuperAgentManager,
-};
+use baybo_store::work::intake::SuperAgentInputAccepted;
+use baybo_super_agent::super_agent_session::{Delivery, SessionNotification};
+use baybo_super_agent::{CurrentGrant, SuperAgentError, SuperAgentManager};
 use chrono::Utc;
 use futures::future::BoxFuture;
 use tokio::sync::{Notify, broadcast, oneshot};
@@ -33,10 +30,7 @@ const PAGE_SIZE: usize = 64;
 
 /// Intake resolves the accepted input by its receipt event, under current owner permissions.
 pub struct SuperAgentSessionInput {
-    pub receipt_id: EventId,
-    pub super_agent_session_id: SessionId,
-    pub owner: String,
-    pub client_event_id: String,
+    pub receipt: SuperAgentInputAccepted,
     pub text: String,
 }
 
@@ -52,8 +46,11 @@ pub struct SuperAgentSessionConfig {
     pub channel: Arc<Channel>,
 }
 
-pub type SuperAgentSessionInputReader<E> =
-    Arc<dyn Fn(EventRef, E) -> BoxFuture<'static, Result<SuperAgentSessionInput>> + Send + Sync>;
+pub type SuperAgentSessionInputReader = Arc<
+    dyn Fn(EventRef, SuperAgentInputAccepted) -> BoxFuture<'static, Result<SuperAgentSessionInput>>
+        + Send
+        + Sync,
+>;
 
 /// Bind to the running scheduler's owner-checked result operation.
 pub type SuperAgentSessionResultReader =
@@ -67,30 +64,28 @@ struct SuperAgentSessionTarget {
     read_result: SuperAgentSessionResultReader,
     channel: Arc<Channel>,
     replies: broadcast::Sender<i64>,
+    read_input: SuperAgentSessionInputReader,
 }
 
-pub struct SuperAgentSessionInbox<E> {
+pub struct SuperAgentSessionInbox {
     target: Arc<SuperAgentSessionTarget>,
     sessions: Arc<SessionManager>,
     supervisor: AgentSupervisor,
     spawn: ActorSpawner,
     subscription: Arc<dyn EventSubscription>,
-    read_input: SuperAgentSessionInputReader<E>,
 }
 
-impl<E> SuperAgentSessionInbox<E> {
+impl SuperAgentSessionInbox {
     /// Subscribe before starting the inbox. Only new assistant rows signal a push.
     pub fn subscribe_replies(&self) -> (&SessionId, broadcast::Receiver<i64>) {
         (&self.target.session_id, self.target.replies.subscribe())
     }
-}
 
-impl<E: Event + Send + 'static> SuperAgentSessionInbox<E> {
-    /// E is the accepted input. A single acceptance can lead to multiple assignments.
+    /// A single acceptance can lead to multiple assignments.
     pub fn subscribe(
         events: &SqliteEventLog,
         config: SuperAgentSessionConfig,
-        read_input: SuperAgentSessionInputReader<E>,
+        read_input: SuperAgentSessionInputReader,
     ) -> Result<Self> {
         ensure!(
             config.channel.channel_type() == &ChannelType::owner()
@@ -118,12 +113,12 @@ impl<E: Event + Send + 'static> SuperAgentSessionInbox<E> {
                 read_result: config.read_result,
                 channel: config.channel,
                 replies: broadcast::Sender::new(PAGE_SIZE),
+                read_input,
             }),
             sessions: config.sessions,
             supervisor: config.supervisor,
             spawn: config.spawn,
             subscription,
-            read_input,
         })
     }
 
@@ -170,16 +165,12 @@ impl<E: Event + Send + 'static> SuperAgentSessionInbox<E> {
                 "SuperAgentSession destination mismatch"
             );
             Pending::Notice(request)
-        } else if let Some(input) = row.decode::<E>()? {
-            let read = self.read_input.clone();
-            Pending::Input {
-                intent: SuperAgentSessionIntent::Input {
-                    producer: E::PRODUCER,
-                    kind: E::KIND,
-                    version: E::VERSION,
-                },
-                read: Box::pin(async move { read(reference, input).await }),
-            }
+        } else if let Some(input) = row.decode::<SuperAgentInputAccepted>()? {
+            ensure!(
+                input.matches_target(reference.id, &target.session_id, &target.owner),
+                "SuperAgentSession receipt mismatch"
+            );
+            Pending::Input(input)
         } else {
             return Ok(());
         };
@@ -252,110 +243,54 @@ impl<E: Event + Send + 'static> SuperAgentSessionInbox<E> {
 
 enum Pending {
     Notice(NotificationRequested),
-    Input {
-        intent: SuperAgentSessionIntent,
-        read: BoxFuture<'static, Result<SuperAgentSessionInput>>,
-    },
+    Input(SuperAgentInputAccepted),
 }
 
 impl SuperAgentSessionTarget {
-    async fn notice(
-        &self,
-        source: EventId,
-        request: &NotificationRequested,
-        grant: &GrantResult<Grant>,
-    ) -> Result<Option<SuperAgentSessionNotice>> {
-        Ok(self
-            .manager
-            .super_agent_session_notice(
-                source,
-                request,
-                &self.session_id,
-                &self.owner,
-                grant.as_ref().map_err(|e| *e),
-                Utc::now(),
-            )
-            .await?)
-    }
-
-    async fn notification_text(
-        &self,
-        notice: SuperAgentSessionNotice,
-        id: WorkId,
-        turns: &baybo_turn::TurnLifecycle,
-        grant: &Grant,
-    ) -> Result<String, SuperAgentError> {
-        match notice {
-            SuperAgentSessionNotice::Completed => (self.read_result)(&self.owner, id).await,
-            SuperAgentSessionNotice::Question {
-                id: question_id, ..
-            } => {
-                self.manager
-                    .question_body(id, question_id, turns, grant, Utc::now())
-                    .await
-            }
-            SuperAgentSessionNotice::Failed(reason) => Ok(match reason {
-                Failure::InvalidReport => "The worker could not produce a valid result.",
-                Failure::Permission => "The required permission was unavailable.",
-                Failure::Budget => "This work reached its execution budget.",
-                Failure::Blocked => "The worker could not complete this work.",
-                Failure::RetryLimit => "This work reached its retry limit.",
-            }
-            .to_owned()),
-        }
-    }
-
     async fn prepare_message(
         &self,
-        source: EventId,
+        reference: EventRef,
         pending: Pending,
         agent: &AgentLoop,
         turns: &baybo_turn::TurnLifecycle,
     ) -> Result<Option<(SuperAgentSessionIntent, ChatMessage)>> {
         let request = match pending {
-            Pending::Input { intent, read } => {
-                let input = read
+            Pending::Input(accepted) => {
+                let input = (self.read_input)(reference, accepted.clone())
                     .await
                     .map_err(|_| anyhow::anyhow!("SuperAgentSession input unavailable"))?;
                 ensure!(
-                    input.receipt_id == source
-                        && input.super_agent_session_id == self.session_id
-                        && input.owner == self.owner
-                        && !input.client_event_id.trim().is_empty()
-                        && input.client_event_id.trim() == input.client_event_id,
+                    input.receipt == accepted,
                     "SuperAgentSession input identity mismatch"
                 );
                 let text = agent.sanitize_session_text(&input.text).await?;
-                let message = ChatMessage::user(vec![ContentBlock::Text(text)])
-                    .with_platform_msg_id(input.client_event_id);
-                return Ok(Some((intent, message)));
+                let message = ChatMessage::super_agent_input(vec![ContentBlock::Text(text)])
+                    .with_platform_msg_id(accepted.client_event_id);
+                return Ok(Some((SuperAgentSessionIntent::Input, message)));
             }
             Pending::Notice(request) => request,
         };
-
-        let grant = (self.current_grant)(request.work_id);
-        let Some(notice) = self.notice(source, &request, &grant).await? else {
+        let notice = SessionNotification {
+            source: reference.id,
+            request: &request,
+            destination: &self.session_id,
+            owner: &self.owner,
+        };
+        let Delivery::Deliver(text) = notice
+            .resolve(
+                &self.manager,
+                &self.current_grant,
+                turns,
+                |owner, work| (self.read_result)(owner, work),
+                |body| async move { agent.sanitize_session_text(&body).await },
+            )
+            .await?
+        else {
             return Ok(None);
         };
-        let body = self
-            .notification_text(notice, request.work_id, turns, &grant?)
-            .await;
-        // An explicit denial during the read survives a subsequent grant restoration.
-        let denied = match &body {
-            Err(SuperAgentError::Grant(error @ GrantError::Denied(_))) => Some(*error),
-            _ => None,
-        };
-        let text = match body {
-            Ok(text) => agent.sanitize_session_text(&text).await,
-            Err(error) => Err(error.into()),
-        };
-        let latest = denied.map_or_else(|| (self.current_grant)(request.work_id), Err);
-        if self.notice(source, &request, &latest).await?.is_none() {
-            return Ok(None);
-        }
         Ok(Some((
             SuperAgentSessionIntent::Notification(request),
-            ChatMessage::assistant(vec![ContentBlock::Text(text?)]),
+            ChatMessage::work_notification(vec![ContentBlock::Text(text)]),
         )))
     }
 }
@@ -423,7 +358,7 @@ impl AgentActor {
         let prepared = tokio::select! {
             _ = resources.actor_token.cancelled() => anyhow::bail!("SuperAgentSession stopped"),
             _ = reply.closed() => anyhow::bail!("SuperAgentSession consumer paused"),
-            result = target.prepare_message(source, pending, &resources.agent_loop, &resources.turn_lifecycle) => result?,
+            result = target.prepare_message(reference, pending, &resources.agent_loop, &resources.turn_lifecycle) => result?,
         };
         let Some((intent, message)) = prepared else {
             return Ok(None);
@@ -439,11 +374,12 @@ impl AgentActor {
             .append_super_agent_session(&session.id, &evidence, &message)
             .await?;
         if outcome.was_inserted() {
-            let activity = if message.role == Role::Assistant {
-                let _ = target.replies.send(outcome.ordinal());
-                ActivityKind::Assistant
-            } else {
-                ActivityKind::User
+            let activity = match evidence.intent {
+                SuperAgentSessionIntent::Notification(_) => {
+                    let _ = target.replies.send(outcome.ordinal());
+                    ActivityKind::Assistant
+                }
+                SuperAgentSessionIntent::Input => ActivityKind::User,
             };
             if let Some(channel) = target.channel.as_subscribed() {
                 channel.broadcast_session_activity(session.id.clone(), activity, Utc::now());

@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::SqlitePool;
-use super::event_log::{EVENT, append_in_tx};
+use super::event_log::{EVENT, append_in_tx, event_by_id};
 use super::row::RowDecoder;
 use super::time::to_us;
 
@@ -59,15 +59,6 @@ fn decode<E: Event>(event: &LoggedEvent) -> anyhow::Result<E> {
     event
         .decode()?
         .ok_or_else(|| anyhow::anyhow!("unexpected work event kind"))
-}
-
-fn event_by_id(
-    conn: &Connection,
-    scope: &EventScope,
-    id: EventId,
-) -> anyhow::Result<Option<LoggedEvent>> {
-    let mut stmt = conn.prepare("SELECT * FROM event_log WHERE scope=?1 AND event_id=?2")?;
-    EVENT.optional(stmt.query(params![scope.0, id.to_string()])?)
 }
 
 fn load_claim(

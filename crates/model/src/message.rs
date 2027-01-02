@@ -410,8 +410,7 @@ pub fn blob_content_digest(blob_id: &str) -> Option<&str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageSource {
-    /// A genuine message a human sent through a channel input. The only source
-    /// that renders as a user bubble on chat surfaces.
+    /// A direct channel prompt, eligible for slash expansion.
     User,
     /// A genuine human channel message that arrived **mid-turn**, while the
     /// agent loop was still working on the user's previous request. Renders as
@@ -421,6 +420,10 @@ pub enum MessageSource {
     /// (`baybo_context::prompts::interjection`). See
     /// `docs/mid-turn-user-interjection.md`.
     UserInterjection,
+    /// Owner text delivered through Super Agent intake. Slash-prefixed text stays literal.
+    SuperAgentInput,
+    /// An assistant message linked to a committed Work notification.
+    WorkNotification,
     /// A board issue's brief, framed at run time: synthesized by the agent
     /// rather than typed by anyone, but tracked distinctly so a card's work
     /// log can tell "this is the instruction" from "this is what the agent
@@ -437,8 +440,7 @@ pub enum MessageSource {
     /// created the turn. A `Role::Assistant` row the agent appended **without
     /// running inference** (see the actor's `CronResultReady` handler): the
     /// fire ran in its own isolated session and this row carries its reply
-    /// framed with a scheduled-task header. The only assistant-role source
-    /// other than [`MessageSource::Agent`] — chat surfaces render it as an
+    /// framed with a scheduled-task header. Chat surfaces render it as an
     /// assistant bubble with a scheduled-task badge.
     CronNotification,
     /// A block of memories recalled from long-term storage and injected to
@@ -508,12 +510,17 @@ pub enum MessageSource {
 }
 
 impl MessageSource {
+    pub const HUMAN_AUTHORED: [Self; 3] =
+        [Self::User, Self::UserInterjection, Self::SuperAgentInput];
+
     /// Canonical lowercase wire/db spelling, matching the
     /// `#[serde(rename_all = "snake_case")]` form.
     pub fn as_str(&self) -> &'static str {
         match self {
             MessageSource::User => "user",
             MessageSource::UserInterjection => "user_interjection",
+            MessageSource::SuperAgentInput => "super_agent_input",
+            MessageSource::WorkNotification => "work_notification",
             MessageSource::Cron => "cron",
             MessageSource::IssueBrief => "issue_brief",
             MessageSource::CronNotification => "cron_notification",
@@ -536,6 +543,8 @@ impl std::str::FromStr for MessageSource {
             "user" => Ok(MessageSource::User),
             "issue_brief" => Ok(MessageSource::IssueBrief),
             "user_interjection" => Ok(MessageSource::UserInterjection),
+            "super_agent_input" => Ok(MessageSource::SuperAgentInput),
+            "work_notification" => Ok(MessageSource::WorkNotification),
             "cron" => Ok(MessageSource::Cron),
             "cron_notification" => Ok(MessageSource::CronNotification),
             "recalled_memory" => Ok(MessageSource::RecalledMemory),
@@ -558,12 +567,7 @@ pub struct ChatMessage {
     /// reconnect/history replay can reconcile optimistic user bubbles.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     platform_msg_id: String,
-    /// Where this row came from. Sealed (non-`pub`) so provenance is set once,
-    /// at the typed constructor, never flipped by a raw literal:
-    /// [`ChatMessage::user`] is the sole producer of [`MessageSource::User`],
-    /// [`ChatMessage::cron_fire`] the sole producer of [`MessageSource::Cron`],
-    /// and every other constructor stamps [`MessageSource::Agent`]. Read via
-    /// [`ChatMessage::source`] (or the [`ChatMessage::from_user`] convenience).
+    /// Provenance is set once by a typed constructor.
     source: MessageSource,
 }
 
@@ -815,19 +819,34 @@ impl ChatMessage {
         &self.platform_msg_id
     }
 
-    /// `true` when this row came directly from a human channel input — a
-    /// genuine prompt ([`MessageSource::User`]) or a mid-turn interjection
-    /// ([`MessageSource::UserInterjection`]); see [`ChatMessage::user`] /
-    /// [`ChatMessage::user_interjection`]. Chat surfaces use it to surface
-    /// human-authored turns and hide agent-injected `Role::User` rows. Note
-    /// this is broader than "is a genuine top-level prompt" — slash-command
-    /// detection keys off `source() == MessageSource::User` exactly, since an
-    /// interjection is never a slash command.
-    pub fn from_user(&self) -> bool {
+    pub fn super_agent_input(content: Vec<ContentBlock>) -> Self {
+        Self {
+            source: MessageSource::SuperAgentInput,
+            ..Self::user(content)
+        }
+    }
+
+    pub fn work_notification(content: Vec<ContentBlock>) -> Self {
+        Self {
+            source: MessageSource::WorkNotification,
+            ..Self::assistant(content)
+        }
+    }
+
+    pub fn requires_source_event(&self) -> bool {
         matches!(
             self.source,
-            MessageSource::User | MessageSource::UserInterjection
+            MessageSource::SuperAgentInput | MessageSource::WorkNotification
         )
+    }
+
+    pub fn allows_slash_command(&self) -> bool {
+        self.source == MessageSource::User
+    }
+
+    /// Human-authored rows visible as user bubbles.
+    pub fn from_user(&self) -> bool {
+        MessageSource::HUMAN_AUTHORED.contains(&self.source)
     }
 
     /// True when this message carries any [`ContentBlock::ToolUse`]. For an
@@ -1172,6 +1191,8 @@ mod tests {
             match s {
                 MessageSource::User
                 | MessageSource::UserInterjection
+                | MessageSource::SuperAgentInput
+                | MessageSource::WorkNotification
                 | MessageSource::Cron
                 | MessageSource::IssueBrief
                 | MessageSource::CronNotification
@@ -1188,6 +1209,8 @@ mod tests {
             MessageSource::IssueBrief,
             MessageSource::User,
             MessageSource::UserInterjection,
+            MessageSource::SuperAgentInput,
+            MessageSource::WorkNotification,
             MessageSource::Cron,
             MessageSource::CronNotification,
             MessageSource::RecalledMemory,

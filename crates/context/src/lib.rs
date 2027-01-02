@@ -1384,7 +1384,7 @@ impl ContextManager {
         let user_text = self
             .messages
             .last()
-            .filter(|m| m.source() == baybo_model::MessageSource::User)
+            .filter(|m| m.allows_slash_command())
             .map(|m| baybo_llm::multimodal::extract_text(&m.content))?;
         let (skill_name, _args) =
             detect_slash_invocation(&user_text, &self.slash_skill_summaries())?;
@@ -1410,11 +1410,8 @@ impl ContextManager {
     /// `expand_slash_command` still records eagerly for a same-turn compaction.
     fn called_skills_in(&self, messages: &[ChatMessage]) -> Vec<String> {
         let mut called = scan_skill_calls(messages);
-        let summaries = self.invocable_skill_summaries();
-        for msg in messages {
-            if msg.source() != baybo_model::MessageSource::User {
-                continue;
-            }
+        let summaries = self.slash_skill_summaries();
+        for msg in messages.iter().filter(|m| m.allows_slash_command()) {
             let text = baybo_llm::multimodal::extract_text(&msg.content);
             if let Some((name, _)) = detect_slash_invocation(&text, &summaries) {
                 push_called_skill(&mut called, &name);
@@ -2028,14 +2025,13 @@ impl ContextManager {
     /// - the session has no rows yet (fresh session, cron fires,
     ///   subagent spawns).
     ///
-    /// Failures log at warn and fall through to a fresh transcript;
-    /// startup must not block on a transient store error.
+    /// A failed load must stop admission. Only a successful empty load can seed a new transcript.
     ///
     /// `awaiting_ask` names the dangling `tool_use` ids a human ask will
     /// still settle. The repair leaves those unfilled: their real result
     /// arrives when the answer is applied, and has to land adjacent to the
     /// assistant row that issued the call.
-    pub async fn restore_from_store(&mut self, awaiting_ask: &HashSet<String>) {
+    pub async fn restore_from_store(&mut self, awaiting_ask: &HashSet<String>) -> Result<()> {
         // Clone the bound handles up-front so we can call
         // `&mut self` methods inside the function without holding a
         // borrow of `self.session_id` / `self.sessions`.
@@ -2047,91 +2043,89 @@ impl ContextManager {
         // the next request, so normalize pairing before the window goes
         // live: synthetic fills are persisted (append-only) and the
         // repaired order is what the loop builds requests from.
-        match sessions.load_active_session_message_rows(&session_id).await {
-            Ok(rows) if !rows.is_empty() => {
-                let anchor_rows = self.restorable_anchor_len(&rows).await;
-                let messages: Vec<ChatMessage> = rows.into_iter().map(|row| row.message).collect();
-                let original = messages.clone();
-                let mut durable = original.clone();
-                let transcript_repair::ToolPairingRepair {
-                    messages: repaired,
-                    fills,
-                    orphan_result_ids,
-                    duplicate_result_ids,
-                    renamed_call_ids,
-                } = transcript_repair::repair_tool_pairing(messages, awaiting_ask);
-                if !renamed_call_ids.is_empty() {
-                    let renamed_call_id_sample: Vec<&str> = renamed_call_ids
-                        .iter()
-                        .take(MAX_LOGGED_PROTOCOL_CALL_IDS)
-                        .map(String::as_str)
-                        .collect();
-                    warn!(
+        let rows = sessions
+            .load_active_session_message_rows(&session_id)
+            .await
+            .map_err(|error| ContextError::Transcript(error.to_string()))?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let anchor_rows = self.restorable_anchor_len(&rows).await;
+        let messages: Vec<ChatMessage> = rows.into_iter().map(|row| row.message).collect();
+        let original = messages.clone();
+        let mut durable = original.clone();
+        let transcript_repair::ToolPairingRepair {
+            messages: repaired,
+            fills,
+            orphan_result_ids,
+            duplicate_result_ids,
+            renamed_call_ids,
+        } = transcript_repair::repair_tool_pairing(messages, awaiting_ask);
+        if !renamed_call_ids.is_empty() {
+            let renamed_call_id_sample: Vec<&str> = renamed_call_ids
+                .iter()
+                .take(MAX_LOGGED_PROTOCOL_CALL_IDS)
+                .map(String::as_str)
+                .collect();
+            warn!(
+                session_id = %session_id,
+                renamed_calls = renamed_call_ids.len(),
+                ?renamed_call_id_sample,
+                "hydration: gave repeated tool_use ids unique ids in the LLM window"
+            );
+        }
+        if !orphan_result_ids.is_empty() || !duplicate_result_ids.is_empty() {
+            let orphan_result_id_sample: Vec<&str> = orphan_result_ids
+                .iter()
+                .take(MAX_LOGGED_PROTOCOL_CALL_IDS)
+                .map(String::as_str)
+                .collect();
+            let duplicate_result_id_sample: Vec<&str> = duplicate_result_ids
+                .iter()
+                .take(MAX_LOGGED_PROTOCOL_CALL_IDS)
+                .map(String::as_str)
+                .collect();
+            warn!(
+                session_id = %session_id,
+                orphan_results = orphan_result_ids.len(),
+                duplicate_results = duplicate_result_ids.len(),
+                ?orphan_result_id_sample,
+                ?duplicate_result_id_sample,
+                "hydration: quarantined invalid tool_result blocks from the LLM window"
+            );
+        }
+        if !fills.is_empty() {
+            warn!(
+                session_id = %session_id,
+                fills = fills.len(),
+                "hydration: repaired dangling tool_use rows from an interrupted turn"
+            );
+            for fill in &fills {
+                match sessions.append_session_message(&session_id, fill).await {
+                    Ok(_) => durable.push(fill.clone()),
+                    Err(e) => warn!(
                         session_id = %session_id,
-                        renamed_calls = renamed_call_ids.len(),
-                        ?renamed_call_id_sample,
-                        "hydration: gave repeated tool_use ids unique ids in the LLM window"
-                    );
-                }
-                if !orphan_result_ids.is_empty() || !duplicate_result_ids.is_empty() {
-                    let orphan_result_id_sample: Vec<&str> = orphan_result_ids
-                        .iter()
-                        .take(MAX_LOGGED_PROTOCOL_CALL_IDS)
-                        .map(String::as_str)
-                        .collect();
-                    let duplicate_result_id_sample: Vec<&str> = duplicate_result_ids
-                        .iter()
-                        .take(MAX_LOGGED_PROTOCOL_CALL_IDS)
-                        .map(String::as_str)
-                        .collect();
-                    warn!(
-                        session_id = %session_id,
-                        orphan_results = orphan_result_ids.len(),
-                        duplicate_results = duplicate_result_ids.len(),
-                        ?orphan_result_id_sample,
-                        ?duplicate_result_id_sample,
-                        "hydration: quarantined invalid tool_result blocks from the LLM window"
-                    );
-                }
-                if !fills.is_empty() {
-                    warn!(
-                        session_id = %session_id,
-                        fills = fills.len(),
-                        "hydration: repaired dangling tool_use rows from an interrupted turn"
-                    );
-                    for fill in &fills {
-                        match sessions.append_session_message(&session_id, fill).await {
-                            Ok(_) => durable.push(fill.clone()),
-                            Err(e) => warn!(
-                                session_id = %session_id,
-                                error = %e,
-                                "hydration: failed to persist synthetic tool_result fill"
-                            ),
-                        }
-                    }
-                }
-                self.restore_messages(repaired);
-                // The store now holds the loaded rows followed by every fill it
-                // accepted; the window diverges from it only where repair moved
-                // something, not merely because a fill landed at the tail.
-                self.persisted_order_diverged = self.messages != durable;
-                // An anchor never records which way audio went, so one over
-                // voice notes is trusted only while they are still stubbed —
-                // the provider may have been sent stubs it is now sent whole.
-                if let Some((anchor, len)) = anchor_rows
-                    && self.messages.get(..len) == original.get(..len)
-                    && !(self.audio_delivery == AudioDelivery::Native && self.carries_audio(len))
-                {
-                    self.install_restored_anchor(anchor, len);
+                        error = %e,
+                        "hydration: failed to persist synthetic tool_result fill"
+                    ),
                 }
             }
-            Ok(_) => {}
-            Err(e) => warn!(
-                session_id = %session_id,
-                error = %e,
-                "failed to load persisted transcript; starting fresh"
-            ),
         }
+        self.restore_messages(repaired);
+        // The store now holds the loaded rows followed by every fill it
+        // accepted; the window diverges from it only where repair moved
+        // something, not merely because a fill landed at the tail.
+        self.persisted_order_diverged = self.messages != durable;
+        // An anchor never records which way audio went, so one over
+        // voice notes is trusted only while they are still stubbed —
+        // the provider may have been sent stubs it is now sent whole.
+        if let Some((anchor, len)) = anchor_rows
+            && self.messages.get(..len) == original.get(..len)
+            && !(self.audio_delivery == AudioDelivery::Native && self.carries_audio(len))
+        {
+            self.install_restored_anchor(anchor, len);
+        }
+        Ok(())
     }
 
     /// The persisted [`TokenAnchor`] for this session, paired with how many
@@ -3270,7 +3264,7 @@ mod tests {
             .expect("persist orphan row");
 
         let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
 
         assert_eq!(restored.messages(), std::slice::from_ref(&user));
         assert_eq!(
@@ -3313,7 +3307,7 @@ mod tests {
             .unwrap();
 
         let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
 
         // In-memory: fill sits directly after the assistant row, nudge after.
         assert_eq!(restored.messages().len(), 3);
@@ -3326,7 +3320,7 @@ mod tests {
         // The fill was persisted (append-only), so a SECOND hydration
         // finds pairing complete and synthesizes nothing new.
         let mut again = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        again.restore_from_store(&HashSet::new()).await;
+        again.restore_from_store(&HashSet::new()).await.unwrap();
         assert_eq!(
             again.messages().len(),
             3,
@@ -3381,7 +3375,7 @@ mod tests {
         }
 
         let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
         let window = restored.messages().to_vec();
         assert_eq!(
             tool_ids(&window),
@@ -3417,7 +3411,7 @@ mod tests {
             ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "web_search_4"));
 
         let mut again = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        again.restore_from_store(&HashSet::new()).await;
+        again.restore_from_store(&HashSet::new()).await.unwrap();
         assert_eq!(again.messages(), &window[..], "identical on every load");
         assert_eq!(
             sessions
@@ -3452,7 +3446,7 @@ mod tests {
         assert_eq!(ctx.messages(), std::slice::from_ref(&original));
 
         let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
         assert_eq!(
             restored
                 .append_idempotent(source_event_id, &replay)
@@ -3638,7 +3632,7 @@ mod tests {
             .expect("persist orphan row");
 
         let mut restored = make_ctx_with_sessions(sessions, 0, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
 
         let outcome = restored
             .force_compress("test-model", Vec::new(), |_request, marker| async move {
@@ -5256,7 +5250,7 @@ mod tests {
         let reply = anchored_session(&sessions, 5_000).await;
 
         let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
 
         let expected = 5_000 + restored.tokenizer.count_message(&reply);
         assert_eq!(restored.count_tokens(), expected);
@@ -5277,7 +5271,7 @@ mod tests {
         let reply = anchored_session(&sessions, 5_000).await;
 
         let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
         let tools = schema_tools(4_000);
         let grown = crate::tokenizer::tool_definition_tokens(
             restored.tokenizer.as_ref(),
@@ -5316,7 +5310,7 @@ mod tests {
         }
 
         let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
         assert_eq!(restored.messages().len(), 3, "the fill is in the window");
         restored.set_current_model(MODEL_ID);
         restored.record_call_actual(5_000).await;
@@ -5335,7 +5329,7 @@ mod tests {
         anchored_session(&sessions, 5_000).await;
 
         let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
         restored.needs_compression("another-model", &[]);
 
         let swept: usize = restored
@@ -5357,7 +5351,7 @@ mod tests {
             .unwrap();
 
         let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
 
         assert_eq!(restored.messages(), std::slice::from_ref(&summary));
         assert_eq!(
@@ -5399,7 +5393,7 @@ mod tests {
         live.record_call_actual(5_000).await;
 
         let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
         let swept: usize = restored
             .messages()
             .iter()
@@ -5445,7 +5439,7 @@ mod tests {
             .unwrap();
 
         let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
-        restored.restore_from_store(&HashSet::new()).await;
+        restored.restore_from_store(&HashSet::new()).await.unwrap();
         assert_ne!(restored.messages(), &displaced[..], "repair must reorder");
         let swept: usize = restored
             .messages()
@@ -5521,7 +5515,7 @@ mod tests {
 
             let mut restored = make_ctx_with_sessions(Arc::clone(&sessions), 5, 100_000, 0.75);
             restored.set_active_model_audio_delivery(audio);
-            restored.restore_from_store(&HashSet::new()).await;
+            restored.restore_from_store(&HashSet::new()).await.unwrap();
             assert_eq!(restored.count_tokens() == 10, restored_anchor, "{audio:?}");
         }
     }
@@ -5974,6 +5968,16 @@ mod tests {
             ChatMessage::user(vec![ContentBlock::Text("/wx now".into())]),
         ];
         assert_eq!(ctx.called_skills_in(&msgs), vec!["foo", "weather"]);
+    }
+
+    #[tokio::test]
+    async fn accepted_text_neither_expands_nor_tracks_a_slash_skill() {
+        let mut ctx = make_ctx_with_registry(registry_with_slash_skill(), 5, 100_000, 0.75);
+        let literal = ChatMessage::super_agent_input(vec![ContentBlock::Text("/wx now".into())]);
+        assert!(literal.from_user());
+        ctx.restore_messages(vec![literal]);
+        assert!(ctx.called_skills.is_empty());
+        assert!(ctx.slash_expansion_message().is_none());
     }
 
     /// `record_skill_calls` must ignore `ToolUse` blocks for non-Skill

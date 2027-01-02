@@ -249,8 +249,9 @@ authenticated intake address before exposing it and subscribe to assistant
 ordinals before starting the inbox.
 
 The following assembly example targets 06 and 07A. This standalone branch
-exercises these operations with a test acceptance event and the same
-execution instance that settled the Work.
+defines the [receipt identity fields](../../crates/store/src/work/intake.rs)
+used by the inbox and SQLite. Tests publish those facts through the test
+publisher. Reconcile the shared payload with Intake when 07A lands.
 
 ```rust
 use std::sync::Arc;
@@ -263,16 +264,18 @@ use baybo_store::work::intake::SuperAgentInputAccepted;
 
 let super_agent_session_id = intake.super_agent_session_id().clone();
 sessions.get_or_create_super_agent_session(&super_agent_session_id, owner).await?;
-let read_accepted_input: SuperAgentSessionInputReader<SuperAgentInputAccepted> =
+let read_accepted_input: SuperAgentSessionInputReader =
     Arc::new(move |reference, input| {
         let intake = intake.clone();
         Box::pin(async move {
             let message = intake.read_accepted_input(reference, &input).await?;
             Ok(SuperAgentSessionInput {
-                receipt_id: input.receipt_id,
-                super_agent_session_id: message.super_agent_session_id,
-                owner: message.owner,
-                client_event_id: message.client_event_id.to_string(),
+                receipt: SuperAgentInputAccepted {
+                    receipt_id: input.receipt_id,
+                    super_agent_session_id: message.super_agent_session_id,
+                    owner: message.owner,
+                    client_event_id: message.client_event_id.to_string(),
+                },
                 text: message.text,
             })
         })
@@ -306,8 +309,8 @@ inbox.run(&wake, poll_interval, shutdown).await;
 - **Intake (07A)** uses the same opaque `SessionId` for the inbox
   and `WorkSpec.super_agent_session_id`. Settlement records this destination
   in `NotificationRequested.super_agent_session_id`. Validate the binding
-  before exposing the address. Bind `SuperAgentSessionInputReader<E>` to
-  `SuperAgentInputAccepted`. Intake validates the stored receipt and reads
+  before exposing the address. The inbox decodes only
+  `SuperAgentInputAccepted` for echoes. Intake validates the stored receipt and reads
   its owner-scoped material through `read_accepted_input`. The Actor checks
   `receipt_id == reference.id`, the owner, destination and client key.
   An accepted input can precede any Work assignment. Recording it requires
@@ -348,17 +351,24 @@ request to check external changes, even when the interrupted Turn produced
 no answer. The model cannot request this classification. Failed yields a
 public reason from the failure enum.
 
-The Actor uses its AgentLoop's security gateway for every message. It
-rechecks notification eligibility after the read. A confirmed denial during
-the read remains conclusive if the policy changes again. SQLite checks the
+The Actor supplies its AgentLoop security gateway and the scheduler's
+result reader to `SessionNotification::resolve`. The domain checks eligibility
+before access and after sanitization. Both `SuperAgentError::Denied` and a
+typed grant denial during the read cause durable suppression. A temporary
+policy or material failure leaves the request pending. SQLite checks the
 binding and Work version inside the append. Stopped, superseded and unauthorized
 requests get a [durable suppression fact](storage.md#superagentsession-delivery-evidence).
 A restored grant cannot revive one. Worker drafts, tools and Trace content
 are excluded.
 
+Worker reports use `proposed_state` for validation, settlement and reading
+a winning body. Both `NeedInput` and `Blocked` with a missing item require
+a question body. Only the executor can request `VerifyEffects`. A settled
+body must reproduce the current Work state and match the recorded decision.
+
 The Actor replies after a new row, the original ordinal or confirmed
 suppression. Retrying a committed source skips material reads, broadcasts
 and push. The [file-backed tests](../../crates/agent/tests/worker/super_agent_session.rs)
-use real native Worker settlement and a test-only acceptance event.
+use real native Worker settlement and a test publisher for Intake.
 They cover local restart and faults. The two-slot intake, cancellation,
 recovery and Gateway restart demonstration needs both upstream components.

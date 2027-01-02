@@ -43,23 +43,32 @@ impl WorkerReport {
         self.work_id == work && &self.session_id == session && self.attempt == active
     }
 
-    pub(crate) fn valid_proposal(&self, required: Deliverable, grant: &Grant) -> bool {
-        self.version == REPORT_VERSION
-            && self.grant_revision == grant.revision
-            && match &self.outcome {
-                Outcome::Ready {
-                    result,
-                    deliverable,
-                } => *result == self.attempt.turn_id && *deliverable == required,
-                Outcome::Wait { run_id } => Some(run_id) == grant.project_run.as_ref(),
-                Outcome::NeedInput {
-                    question: Question::VerifyEffects,
-                }
-                | Outcome::Blocked {
-                    missing: Some(Question::VerifyEffects),
-                } => false,
-                Outcome::NeedInput { .. } | Outcome::Blocked { .. } => true,
+    pub(crate) fn proposed_state(&self, required: Deliverable, grant: &Grant) -> Option<WorkState> {
+        if self.version != REPORT_VERSION || self.grant_revision != grant.revision {
+            return None;
+        }
+        match &self.outcome {
+            Outcome::Ready {
+                result,
+                deliverable,
+            } => (*result == self.attempt.turn_id && *deliverable == required)
+                .then_some(WorkState::Done { result: *result }),
+            Outcome::Wait { run_id } => {
+                (Some(run_id) == grant.project_run.as_ref()).then(|| WorkState::WaitingEvent {
+                    run_id: run_id.clone(),
+                })
             }
+            Outcome::NeedInput { question }
+            | Outcome::Blocked {
+                missing: Some(question),
+            } => (*question != Question::VerifyEffects).then_some(WorkState::WaitingUser {
+                question_id: self.attempt.attempt_id,
+                question: *question,
+            }),
+            Outcome::Blocked { missing: None } => Some(WorkState::Failed {
+                reason: Failure::Blocked,
+            }),
+        }
     }
 }
 
@@ -144,20 +153,9 @@ fn evaluate(
         }
         Execution::Report(report) => report,
     };
-    if !report.valid_proposal(spec.required, &spec.grant) {
-        return failed(Failure::InvalidReport);
-    }
-    match &report.outcome {
-        Outcome::Ready { result, .. } => WorkState::Done { result: *result },
-        Outcome::NeedInput { question }
-        | Outcome::Blocked {
-            missing: Some(question),
-        } => ask(*question),
-        Outcome::Wait { run_id } => WorkState::WaitingEvent {
-            run_id: run_id.clone(),
-        },
-        Outcome::Blocked { missing: None } => failed(Failure::Blocked),
-    }
+    report
+        .proposed_state(spec.required, &spec.grant)
+        .unwrap_or_else(|| failed(Failure::InvalidReport))
 }
 
 pub(crate) fn conclude(

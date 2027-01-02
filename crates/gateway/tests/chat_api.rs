@@ -3591,23 +3591,9 @@ fn urlencoding_encode(raw: &str) -> String {
 #[tokio::test]
 async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_granting_chat_control() {
     use baybo_gateway::auth::OWNER_USER_ID;
-    use baybo_model::event_log::{EventFact, EventScope, EventSubject};
-    use baybo_store::event_log::Event;
+    use baybo_model::event_log::{EventFact, EventScope};
     use baybo_store::session::{SuperAgentSessionAppend, SuperAgentSessionIntent};
-
-    #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
-    struct TestInputAccepted {
-        key: String,
-    }
-    impl Event for TestInputAccepted {
-        const PRODUCER: &'static str = "test-intake";
-        const KIND: &'static str = "TestInputAccepted";
-        const VERSION: u32 = 1;
-
-        fn subject(&self) -> EventSubject {
-            EventSubject::new("receipt", &self.key)
-        }
-    }
+    use baybo_store::work::intake::SuperAgentInputAccepted;
 
     let tg = build_test_deps("127.0.0.1:0".parse().unwrap()).await;
     let router = build_router(build_admin_state(&tg));
@@ -3628,17 +3614,26 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
     assert_eq!(initial["rows"], json!([]));
     let append = async |key: &str| {
         let scope = EventScope(OWNER_USER_ID.into());
+        let receipt_id = baybo_model::EventId::new();
         let source = tg
             .deps
             .stores
             .events
-            .publish_for_test(EventFact {
-                scope: scope.clone(),
-                dedup_key: key.into(),
-                cause: None,
-                occurred_at: chrono::Utc::now(),
-                event: TestInputAccepted { key: key.into() },
-            })
+            .publish_with_id_for_test(
+                receipt_id,
+                EventFact {
+                    scope: scope.clone(),
+                    dedup_key: key.into(),
+                    cause: None,
+                    occurred_at: chrono::Utc::now(),
+                    event: SuperAgentInputAccepted {
+                        receipt_id,
+                        owner: OWNER_USER_ID.into(),
+                        super_agent_session_id: id.clone(),
+                        client_event_id: key.into(),
+                    },
+                },
+            )
             .await
             .unwrap()
             .id;
@@ -3646,14 +3641,11 @@ async fn super_agent_session_sync_recovers_echo_keys_and_sources_without_grantin
             owner: OWNER_USER_ID.into(),
             source,
             scope,
-            intent: SuperAgentSessionIntent::Input {
-                producer: TestInputAccepted::PRODUCER,
-                kind: TestInputAccepted::KIND,
-                version: TestInputAccepted::VERSION,
-            },
+            intent: SuperAgentSessionIntent::Input,
         };
-        let text = ChatMessage::user(vec![ContentBlock::Text("trip itinerary".into())])
-            .with_platform_msg_id(key);
+        let text =
+            ChatMessage::super_agent_input(vec![ContentBlock::Text("trip itinerary".into())])
+                .with_platform_msg_id(key);
         let outcome = sessions
             .append_super_agent_session_message(&id, &evidence, &text)
             .await

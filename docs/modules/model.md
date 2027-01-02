@@ -41,6 +41,11 @@ both owner-channel fields, a self root and no lineage. The main Agent uses
 its configured model. The trigger excludes ordinary Chat listing, Chat model
 overrides and detached jobs. Recording an inbox event does not start inference.
 
+The inbox records owner text as `super_agent_input` and Work notices as
+`work_notification`. `ChatMessage::from_user` includes Super Agent input.
+Only a direct `MessageSource::User` prompt can invoke a slash skill.
+Ordinary assistant replies keep their existing source.
+
 ### Worker roots
 
 `TriggerSource::SuperAgentWork { work_id }` identifies a Work root and is

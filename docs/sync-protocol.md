@@ -167,10 +167,10 @@ GET /v1/chat/sessions/{id}/sync?since_ordinal=<i64|absent>&limit=<n≤200>
 
 Semantics:
 
-- `since_ordinal` absent → newest page (`history_tail`), `rebased: false`.
+- `since_ordinal` absent → newest page (`ChatHistory::tail`), `rebased: false`.
   This *is* the cold-start / mirror-less / fresh-install path. No `listed`
   flag, no backfill decision tree — opening any session always issues sync.
-- `since_ordinal = n` → rows strictly `> n` (`history_since`), ascending.
+- `since_ordinal = n` → rows strictly `> n` (`ChatHistory::since`), ascending.
 - `next_cursor` is the coverage watermark (newest persisted ordinal
   *scanned*, visible or not) — otherwise every sync re-scans the invisible
   tool/system tail. The **rebase test counts emitted transcript rows**
@@ -633,7 +633,9 @@ ordinals before the first visible message. Use the returned `next_cursor`
 even when a sync page has no visible rows. SuperAgentSession history
 rows written by the inbox also include a `super_agent_session` object.
 An ordinary AgentLoop reply has no source event and omits this object.
-Sync matches references by ordinal so both kinds of row can share a page.
+Sync matches references by ordinal before rendering, so both kinds of row
+can share a page. Only the message bubble carries the reference. Treat
+accepted slash-prefixed text as literal input across reconnects.
 
 | Field | How to use it |
 | --- | --- |

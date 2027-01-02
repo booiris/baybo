@@ -56,18 +56,23 @@ async fn super_agent_session_rejects_direct_actor_input_chat_control_and_unscope
     assert!(manager.set_last_model(&id, Some("other")).await.is_err());
     assert!(manager.history(&id).await.is_err());
     assert!(manager.full_transcript(&id).await.is_err());
-    for reader in [None, Some("other")] {
-        assert!(manager.history_tail(&id, reader, None, 1).await.is_err());
-        assert!(manager.history_since(&id, reader, -1, 1).await.is_err());
+    assert!(manager.ordinary_history(&id).await.is_err());
+    for (channel, owner) in [(ChannelType::owner(), "other"), (ChannelType::tui(), OWNER)] {
+        assert!(manager.chat_history(&id, &channel, owner).await.is_err());
     }
-    assert!(
-        manager
-            .history_since(&id, Some(OWNER), -1, 1)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    for message in [ChatMessage::user, ChatMessage::user_interjection] {
+    let history = manager
+        .chat_history(&id, &ChannelType::owner(), OWNER)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(history.since(-1, 1).await.unwrap().is_empty());
+    assert!(history.tail(None, 1).await.unwrap().is_empty());
+    for message in [
+        ChatMessage::user,
+        ChatMessage::user_interjection,
+        ChatMessage::super_agent_input,
+        ChatMessage::work_notification,
+    ] {
         let input = message(vec![ContentBlock::Text("unrequested".into())]);
         assert!(manager.append_session_message(&id, &input).await.is_err());
     }

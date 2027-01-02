@@ -53,10 +53,12 @@ use baybo_model::{
     ControlEvent, ControlEventKind, FolderId, FolderSummary, Role, Session, SessionId,
     TOOL_DENIED_INFIX, TOOL_DENIED_PREFIX, TOOL_RESULT_ERROR_PREFIX, ThinkingContent, User,
 };
-use baybo_session::SessionError;
 use baybo_session::search::{
     DEFAULT_SEARCH_LIMIT, MAX_HITS_PER_SESSION, SEARCH_SCAN_LIMIT, SearchLimits,
     SessionSearchGroup, SessionSearchHit,
+};
+use baybo_session::{
+    ChatHistory, DeliveryOrigin, HistoryMessage, SessionError, SuperAgentSessionMessageLink,
 };
 // Doc-only: `SearchMessagesQuery::limit` links to it, and that doc text is
 // generated into `docs/openapi.json`, so the link cannot carry a path.
@@ -1254,16 +1256,8 @@ async fn get_session(
     authed: Option<Extension<AuthedClient>>,
 ) -> Result<Json<ChatSessionDetail>> {
     let authed = authed.as_ref().map(|ext| &ext.0);
-    let (sid, session) = load_chat_history(&state, &session_id, authed).await?;
-    session_detail(
-        &state,
-        sid,
-        session,
-        session_id,
-        query.before_ordinal,
-        query.limit,
-    )
-    .await
+    let history = load_chat_history(&state, &session_id, authed).await?;
+    session_detail(&state, &history, query.before_ordinal, query.limit).await
 }
 
 /// The read half of `GET /chat/sessions/{id}`, `GET /chat/subagents/{id}` and
@@ -1272,39 +1266,17 @@ async fn get_session(
 /// the page is built once here rather than transcribed per route.
 pub(crate) async fn session_detail(
     state: &AdminState,
-    sid: SessionId,
-    session: Session,
-    session_id: String,
+    history: &ChatHistory<'_>,
     before_ordinal: Option<i64>,
     limit: Option<usize>,
 ) -> Result<Json<ChatSessionDetail>> {
     let limit = limit
         .unwrap_or(DEFAULT_HISTORY_LIMIT)
         .clamp(1, MAX_HISTORY_LIMIT);
-    let page = build_history_page(state, &sid, &session, before_ordinal, limit).await?;
-    // Session-level divider metadata, consumed only off the baseline/meta
-    // fetch (`before_ordinal` absent) — the limit-1 open where the client
-    // decides where to draw its pre-compaction dividers. Scroll-up backfill
-    // pages discard it, so skip the lookup there rather than recomputing it
-    // per page. Best-effort — a lookup failure just omits the dividers
-    // rather than failing the load.
-    let compaction_points = if before_ordinal.is_none() {
-        state
-            .session_manager
-            .compaction_boundaries(&sid, Some(OWNER_USER_ID))
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(session_id = %sid, error = %e, "chat: compaction boundaries lookup failed");
-                Vec::new()
-            })
-            .into_iter()
-            .map(|(ordinal, at)| CompactionPoint { ordinal, at })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let session = history.session();
+    let page = build_history_page(state, history, before_ordinal, limit).await?;
     Ok(Json(ChatSessionDetail {
-        session_id,
+        session_id: session.id.to_string(),
         created_at: session.created_at,
         last_active: session.last_active,
         hidden: session.hidden,
@@ -1316,7 +1288,11 @@ pub(crate) async fn session_detail(
         last_model: session.state.last_model.clone(),
         last_effort: session.state.last_effort.clone(),
         title: session.title.clone(),
-        compaction_points,
+        compaction_points: if before_ordinal.is_none() {
+            page.compaction_points
+        } else {
+            Vec::new()
+        },
     }))
 }
 
@@ -1324,6 +1300,7 @@ pub(crate) async fn session_detail(
 /// backward-paging `GET /chat/sessions/{id}` surface and sync's
 /// baseline / rebase path (which is the same newest page by definition).
 struct HistoryPage {
+    compaction_points: Vec<CompactionPoint>,
     transcript: Vec<ChatTranscriptItem>,
     has_more: bool,
     oldest_ordinal: Option<i64>,
@@ -1340,8 +1317,7 @@ struct HistoryPage {
 /// not the path that fetched it — every read surface goes through here.
 async fn build_history_page(
     state: &AdminState,
-    sid: &SessionId,
-    session: &Session,
+    history: &ChatHistory<'_>,
     before_ordinal: Option<i64>,
     limit: usize,
 ) -> Result<HistoryPage> {
@@ -1349,9 +1325,10 @@ async fn build_history_page(
     // extra COUNT — if the store returned `limit + 1` rows, there's at
     // least one older row beyond the window, and we drop the extra
     // before serialising.
-    let mut tail = state
-        .session_manager
-        .history_tail(sid, Some(OWNER_USER_ID), before_ordinal, limit + 1)
+    let session = history.session();
+    let sid = &session.id;
+    let mut tail = history
+        .tail(before_ordinal, limit + 1)
         .await
         .map_err(|e| GatewayError::Internal(format!("load history tail: {e}")))?;
     let has_more = tail.len() > limit;
@@ -1363,8 +1340,8 @@ async fn build_history_page(
     }
     // Real page bounds (control-event items carry no ordinal, so the
     // client can't infer these from the transcript — it gets them here).
-    let oldest_ordinal = tail.first().map(|(o, _, _)| *o);
-    let newest_ordinal = tail.last().map(|(o, _, _)| *o);
+    let oldest_ordinal = tail.first().map(|row| row.ordinal);
+    let newest_ordinal = tail.last().map(|row| row.ordinal);
     let attachment_map = transcript_attachments(&tail, state.blob_store.as_ref()).await;
     // Out-of-band control events (slash-command echoes + notices) live in their
     // own table; interleave those whose `after_ordinal` anchor falls within this
@@ -1415,16 +1392,17 @@ async fn build_history_page(
     } else {
         Vec::new()
     };
+    let compaction_points = history_compaction_points(history).await;
     let transcript = reconstruct_transcript_with_attachments(
         tail,
         control_events,
         active_turn_started,
         in_flight_steps,
         &attachment_map,
-        &compaction_watermarks(state, sid).await,
+        &compaction_points,
     );
-    let transcript = attach_super_agent_session_links(state, session, transcript).await?;
     Ok(HistoryPage {
+        compaction_points,
         transcript,
         has_more,
         oldest_ordinal,
@@ -1453,16 +1431,15 @@ async fn sync_session(
     authed: Option<Extension<AuthedClient>>,
 ) -> Result<Json<ChatSyncResponse>> {
     let authed = authed.as_ref().map(|ext| &ext.0);
-    let (sid, session) = load_chat_history(&state, &session_id, authed).await?;
-    session_sync(&state, sid, session, query).await
+    let history = load_chat_history(&state, &session_id, authed).await?;
+    session_sync(&state, &history, query).await
 }
 
 /// The read half of `GET …/sync` for both route families — see
 /// [`session_detail`] for why the body is shared rather than transcribed.
 async fn session_sync(
     state: &AdminState,
-    sid: SessionId,
-    session: Session,
+    history: &ChatHistory<'_>,
     query: SyncSessionQuery,
 ) -> Result<Json<ChatSyncResponse>> {
     let limit = query
@@ -1471,7 +1448,7 @@ async fn session_sync(
         .clamp(1, MAX_HISTORY_LIMIT);
 
     let rebased = if let Some(since) = query.since_ordinal {
-        match sync_difference(state, &session, since, limit).await? {
+        match sync_difference(state, history, since, limit).await? {
             Some(response) => return Ok(Json(response)),
             // Difference exceeded the limit (in emitted rows) or the raw
             // scan bound — fall through to a newest-page rebase.
@@ -1483,7 +1460,7 @@ async fn session_sync(
         false
     };
 
-    let page = build_history_page(state, &sid, &session, None, limit).await?;
+    let page = build_history_page(state, history, None, limit).await?;
     Ok(Json(ChatSyncResponse {
         rows: page.transcript,
         // The tail scan starts at the newest persisted row, so the
@@ -1493,7 +1470,7 @@ async fn session_sync(
         rebased,
         oldest_ordinal: page.oldest_ordinal,
         has_more_older: page.has_more,
-        compaction_points: sync_compaction_points(state, &sid).await,
+        compaction_points: page.compaction_points,
     }))
 }
 
@@ -1501,10 +1478,9 @@ async fn session_sync(
 /// best-effort (a lookup failure omits the divider rather than failing the
 /// sync). Carried on EVERY sync so a cursor-persisting client (iOS) gets the
 /// pre-compaction divider on warm re-entry too, not only its first baseline.
-async fn sync_compaction_points(state: &AdminState, sid: &SessionId) -> Vec<CompactionPoint> {
-    state
-        .session_manager
-        .compaction_boundaries(sid, Some(OWNER_USER_ID))
+async fn history_compaction_points(history: &ChatHistory<'_>) -> Vec<CompactionPoint> {
+    let sid = &history.session().id;
+    history.compaction_boundaries()
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(session_id = %sid, error = %e, "chat: sync compaction boundaries lookup failed");
@@ -1515,19 +1491,6 @@ async fn sync_compaction_points(state: &AdminState, sid: &SessionId) -> Vec<Comp
         .collect()
 }
 
-/// Compaction watermark ordinals (summary-head ordinals) for this session,
-/// best-effort — `reconstruct_transcript` breaks a work block across each so a
-/// mid-turn compaction's pre-/post halves never fold into one card that would
-/// swallow the divider. A lookup failure just leaves the block unsplit.
-async fn compaction_watermarks(state: &AdminState, sid: &SessionId) -> Vec<i64> {
-    state
-        .session_manager
-        .compaction_boundaries(sid, Some(OWNER_USER_ID))
-        .await
-        .map(|b| b.into_iter().map(|(ordinal, _)| ordinal).collect())
-        .unwrap_or_default()
-}
-
 /// Build the difference response for `sync(since)`, or `None` when the
 /// difference is too wide and the caller must rebase. The rebase test
 /// counts **emitted** transcript rows against `limit` — an agentic turn
@@ -1536,15 +1499,14 @@ async fn compaction_watermarks(state: &AdminState, sid: &SessionId) -> Vec<i64> 
 /// watching user — with a raw scan bound as the safety valve.
 async fn sync_difference(
     state: &AdminState,
-    session: &Session,
+    history: &ChatHistory<'_>,
     since: i64,
     limit: usize,
 ) -> Result<Option<ChatSyncResponse>> {
-    let sid = &session.id;
+    let sid = &history.session().id;
     let scan_bound = limit.saturating_mul(SYNC_SCAN_BOUND_MULTIPLIER);
-    let raw = state
-        .session_manager
-        .history_since(sid, Some(OWNER_USER_ID), since, scan_bound + 1)
+    let raw = history
+        .since(since, scan_bound + 1)
         .await
         .map_err(|e| GatewayError::Internal(format!("load sync difference: {e}")))?;
     if raw.len() > scan_bound {
@@ -1559,7 +1521,7 @@ async fn sync_difference(
     // so the next `>=` select still covers it; the reverse order would
     // lose such an event permanently.
     let next_cursor = match raw.last() {
-        Some((ordinal, _, _)) => Some(*ordinal),
+        Some(row) => Some(row.ordinal),
         None => state
             .session_manager
             .latest_session_ordinal(sid)
@@ -1603,70 +1565,44 @@ async fn sync_difference(
         .await
         .ok()
         .flatten();
+    let compaction_points = history_compaction_points(history).await;
     let transcript = reconstruct_transcript_with_attachments(
         raw,
         control_events,
         active_turn_started,
         Vec::new(),
         &attachment_map,
-        &compaction_watermarks(state, sid).await,
+        &compaction_points,
     );
     if transcript.len() > limit {
         return Ok(None);
     }
     Ok(Some(ChatSyncResponse {
-        rows: attach_super_agent_session_links(state, session, transcript).await?,
+        rows: transcript,
         next_cursor,
         rebased: false,
         // A difference merges into the client's rendered thread; the
         // client keeps its own backfill floor.
         oldest_ordinal: None,
         has_more_older: false,
-        compaction_points: sync_compaction_points(state, sid).await,
+        compaction_points,
     }))
 }
 
-async fn attach_super_agent_session_links(
-    state: &AdminState,
-    session: &Session,
-    mut rows: Vec<ChatTranscriptItem>,
-) -> Result<Vec<ChatTranscriptItem>> {
-    if !session.trigger.is_super_agent_session() || rows.is_empty() {
-        return Ok(rows);
-    }
-    let missing = || GatewayError::Internal("missing SuperAgentSession delivery reference".into());
-    let first = rows
-        .first()
-        .and_then(|row| row.ordinal)
-        .ok_or_else(missing)?;
-    let last = rows
-        .last()
-        .and_then(|row| row.ordinal)
-        .ok_or_else(missing)?;
-    let links = state
-        .session_manager
-        .super_agent_session_message_links(&session.id, first, last)
-        .await
-        .map_err(|e| GatewayError::Internal(format!("SuperAgentSession references: {e}")))?;
-    // AgentLoop replies can sit between inbox rows without a source event.
-    let mut links = links.into_iter().peekable();
-    for row in &mut rows {
-        let Some(link) = links.next_if(|link| row.ordinal == Some(link.ordinal)) else {
-            if row.role == Role::User.as_str() {
-                return Err(missing());
+impl From<SuperAgentSessionMessageLink> for ChatSuperAgentSessionLink {
+    fn from(link: SuperAgentSessionMessageLink) -> Self {
+        let (work_id, question_id) = match link.origin {
+            DeliveryOrigin::SuperAgentInput => (None, None),
+            DeliveryOrigin::WorkNotification { work, question } => {
+                (Some(work.to_string()), question.map(|id| id.to_string()))
             }
-            continue;
         };
-        row.super_agent_session = Some(ChatSuperAgentSessionLink {
+        Self {
             source_event_id: link.source.to_string(),
-            work_id: link.work.map(|id| id.to_string()),
-            question_id: link.question.map(|id| id.to_string()),
-        });
+            work_id,
+            question_id,
+        }
     }
-    if links.next().is_some() {
-        return Err(missing());
-    }
-    Ok(rows)
 }
 
 /// Page size for a subagent listing. The fan-out limiter bounds CONCURRENT
@@ -1866,16 +1802,8 @@ async fn get_subagent(
     authed: Option<Extension<AuthedClient>>,
 ) -> Result<Json<ChatSessionDetail>> {
     let authed = authed.as_ref().map(|ext| &ext.0);
-    let (sid, session) = load_readable_subagent_session(&state, &session_id, authed).await?;
-    session_detail(
-        &state,
-        sid,
-        session,
-        session_id,
-        query.before_ordinal,
-        query.limit,
-    )
-    .await
+    let history = load_readable_subagent_session(&state, &session_id, authed).await?;
+    session_detail(&state, &history, query.before_ordinal, query.limit).await
 }
 
 #[utoipa::path(
@@ -1899,8 +1827,8 @@ async fn sync_subagent(
     authed: Option<Extension<AuthedClient>>,
 ) -> Result<Json<ChatSyncResponse>> {
     let authed = authed.as_ref().map(|ext| &ext.0);
-    let (sid, session) = load_readable_subagent_session(&state, &session_id, authed).await?;
-    session_sync(&state, sid, session, query).await
+    let history = load_readable_subagent_session(&state, &session_id, authed).await?;
+    session_sync(&state, &history, query).await
 }
 
 #[utoipa::path(
@@ -1925,16 +1853,15 @@ async fn lookup_session_message(
     authed: Option<Extension<AuthedClient>>,
 ) -> Result<Json<ChatMessageLookup>> {
     let authed = authed.as_ref().map(|ext| &ext.0);
-    let (sid, _session) = load_chat_history(&state, &session_id, authed).await?;
+    let history = load_chat_history(&state, &session_id, authed).await?;
     let key = query.platform_msg_id.trim();
     if key.is_empty() {
         return Err(GatewayError::BadRequest(
             "platform_msg_id must be non-empty".to_string(),
         ));
     }
-    let ordinal = state
-        .session_manager
-        .find_message_ordinal_by_platform_msg_id(&sid, key)
+    let ordinal = history
+        .message_ordinal(key)
         .await
         .map_err(|e| GatewayError::Internal(format!("platform_msg_id lookup: {e}")))?;
     Ok(Json(ChatMessageLookup {
@@ -3078,19 +3005,11 @@ fn parse_create_session_request(body: &Bytes) -> Result<CreateSessionRequest> {
     Ok(request)
 }
 
-async fn lookup_chat_session(
-    state: &AdminState,
-    sid: &SessionId,
-    reader: Option<&str>,
-) -> Result<Option<Session>> {
-    state
-        .session_manager
-        .lookup_for_chat_read(sid, reader)
-        .await
-        .map_err(|error| match error {
-            SessionError::NotFound(_) => GatewayError::NotFound(format!("chat session {sid}")),
-            other => GatewayError::Internal(format!("load chat session: {other}")),
-        })
+fn chat_lookup_error(sid: &SessionId, error: SessionError) -> GatewayError {
+    match error {
+        SessionError::NotFound(_) => GatewayError::NotFound(format!("chat session {sid}")),
+        other => GatewayError::Internal(format!("load chat session: {other}")),
+    }
 }
 
 async fn create_or_load_chat_session(
@@ -3115,11 +3034,13 @@ async fn create_or_load_chat_session(
     // if that profile has since been deleted or moved to an external
     // framework — validation belongs to the create half only.
     let sid = SessionId::from(session_id.as_str());
-    if let Some(existing) = lookup_chat_session(state, &sid, None).await? {
-        // Scope to the chat channel (`owner` for every chat caller). One gateway is
-        // one owner; web/device identity is an authentication concern, not a
-        // partition within the owner's conversations.
-        if existing.channel != channel_type || !existing.trigger.is_chat_conversation() {
+    if let Some(existing) = state
+        .session_manager
+        .lookup_for_chat_input(&sid, &channel_type)
+        .await
+        .map_err(|error| chat_lookup_error(&sid, error))?
+    {
+        if !existing.trigger.is_chat_conversation() {
             return Err(GatewayError::NotFound(format!("chat session {session_id}")));
         }
         return Ok(existing);
@@ -3213,32 +3134,28 @@ async fn load_scoped_chat_session(
     session_id: &str,
     authed: Option<&AuthedClient>,
 ) -> Result<(SessionId, Session)> {
-    load_chat_session(state, session_id, authed, None).await
-}
-
-async fn load_chat_history(
-    state: &AdminState,
-    session_id: &str,
-    authed: Option<&AuthedClient>,
-) -> Result<(SessionId, Session)> {
-    load_chat_session(state, session_id, authed, Some(OWNER_USER_ID)).await
-}
-
-async fn load_chat_session(
-    state: &AdminState,
-    session_id: &str,
-    authed: Option<&AuthedClient>,
-    reader: Option<&str>,
-) -> Result<(SessionId, Session)> {
     let sid = SessionId::from(session_id);
-    let not_found = || GatewayError::NotFound(format!("chat session {session_id}"));
-    let session = lookup_chat_session(state, &sid, reader)
-        .await?
-        .ok_or_else(not_found)?;
-    if session.channel != chat_list_channel(authed) {
-        return Err(not_found());
-    }
+    let session = state
+        .session_manager
+        .lookup_for_chat_input(&sid, &chat_list_channel(authed))
+        .await
+        .map_err(|error| chat_lookup_error(&sid, error))?
+        .ok_or_else(|| GatewayError::NotFound(format!("chat session {session_id}")))?;
     Ok((sid, session))
+}
+
+async fn load_chat_history<'a>(
+    state: &'a AdminState,
+    session_id: &str,
+    authed: Option<&AuthedClient>,
+) -> Result<ChatHistory<'a>> {
+    let sid = SessionId::from(session_id);
+    state
+        .session_manager
+        .chat_history(&sid, &chat_list_channel(authed), OWNER_USER_ID)
+        .await
+        .map_err(|error| chat_lookup_error(&sid, error))?
+        .ok_or_else(|| GatewayError::NotFound(format!("chat session {session_id}")))
 }
 
 fn subagent_error(id: &SessionId, error: SessionError) -> GatewayError {
@@ -3248,18 +3165,17 @@ fn subagent_error(id: &SessionId, error: SessionError) -> GatewayError {
     }
 }
 
-async fn load_readable_subagent_session(
-    state: &AdminState,
+async fn load_readable_subagent_session<'a>(
+    state: &'a AdminState,
     session_id: &str,
     authed: Option<&AuthedClient>,
-) -> Result<(SessionId, Session)> {
+) -> Result<ChatHistory<'a>> {
     let sid = SessionId::from(session_id);
-    let child = state
+    state
         .session_manager
         .chat_subagent(&sid, &chat_list_channel(authed))
         .await
-        .map_err(|error| subagent_error(&sid, error))?;
-    Ok((sid, child))
+        .map_err(|error| subagent_error(&sid, error))
 }
 
 /// Batch form of [`load_scoped_chat_session`]'s scope check: one grouped
@@ -3321,15 +3237,15 @@ pub(crate) fn broadcast_session_list_stale(state: &AdminState, channel: &Channel
 }
 
 async fn transcript_attachments(
-    rows: &[(i64, DateTime<Utc>, ChatMessage)],
+    rows: &[HistoryMessage],
     blob_store: &dyn baybo_store::BlobStore,
 ) -> HashMap<i64, Vec<ChatAttachment>> {
     // Concurrent per-row resolution: each attachment-carrying row costs
     // a blob `stat` lookup, and an image-heavy page paid them serially.
     let resolved = futures::future::join_all(
         rows.iter()
-            .filter(|(_, _, msg)| {
-                msg.content.iter().any(|block| {
+            .filter(|row| {
+                row.message.content.iter().any(|block| {
                     matches!(
                         block,
                         ContentBlock::Image { .. }
@@ -3338,10 +3254,10 @@ async fn transcript_attachments(
                     )
                 })
             })
-            .map(|(ordinal, _created_at, msg)| async move {
+            .map(|row| async move {
                 let (_text, wire_attachments) =
-                    crate::channel::adapter::split_content(&msg.content, blob_store).await;
-                (*ordinal, wire_attachments)
+                    crate::channel::adapter::split_content(&row.message.content, blob_store).await;
+                (row.ordinal, wire_attachments)
             }),
     )
     .await;
@@ -3669,7 +3585,7 @@ fn reconstruct_transcript(
 ) -> Vec<ChatTranscriptItem> {
     let attachments_by_ordinal = HashMap::new();
     reconstruct_transcript_with_attachments(
-        tail,
+        unlinked_rows(tail),
         control_events,
         active_turn_started,
         in_flight_steps,
@@ -3678,8 +3594,20 @@ fn reconstruct_transcript(
     )
 }
 
+#[cfg(test)]
+fn unlinked_rows(rows: Vec<(i64, DateTime<Utc>, ChatMessage)>) -> Vec<HistoryMessage> {
+    rows.into_iter()
+        .map(|(ordinal, created_at, message)| HistoryMessage {
+            ordinal,
+            created_at,
+            message,
+            delivery: None,
+        })
+        .collect()
+}
+
 fn reconstruct_transcript_with_attachments(
-    tail: Vec<(i64, DateTime<Utc>, ChatMessage)>,
+    tail: Vec<HistoryMessage>,
     control_events: Vec<ControlEvent>,
     active_turn_started: Option<DateTime<Utc>>,
     mut in_flight_steps: Vec<ChatWorkStep>,
@@ -3689,7 +3617,7 @@ fn reconstruct_transcript_with_attachments(
     // compaction leaves the pre- and post-compaction halves of a turn adjacent
     // (the machinery between them is elided), so without a forced break here
     // they'd render as one card that swallows the pre-compaction divider.
-    compaction_watermarks: &[i64],
+    compaction_points: &[CompactionPoint],
 ) -> Vec<ChatTranscriptItem> {
     // Merge message rows and out-of-band control events into one ordinal-ordered
     // stream: a control event with `after_ordinal = N` sorts right after the row
@@ -3697,17 +3625,17 @@ fn reconstruct_transcript_with_attachments(
     // anchor. Folding then runs over the stream unchanged; a control event just
     // flushes the open work block and emits its own item.
     enum Entry {
-        Row(i64, DateTime<Utc>, ChatMessage),
+        Row(HistoryMessage),
         Control(ControlEvent),
     }
     // Newest persisted ordinal — the in-flight work block (which has no
     // persisted intermediate row of its own to borrow one from) inherits this
     // so its React key is unique and it sorts after the turn's user message.
-    let last_ordinal = tail.iter().map(|(o, _, _)| *o).max().unwrap_or(0);
+    let last_ordinal = tail.last().map_or(0, |row| row.ordinal);
     let mut entries: Vec<(i64, u8, i64, Entry)> =
         Vec::with_capacity(tail.len() + control_events.len());
-    for (ordinal, created_at, msg) in tail {
-        entries.push((ordinal, 0, ordinal, Entry::Row(ordinal, created_at, msg)));
+    for row in tail {
+        entries.push((row.ordinal, 0, row.ordinal, Entry::Row(row)));
     }
     for ev in control_events {
         entries.push((ev.after_ordinal, 1, ev.seq, Entry::Control(ev)));
@@ -3753,7 +3681,12 @@ fn reconstruct_transcript_with_attachments(
         .collect();
 
     for (idx, (_, _, _, entry)) in entries.into_iter().enumerate() {
-        let (ordinal, created_at, msg) = match entry {
+        let HistoryMessage {
+            ordinal,
+            created_at,
+            message: msg,
+            delivery,
+        } = match entry {
             Entry::Control(ev) => {
                 // Progress narration is NOT a turn boundary: it folds INTO the
                 // open work block as a `status` step (the durable shadow of the
@@ -3794,7 +3727,21 @@ fn reconstruct_transcript_with_attachments(
                 turn_started = None;
                 continue;
             }
-            Entry::Row(ordinal, created_at, msg) => (ordinal, created_at, msg),
+            Entry::Row(row) => row,
+        };
+        let bubble = || {
+            let mut item = message_item(
+                ordinal,
+                created_at,
+                msg.role.as_str(),
+                &msg,
+                attachments_by_ordinal
+                    .get(&ordinal)
+                    .cloned()
+                    .unwrap_or_default(),
+            )?;
+            item.super_agent_session = delivery.map(Into::into);
+            Some(item)
         };
         // Close the open work block at a compaction watermark it straddles —
         // `complete = true` so the client keeps it distinct from the
@@ -3803,9 +3750,9 @@ fn reconstruct_transcript_with_attachments(
         // two. Reset `turn_started` so the continuation times from its own
         // resume, not across the elided machinery.
         if let Some(block_start) = work.ordinal
-            && compaction_watermarks
+            && compaction_points
                 .iter()
-                .any(|&w| block_start < w && w <= ordinal)
+                .any(|point| block_start < point.ordinal && point.ordinal <= ordinal)
         {
             work.flush(&mut items, None, true);
             turn_started = None;
@@ -3817,16 +3764,7 @@ fn reconstruct_transcript_with_attachments(
                 }
                 work.flush(&mut items, None, true);
                 turn_started = Some(created_at);
-                if let Some(mut item) = message_item(
-                    ordinal,
-                    created_at,
-                    "user",
-                    &msg,
-                    attachments_by_ordinal
-                        .get(&ordinal)
-                        .cloned()
-                        .unwrap_or_default(),
-                ) {
+                if let Some(mut item) = bubble() {
                     // The board shows a brief to a PERSON, and the framing
                     // around it is written for the model — who it is, that
                     // nobody is waiting at a keyboard, where its checkout is.
@@ -3933,16 +3871,7 @@ fn reconstruct_transcript_with_attachments(
                     work.cancelled = true;
                 }
                 work.flush(&mut items, Some(created_at), true);
-                if let Some(mut item) = message_item(
-                    ordinal,
-                    created_at,
-                    "assistant",
-                    &msg,
-                    attachments_by_ordinal
-                        .get(&ordinal)
-                        .cloned()
-                        .unwrap_or_default(),
-                ) {
+                if let Some(mut item) = bubble() {
                     if cancelled {
                         // Drop the model-facing cancelled-turn marker so the
                         // salvaged reply renders as clean partial output.
@@ -4515,7 +4444,7 @@ mod tests {
 
         // Without the watermark the two halves fold into ONE spanning card.
         let fused = reconstruct_transcript_with_attachments(
-            tail.clone(),
+            unlinked_rows(tail.clone()),
             Vec::new(),
             None,
             Vec::new(),
@@ -4532,12 +4461,15 @@ mod tests {
         // pre-compaction half is `turn_complete` so the client never re-fuses
         // it, and the divider lands between w1 and w10.
         let split = reconstruct_transcript_with_attachments(
-            tail,
+            unlinked_rows(tail),
             Vec::new(),
             None,
             Vec::new(),
             &attachments,
-            &[3],
+            &[CompactionPoint {
+                ordinal: 3,
+                at: ts(3),
+            }],
         );
         let work: Vec<&ChatTranscriptItem> = split
             .iter()

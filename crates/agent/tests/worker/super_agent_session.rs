@@ -8,7 +8,9 @@ use baybo_agent::actor::super_agent_session::{
 use baybo_channels::{Channel, ChannelKind};
 use baybo_model::event_log::{EventPosition, EventRef, EventSubject};
 use baybo_model::{ChannelType, Role};
+use baybo_session::DeliveryOrigin;
 use baybo_store::event_log::{Event, EventSubscription, LoggedEvent};
+use baybo_store::work::intake::SuperAgentInputAccepted;
 use baybo_store::work::{NotificationRequested, NotificationSuppressed, SuppressionReason};
 use rusqlite::Connection;
 
@@ -16,27 +18,14 @@ const CLIENT: &str = "client-7";
 const ECHO: &str = "/stop is literal owner text";
 const LIMIT: usize = 64;
 
-#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
-struct InputAccepted {
-    client_event_id: String,
-}
-
-impl Event for InputAccepted {
-    const PRODUCER: &'static str = "test-intake";
-    const KIND: &'static str = "InputAccepted";
-    const VERSION: u32 = 1;
-
-    fn subject(&self) -> EventSubject {
-        EventSubject::new("input", &self.client_event_id)
-    }
-}
-
 fn test_input(receipt_id: EventId) -> SuperAgentSessionInput {
     SuperAgentSessionInput {
-        receipt_id,
-        owner: OWNER.into(),
-        super_agent_session_id: super_agent_session_id(),
-        client_event_id: CLIENT.into(),
+        receipt: SuperAgentInputAccepted {
+            receipt_id,
+            owner: OWNER.into(),
+            super_agent_session_id: super_agent_session_id(),
+            client_event_id: CLIENT.into(),
+        },
         text: ECHO.into(),
     }
 }
@@ -54,7 +43,7 @@ struct Runtime {
     db: Fixture,
     supervisor: AgentSupervisor,
     worker: Arc<Worker>,
-    inbox: SuperAgentSessionInbox<InputAccepted>,
+    inbox: SuperAgentSessionInbox,
 }
 
 impl Runtime {
@@ -66,11 +55,11 @@ impl Runtime {
         Self::open_with_reader(
             path,
             setup,
-            Arc::new(|reference, input| {
+            Arc::new(|_, receipt| {
                 Box::pin(async move {
                     Ok(SuperAgentSessionInput {
-                        client_event_id: input.client_event_id,
-                        ..test_input(reference.id)
+                        receipt,
+                        text: ECHO.into(),
                     })
                 })
             }),
@@ -81,7 +70,7 @@ impl Runtime {
     async fn open_with_reader(
         path: &Path,
         setup: impl FnOnce(&mut SuperAgentSessionConfig),
-        read_input: SuperAgentSessionInputReader<InputAccepted>,
+        read_input: SuperAgentSessionInputReader,
     ) -> Self {
         let db = Fixture::open(path).await;
         db.policy.write().agent.channel = ChannelType::owner();
@@ -136,18 +125,25 @@ impl Runtime {
     }
 
     async fn accept(&self, scope: &str, client_event_id: &str) -> EventRef {
+        let receipt_id = EventId::new();
         self.db
             .store
             .events
-            .publish_for_test(EventFact {
-                scope: EventScope(scope.into()),
-                dedup_key: client_event_id.into(),
-                cause: None,
-                occurred_at: Utc::now(),
-                event: InputAccepted {
-                    client_event_id: client_event_id.into(),
+            .publish_with_id_for_test(
+                receipt_id,
+                EventFact {
+                    scope: EventScope(scope.into()),
+                    dedup_key: client_event_id.into(),
+                    cause: None,
+                    occurred_at: Utc::now(),
+                    event: SuperAgentInputAccepted {
+                        owner: OWNER.into(),
+                        super_agent_session_id: super_agent_session_id(),
+                        receipt_id,
+                        client_event_id: client_event_id.into(),
+                    },
                 },
-            })
+            )
             .await
             .unwrap()
     }
@@ -191,9 +187,16 @@ impl Runtime {
     async fn links(&self) -> Vec<baybo_session::SuperAgentSessionMessageLink> {
         self.db
             .sessions
-            .super_agent_session_message_links(&super_agent_session_id(), 0, i64::MAX)
+            .chat_history(&super_agent_session_id(), &ChannelType::owner(), OWNER)
             .await
             .unwrap()
+            .unwrap()
+            .since(-1, LIMIT)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| row.delivery)
+            .collect()
     }
 
     async fn process(&self) {
@@ -255,19 +258,27 @@ async fn accepted_input_precedes_fast_result_without_creating_a_session_turn() {
     assert_eq!(
         rt.messages_after_prompt().await,
         vec![
-            ChatMessage::user(vec![ContentBlock::Text(ECHO.into())]).with_platform_msg_id(CLIENT),
-            ChatMessage::assistant(vec![ContentBlock::Text(PRIVATE.into())]),
+            ChatMessage::super_agent_input(vec![ContentBlock::Text(ECHO.into())])
+                .with_platform_msg_id(CLIENT),
+            ChatMessage::work_notification(vec![ContentBlock::Text(PRIVATE.into())]),
         ]
     );
     let links = rt.links().await;
     assert_eq!(links.len(), 2);
     assert_eq!(
-        (links[0].ordinal, links[0].source, links[0].work),
-        (1, input.id, None)
+        (links[0].ordinal, links[0].source, links[0].origin),
+        (1, input.id, DeliveryOrigin::SuperAgentInput)
     );
     assert_eq!(
-        (links[1].ordinal, links[1].source, links[1].work),
-        (2, result.reference.id, Some(request.work_id))
+        (links[1].ordinal, links[1].source, links[1].origin),
+        (
+            2,
+            result.reference.id,
+            DeliveryOrigin::WorkNotification {
+                work: request.work_id,
+                question: None
+            }
+        )
     );
     assert_eq!(
         rt.db
@@ -527,9 +538,20 @@ async fn distinct_question_and_failure_survive_idle_reaping() {
         )]
     );
     let links = rt.links().await;
-    assert_eq!(links[0].question, Some(question));
-    assert_eq!(links[1].question, None);
-    assert!(links.iter().all(|l| l.work == Some(req.work_id)));
+    assert_eq!(
+        links[0].origin,
+        DeliveryOrigin::WorkNotification {
+            work: req.work_id,
+            question: Some(question)
+        }
+    );
+    assert_eq!(
+        links[1].origin,
+        DeliveryOrigin::WorkNotification {
+            work: req.work_id,
+            question: None
+        }
+    );
     assert_ne!(links[0].source, links[1].source);
     assert_eq!(replies.try_recv().unwrap(), links[1].ordinal);
     assert!(replies.try_recv().is_err());
@@ -726,9 +748,9 @@ async fn unknown_versions_and_corrupt_payloads_block_only_the_session_inbox() {
         receipt: EventId,
     }
     impl Event for FutureInput {
-        const PRODUCER: &'static str = InputAccepted::PRODUCER;
-        const KIND: &'static str = InputAccepted::KIND;
-        const VERSION: u32 = InputAccepted::VERSION + 1;
+        const PRODUCER: &'static str = SuperAgentInputAccepted::PRODUCER;
+        const KIND: &'static str = SuperAgentInputAccepted::KIND;
+        const VERSION: u32 = SuperAgentInputAccepted::VERSION + 1;
 
         fn subject(&self) -> EventSubject {
             EventSubject::new("receipt", self.receipt)
@@ -935,10 +957,10 @@ async fn unreadable_and_misbound_inputs_block_until_verified_then_retry_without_
                 let mut input = test_input(reference.id);
                 match index {
                     0 => anyhow::bail!("material store temporarily unavailable"),
-                    1 => input.owner = "other".into(),
-                    2 => input.super_agent_session_id = SessionId::from("other-session"),
-                    3 => input.client_event_id.clear(),
-                    4 => input.receipt_id = EventId::new(),
+                    1 => input.receipt.owner = "other".into(),
+                    2 => input.receipt.super_agent_session_id = SessionId::from("other-session"),
+                    3 => input.receipt.client_event_id.clear(),
+                    4 => input.receipt.receipt_id = EventId::new(),
                     5 => {}
                     _ => panic!("material reread after commit"),
                 }
@@ -1008,7 +1030,7 @@ async fn only_the_winning_draft_reaches_the_super_agent_session_after_later_inpu
     rt.process().await;
     assert_eq!(
         rt.messages_after_prompt().await,
-        [ChatMessage::assistant(vec![ContentBlock::Text(
+        [ChatMessage::work_notification(vec![ContentBlock::Text(
             visible.into()
         )])]
     );
@@ -1114,7 +1136,9 @@ async fn stored_question_is_specific_masked_and_bound_to_the_waiting_attempt() {
     rt.process().await;
     assert_eq!(
         rt.messages_after_prompt().await,
-        [ChatMessage::assistant(vec![ContentBlock::Text(text)])]
+        [ChatMessage::work_notification(vec![ContentBlock::Text(
+            text
+        )])]
     );
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.db
@@ -1131,8 +1155,11 @@ async fn stored_question_is_specific_masked_and_bound_to_the_waiting_attempt() {
     );
     let links = rt.links().await;
     assert_eq!(
-        (links[0].work, links[0].question),
-        (Some(req.work_id), Some(id))
+        links[0].origin,
+        DeliveryOrigin::WorkNotification {
+            work: req.work_id,
+            question: Some(id)
+        }
     );
     rt.supervisor.shutdown_all().await;
 }
@@ -1167,7 +1194,13 @@ async fn uncertain_effects_ask_for_verification_without_reading_a_model_draft() 
     assert!(body.contains("external change"));
     assert!(body.contains(&req.work_id.to_string()));
     let links = rt.links().await;
-    assert_eq!(links[0].question, Some(req.attempt.attempt_id));
+    assert_eq!(
+        links[0].origin,
+        DeliveryOrigin::WorkNotification {
+            work: req.work_id,
+            question: Some(req.attempt.attempt_id)
+        }
+    );
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
 }
@@ -1287,10 +1320,38 @@ async fn expired_frozen_grant_is_conclusive_even_before_live_policy_loads() {
     rt.supervisor.shutdown_all().await;
 }
 
-#[tokio::test]
-async fn user_chat_can_run_on_an_accepted_input_without_appending_it_again() {
+async fn run_on_accepted_input(db: &Fixture, id: &SessionId, content: Vec<ContentBlock>) {
     use baybo_turn::{ContentInput, TurnInput};
 
+    let mut session = db.sessions.get(id).await.unwrap().unwrap();
+    let config = db.config(Arc::new(|_, _| panic!("no Worker materials")));
+    let mut agent = (config.build_agent_loop)(&session);
+    agent.restore_transcript_from_store().await.unwrap();
+    let recorder = Arc::new((config.build_span_recorder)(id));
+    db.stub.push_response(LlmResponse {
+        content: "A normal reply".into(),
+        ..reply(ready())
+    });
+    Box::pin(agent.run(
+        &mut session,
+        TurnInput::UserChat(ContentInput { content }),
+        &db.turns,
+        &recorder,
+        None,
+        None,
+        baybo_tools::TurnTokens {
+            turn: Default::default(),
+            release: Default::default(),
+        },
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn user_chat_can_run_on_an_accepted_input_without_appending_it_again() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
     let id = super_agent_session_id();
@@ -1308,31 +1369,7 @@ async fn user_chat_can_run_on_an_accepted_input_without_appending_it_again() {
     };
     {
         let db = Fixture::open(&path).await;
-        let mut session = db.sessions.get(&id).await.unwrap().unwrap();
-        let config = db.config(Arc::new(|_, _| panic!("no Worker materials")));
-        let mut agent = (config.build_agent_loop)(&session);
-        agent.restore_transcript_from_store().await;
-        let recorder = Arc::new((config.build_span_recorder)(&id));
-        db.stub.push_response(LlmResponse {
-            content: "A normal reply".into(),
-            ..reply(ready())
-        });
-        Box::pin(agent.run(
-            &mut session,
-            TurnInput::UserChat(ContentInput { content }),
-            &db.turns,
-            &recorder,
-            None,
-            None,
-            baybo_tools::TurnTokens {
-                turn: Default::default(),
-                release: Default::default(),
-            },
-            None,
-            None,
-        ))
-        .await
-        .unwrap();
+        run_on_accepted_input(&db, &id, content).await;
         let calls = db.stub.captured_requests();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].messages[0].role, Role::System);
@@ -1346,7 +1383,11 @@ async fn user_chat_can_run_on_an_accepted_input_without_appending_it_again() {
         assert_eq!(active.last().unwrap().role, Role::Assistant);
         assert!(
             db.sessions
-                .compaction_boundaries(&id, Some(OWNER))
+                .chat_history(&id, &ChannelType::owner(), OWNER)
+                .await
+                .unwrap()
+                .unwrap()
+                .compaction_boundaries()
                 .await
                 .unwrap()
                 .is_empty()
@@ -1366,18 +1407,313 @@ async fn user_chat_can_run_on_an_accepted_input_without_appending_it_again() {
     let history = rt
         .db
         .sessions
-        .history_since(&id, Some(OWNER), -1, LIMIT)
+        .chat_history(&id, &ChannelType::owner(), OWNER)
+        .await
+        .unwrap()
+        .unwrap()
+        .since(-1, LIMIT)
         .await
         .unwrap();
     assert_eq!(history.len(), 3);
-    assert_eq!(history[0].2.role, Role::System);
-    assert_eq!(history[1].0, 1);
-    assert_eq!(history[1].2.platform_msg_id(), CLIENT);
-    assert_eq!(history[2].2.role, Role::Assistant);
+    assert_eq!(history[0].message.role, Role::System);
+    assert_eq!(history[1].ordinal, 1);
+    assert_eq!(history[1].message.platform_msg_id(), CLIENT);
+    assert_eq!(history[2].message.role, Role::Assistant);
+    assert_eq!(history[1].delivery.as_ref().unwrap().source, accepted.id);
+    assert!(history[2].delivery.is_none());
     assert_eq!(
         rt.reader().pending(1).await.unwrap().checkpoint,
         accepted.position
     );
     assert!(rt.db.stub.captured_requests().is_empty());
     rt.supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn accepted_text_is_not_a_slash_invocation_after_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let id = super_agent_session_id();
+    let content = {
+        let rt = Runtime::open_with_reader(
+            &path,
+            |_| {},
+            Arc::new(|reference, _| {
+                Box::pin(async move {
+                    Ok(SuperAgentSessionInput {
+                        text: "/work-guide is literal owner text".into(),
+                        ..test_input(reference.id)
+                    })
+                })
+            }),
+        )
+        .await;
+        rt.accept(OWNER, CLIENT).await;
+        rt.process().await;
+        let [message]: [ChatMessage; 1] = rt.messages_after_prompt().await.try_into().unwrap();
+        rt.supervisor.shutdown_all().await;
+        message.content
+    };
+    let db = Fixture::open(&path).await;
+    db.skills.register(
+        baybo_skills::loader::parse_skill_md(
+            r#"---
+name: work-guide
+description: Registered skill to distinguish owner text from explicit invocation
+version: 1.0.0
+---
+marker-for-work-guide-body"#,
+            "work-guide",
+        )
+        .unwrap(),
+    );
+    run_on_accepted_input(&db, &id, content).await;
+    let calls = db.stub.captured_requests();
+    assert_eq!(calls.len(), 1);
+    let sent = serde_json::to_string(&calls[0].messages).unwrap();
+    assert!(sent.contains("/work-guide is literal owner text"));
+    assert!(
+        !sent.contains("marker-for-work-guide-body"),
+        "skill body reached inference"
+    );
+}
+
+#[tokio::test]
+async fn failed_hydration_does_not_reseed_or_acknowledge() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let id = super_agent_session_id();
+    {
+        let rt = Runtime::open(&path).await;
+        rt.accept(OWNER, CLIENT).await;
+        rt.process().await;
+        rt.supervisor.shutdown_all().await;
+    }
+    let rt = Runtime::open(&path).await;
+    let conn = Connection::open(&path).unwrap();
+    // Break decoding of a prior user row in the temporary fixture only.
+    let original: String = conn
+        .query_row(
+            "SELECT content FROM session_messages WHERE session_id=?1 AND ordinal=1",
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let update = "UPDATE session_messages SET content=?1 WHERE session_id=?2 AND ordinal=1";
+    assert_eq!(conn.execute(update, ["{}", id.as_str()]).unwrap(), 1);
+    assert!(
+        rt.db
+            .sessions
+            .load_active_session_messages(&id)
+            .await
+            .is_err()
+    );
+    let second = rt.accept(OWNER, "client-8").await;
+    let result = rt.inbox.process_page(LIMIT).await;
+    assert_eq!(
+        conn.execute(update, [original.as_str(), id.as_str()])
+            .unwrap(),
+        1
+    );
+    assert!(result.is_err());
+    assert_eq!(rt.messages_after_prompt().await.len(), 1);
+    assert_ne!(
+        rt.reader().pending(1).await.unwrap().checkpoint,
+        second.position
+    );
+    rt.process().await;
+    let messages = rt.messages_after_prompt().await;
+    assert_eq!(
+        messages
+            .iter()
+            .map(ChatMessage::platform_msg_id)
+            .collect::<Vec<_>>(),
+        [CLIENT, "client-8"]
+    );
+    assert_eq!(
+        rt.reader().pending(1).await.unwrap().checkpoint,
+        second.position
+    );
+    rt.supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn same_binding_save_persists_actor_state() {
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let id = super_agent_session_id();
+    let mut session = db
+        .sessions
+        .get_or_create_super_agent_session(&id, OWNER)
+        .await
+        .unwrap();
+    let losing_creator = session.clone();
+    session
+        .state
+        .extra
+        .insert("actor-state".into(), json!(true));
+    session.last_active += chrono::Duration::seconds(1);
+    db.sessions.save_actor_state(&session).await.unwrap();
+    db.store
+        .session
+        .insert_if_absent(&losing_creator)
+        .await
+        .unwrap();
+    let mut forged = losing_creator;
+    forged.user.id = "other".into();
+    db.store.session.save(&forged).await.unwrap();
+    let saved = db.sessions.get(&id).await.unwrap().unwrap();
+    assert!(saved.is_super_agent_session_for(OWNER));
+    assert_eq!(saved.last_active, session.last_active);
+    assert_eq!(saved.state.extra.get("actor-state"), Some(&json!(true)));
+}
+
+#[tokio::test]
+async fn denial_during_result_read_survives_permission_restoration() {
+    let dir = tempdir().unwrap();
+    let rt = Runtime::open_with(&dir.path().join("db"), |config| {
+        let permit = AtomicBool::new(false);
+        config.read_result = Arc::new(move |_, _| {
+            let allowed = permit.swap(true, Ordering::SeqCst);
+            Box::pin(async move {
+                if allowed {
+                    Ok(PRIVATE.to_owned())
+                } else {
+                    Err(SuperAgentError::Denied)
+                }
+            })
+        });
+    })
+    .await;
+    let request = rt.db.claim().await;
+    rt.settle(&request, ready()).await;
+    rt.process().await;
+    rt.process().await;
+    assert!(rt.active().await.is_empty());
+    rt.supervisor.shutdown_all().await;
+    let log = rt.replay().await;
+    let suppression = log
+        .last()
+        .unwrap()
+        .decode::<NotificationSuppressed>()
+        .unwrap()
+        .unwrap();
+    assert_eq!(suppression.reason, SuppressionReason::Unauthorized);
+}
+
+#[tokio::test]
+async fn input_reader_cannot_substitute_another_client_key() {
+    let dir = tempdir().unwrap();
+    let rt = Runtime::open_with_reader(
+        &dir.path().join("db"),
+        |_| {},
+        Arc::new(|reference, _| {
+            Box::pin(async move {
+                let mut input = test_input(reference.id);
+                input.receipt.client_event_id = "client-8".into();
+                Ok(input)
+            })
+        }),
+    )
+    .await;
+    let accepted = rt.accept(OWNER, CLIENT).await;
+    assert!(rt.inbox.process_page(LIMIT).await.is_err());
+    assert!(rt.active().await.is_empty());
+    assert_eq!(
+        rt.reader().pending(1).await.unwrap().events[0].reference,
+        accepted
+    );
+    rt.supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn store_checks_client_key_and_provenance_even_without_the_actor() {
+    use baybo_store::session::{SuperAgentSessionAppend, SuperAgentSessionIntent};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let rt = Runtime::open(&path).await;
+    let id = super_agent_session_id();
+    rt.db
+        .sessions
+        .get_or_create_super_agent_session(&id, OWNER)
+        .await
+        .unwrap();
+    let source = rt.accept(OWNER, CLIENT).await;
+    let evidence = SuperAgentSessionAppend {
+        owner: OWNER.into(),
+        scope: EventScope(OWNER.into()),
+        source: source.id,
+        intent: SuperAgentSessionIntent::Input,
+    };
+    for (make, key) in [
+        (
+            ChatMessage::super_agent_input as fn(Vec<ContentBlock>) -> ChatMessage,
+            "client-8",
+        ),
+        (ChatMessage::user, CLIENT),
+        (ChatMessage::user_interjection, CLIENT),
+    ] {
+        let message = make(vec![ContentBlock::Text(ECHO.into())]).with_platform_msg_id(key);
+        assert!(
+            rt.db
+                .sessions
+                .append_super_agent_session_message(&id, &evidence, &message)
+                .await
+                .is_err()
+        );
+    }
+    assert!(rt.active().await.is_empty());
+    rt.process().await;
+    assert_eq!(
+        rt.messages_after_prompt().await[0].platform_msg_id(),
+        CLIENT
+    );
+    rt.supervisor.shutdown_all().await;
+
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "UPDATE session_messages SET source_event_id = NULL WHERE source_event_id=?1",
+        [source.id.to_string()],
+    )
+    .unwrap();
+    let history = rt
+        .db
+        .sessions
+        .chat_history(&id, &ChannelType::owner(), OWNER)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(history.since(-1, LIMIT).await.is_err());
+    assert!(history.tail(None, LIMIT).await.is_err());
+}
+
+#[tokio::test]
+async fn project_event_cannot_authorize_an_owner_echo() {
+    use baybo_store::session::{SuperAgentSessionAppend, SuperAgentSessionIntent};
+
+    let dir = tempdir().unwrap();
+    let db = Fixture::open(&dir.path().join("db")).await;
+    let id = super_agent_session_id();
+    db.sessions
+        .get_or_create_super_agent_session(&id, OWNER)
+        .await
+        .unwrap();
+    let source = db.source().await;
+    let evidence = SuperAgentSessionAppend {
+        owner: OWNER.into(),
+        scope: EventScope(OWNER.into()),
+        source,
+        intent: SuperAgentSessionIntent::Input,
+    };
+    let message = ChatMessage::super_agent_input(vec![ContentBlock::Text("test".into())])
+        .with_platform_msg_id(CLIENT);
+    let result = db
+        .sessions
+        .append_super_agent_session_message(&id, &evidence, &message)
+        .await;
+    assert!(
+        result.is_err(),
+        "an IssueRunSettled event was accepted as a receipt: {result:?}"
+    );
 }

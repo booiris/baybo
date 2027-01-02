@@ -800,7 +800,7 @@ impl AgentLoop {
     ///
     /// The loop tells hydration which dangling calls an ask of the session
     /// will still settle, so the repair leaves them unfilled.
-    pub async fn restore_transcript_from_store(&mut self) {
+    pub async fn restore_transcript_from_store(&mut self) -> anyhow::Result<()> {
         let session_id = self.context_manager.session_id().clone();
         let awaiting_ask: std::collections::HashSet<String> = match self
             .asks
@@ -817,13 +817,16 @@ impl AgentLoop {
                 std::collections::HashSet::new()
             }
         };
-        self.context_manager.restore_from_store(&awaiting_ask).await;
+        self.context_manager
+            .restore_from_store(&awaiting_ask)
+            .await?;
         // Recover the read-before-write tracker from the restored transcript:
         // each `Read` result row carries the fingerprint it observed, so a read
         // that happened before this actor was evicted/restarted still satisfies
         // a later `Edit` without forcing a redundant re-read.
         self.read_tracker
             .rebuild_from_messages(self.context_manager.messages());
+        Ok(())
     }
 
     /// Load the session's planning checklist, (throttled) refresh the transient

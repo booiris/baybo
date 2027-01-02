@@ -1071,7 +1071,7 @@ async fn ordinary_agent_and_unrestricted_worker_read_edit_test_and_revise() {
                 .append_session_message(&session.id, &ChatMessage::user(content.clone()))
                 .await
                 .unwrap();
-            agent.restore_transcript_from_store().await;
+            agent.restore_transcript_from_store().await.unwrap();
             let recorder = Arc::new((config.build_span_recorder)(&session.id));
             Box::pin(agent.run(
                 &mut session,

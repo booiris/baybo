@@ -146,18 +146,22 @@ pub struct SuperAgentSessionAppend {
 #[derive(Clone)]
 pub enum SuperAgentSessionIntent {
     Notification(crate::work::NotificationRequested),
-    Input {
-        producer: &'static str,
-        kind: &'static str,
-        version: u32,
-    },
+    Input,
 }
 
 pub struct SuperAgentSessionMessageLink {
     pub ordinal: i64,
     pub source: baybo_model::EventId,
-    pub work: Option<baybo_model::WorkId>,
-    pub question: Option<baybo_model::AttemptId>,
+    pub origin: DeliveryOrigin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryOrigin {
+    SuperAgentInput,
+    WorkNotification {
+        work: baybo_model::WorkId,
+        question: Option<baybo_model::AttemptId>,
+    },
 }
 
 /// Persistence interface for sessions.
@@ -168,6 +172,8 @@ pub struct SuperAgentSessionMessageLink {
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn get(&self, session_id: &SessionId) -> Result<Option<Session>>;
+    /// The first creator owns the binding. Losing a race must leave even mutable state intact.
+    async fn insert_if_absent(&self, session: &Session) -> Result<()>;
     /// On an existing row, preserve the agent binding and all fields
     /// owned by dedicated chat setters, even when the actor snapshot is stale.
     async fn save(&self, session: &Session) -> Result<()>;

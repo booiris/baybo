@@ -1,5 +1,7 @@
 //! Super Agent work persistence, assignment, execution and delivery events.
 
+pub mod intake;
+
 use std::num::NonZeroU32;
 
 use async_trait::async_trait;

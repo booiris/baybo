@@ -359,8 +359,8 @@ pub struct SuperAgentSessionPush {
 }
 
 impl SuperAgentSessionPush {
-    pub fn subscribe<E>(
-        inbox: &baybo_agent::actor::super_agent_session::SuperAgentSessionInbox<E>,
+    pub fn subscribe(
+        inbox: &baybo_agent::actor::super_agent_session::SuperAgentSessionInbox,
         quiet: watch::Receiver<bool>,
     ) -> Self {
         let (session, replies) = inbox.subscribe_replies();

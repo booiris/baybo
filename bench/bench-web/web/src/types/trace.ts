@@ -74,6 +74,8 @@ export type Role = 'system' | 'user' | 'assistant' | 'tool';
 export type MessageSource =
   | 'user'
   | 'user_interjection'
+  | 'super_agent_input'
+  | 'work_notification'
   | 'cron'
   | 'issue_brief'
   | 'cron_notification'

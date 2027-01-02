@@ -173,6 +173,13 @@ impl TriggerSource {
         self.work_id().is_some()
     }
 
+    pub fn has_fixed_binding(&self) -> bool {
+        match self {
+            Self::SuperAgentSession | Self::SuperAgentWork { .. } => true,
+            Self::User | Self::Cron(_) | Self::Issue(_) => false,
+        }
+    }
+
     pub fn is_super_agent_session(&self) -> bool {
         matches!(self, Self::SuperAgentSession)
     }
@@ -432,6 +439,19 @@ pub struct Session {
 pub const MAX_SESSION_TITLE_LEN: usize = 80;
 
 impl Session {
+    /// Identity shared by a stored session and the actor allowed to update it.
+    pub fn same_binding(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.trigger == other.trigger
+            && self.user.id == other.user.id
+            && self.user.channel == other.user.channel
+            && self.channel == other.channel
+            && self.root_session_id == other.root_session_id
+            && self.lineage == other.lineage
+            && self.state.agent_id == other.state.agent_id
+            && self.state.agent_framework == other.state.agent_framework
+    }
+
     pub fn is_super_agent_session_for(&self, owner: &str) -> bool {
         self.trigger.is_super_agent_session()
             && self.id == self.root_session_id

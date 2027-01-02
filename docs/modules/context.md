@@ -142,6 +142,12 @@ of the message. These hidden rows consume ordinals. A later append or
 model call reuses the leading system row, including after hydration.
 Initialization requires no model call or compaction.
 
+`restore_from_store` returns an error if the active transcript cannot be
+read. Only a successful empty read permits cold-start seeding. Both live
+slash expansion and the called-skill rebuild during restore or compaction
+use `ChatMessage::allows_slash_command` and the same scoped slash listing.
+Accepted owner text remains literal even on a later internal turn.
+
 `ContextManager::append_super_agent_session` uses the [checked SuperAgentSession append](storage.md#superagentsession-delivery-evidence).
 It shares the in-memory mirror operation with `append_idempotent`. Only
 `Inserted` extends the active window. A duplicate returns the stored ordinal.

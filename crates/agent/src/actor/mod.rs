@@ -350,7 +350,7 @@ impl DurableActorState {
         manager: &baybo_session::SessionManager,
         context: &'static str,
     ) -> bool {
-        match manager.store().save(&self.session).await {
+        match manager.save_actor_state(&self.session).await {
             Ok(()) => true,
             Err(e) => {
                 warn!(
@@ -407,15 +407,16 @@ impl AgentActor {
         let session_id = self.durable.session.id.clone();
         info!(session_id = %session_id, "agent actor started");
 
-        // Cold-start hydration: pull any persisted transcript out of
-        // the store before processing the first message. No-ops for
-        // fresh sessions (cron fires, subagent spawns, brand-new
-        // user sessions) and for test harnesses that don't wire a
-        // store; failures log and fall through to an empty transcript.
-        self.volatile
+        if let Err(error) = self
+            .volatile
             .agent_loop
             .restore_transcript_from_store()
-            .await;
+            .await
+        {
+            warn!(%session_id, %error, "actor stopped before admission: transcript unavailable");
+            self.volatile.actor_token.cancel();
+            return;
+        }
 
         // Notification work uses a timer so a fire-and-forget result can be
         // reported while the session is otherwise idle. Inbound messages win
@@ -1183,16 +1184,15 @@ impl AgentActor {
         let Some(ordinal) = pending.reply_ordinal else {
             return (String::new(), Vec::new());
         };
-        let rows = match self
-            .volatile
-            .session_manager
-            .history_since(
-                &pending.fire_session_id,
-                None,
-                ordinal - 1,
-                FIRE_REPLY_READ_LIMIT,
-            )
-            .await
+        let rows = match async {
+            self.volatile
+                .session_manager
+                .ordinary_history(&pending.fire_session_id)
+                .await?
+                .since(ordinal - 1, FIRE_REPLY_READ_LIMIT)
+                .await
+        }
+        .await
         {
             Ok(rows) => rows,
             Err(e) => {
@@ -1205,7 +1205,7 @@ impl AgentActor {
                 return (String::new(), Vec::new());
             }
         };
-        let Some((_, _, reply)) = rows.into_iter().find(|(ord, _, _)| *ord == ordinal) else {
+        let Some(reply) = rows.into_iter().find(|row| row.ordinal == ordinal) else {
             warn!(
                 fire_session_id = %pending.fire_session_id,
                 ordinal,
@@ -1216,7 +1216,7 @@ impl AgentActor {
 
         let mut text = String::new();
         let mut attachments = Vec::new();
-        for block in reply.content {
+        for block in reply.message.content {
             match block {
                 ContentBlock::Text(t) => {
                     if !text.is_empty() {

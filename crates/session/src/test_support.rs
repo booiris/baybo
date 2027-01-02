@@ -125,27 +125,26 @@ impl SessionStore for MemorySessionStore {
         Ok(self.data.lock().get(session_id).cloned())
     }
 
+    async fn insert_if_absent(&self, session: &Session) -> Result<()> {
+        self.data
+            .lock()
+            .entry(session.id.clone())
+            .or_insert_with(|| session.clone());
+        Ok(())
+    }
+
     async fn save(&self, session: &Session) -> Result<()> {
         let mut data = self.data.lock();
         let mut to_store = session.clone();
         // Flat columns are owned by targeted setters; preserve them across
         // stale actor saves.
         if let Some(existing) = data.get(&session.id) {
-            if existing.trigger.is_super_agent_session() || session.trigger.is_super_agent_session()
-            {
-                return Ok(());
-            }
-            if (existing.trigger.is_worker() || session.trigger.is_worker())
-                && (existing.trigger != session.trigger
-                    || existing.user.id != session.user.id
-                    || existing.user.channel != session.user.channel
-                    || existing.channel != session.channel
-                    || existing.root_session_id != session.root_session_id
-                    || existing.lineage != session.lineage
-                    || existing.state.agent_id != session.state.agent_id
-                    || existing.state.agent_framework != session.state.agent_framework)
-            {
-                return Ok(());
+            if existing.trigger.has_fixed_binding() || session.trigger.has_fixed_binding() {
+                if !existing.same_binding(session) {
+                    return Ok(());
+                }
+                to_store.created_at = existing.created_at;
+                to_store.last_active = existing.last_active.max(session.last_active);
             }
             to_store.hidden = existing.hidden;
             to_store.pinned = existing.pinned;
@@ -327,6 +326,11 @@ impl SessionStore for MemorySessionStore {
         session_id: &SessionId,
         message: &ChatMessage,
     ) -> Result<i64> {
+        if message.requires_source_event() {
+            return Err(StorageError::Storage(
+                "missing source event evidence".into(),
+            ));
+        }
         if message.from_user() {
             self.deny_super_agent_session(session_id)?;
         }
@@ -358,6 +362,11 @@ impl SessionStore for MemorySessionStore {
         message: &ChatMessage,
     ) -> Result<SessionMessageAppendOutcome> {
         self.deny_super_agent_session(session_id)?;
+        if message.requires_source_event() {
+            return Err(StorageError::Storage(
+                "missing source event evidence".into(),
+            ));
+        }
         if source_event_id.is_empty() {
             return Err(StorageError::Storage(
                 "source_event_id must not be empty".to_string(),

@@ -204,7 +204,10 @@ listeners.
 ### Read-only SuperAgentSession
 
 Authenticated owner history and WS subscriptions use the stored
-[SuperAgentSession binding](session.md#superagentsession-binding). Normal Chat input checks
+[SuperAgentSession binding](session.md#superagentsession-binding). A scoped
+read handle supplies history, point lookups and compaction boundaries.
+The renderer carries the delivery reference on its message bubble, even
+when a work block shares its ordinal. Normal Chat input checks
 writability before deduplication, optimistic echo or forwarding, including
 each row of a batch. See [SuperAgentSession sync](../sync-protocol.md#read-only-superagentsession)
 for receipt matching and recovery.

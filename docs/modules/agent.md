@@ -514,6 +514,9 @@ SuperAgentSession and ordinary Chat share
 [`AgentActor::run`](../../crates/agent/src/actor/mod.rs) for transcript
 restoration, mailbox reads, cancellation and shutdown. Both an explicit
 stop and a mailbox disconnect cancel the actor's child tokens on exit.
+A failed transcript load stops the Actor before its first dispatch. The
+inbox receives no confirmation and retries the same event on a fresh Actor.
+Worker execution propagates the same error before appending its brief.
 `AgentMessage::allowed_for` checks the session trigger before input
 coalescing. The mailbox accepts `AgentMessage::SuperAgentSession` and
 `ActorStop` for this session. Ordinary Chat input cannot bypass intake.
@@ -523,9 +526,10 @@ to the Actor. It verifies the owner and destination, looks up the source
 event ID before reading material, and appends directly to the transcript.
 For a new conversation, the AgentLoop [seeds its context](context.md#superagentsession-transcript)
 before the first message. Hidden prompt rows never trigger activity hints or push.
-An accepted input becomes a user row, even when its text starts with a slash.
-A current Work notification becomes an assistant row. Neither append opens
-a Turn. SessionManager owns binding, intake reads user material, and
+The Actor verifies that the material reader returns the receipt's exact
+client key, destination, owner and event ID. Owner text uses the
+`super_agent_input` source and remains literal. Work notices use
+`work_notification`. Neither append opens a Turn. SessionManager owns binding, intake reads user material, and
 the Super Agent domain resolves notification eligibility and question text.
 The Actor holds an owner-scoped result reader bound to the running
 scheduler and uses its existing AgentLoop security gateway.

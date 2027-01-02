@@ -1909,6 +1909,16 @@ mod tests {
         ) -> std::result::Result<Option<Session>, baybo_store::StorageError> {
             Ok(self.sessions.lock().get(id).cloned())
         }
+        async fn insert_if_absent(
+            &self,
+            session: &Session,
+        ) -> std::result::Result<(), baybo_store::StorageError> {
+            self.sessions
+                .lock()
+                .entry(session.id.clone())
+                .or_insert_with(|| session.clone());
+            Ok(())
+        }
         async fn save(
             &self,
             session: &Session,

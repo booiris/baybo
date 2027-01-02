@@ -1,14 +1,23 @@
 use anyhow::{Result, ensure};
-use baybo_model::{ChatMessage, ContentBlock, Role, SessionId, TriggerKind};
+use baybo_model::{
+    AttemptId, ChatMessage, ContentBlock, MessageSource, Role, SessionId, TriggerKind,
+};
 use baybo_store::event_log::Event;
 use baybo_store::session::{
-    SuperAgentSessionAppend, SuperAgentSessionIntent, SuperAgentSessionMessageLink,
+    DeliveryOrigin, SuperAgentSessionAppend, SuperAgentSessionIntent, SuperAgentSessionMessageLink,
 };
-use baybo_store::work::{AttemptEnded, Decision, NotificationRequested, WorkStateChanged};
+use baybo_store::work::intake::SuperAgentInputAccepted;
+use baybo_store::work::{
+    AttemptEnded, Decision, NotificationRequested, WorkCompleted, WorkStateChanged,
+};
 use rusqlite::{Connection, params};
 
 use super::{SESSION, SESSION_COLUMNS};
-use crate::sqlite::{event_log::EVENT, row::RowDecoder, super_agent};
+use crate::sqlite::{
+    event_log::{EVENT, event_by_id},
+    row::RowDecoder,
+    super_agent,
+};
 
 pub(super) fn deny_super_agent_session(conn: &Connection, id: &str) -> Result<()> {
     let is_super_agent_session: bool = conn.query_row(
@@ -49,6 +58,8 @@ pub(super) fn check_super_agent_session_append(
         SuperAgentSessionIntent::Notification(request) => {
             ensure!(
                 message.role == Role::Assistant
+                    && message.source() == MessageSource::WorkNotification
+                    && message.platform_msg_id().is_empty()
                     && request.super_agent_session_id.as_str() == id
                     && super_agent::notification_pending(conn, scope, source, request)?,
                 "invalid SuperAgentSession notification"
@@ -70,22 +81,55 @@ pub(super) fn check_super_agent_session_append(
             )?;
             ensure!(current, "Work changed before SuperAgentSession append");
         }
-        SuperAgentSessionIntent::Input {
-            producer,
-            kind,
-            version,
-        } => {
-            let accepted: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM event_log WHERE scope=?1 AND event_id=?2 AND producer=?3 AND kind=?4 AND schema_version=?5)",
-            params![scope.0, source.to_string(), producer, kind, version], |row| row.get(0),
-        )?;
+        SuperAgentSessionIntent::Input => {
+            let event = event_by_id(conn, scope, source)?
+                .ok_or_else(|| anyhow::anyhow!("missing input receipt"))?;
+            let accepted = event
+                .decode::<SuperAgentInputAccepted>()?
+                .ok_or_else(|| anyhow::anyhow!("expected an intake receipt"))?;
             ensure!(
-                accepted && message.from_user() && !message.platform_msg_id().trim().is_empty(),
+                accepted.matches_target(source, &session.id, &evidence.owner)
+                    && message.role == Role::User
+                    && message.source() == MessageSource::SuperAgentInput
+                    && message.platform_msg_id() == accepted.client_event_id,
                 "invalid SuperAgentSession input"
             );
         }
     }
     Ok(())
+}
+
+// A completion has its own event. Only a waiting decision points at a question.
+fn notification_question(
+    row: &rusqlite::Row<'_>,
+    notice: &NotificationRequested,
+) -> Result<Option<AttemptId>> {
+    let body: String = row.get("decision")?;
+    if row.get::<_, String>("decision_kind")? == WorkCompleted::KIND {
+        let done: WorkCompleted = serde_json::from_str(&body)?;
+        ensure!(
+            done.work_id == notice.work_id && done.result_version == notice.result_version,
+            "SuperAgentSession completion mismatch"
+        );
+        return Ok(None);
+    }
+    let change: WorkStateChanged = serde_json::from_str(&body)?;
+    ensure!(
+        change.work_id == notice.work_id && change.version == notice.result_version,
+        "SuperAgentSession decision mismatch"
+    );
+    match change.decision {
+        Decision::Failed(_) => Ok(None),
+        Decision::WaitingUser => {
+            let end: AttemptEnded = serde_json::from_str(&row.get::<_, String>("attempt")?)?;
+            ensure!(
+                end.work_id == notice.work_id,
+                "SuperAgentSession question mismatch"
+            );
+            Ok(Some(end.attempt_id))
+        }
+        _ => anyhow::bail!("unexpected SuperAgentSession decision"),
+    }
 }
 
 // Follow the original decision, since an answer clears the current question.
@@ -96,46 +140,50 @@ pub(super) fn super_agent_session_links(
     last: i64,
 ) -> Result<Vec<SuperAgentSessionMessageLink>> {
     let mut stmt = conn.prepare(
-        r#"SELECT m.ordinal, e.*, d.payload AS decision, a.payload AS attempt
+        r#"SELECT m.ordinal, m.session_id, m.platform_msg_id, e.*,
+                  d.kind AS decision_kind, d.payload AS decision, a.payload AS attempt
            FROM session_messages m
            JOIN event_log e ON e.event_id=m.source_event_id
            LEFT JOIN event_log d ON d.event_id=e.cause_id AND d.scope=e.scope
-             AND d.producer=?4 AND d.kind=?5 AND d.schema_version=?6
+             AND d.producer=?4 AND ((d.kind=?5 AND d.schema_version=?6)
+                                     OR (d.kind=?9 AND d.schema_version=?10))
            LEFT JOIN event_log a ON a.event_id=d.cause_id AND a.scope=e.scope
              AND a.producer=?4 AND a.kind=?7 AND a.schema_version=?8
-           WHERE m.session_id=?1 AND m.ordinal BETWEEN ?2 AND ?3 ORDER BY m.ordinal"#,
+           WHERE m.session_id=?1 AND m.compaction_inserted=0 AND m.ordinal BETWEEN ?2 AND ?3 ORDER BY m.ordinal"#,
     )?;
     RowDecoder {
         table: "session_messages",
         key: "ordinal",
         decode: |row| {
             let event = (EVENT.decode)(row)?;
-            let notice = event.decode::<NotificationRequested>()?;
-            let mut link = SuperAgentSessionMessageLink {
-                ordinal: row.get("ordinal")?,
-                source: event.reference.id,
-                work: notice.as_ref().map(|n| n.work_id),
-                question: None,
-            };
-            if let Some(notice) = notice
-                && let Some(data) = row.get::<_, Option<String>>("decision")?
-            {
-                let decision: WorkStateChanged = serde_json::from_str(&data)?;
+            let source = event.reference.id;
+            let session_id = row.get::<_, String>("session_id")?;
+            let origin = if let Some(notice) = event.decode::<NotificationRequested>()? {
                 ensure!(
-                    decision.work_id == notice.work_id && decision.version == notice.result_version,
-                    "SuperAgentSession decision mismatch"
+                    notice.super_agent_session_id.as_str() == session_id,
+                    "wrong notification destination"
                 );
-                if decision.decision == Decision::WaitingUser {
-                    let attempt: AttemptEnded =
-                        serde_json::from_str(&row.get::<_, String>("attempt")?)?;
-                    ensure!(
-                        attempt.work_id == notice.work_id,
-                        "SuperAgentSession question mismatch"
-                    );
-                    link.question = Some(attempt.attempt_id);
+                DeliveryOrigin::WorkNotification {
+                    work: notice.work_id,
+                    question: notification_question(row, &notice)?,
                 }
-            }
-            Ok(link)
+            } else {
+                let input = event
+                    .decode::<SuperAgentInputAccepted>()?
+                    .ok_or_else(|| anyhow::anyhow!("unexpected delivery source"))?;
+                ensure!(
+                    input.receipt_id == source
+                        && input.super_agent_session_id.as_str() == session_id
+                        && input.client_event_id == row.get::<_, String>("platform_msg_id")?,
+                    "mismatched input receipt"
+                );
+                DeliveryOrigin::SuperAgentInput
+            };
+            Ok(SuperAgentSessionMessageLink {
+                ordinal: row.get("ordinal")?,
+                source,
+                origin,
+            })
         },
     }
     .complete(stmt.query(params![
@@ -146,6 +194,8 @@ pub(super) fn super_agent_session_links(
         WorkStateChanged::KIND,
         WorkStateChanged::VERSION,
         AttemptEnded::KIND,
-        AttemptEnded::VERSION
+        AttemptEnded::VERSION,
+        WorkCompleted::KIND,
+        WorkCompleted::VERSION,
     ])?)
 }

@@ -9,7 +9,7 @@ use baybo_model::{
 use chrono::{DateTime, Duration, Utc};
 use tracing::{debug, warn};
 
-use crate::SessionError;
+use crate::{ChatHistory, SessionError};
 use baybo_store::{
     ActiveMessageRow, NewTokenAnchor, SessionMessageAppendOutcome, SessionStore, StoredMessage,
     TokenAnchor,
@@ -25,12 +25,44 @@ const UNREAD_SCAN_MULTIPLIER: usize = 10;
 
 const MAX_LINEAGE_WALK_HOPS: u32 = 128;
 
-fn allows_chat_lookup(kind: TriggerKind) -> bool {
-    match kind {
-        TriggerKind::User | TriggerKind::Cron | TriggerKind::Issue => true,
-        TriggerKind::SuperAgentSession | TriggerKind::SuperAgentWork | TriggerKind::Spawned => {
-            false
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatAccess {
+    Standard,
+    OwnerHistory,
+    Denied,
+}
+
+#[derive(Clone, Copy)]
+enum ChatRequest<'a> {
+    Create,
+    Lookup,
+    Input(&'a ChannelType),
+    History {
+        channel: &'a ChannelType,
+        owner: &'a str,
+    },
+}
+
+impl ChatRequest<'_> {
+    fn allows(self, session: &Session) -> bool {
+        match (chat_access(session.trigger.kind()), self) {
+            (ChatAccess::Standard, Self::Create | Self::Lookup) => true,
+            (ChatAccess::Standard, Self::Input(channel) | Self::History { channel, .. }) => {
+                session.channel == *channel
+            }
+            (ChatAccess::OwnerHistory, Self::History { channel, owner }) => {
+                session.channel == *channel && session.is_super_agent_session_for(owner)
+            }
+            (ChatAccess::OwnerHistory, _) | (ChatAccess::Denied, _) => false,
         }
+    }
+}
+
+fn chat_access(kind: TriggerKind) -> ChatAccess {
+    match kind {
+        TriggerKind::User | TriggerKind::Cron | TriggerKind::Issue => ChatAccess::Standard,
+        TriggerKind::SuperAgentSession => ChatAccess::OwnerHistory,
+        TriggerKind::SuperAgentWork | TriggerKind::Spawned => ChatAccess::Denied,
     }
 }
 
@@ -176,7 +208,7 @@ impl SessionManager {
         channel: ChannelType,
         binding: Option<AgentBinding>,
     ) -> Result<Session> {
-        if let Some(session) = self.chat_session(session_id, None).await? {
+        if let Some(session) = self.chat_session(session_id, ChatRequest::Create).await? {
             return Ok(session);
         }
         self.create_bound_session(
@@ -271,39 +303,56 @@ impl SessionManager {
     }
 
     /// Stored identity takes precedence over the prefix, including legacy IDs.
-    async fn chat_session(&self, id: &SessionId, reader: Option<&str>) -> Result<Option<Session>> {
+    async fn chat_session(
+        &self,
+        id: &SessionId,
+        request: ChatRequest<'_>,
+    ) -> Result<Option<Session>> {
+        let denied = || SessionError::NotFound(format!("session {id}"));
         match self.get(id).await? {
-            Some(session)
-                if reader.is_some_and(|owner| session.is_super_agent_session_for(owner)) =>
-            {
-                Ok(Some(session))
-            }
-            Some(session) if !allows_chat_lookup(session.trigger.kind()) => {
-                Err(SessionError::NotFound(format!("session {id}")))
-            }
-            None if id.has_worker_prefix() => {
-                Err(SessionError::InvalidArgument("reserved session id".into()))
-            }
+            Some(session) if !request.allows(&session) => Err(denied()),
+            None if id.has_worker_prefix() => match request {
+                ChatRequest::Create => {
+                    Err(SessionError::InvalidArgument("reserved session id".into()))
+                }
+                _ => Err(denied()),
+            },
             session => Ok(session),
         }
     }
 
-    /// Resolve an address for Chat without creating it. Only an unreserved,
-    /// unused ID returns `None`. Callers still enforce channel and surface policy.
+    /// Control and ordinary Chat input may address an unused, unreserved id.
     pub async fn lookup_for_chat(&self, id: &SessionId) -> Result<Option<Session>> {
-        self.lookup_for_chat_read(id, None).await
+        self.chat_session(id, ChatRequest::Lookup).await
     }
 
-    /// Only authenticated owner reads may additionally resolve SuperAgentSession.
-    pub async fn lookup_for_chat_read(
+    pub async fn lookup_for_chat_input(
         &self,
         id: &SessionId,
-        owner: Option<&str>,
+        channel: &ChannelType,
     ) -> Result<Option<Session>> {
-        self.chat_session(id, owner).await.map_err(|err| match err {
-            SessionError::InvalidArgument(_) => SessionError::NotFound(format!("session {id}")),
-            other => other,
-        })
+        self.chat_session(id, ChatRequest::Input(channel)).await
+    }
+
+    /// A subscription may precede creation. A read handle always names an existing row.
+    pub async fn chat_history(
+        &self,
+        id: &SessionId,
+        channel: &ChannelType,
+        owner: &str,
+    ) -> Result<Option<ChatHistory<'_>>> {
+        let session = self
+            .chat_session(id, ChatRequest::History { channel, owner })
+            .await?;
+        Ok(session.map(|session| ChatHistory::new(session, self.store.as_ref())))
+    }
+
+    /// Internal callers such as the board and Cron cannot opt into owner-only history.
+    pub async fn ordinary_history(&self, id: &SessionId) -> Result<ChatHistory<'_>> {
+        Ok(ChatHistory::new(
+            self.require_chat_session(id).await?,
+            self.store.as_ref(),
+        ))
     }
 
     /// Out-of-band commands can target an idle, unallocated chat ID.
@@ -431,10 +480,7 @@ impl SessionManager {
         Ok(session)
     }
 
-    /// The one creation path. `binding` is applied to `SessionState` before
-    /// the first `save`, which is what makes the flat `agent_id` /
-    /// `agent_framework` columns write-once: `save`'s `DO UPDATE` omits them,
-    /// so nothing can set them afterwards.
+    /// Seed the root binding once, including when callers race on a preallocated id.
     async fn create_bound_session(
         &self,
         id: SessionId,
@@ -465,24 +511,18 @@ impl SessionManager {
             folder_id: None,
             title: None,
         };
-        self.store.save(&session).await?;
-        // The binding is INSERT-seeded and omitted from `save`'s DO UPDATE, so
-        // a concurrent create on the same client-supplied id leaves the first
-        // writer's binding in place and this one silently loses. Returning the
-        // struct we just built would hand the caller an agent that the next
-        // hydration will not use; read back what actually persisted.
+        self.store.insert_if_absent(&session).await?;
         let stored = self
             .store
             .get(&session.id)
             .await?
             .ok_or_else(|| SessionError::NotFound(format!("session {}", session.id)))?;
-        if stored.trigger.is_super_agent_session() != session.trigger.is_super_agent_session() {
+        if (stored.trigger.has_fixed_binding() || session.trigger.has_fixed_binding())
+            && !stored.same_binding(&session)
+        {
             return Err(SessionError::InvalidState(
-                "SuperAgentSession binding conflict".into(),
+                "session binding conflict".into(),
             ));
-        }
-        if stored.trigger.is_worker() != session.trigger.is_worker() {
-            return Err(SessionError::InvalidState("worker binding conflict".into()));
         }
         debug!(session_id = %stored.id, "created new session");
         Ok(stored)
@@ -496,6 +536,10 @@ impl SessionManager {
     ) -> Result<Session> {
         self.get_or_create_with_agent(session_id, user, channel, None)
             .await
+    }
+
+    pub async fn save_actor_state(&self, session: &Session) -> Result<()> {
+        self.store.save(session).await.map_err(SessionError::from)
     }
 
     pub async fn get(&self, session_id: &SessionId) -> Result<Option<Session>> {
@@ -534,15 +578,7 @@ impl SessionManager {
     }
 
     async fn require_chat_session(&self, id: &SessionId) -> Result<Session> {
-        self.require_display_session(id, None).await
-    }
-
-    async fn require_display_session(
-        &self,
-        id: &SessionId,
-        reader: Option<&str>,
-    ) -> Result<Session> {
-        self.lookup_for_chat_read(id, reader)
+        self.lookup_for_chat(id)
             .await?
             .ok_or_else(|| SessionError::NotFound(format!("session {id}")))
     }
@@ -586,10 +622,16 @@ impl SessionManager {
         Ok(session)
     }
 
-    pub async fn chat_subagent(&self, id: &SessionId, channel: &ChannelType) -> Result<Session> {
+    pub async fn chat_subagent(
+        &self,
+        id: &SessionId,
+        channel: &ChannelType,
+    ) -> Result<ChatHistory<'_>> {
         let child = self.chat_lineage(id, channel).await?;
         match child.lineage.as_ref().map(|lineage| &lineage.kind) {
-            Some(baybo_model::LineageKind::Subagent) => Ok(child),
+            Some(baybo_model::LineageKind::Subagent) => {
+                Ok(ChatHistory::new(child, self.store.as_ref()))
+            }
             None => Err(SessionError::NotFound(format!("session {id}"))),
         }
     }
@@ -704,67 +746,6 @@ impl SessionManager {
         ordinal: i64,
     ) -> Result<Option<ChatMessage>> {
         Ok(self.store.display_message_at(session_id, ordinal).await?)
-    }
-
-    /// Reverse-paginated slice of the active transcript: the
-    /// most-recent `limit` rows whose `ordinal` is strictly below
-    /// `before_ordinal` (or the tail when `before_ordinal` is `None`),
-    /// returned in ascending ordinal order paired with each row's
-    /// absolute ordinal and persisted `created_at`. Errors with
-    /// `SessionError::NotFound` when the session itself does not
-    /// exist. Used by the chat REST surface to avoid round-tripping
-    /// a long-running session's full transcript on every initial load
-    /// while still letting the client render per-message timestamps.
-    pub async fn history_tail(
-        &self,
-        session_id: &SessionId,
-        reader: Option<&str>,
-        before_ordinal: Option<i64>,
-        limit: usize,
-    ) -> Result<Vec<(i64, DateTime<Utc>, ChatMessage)>> {
-        self.require_display_session(session_id, reader).await?;
-        self.store
-            .load_active_session_messages_tail(session_id, before_ordinal, limit)
-            .await
-            .map_err(SessionError::from)
-    }
-
-    /// Forward difference slice: at most `limit` active rows with
-    /// `ordinal > after_ordinal`, ascending, each paired with its
-    /// ordinal and persisted `created_at`. Powers the REST sync
-    /// endpoint's cursor scan. `SessionError::NotFound` when the
-    /// session itself does not exist; an empty slice is the legitimate
-    /// "nothing missed" answer.
-    pub async fn history_since(
-        &self,
-        session_id: &SessionId,
-        reader: Option<&str>,
-        after_ordinal: i64,
-        limit: usize,
-    ) -> Result<Vec<(i64, DateTime<Utc>, ChatMessage)>> {
-        self.require_display_session(session_id, reader).await?;
-        self.store
-            .load_active_session_messages_since(session_id, after_ordinal, limit)
-            .await
-            .map_err(SessionError::from)
-    }
-
-    /// Compaction boundaries — one `(ordinal, created_at)` per distinct
-    /// `superseded_by` watermark, ascending; empty when the session has
-    /// never been compacted. Backs the chat REST detail's
-    /// `compaction_points`, which drives the web's "pre-compaction
-    /// history" divider. `SessionError::NotFound` when the session
-    /// itself does not exist.
-    pub async fn compaction_boundaries(
-        &self,
-        session_id: &SessionId,
-        reader: Option<&str>,
-    ) -> Result<Vec<(i64, DateTime<Utc>)>> {
-        self.require_display_session(session_id, reader).await?;
-        self.store
-            .compaction_boundaries(session_id)
-            .await
-            .map_err(SessionError::from)
     }
 
     /// Ordinal of the newest persisted row carrying `platform_msg_id`,
@@ -896,18 +877,6 @@ impl SessionManager {
         Ok(self
             .store
             .append_super_agent_session_message(id, evidence, message)
-            .await?)
-    }
-
-    pub async fn super_agent_session_message_links(
-        &self,
-        id: &SessionId,
-        first: i64,
-        last: i64,
-    ) -> Result<Vec<crate::SuperAgentSessionMessageLink>> {
-        Ok(self
-            .store
-            .super_agent_session_message_links(id, first, last)
             .await?)
     }
 
@@ -1428,7 +1397,9 @@ impl SessionManager {
             .session_routes(ids)
             .await?
             .into_iter()
-            .filter(|(_, actual, kind)| actual == channel && allows_chat_lookup(*kind))
+            .filter(|(_, actual, kind)| {
+                actual == channel && chat_access(*kind) == ChatAccess::Standard
+            })
             .map(|(id, _, _)| id)
             .collect();
         if let Some(id) = ids.iter().find(|id| !admitted.contains(*id)) {
@@ -1474,6 +1445,27 @@ mod tests {
             name: Some("Alice".to_string()),
             channel: ChannelType::tui(),
         }
+    }
+
+    #[tokio::test]
+    async fn fixed_binding_allows_actor_state_but_never_a_second_creator() {
+        let store = Arc::new(MemorySessionStore::new());
+        let manager = SessionManager::new(store.clone(), Arc::new(MemorySessionFolderStore::new()));
+        let id = SessionId::new();
+        let initial = manager
+            .get_or_create_super_agent_session(&id, "owner")
+            .await
+            .unwrap();
+        let mut actor = initial.clone();
+        actor.state.extra.insert("current".into(), true.into());
+        manager.save_actor_state(&actor).await.unwrap();
+        store.insert_if_absent(&initial).await.unwrap();
+        let mut forged = initial;
+        forged.user.id = "other".into();
+        manager.save_actor_state(&forged).await.unwrap();
+        let saved = manager.get(&id).await.unwrap().unwrap();
+        assert!(saved.is_super_agent_session_for("owner"));
+        assert_eq!(saved.state.extra, actor.state.extra);
     }
 
     #[tokio::test]

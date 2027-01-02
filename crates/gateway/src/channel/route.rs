@@ -417,15 +417,12 @@ pub(super) async fn run_inbound_loop<R: super::adapter::FrameSource>(
                     );
                     continue;
                 };
-                let reader = (channel_type.as_str() == ChannelType::OWNER)
-                    .then_some(crate::auth::OWNER_USER_ID);
                 let admitted = match state
                     .session_manager
-                    .lookup_for_chat_read(&session_id, reader)
+                    .chat_history(&session_id, channel_type, crate::auth::OWNER_USER_ID)
                     .await
                 {
-                    Ok(Some(session)) => session.channel == *channel_type,
-                    Ok(None) => true,
+                    Ok(_) => true,
                     Err(baybo_session::SessionError::NotFound(_)) => false,
                     Err(e) => {
                         tracing::warn!(error = %e, %session_id, "subscribe channel check failed");
@@ -951,11 +948,11 @@ async fn resolve_inbound_session(
             }
             // Subscription grants read access only. Gate both Message and Messages
             // before deduplication, attachment handling or the optimistic echo.
-            if !state
+            if state
                 .session_manager
-                .lookup_for_chat(&session_id)
+                .lookup_for_chat_input(&session_id, channel_type)
                 .await
-                .is_ok_and(|row| row.is_none_or(|session| session.channel == *channel_type))
+                .is_err()
             {
                 let _ = sidecar
                     .send_frame(Frame::Notice {

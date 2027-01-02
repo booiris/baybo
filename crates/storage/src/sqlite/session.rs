@@ -25,7 +25,107 @@ pub struct SqliteSessionStore {
     pool: SqlitePool,
 }
 
+enum SessionWrite {
+    Create,
+    Save,
+}
+
 impl SqliteSessionStore {
+    async fn write_session(&self, session: &Session, write: SessionWrite) -> Result<()> {
+        let (trigger_kind, data) = data::encode(session)
+            .map_err(|e| StorageError::Storage(format!("serialize session: {e}")))?;
+        let id = session.id.as_str().to_owned();
+        let root_id = session.root_session_id.as_str().to_owned();
+        let channel = session.channel.as_str().to_owned();
+        let parent = session.lineage.clone();
+        let lineage_kind = lineage_kind_str(session);
+        let created = session.created_at;
+        let active = session.last_active;
+        let (hidden, pinned, archived) = (session.hidden, session.pinned, session.archived);
+        let agent_id = session
+            .state
+            .agent_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned());
+        let framework = session.state.agent_framework.map(|f| f.as_str());
+
+        let snapshot = matches!(write, SessionWrite::Save);
+        let fixed = session.trigger.has_fixed_binding();
+        let bound = (snapshot && fixed).then(|| session.clone());
+        self.pool
+            .interact_write("sessions.save", move |conn| {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if let Some(incoming) = &bound {
+                    let stored = SESSION.optional(tx.prepare(&format!(
+                        "SELECT {SESSION_COLUMNS} FROM sessions WHERE id=?1"
+                    ))?.query([&id])?)?;
+                    if let Some(existing) = stored {
+                        if existing.same_binding(incoming) {
+                            let latest = existing.last_active.max(active);
+                            tx.execute(
+                                "UPDATE sessions SET data=?2, last_active=?3, last_active_subus_ns=?4 WHERE id=?1",
+                                rusqlite::params![id, data, super::time::to_us(latest), super::time::subus_ns(latest)],
+                            )?;
+                        }
+                        tx.commit()?;
+                        return Ok(());
+                    }
+                }
+                tx.execute(
+                    r#"INSERT INTO sessions
+                       (id, root_session_id, channel, trigger_kind,
+                        parent_session_id, parent_turn_id, parent_span_id, lineage_kind,
+                        created_at, created_subus_ns, last_active, last_active_subus_ns,
+                        hidden, pinned, archived, agent_id, agent_framework, data)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                               ?13, ?14, ?15, ?16, ?17, ?18)
+                       ON CONFLICT(id) DO UPDATE SET
+                         root_session_id = excluded.root_session_id,
+                         channel = excluded.channel,
+                         trigger_kind = excluded.trigger_kind,
+                         parent_session_id = excluded.parent_session_id,
+                         parent_turn_id = excluded.parent_turn_id,
+                         parent_span_id = excluded.parent_span_id,
+                         lineage_kind = excluded.lineage_kind,
+                         created_at = excluded.created_at,
+                         created_subus_ns = excluded.created_subus_ns,
+                         last_active = excluded.last_active,
+                         last_active_subus_ns = excluded.last_active_subus_ns,
+                         data = excluded.data
+                       WHERE ?19 AND sessions.trigger_kind NOT IN (?20, ?21)"#,
+                    rusqlite::params![
+                        id,
+                        root_id,
+                        channel,
+                        trigger_kind,
+                        parent.as_ref().map(|l| l.parent_session_id.as_str()),
+                        parent.as_ref().map(|l| l.parent_turn_id.to_string()),
+                        parent
+                            .as_ref()
+                            .and_then(|l| l.parent_span_id)
+                            .map(|id| id.to_string()),
+                        lineage_kind,
+                        super::time::to_us(created),
+                        super::time::subus_ns(created),
+                        super::time::to_us(active),
+                        super::time::subus_ns(active),
+                        hidden,
+                        pinned,
+                        archived,
+                        agent_id,
+                        framework,
+                        data,
+                        snapshot && !fixed,
+                        TriggerKind::SuperAgentWork.as_str(),
+                        TriggerKind::SuperAgentSession.as_str(),
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
     async fn append_once(
         &self,
         session_id: &SessionId,
@@ -33,6 +133,11 @@ impl SqliteSessionStore {
         message: &ChatMessage,
         delivery: Option<SuperAgentSessionAppend>,
     ) -> Result<SessionMessageAppendOutcome> {
+        if delivery.is_none() && message.requires_source_event() {
+            return Err(StorageError::Storage(
+                "missing source event evidence".into(),
+            ));
+        }
         if source_event_id.is_empty() {
             return Err(StorageError::Storage(
                 "source_event_id must not be empty".to_string(),
@@ -201,6 +306,8 @@ pub(super) fn rehydrate_message(
     Ok(match source {
         MessageSource::User => ChatMessage::user(content),
         MessageSource::UserInterjection => ChatMessage::user_interjection(content),
+        MessageSource::SuperAgentInput => ChatMessage::super_agent_input(content),
+        MessageSource::WorkNotification => ChatMessage::work_notification(content),
         MessageSource::Cron => ChatMessage::cron_fire(content),
         MessageSource::IssueBrief => ChatMessage::issue_brief(content),
         MessageSource::CronNotification => ChatMessage::cron_notification(content),
@@ -219,6 +326,12 @@ pub(super) fn rehydrate_message(
     }
     .with_platform_msg_id(platform_msg_id))
 }
+
+static HUMAN_SOURCES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    baybo_model::MessageSource::HUMAN_AUTHORED
+        .map(|source| format!("'{}'", source.as_str()))
+        .join(", ")
+});
 
 pub(super) fn decode_message_row(row: &rusqlite::Row<'_>) -> anyhow::Result<ChatMessage> {
     let content = super::payload::read_text(row, "content")?;
@@ -388,90 +501,12 @@ impl SessionStore for SqliteSessionStore {
             .await
     }
 
-    async fn save(&self, session: &Session) -> Result<()> {
-        let (trigger_kind, data) = data::encode(session)
-            .map_err(|e| StorageError::Storage(format!("serialize session: {e}")))?;
-        let id = session.id.as_str().to_owned();
-        let root_id = session.root_session_id.as_str().to_owned();
-        let channel = session.channel.as_str().to_owned();
-        let parent = session.lineage.clone();
-        let lineage_kind = lineage_kind_str(session);
-        let created = session.created_at;
-        let active = session.last_active;
-        let (hidden, pinned, archived) = (session.hidden, session.pinned, session.archived);
-        let agent_id = session
-            .state
-            .agent_id
-            .as_ref()
-            .map(|id| id.as_str().to_owned());
-        let framework = session.state.agent_framework.map(|f| f.as_str());
+    async fn insert_if_absent(&self, session: &Session) -> Result<()> {
+        self.write_session(session, SessionWrite::Create).await
+    }
 
-        // A stale actor must never change a binding or undo a targeted setter.
-        self.pool
-            .interact_write("sessions.save", move |conn| {
-                conn.execute(
-                    r#"INSERT INTO sessions
-                       (id, root_session_id, channel, trigger_kind,
-                        parent_session_id, parent_turn_id, parent_span_id, lineage_kind,
-                        created_at, created_subus_ns, last_active, last_active_subus_ns,
-                        hidden, pinned, archived, agent_id, agent_framework, data)
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                               ?13, ?14, ?15, ?16, ?17, ?18)
-                       ON CONFLICT(id) DO UPDATE SET
-                         root_session_id = excluded.root_session_id,
-                         channel = excluded.channel,
-                         trigger_kind = excluded.trigger_kind,
-                         parent_session_id = excluded.parent_session_id,
-                         parent_turn_id = excluded.parent_turn_id,
-                         parent_span_id = excluded.parent_span_id,
-                         lineage_kind = excluded.lineage_kind,
-                         created_at = excluded.created_at,
-                         created_subus_ns = excluded.created_subus_ns,
-                         last_active = excluded.last_active,
-                         last_active_subus_ns = excluded.last_active_subus_ns,
-                         data = excluded.data
-                       WHERE (sessions.trigger_kind NOT IN (?19, ?20) AND excluded.trigger_kind NOT IN (?19, ?20))
-                          OR (sessions.trigger_kind = ?19 AND excluded.trigger_kind = ?19
-                              AND sessions.root_session_id = excluded.root_session_id
-                              AND sessions.channel = excluded.channel
-                              AND sessions.parent_session_id IS excluded.parent_session_id
-                              AND sessions.parent_turn_id IS excluded.parent_turn_id
-                              AND sessions.parent_span_id IS excluded.parent_span_id
-                              AND sessions.lineage_kind IS excluded.lineage_kind
-                              AND sessions.agent_id IS excluded.agent_id
-                              AND sessions.agent_framework IS excluded.agent_framework
-                              AND json_extract(sessions.data,'$.trigger.work_id') = json_extract(excluded.data,'$.trigger.work_id')
-                              AND json_extract(sessions.data,'$.user.channel') = json_extract(excluded.data,'$.user.channel')
-                              AND json_extract(sessions.data,'$.user.id') = json_extract(excluded.data,'$.user.id'))"#,
-                    rusqlite::params![
-                        id,
-                        root_id,
-                        channel,
-                        trigger_kind,
-                        parent.as_ref().map(|l| l.parent_session_id.as_str()),
-                        parent.as_ref().map(|l| l.parent_turn_id.to_string()),
-                        parent
-                            .as_ref()
-                            .and_then(|l| l.parent_span_id)
-                            .map(|id| id.to_string()),
-                        lineage_kind,
-                        super::time::to_us(created),
-                        super::time::subus_ns(created),
-                        super::time::to_us(active),
-                        super::time::subus_ns(active),
-                        hidden,
-                        pinned,
-                        archived,
-                        agent_id,
-                        framework,
-                        data,
-                        baybo_model::TriggerKind::SuperAgentWork.as_str(),
-                        baybo_model::TriggerKind::SuperAgentSession.as_str(),
-                    ],
-                )?;
-                Ok(())
-            })
-            .await
+    async fn save(&self, session: &Session) -> Result<()> {
+        self.write_session(session, SessionWrite::Save).await
     }
 
     async fn set_hidden(&self, session_id: &SessionId, hidden: bool) -> Result<bool> {
@@ -812,6 +847,11 @@ impl SessionStore for SqliteSessionStore {
                 // nothing downstream can detect the gap.
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if indexed.requires_source_event() {
+                    return Err(
+                        StorageError::Storage("missing source event evidence".into()).into(),
+                    );
+                }
                 if indexed.from_user() {
                     deny_super_agent_session(&tx, &sid)?;
                 }
@@ -1478,23 +1518,21 @@ impl SessionStore for SqliteSessionStore {
         since: DateTime<Utc>,
         until: DateTime<Utc>,
     ) -> Result<Vec<DreamCandidate>> {
-        // Same human-authored `source` tags as `last_user_messages` below.
-        const HUMAN_SOURCES_SQL: &str = "'user', 'user_interjection'";
         let since_us = super::time::to_us(since);
         let until_us = super::time::to_us(until);
-        let rows = self
-            .pool
-            .interact("sessions.dream_candidates", move |conn| {
-                // Two arms over disjoint session sets, so `UNION ALL` needs
-                // no dedup pass. `latest_ordinal` comes from a correlated
-                // MAX over the primary key, which sqlite answers from the
-                // index's right edge.
-                //
-                // `compaction_inserted = 0` in both: compaction appends
-                // copies of rows that are still present as originals, so
-                // counting them fakes activity and reading them would
-                // consolidate one exchange twice.
-                let mut stmt = conn.prepare(&format!(
+        let rows =
+            self.pool
+                .interact("sessions.dream_candidates", move |conn| {
+                    // Two arms over disjoint session sets, so `UNION ALL` needs
+                    // no dedup pass. `latest_ordinal` comes from a correlated
+                    // MAX over the primary key, which sqlite answers from the
+                    // index's right edge.
+                    //
+                    // `compaction_inserted = 0` in both: compaction appends
+                    // copies of rows that are still present as originals, so
+                    // counting them fakes activity and reading them would
+                    // consolidate one exchange twice.
+                    let mut stmt = conn.prepare(&format!(
                     "SELECT session_id, agent_id, title, last_at, human_msgs, read_from, latest \
                      FROM ( \
                        SELECT m.session_id AS session_id, s.agent_id AS agent_id, \
@@ -1508,11 +1546,11 @@ impl SessionStore for SqliteSessionStore {
                          AND s.trigger_kind NOT IN (?3, ?4, ?5) \
                          AND m.created_at >= ?1 AND m.created_at < ?2 \
                          AND m.compaction_inserted = 0 \
-                         AND m.source IN ({HUMAN_SOURCES_SQL}) \
+                         AND m.source IN ({human_sources}) \
                        GROUP BY m.session_id \
                        UNION ALL \
                        SELECT m.session_id, s.agent_id, s.title, MAX(m.created_at), \
-                              SUM(CASE WHEN m.source IN ({HUMAN_SOURCES_SQL}) THEN 1 ELSE 0 END), \
+                              SUM(CASE WHEN m.source IN ({human_sources}) THEN 1 ELSE 0 END), \
                               MIN(m.ordinal), \
                               (SELECT MAX(z.ordinal) FROM session_messages z \
                                 WHERE z.session_id = m.session_id) \
@@ -1524,33 +1562,33 @@ impl SessionStore for SqliteSessionStore {
                          AND m.compaction_inserted = 0 \
                        GROUP BY m.session_id \
                      ) \
-                     ORDER BY last_at DESC"
+                     ORDER BY last_at DESC", human_sources = HUMAN_SOURCES_SQL.as_str(),
                 ))?;
-                let rows = stmt
-                    .query_map(
-                        rusqlite::params![
-                            since_us,
-                            until_us,
-                            baybo_model::TriggerKind::Issue.as_str(),
-                            baybo_model::TriggerKind::SuperAgentWork.as_str(),
-                            baybo_model::TriggerKind::SuperAgentSession.as_str()
-                        ],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>("session_id")?,
-                                row.get::<_, Option<String>>("agent_id")?,
-                                row.get::<_, Option<String>>("title")?,
-                                row.get::<_, i64>("last_at")?,
-                                row.get::<_, i64>("human_msgs")?,
-                                row.get::<_, i64>("read_from")?,
-                                row.get::<_, i64>("latest")?,
-                            ))
-                        },
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
-            })
-            .await?;
+                    let rows = stmt
+                        .query_map(
+                            rusqlite::params![
+                                since_us,
+                                until_us,
+                                baybo_model::TriggerKind::Issue.as_str(),
+                                baybo_model::TriggerKind::SuperAgentWork.as_str(),
+                                baybo_model::TriggerKind::SuperAgentSession.as_str()
+                            ],
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>("session_id")?,
+                                    row.get::<_, Option<String>>("agent_id")?,
+                                    row.get::<_, Option<String>>("title")?,
+                                    row.get::<_, i64>("last_at")?,
+                                    row.get::<_, i64>("human_msgs")?,
+                                    row.get::<_, i64>("read_from")?,
+                                    row.get::<_, i64>("latest")?,
+                                ))
+                            },
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(rows)
+                })
+                .await?;
         rows.into_iter()
             .map(
                 |(sid, agent_id, title, last_us, human, read_from_ordinal, latest_ordinal)| {
@@ -1618,11 +1656,6 @@ impl SessionStore for SqliteSessionStore {
         if session_ids.is_empty() {
             return Ok(Vec::new());
         }
-        // The human-authored `source` tags, i.e. `ChatMessage::from_user`.
-        // Must stay in lockstep with `MessageSource::{User, UserInterjection}`
-        // wire strings in `baybo-model` — `decode_message_row` round-trips
-        // through the same tags, so a drift shows up in this file's tests.
-        const HUMAN_SOURCES_SQL: &str = "'user', 'user_interjection'";
         let keys: Vec<String> = session_ids.iter().map(|s| s.as_str().to_string()).collect();
         self.pool
             .interact("sessions.last_user_messages", move |conn| {
@@ -1633,8 +1666,8 @@ impl SessionStore for SqliteSessionStore {
                                 ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ordinal DESC) rn \
                          FROM session_messages_read \
                          WHERE session_id IN ({placeholders}) AND compaction_inserted = 0 \
-                           AND source IN ({HUMAN_SOURCES_SQL}) \
-                     ) WHERE rn = 1"
+                           AND source IN ({human_sources}) \
+                     ) WHERE rn = 1", human_sources = HUMAN_SOURCES_SQL.as_str(),
                 ))?;
                 LAST_USER_MESSAGE.list(stmt.query(rusqlite::params_from_iter(keys.iter()))?)
             })
